@@ -56,6 +56,8 @@ pub mod encrypted;
 pub mod error;
 pub mod events;
 pub mod library;
+#[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
+pub mod mirror;
 pub mod server;
 pub mod sse;
 pub mod transport;
@@ -78,6 +80,8 @@ pub use encrypted::EncryptedMediaReader;
 pub use error::{Error, ErrorKind, Result};
 pub use events::ServerEvent;
 pub use library::{LibraryApi, MediaItem, MediaPage};
+#[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
+pub use mirror::{Mirror, MirrorEvent, MirrorOptions};
 pub use server::ServerApi;
 pub use transport::Transport;
 

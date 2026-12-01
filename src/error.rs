@@ -31,6 +31,8 @@ pub enum ErrorKind {
     InvalidPassphrase,
     /// Encrypted data could not be decrypted.
     Crypto,
+    /// The local copy of a server (feature `mirror`) could not be read or written.
+    Storage,
 }
 
 /// The error of every fallible call of the crate.
@@ -90,6 +92,8 @@ pub enum Error {
     InvalidPassphrase,
     #[error(transparent)]
     Crypto(#[from] redseat_crypto::Error),
+    #[error("{message}")]
+    Storage { message: String },
 }
 
 /// Result type of the crate.
@@ -112,6 +116,7 @@ impl Error {
             Error::PassphraseRequired => ErrorKind::PassphraseRequired,
             Error::InvalidPassphrase => ErrorKind::InvalidPassphrase,
             Error::Crypto(_) => ErrorKind::Crypto,
+            Error::Storage { .. } => ErrorKind::Storage,
         }
     }
 
@@ -153,6 +158,13 @@ impl Error {
         Error::MalformedResponse {
             message: message.into(),
             path: path.map(str::to_owned),
+        }
+    }
+
+    /// A failure of the local storage.
+    pub fn storage(message: impl Into<String>) -> Self {
+        Error::Storage {
+            message: message.into(),
         }
     }
 
