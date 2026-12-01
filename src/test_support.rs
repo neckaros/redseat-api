@@ -1,0 +1,133 @@
+//! A fake transport for the unit tests.
+
+use std::sync::{Arc, Mutex};
+
+use crate::error::Result;
+use crate::transport::{EventRequest, RawEvent, RawEventStream, Request, Response, Transport};
+
+type Handler = dyn Fn(&Request) -> Result<Response> + Send + Sync;
+
+/// Answers requests with a closure and records them. Events come from `events`.
+pub struct FakeTransport {
+    handler: Box<Handler>,
+    requests: Mutex<Vec<Request>>,
+    subscriptions: Mutex<Vec<EventRequest>>,
+    events: Mutex<Vec<Result<RawEvent>>>,
+}
+
+impl FakeTransport {
+    pub fn new(
+        handler: impl Fn(&Request) -> Result<Response> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(FakeTransport {
+            handler: Box::new(handler),
+            requests: Mutex::new(Vec::new()),
+            subscriptions: Mutex::new(Vec::new()),
+            events: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn json(value: serde_json::Value) -> Response {
+        Response {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: value.to_string().into_bytes(),
+        }
+    }
+
+    pub fn bytes(body: Vec<u8>) -> Response {
+        Response {
+            status: 200,
+            headers: Vec::new(),
+            body,
+        }
+    }
+
+    pub fn requests(&self) -> Vec<Request> {
+        self.requests.lock().map(|r| r.clone()).unwrap_or_default()
+    }
+
+    pub fn subscriptions(&self) -> Vec<EventRequest> {
+        self.subscriptions
+            .lock()
+            .map(|r| r.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_events(&self, events: Vec<Result<RawEvent>>) {
+        if let Ok(mut current) = self.events.lock() {
+            *current = events;
+        }
+    }
+}
+
+/// A local HTTP server: answers every connection with `response` and sends each
+/// request it received (head and body).
+#[cfg(feature = "http")]
+pub async fn serve_http(
+    response: &'static str,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 8192];
+                let mut request = Vec::new();
+                loop {
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&request[..end]).to_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                    match socket.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buffer[..n]),
+                    }
+                }
+                let _ = sender.send(String::from_utf8_lossy(&request).into_owned());
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (address, receiver)
+}
+
+#[async_trait::async_trait]
+impl Transport for FakeTransport {
+    async fn request(&self, request: Request) -> Result<Response> {
+        let response = (self.handler)(&request);
+        if let Ok(mut requests) = self.requests.lock() {
+            requests.push(request);
+        }
+        response
+    }
+
+    async fn subscribe(&self, request: EventRequest) -> Result<RawEventStream> {
+        if let Ok(mut subscriptions) = self.subscriptions.lock() {
+            subscriptions.push(request);
+        }
+        let events = self
+            .events
+            .lock()
+            .map(|mut e| std::mem::take(&mut *e))
+            .unwrap_or_default();
+        Ok(Box::pin(futures_util::stream::iter(events)))
+    }
+}

@@ -1,0 +1,327 @@
+//! Typed server events. The names are the server's and the TS client's
+//! (`sse-types.ts`, `client.ts` `createEventStream`); the payloads are the shared types.
+
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::error::{Error, Result};
+use crate::library::library_from_json;
+use crate::transport::RawEvent;
+use crate::types::{
+    backup::{BackupFileProgress, BackupMessage},
+    book::BooksMessage,
+    channel::ChannelMessage,
+    episode::EpisodesMessage,
+    library::{LibraryMessage, LibraryStatusMessage},
+    media::{ConvertMessage, MediasMessage, UploadProgressMessage},
+    movie::MoviesMessage,
+    person::PeopleMessage,
+    request_processing::RequestProcessingMessage,
+    serie::SeriesMessage,
+    tag::TagMessage,
+    view_progress::ViewProgress,
+    watched::{Unwatched, Watched},
+};
+
+/// An event of the server's `/sse` stream.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum ServerEvent {
+    /// `library`. The library is read like [`crate::ServerApi::get_libraries`] reads it.
+    Library(LibraryMessage),
+    /// `library-status`.
+    LibraryStatus(LibraryStatusMessage),
+    /// `medias`.
+    Medias(MediasMessage),
+    /// `upload_progress`.
+    UploadProgress(UploadProgressMessage),
+    /// `convert_progress`.
+    ConvertProgress(ConvertMessage),
+    /// `episodes`.
+    Episodes(EpisodesMessage),
+    /// `series`.
+    Series(SeriesMessage),
+    /// `movies`.
+    Movies(MoviesMessage),
+    /// `books`.
+    Books(BooksMessage),
+    /// `people`.
+    People(PeopleMessage),
+    /// `tags`.
+    Tags(TagMessage),
+    /// `channels`.
+    Channels(ChannelMessage),
+    /// `backups`. Boxed: the largest payload by far.
+    Backups(Box<BackupMessage>),
+    /// `backups-files`.
+    BackupsFiles(BackupFileProgress),
+    /// `watched`.
+    Watched(Watched),
+    /// `unwatched`.
+    Unwatched(Unwatched),
+    /// `view_progress`.
+    ViewProgress(ViewProgress),
+    /// `request_processing`.
+    RequestProcessing(RequestProcessingMessage),
+    /// Any other event, with its payload unwrapped but not typed: `media_progress`,
+    /// `media_rating` and `embedding_progress`, whose types are still private to the
+    /// server, and events newer than this crate.
+    Other { name: String, data: Value },
+}
+
+/// Event names, as the server sends them.
+pub mod names {
+    pub const HEARTBEAT: &str = "heartbeat";
+    pub const LIBRARY: &str = "library";
+    pub const LIBRARY_STATUS: &str = "library-status";
+    pub const MEDIAS: &str = "medias";
+    pub const UPLOAD_PROGRESS: &str = "upload_progress";
+    pub const CONVERT_PROGRESS: &str = "convert_progress";
+    pub const EPISODES: &str = "episodes";
+    pub const SERIES: &str = "series";
+    pub const MOVIES: &str = "movies";
+    pub const BOOKS: &str = "books";
+    pub const PEOPLE: &str = "people";
+    pub const TAGS: &str = "tags";
+    pub const CHANNELS: &str = "channels";
+    pub const BACKUPS: &str = "backups";
+    pub const BACKUPS_FILES: &str = "backups-files";
+    pub const MEDIA_PROGRESS: &str = "media_progress";
+    pub const MEDIA_RATING: &str = "media_rating";
+    pub const WATCHED: &str = "watched";
+    pub const UNWATCHED: &str = "unwatched";
+    pub const VIEW_PROGRESS: &str = "view_progress";
+    pub const REQUEST_PROCESSING: &str = "request_processing";
+    pub const EMBEDDING_PROGRESS: &str = "embedding_progress";
+}
+
+impl ServerEvent {
+    /// The event name, as the server sends it (`medias`, `library-status`...).
+    pub fn name(&self) -> &str {
+        use names::*;
+        match self {
+            ServerEvent::Library(_) => LIBRARY,
+            ServerEvent::LibraryStatus(_) => LIBRARY_STATUS,
+            ServerEvent::Medias(_) => MEDIAS,
+            ServerEvent::UploadProgress(_) => UPLOAD_PROGRESS,
+            ServerEvent::ConvertProgress(_) => CONVERT_PROGRESS,
+            ServerEvent::Episodes(_) => EPISODES,
+            ServerEvent::Series(_) => SERIES,
+            ServerEvent::Movies(_) => MOVIES,
+            ServerEvent::Books(_) => BOOKS,
+            ServerEvent::People(_) => PEOPLE,
+            ServerEvent::Tags(_) => TAGS,
+            ServerEvent::Channels(_) => CHANNELS,
+            ServerEvent::Backups(_) => BACKUPS,
+            ServerEvent::BackupsFiles(_) => BACKUPS_FILES,
+            ServerEvent::Watched(_) => WATCHED,
+            ServerEvent::Unwatched(_) => UNWATCHED,
+            ServerEvent::ViewProgress(_) => VIEW_PROGRESS,
+            ServerEvent::RequestProcessing(_) => REQUEST_PROCESSING,
+            ServerEvent::Other { name, .. } => name,
+        }
+    }
+
+    /// The library the event is about, when it is about one.
+    pub fn library_id(&self) -> Option<&str> {
+        match self {
+            ServerEvent::Library(m) => Some(&m.library.id),
+            ServerEvent::LibraryStatus(m) => Some(&m.library),
+            ServerEvent::Medias(m) => Some(&m.library),
+            ServerEvent::UploadProgress(m) => Some(&m.library),
+            ServerEvent::ConvertProgress(m) => Some(&m.library),
+            ServerEvent::Episodes(m) => Some(&m.library),
+            ServerEvent::Series(m) => Some(&m.library),
+            ServerEvent::Movies(m) => Some(&m.library),
+            ServerEvent::Books(m) => Some(&m.library),
+            ServerEvent::People(m) => Some(&m.library),
+            ServerEvent::Tags(m) => Some(&m.library),
+            ServerEvent::Channels(m) => Some(&m.library),
+            ServerEvent::RequestProcessing(m) => Some(&m.library),
+            ServerEvent::Other { data, .. } => data.get("library").and_then(Value::as_str),
+            _ => None,
+        }
+    }
+
+    /// Reads a raw event. `Ok(None)` for `heartbeat`, which only keeps the connection
+    /// alive. The server wraps payloads in their variant name (`{"uploadProgress": ...}`):
+    /// the wrapper is removed, as the TS client does.
+    pub fn from_raw(raw: &RawEvent) -> Result<Option<Self>> {
+        use names::*;
+        if raw.event == HEARTBEAT {
+            return Ok(None);
+        }
+        let data: Value = serde_json::from_str(&raw.data).map_err(|e| {
+            Error::malformed(format!("event `{}` is not JSON: {e}", raw.event), None)
+        })?;
+        let data = unwrap_payload(&raw.event, data);
+        let event = match raw.event.as_str() {
+            LIBRARY => ServerEvent::Library(library_message(data)?),
+            LIBRARY_STATUS => ServerEvent::LibraryStatus(typed(&raw.event, data)?),
+            MEDIAS => ServerEvent::Medias(typed(&raw.event, data)?),
+            UPLOAD_PROGRESS => ServerEvent::UploadProgress(typed(&raw.event, data)?),
+            CONVERT_PROGRESS => ServerEvent::ConvertProgress(typed(&raw.event, data)?),
+            EPISODES => ServerEvent::Episodes(typed(&raw.event, data)?),
+            SERIES => ServerEvent::Series(typed(&raw.event, data)?),
+            MOVIES => ServerEvent::Movies(typed(&raw.event, data)?),
+            BOOKS => ServerEvent::Books(typed(&raw.event, data)?),
+            PEOPLE => ServerEvent::People(typed(&raw.event, data)?),
+            TAGS => ServerEvent::Tags(typed(&raw.event, data)?),
+            CHANNELS => ServerEvent::Channels(typed(&raw.event, data)?),
+            BACKUPS => ServerEvent::Backups(Box::new(typed(&raw.event, data)?)),
+            BACKUPS_FILES => ServerEvent::BackupsFiles(typed(&raw.event, data)?),
+            WATCHED => ServerEvent::Watched(typed(&raw.event, data)?),
+            UNWATCHED => ServerEvent::Unwatched(typed(&raw.event, data)?),
+            VIEW_PROGRESS => ServerEvent::ViewProgress(typed(&raw.event, data)?),
+            REQUEST_PROCESSING => ServerEvent::RequestProcessing(typed(&raw.event, data)?),
+            _ => ServerEvent::Other {
+                name: raw.event.clone(),
+                data,
+            },
+        };
+        Ok(Some(event))
+    }
+}
+
+/// The key the server wraps each payload in: its `SseEvent` variant, camelCase.
+fn wrapper_key(event: &str) -> Option<&'static str> {
+    use names::*;
+    Some(match event {
+        LIBRARY => "library",
+        LIBRARY_STATUS => "libraryStatus",
+        MEDIAS => "medias",
+        UPLOAD_PROGRESS => "uploadProgress",
+        CONVERT_PROGRESS => "convertProgress",
+        EPISODES => "episodes",
+        SERIES => "series",
+        MOVIES => "movies",
+        BOOKS => "books",
+        PEOPLE => "people",
+        TAGS => "tags",
+        CHANNELS => "channels",
+        BACKUPS => "backups",
+        BACKUPS_FILES => "backupsFiles",
+        MEDIA_PROGRESS => "mediaProgress",
+        MEDIA_RATING => "mediaRating",
+        WATCHED => "watched",
+        UNWATCHED => "unwatched",
+        VIEW_PROGRESS => "viewProgress",
+        REQUEST_PROCESSING => "requestProcessing",
+        EMBEDDING_PROGRESS => "embeddingProgress",
+        _ => return None,
+    })
+}
+
+fn unwrap_payload(event: &str, data: Value) -> Value {
+    match (wrapper_key(event), data) {
+        (Some(key), Value::Object(mut map)) if map.len() == 1 && map.contains_key(key) => {
+            map.remove(key).unwrap_or(Value::Null)
+        }
+        (_, data) => data,
+    }
+}
+
+fn typed<T: DeserializeOwned>(event: &str, data: Value) -> Result<T> {
+    serde_json::from_value(data)
+        .map_err(|e| Error::malformed(format!("unexpected `{event}` event: {e}"), None))
+}
+
+fn library_message(mut data: Value) -> Result<LibraryMessage> {
+    let library = data
+        .get_mut("library")
+        .map(Value::take)
+        .ok_or_else(|| Error::malformed("`library` event without a library", None))?;
+    let action = data.get_mut("action").map(Value::take).unwrap_or_default();
+    Ok(LibraryMessage {
+        action: typed(names::LIBRARY, action)?,
+        library: library_from_json(library)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ElementAction;
+
+    fn raw(event: &str, data: Value) -> RawEvent {
+        RawEvent {
+            event: event.to_owned(),
+            data: data.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reads_wrapped_medias_events() {
+        let event = ServerEvent::from_raw(&raw(
+            "medias",
+            serde_json::json!({"medias": {"library": "lib1", "medias": [
+                {"action": "added", "media": {"id": "m1", "name": "a.jpg", "type": "photo", "mimetype": "image/jpeg"}}
+            ]}}),
+        ))
+        .unwrap()
+        .unwrap();
+        let ServerEvent::Medias(message) = &event else {
+            panic!("not a medias event: {event:?}");
+        };
+        assert_eq!(message.medias[0].action, ElementAction::Added);
+        assert_eq!(message.medias[0].media.item.id, "m1");
+        assert_eq!(event.name(), "medias");
+        assert_eq!(event.library_id(), Some("lib1"));
+    }
+
+    #[test]
+    fn unwraps_camel_case_wrappers() {
+        let event = ServerEvent::from_raw(&raw(
+            "library-status",
+            serde_json::json!({"libraryStatus": {"library": "lib1", "message": "delete-started"}}),
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(
+            matches!(event, ServerEvent::LibraryStatus(ref m) if m.message == "delete-started")
+        );
+    }
+
+    #[test]
+    fn reads_library_events_without_settings() {
+        let event = ServerEvent::from_raw(&raw(
+            "library",
+            serde_json::json!({"library": {"action": "updated", "library": {
+                "id": "lib1", "name": "Photos", "source": "PathProvider", "type": "photos",
+                "roles": ["read"], "passwordProtected": false
+            }}}),
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(matches!(event, ServerEvent::Library(ref m) if m.library.name == "Photos"));
+    }
+
+    #[test]
+    fn skips_heartbeats_and_keeps_unknown_events() {
+        assert!(
+            ServerEvent::from_raw(&raw("heartbeat", serde_json::json!({})))
+                .unwrap()
+                .is_none()
+        );
+        let event = ServerEvent::from_raw(&raw(
+            "media_progress",
+            serde_json::json!({"mediaProgress": {"library": "lib1", "progress": {"progress": 3}}}),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(event.name(), "media_progress");
+        assert_eq!(event.library_id(), Some("lib1"));
+    }
+
+    #[test]
+    fn reports_malformed_payloads() {
+        let error = ServerEvent::from_raw(&RawEvent {
+            event: "medias".into(),
+            data: "{oops".into(),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::MalformedResponse);
+    }
+}

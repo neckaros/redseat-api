@@ -2,9 +2,19 @@
 name = "redseat-api"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.90"
 description = "Rust client for Redseat media servers"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/neckaros/redseat-api"
+
+[features]
+default = ["http", "desktop-auth"]
+# HTTP + SSE transport (reqwest with rustls), the cloud client and the server address choice.
+http = ["dep:reqwest", "dep:futures-timer"]
+# Google sign-in in the browser for desktop apps (loopback redirect + PKCE). Not on wasm.
+desktop-auth = ["http", "dep:tokio", "dep:sha2", "dep:getrandom"]
+# `open_browser` helper for the desktop sign-in.
+open-browser = ["desktop-auth", "dep:webbrowser"]
 
 [dependencies]
 # Shared with the server, so client and server compile against the same types and crypto.
@@ -12,3 +22,28 @@ rs-plugin-common-interfaces = "0.45.0"
 redseat-crypto = "0.2.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+async-trait = "0.1.89"
+base64 = "0.22"
+futures-util = { version = "0.3.31", default-features = false, features = ["std", "async-await-macro"] }
+thiserror = "2"
+time = { version = "0.3.41", default-features = false, features = ["std", "parsing"] }
+url = "2.5"
+web-time = "1.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "charset", "system-proxy", "stream"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+futures-timer = { version = "3.0.3", optional = true }
+tokio = { version = "1.47", default-features = false, features = ["net", "io-util", "time", "sync", "macros"], optional = true }
+sha2 = { version = "0.10.9", optional = true }
+getrandom = { version = "0.3.4", optional = true }
+webbrowser = { version = "1.0", optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+futures-timer = { version = "3.0.3", features = ["wasm-bindgen"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+
+[[example]]
+name = "sign_in"
+required-features = ["http", "desktop-auth"]
