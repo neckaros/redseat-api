@@ -915,34 +915,35 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
             return;
         }
         inner.set_connection(ConnectionState::Connecting);
-        // Events first, so nothing changes unseen between the list and the stream.
+        // Events first, so nothing changes unseen between the stream and the sync.
         let stream = server
             .client()
             .subscribe_events(EventOptions::default())
             .await;
-        let connected = match stream {
-            Ok(stream) => match inner.refresh_libraries(&server, epoch).await {
-                Ok(()) => Ok(stream),
-                Err(error) => Err(error),
-            },
-            Err(error) => Err(error),
-        };
-        match connected {
-            Ok(mut stream) => {
-                inner.set_connection(ConnectionState::Connected);
-                inner.enqueue_all();
-                delay = Duration::from_secs(1);
-                while let Some(item) = stream.next().await {
-                    // An unreadable event is skipped; the next catch-up brings its change.
-                    if let Ok(event) = item {
-                        let _ = inner.apply_event(event).await;
-                    }
-                }
-                inner.set_connection(ConnectionState::Offline(
-                    "the event stream closed".to_owned(),
-                ));
-            }
+        match inner.refresh_libraries(&server, epoch).await {
             Err(error) => inner.set_connection(ConnectionState::Offline(error.to_string())),
+            Ok(()) => {
+                // Without live events (a transport without them, or a refused stream),
+                // the libraries still sync now, and again at each retry.
+                inner.enqueue_all();
+                match stream {
+                    Ok(mut stream) => {
+                        inner.set_connection(ConnectionState::Connected);
+                        delay = Duration::from_secs(1);
+                        while let Some(item) = stream.next().await {
+                            // An unreadable event is skipped; the next catch-up brings
+                            // its change.
+                            if let Ok(event) = item {
+                                let _ = inner.apply_event(event).await;
+                            }
+                        }
+                        inner.set_connection(ConnectionState::Offline(
+                            "the event stream closed".to_owned(),
+                        ));
+                    }
+                    Err(error) => inner.set_connection(ConnectionState::Offline(error.to_string())),
+                }
+            }
         }
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(MAX_RECONNECT_DELAY);
