@@ -271,9 +271,7 @@ where
                 return Some(candidates[first].clone());
             }
             Some(_) => {
-                if grace.is_none() {
-                    grace = Some(Delay::new(options.preference_window));
-                }
+                grace.get_or_insert_with(|| Delay::new(options.preference_window));
             }
         }
     }
