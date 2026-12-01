@@ -298,6 +298,14 @@ fn delete_media_links(tx: &Transaction<'_>, library: &str, media: &str) -> rusql
     Ok(())
 }
 
+/// Whether the library is in the mirror. Writes for a library that is not are dropped:
+/// a sync still running when its library was removed must not bring its rows back.
+/// Checked in the writing transaction, so a removal and a write cannot interleave.
+fn library_stored(tx: &Transaction<'_>, library: &str) -> rusqlite::Result<bool> {
+    tx.prepare_cached("SELECT 1 FROM libraries WHERE id = ?1")?
+        .exists([library])
+}
+
 fn write_media(
     tx: &Transaction<'_>,
     library: &str,
@@ -813,6 +821,9 @@ impl MirrorStore for SqliteStore {
     async fn set_sync_state(&self, library: &str, state: SyncState) -> Result<()> {
         let library = library.to_owned();
         self.write(move |tx| {
+            if !library_stored(tx, &library)? {
+                return Ok(());
+            }
             tx.execute(
                 "INSERT INTO sync_state (library, state) VALUES (?1, ?2) \
                  ON CONFLICT(library) DO UPDATE SET state = excluded.state",
@@ -825,8 +836,13 @@ impl MirrorStore for SqliteStore {
 
     async fn apply(&self, library: &str, generation: i64, changes: Changes) -> Result<()> {
         let library = library.to_owned();
-        self.write(move |tx| apply_changes(tx, &library, generation, changes))
-            .await
+        self.write(move |tx| {
+            if !library_stored(tx, &library)? {
+                return Ok(());
+            }
+            apply_changes(tx, &library, generation, changes)
+        })
+        .await
     }
 
     async fn sweep(&self, library: &str, kind: SyncKind, generation: i64) -> Result<Vec<String>> {
@@ -965,6 +981,9 @@ impl MirrorStore for SqliteStore {
 
     async fn put_thumb(&self, record: ThumbRecord) -> Result<()> {
         self.write(move |tx| {
+            if !library_stored(tx, &record.library)? {
+                return Ok(());
+            }
             tx.prepare_cached(
                 "INSERT INTO thumbs (library, media, size, version, accessed) VALUES (?1, ?2, ?3, ?4, ?5) \
                  ON CONFLICT(library, media) DO UPDATE SET size = excluded.size, \

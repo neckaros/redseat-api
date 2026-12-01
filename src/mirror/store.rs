@@ -161,7 +161,9 @@ pub trait MirrorStore: crate::transport::MaybeSend {
     async fn set_libraries(&self, libraries: Vec<ServerLibraryForRead>) -> Result<Vec<String>>;
     /// Adds or replaces one library, keeping its data.
     async fn put_library(&self, library: ServerLibraryForRead) -> Result<()>;
-    /// Removes a library and its data.
+    /// Removes a library and its data. From then on, `set_sync_state`, `apply` and
+    /// `put_thumb` for it write nothing (checked atomically with the write), so a sync
+    /// still running when its library was removed cannot bring its data back.
     async fn remove_library(&self, library: &str) -> Result<()>;
 
     /// The sync state of a library. `None` when missing or unreadable.

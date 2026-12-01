@@ -670,6 +670,61 @@ async fn applies_live_events_then_catches_up_after_a_reconnection() {
 }
 
 #[tokio::test]
+async fn wait_idle_right_after_connect_waits_for_the_first_sync() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    // Nothing is queued yet: the connection is still fetching the libraries.
+    tokio::time::timeout(Duration::from_secs(10), mirror.wait_idle())
+        .await
+        .expect("timed out waiting for idle");
+    assert!(
+        synced_at(mirror, "lib").is_some(),
+        "idle before the first sync"
+    );
+    assert_eq!(mirror.count("lib", SyncKind::Medias).await.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn a_sync_running_when_its_library_is_removed_writes_nothing_back() {
+    let setup = setup(vec![sample_library("lib"), sample_library("old")], |_| {}).await;
+    let mirror = &setup.mirror;
+    // Hold the requests of `old`, so its sync is waiting for a page.
+    *setup.fake.gated.lock().unwrap() = Some("old".into());
+    let gate = setup.fake.gate.lock().await;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    until("old syncing", async || {
+        matches!(
+            mirror.status().libraries.get("old"),
+            Some(LibrarySyncState::Syncing(_))
+        )
+    })
+    .await;
+    until("the event stream", async || setup.fake.has_event_stream()).await;
+
+    setup.fake.send_event(
+        "library",
+        "library",
+        json!({"action": "deleted", "library": library_info("old", false)}),
+    );
+    until("the library removal", async || {
+        mirror.libraries().await.unwrap().len() == 1
+    })
+    .await;
+
+    // The held sync now gets its pages: none of it may come back.
+    drop(gate);
+    tokio::time::timeout(Duration::from_secs(10), mirror.wait_idle())
+        .await
+        .expect("timed out waiting for idle");
+    assert_eq!(mirror.count("old", SyncKind::Medias).await.unwrap(), 0);
+    assert_eq!(mirror.count("old", SyncKind::Tags).await.unwrap(), 0);
+    assert!(mirror.media("old", "m1").await.unwrap().is_none());
+    assert_eq!(mirror.count("lib", SyncKind::Medias).await.unwrap(), 3);
+}
+
+#[tokio::test]
 async fn the_priority_library_syncs_first() {
     let libraries = ["a", "b", "c", "d"]
         .into_iter()
@@ -784,9 +839,16 @@ async fn reads_pages_sorts_and_filters_locally() {
         limit: Some(2),
         ..Default::default()
     };
+    let first = mirror.medias(lib(), &query).await.unwrap();
+    assert_eq!(ids(&first.medias), ["p04", "p03"]);
+    // Its next page stays after that key, instead of starting again from the top.
+    let next = MediaQuery {
+        page_key: first.next_page_key.clone(),
+        ..query.clone()
+    };
     assert_eq!(
-        ids(&mirror.medias(lib(), &query).await.unwrap().medias),
-        ["p04", "p03"]
+        ids(&mirror.medias(lib(), &next).await.unwrap().medias),
+        ["p02", "p01"]
     );
 
     // By name, from a position.

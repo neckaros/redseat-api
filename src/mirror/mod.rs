@@ -206,6 +206,9 @@ struct State {
     connection_state: Option<ConnectionState>,
     /// Bumped by every connect and disconnect: tasks of an older connection stop.
     epoch: u64,
+    /// A connection attempt is fetching the libraries to queue them: pending work for
+    /// [`Mirror::wait_idle`], though nothing is queued yet.
+    connecting: bool,
     libraries: Vec<ServerLibraryForRead>,
     keys: HashMap<String, Key>,
     pending: VecDeque<String>,
@@ -315,6 +318,7 @@ impl Mirror {
                 apis,
                 tasks: Vec::new(),
             });
+            state.connecting = true;
             state.epoch
         };
         let mut tasks = vec![tokio::spawn(run_connection(inner.clone(), server, epoch))];
@@ -331,6 +335,7 @@ impl Mirror {
         let (connection, prefetch, queued) = {
             let mut state = self.inner.lock();
             state.epoch += 1;
+            state.connecting = false;
             state.again.clear();
             state.running.clear();
             let queued: Vec<String> = state.pending.drain(..).collect();
@@ -404,7 +409,8 @@ impl Mirror {
         self.inner.enqueue_all();
     }
 
-    /// Waits until no sync is queued or running. Returns at once when not connected.
+    /// Waits until no sync is queued or running, and no connection attempt is fetching
+    /// the libraries to queue. Returns at once when not connected.
     pub async fn wait_idle(&self) {
         loop {
             let notified = self.inner.idle.notified();
@@ -413,7 +419,7 @@ impl Mirror {
             {
                 let state = self.inner.lock();
                 if state.connection.is_none()
-                    || (state.pending.is_empty() && state.running.is_empty())
+                    || (!state.connecting && state.pending.is_empty() && state.running.is_empty())
                 {
                     return;
                 }
@@ -489,22 +495,34 @@ impl Mirror {
     /// A page of medias matching `query`: filters, sort and order as on the server,
     /// `limit` the page size. Give `next_page_key` back in `query.page_key` for the next
     /// page (a server key, `<value>|<id>`, works too).
+    ///
+    /// The mirror's keys are `#<offset>:<cursor>`: the position after the medias already
+    /// given, counted from the server-style cursor the first page started from (empty
+    /// when none), so later pages stay after that cursor.
     pub async fn medias(&self, library: &str, query: &MediaQuery) -> Result<MediaPage> {
         let mut query = query.clone();
-        let offset = match query.page_key.as_deref().and_then(|k| k.strip_prefix('#')) {
-            Some(offset) => {
+        let (offset, cursor) = match query.page_key.take() {
+            Some(key) if key.starts_with('#') => {
+                let rest = &key[1..];
+                let (offset, cursor) = rest.split_once(':').unwrap_or((rest, ""));
                 let offset = offset
                     .parse::<usize>()
-                    .map_err(|_| Error::transport(format!("invalid page key #{offset}")))?;
-                query.page_key = None;
-                offset
+                    .map_err(|_| Error::transport(format!("invalid page key {key}")))?;
+                (offset, (!cursor.is_empty()).then(|| cursor.to_owned()))
             }
-            None => 0,
+            other => (0, other),
         };
+        query.page_key = cursor.clone();
         let limit = query.limit;
         let medias = self.inner.store.medias(library, query, offset).await?;
         let full = limit.is_some_and(|limit| limit > 0 && medias.len() >= limit);
-        let next_page_key = full.then(|| format!("#{}", offset + medias.len()));
+        let next_page_key = full.then(|| {
+            format!(
+                "#{}:{}",
+                offset + medias.len(),
+                cursor.as_deref().unwrap_or_default()
+            )
+        });
         Ok(MediaPage {
             medias,
             next_page_key,
@@ -726,6 +744,20 @@ impl Inner {
         }
     }
 
+    /// Marks whether a connection attempt of `epoch` is fetching the libraries.
+    fn set_connecting(&self, epoch: u64, connecting: bool) {
+        {
+            let mut state = self.lock();
+            if state.epoch != epoch {
+                return;
+            }
+            state.connecting = connecting;
+        }
+        if !connecting {
+            self.idle.notify_waiters();
+        }
+    }
+
     fn done(&self, library: &str, epoch: u64) {
         let again = {
             let mut state = self.lock();
@@ -914,6 +946,7 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
         if inner.lock().epoch != epoch {
             return;
         }
+        inner.set_connecting(epoch, true);
         inner.set_connection(ConnectionState::Connecting);
         // Events first, so nothing changes unseen between the stream and the sync.
         let stream = server
@@ -921,11 +954,15 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
             .subscribe_events(EventOptions::default())
             .await;
         match inner.refresh_libraries(&server, epoch).await {
-            Err(error) => inner.set_connection(ConnectionState::Offline(error.to_string())),
+            Err(error) => {
+                inner.set_connecting(epoch, false);
+                inner.set_connection(ConnectionState::Offline(error.to_string()));
+            }
             Ok(()) => {
                 // Without live events (a transport without them, or a refused stream),
                 // the libraries still sync now, and again at each retry.
                 inner.enqueue_all();
+                inner.set_connecting(epoch, false);
                 match stream {
                     Ok(mut stream) => {
                         inner.set_connection(ConnectionState::Connected);
