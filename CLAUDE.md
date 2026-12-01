@@ -16,9 +16,30 @@ Used by `C:\Devs\redseat_gpui` (desktop app) and meant to be embedded in other a
 
 `rs-plugin-common-interfaces` and `redseat-crypto` come from crates.io. Their sources are in `C:\Devs\redseat-interfaces`. To change one, publish a new version there, or use a temporary `[patch.crates-io]` path override while developing and remove it before merging.
 
+## Structure
+
+| Module | Port of | What |
+|--------|---------|------|
+| `transport` | `api/src/transport.ts` | `Transport` trait, `Request`/`Response`, raw events |
+| `error` | `RedseatErrorKind` | One `Error` enum, `ErrorKind`, `Error::from_status` |
+| `cloud` | mobile `core/src/services/auth.ts`, `api-http/src/control-plane.ts` | Cloud sign-in (better-auth), session, server list, server token. Cloud types (`CloudServer`, `ServerToken`...) live here |
+| `client` | `api/src/client.ts` | `RedseatClient`: auth header, token refresh before expiry and after a 401, typed `/sse` stream |
+| `server`, `library` | `api/src/server.ts`, `api/src/library.ts` | `ServerApi`, `LibraryApi`: libraries, medias pages, thumbnails, passphrase |
+| `events` | `api/src/sse-types.ts` | `ServerEvent`, server event names |
+| `sse` | `api-http/src/sse-fetch.ts` | SSE parsing, transport-neutral |
+| `direct` | `api-http/src/direct.ts` | Server address candidates and probing |
+| `http` (feature `http`) | `api-http/src/http-transport.ts`, `client.ts` | reqwest + rustls transport, `connect` picks the address |
+| `google` (feature `desktop-auth`, native only) | none | Google sign-in in the browser: loopback redirect, PKCE |
+
+Features: `http` and `desktop-auth` are default; `open-browser` adds `google::open_browser`. Library code never unwraps (`deny(clippy::unwrap_used...)`).
+
 ## Commands
 
 ```bash
 cargo test
-cargo check --target wasm32-unknown-unknown
+cargo clippy --all-targets --all-features
+cargo fmt --check
+cargo check --target wasm32-unknown-unknown --no-default-features
+cargo check --target wasm32-unknown-unknown --no-default-features --features http
+cargo run --example sign_in --features open-browser   # needs REDSEAT_GOOGLE_DESKTOP_CLIENT_ID/_SECRET
 ```
