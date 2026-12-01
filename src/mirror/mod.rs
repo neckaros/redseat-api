@@ -174,10 +174,22 @@ impl MirrorStatus {
     }
 }
 
-/// A local copy of one server's libraries. Cheap to clone; clones share it.
+/// A local copy of one server's libraries. Cheap to clone; clones share it. Dropping
+/// the last clone disconnects it: its background tasks stop.
 #[derive(Clone)]
 pub struct Mirror {
     inner: Arc<Inner>,
+    _owner: Arc<Owner>,
+}
+
+/// Held by every [`Mirror`] clone, never by the background tasks (they hold `Inner`):
+/// when the last clone goes, the tasks are stopped instead of running on unowned.
+struct Owner(Arc<Inner>);
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.0.disconnect();
+    }
 }
 
 impl std::fmt::Debug for Mirror {
@@ -276,20 +288,22 @@ impl Mirror {
             .iter()
             .map(|l| (l.id.clone(), LibrarySyncState::Idle))
             .collect();
-        Ok(Mirror {
-            inner: Arc::new(Inner {
-                store,
-                thumbs: ThumbFiles::new(options.thumbs_dir()),
-                options,
-                events,
-                state: Mutex::new(State {
-                    libraries,
-                    statuses,
-                    ..Default::default()
-                }),
-                queue_changed: Notify::new(),
-                idle: Notify::new(),
+        let inner = Arc::new(Inner {
+            store,
+            thumbs: ThumbFiles::new(options.thumbs_dir()),
+            options,
+            events,
+            state: Mutex::new(State {
+                libraries,
+                statuses,
+                ..Default::default()
             }),
+            queue_changed: Notify::new(),
+            idle: Notify::new(),
+        });
+        Ok(Mirror {
+            _owner: Arc::new(Owner(inner.clone())),
+            inner,
         })
     }
 
@@ -350,43 +364,7 @@ impl Mirror {
 
     /// Stops the sync and the live events. The local data stays.
     pub fn disconnect(&self) {
-        let (connection, prefetch, queued) = {
-            let mut state = self.inner.lock();
-            state.epoch += 1;
-            state.connecting = false;
-            state.again.clear();
-            state.retries.clear();
-            state.running.clear();
-            let queued: Vec<String> = state.pending.drain(..).collect();
-            (state.connection.take(), state.prefetch.take(), queued)
-        };
-        let was_connected = connection.is_some();
-        if let Some(connection) = connection {
-            for task in connection.tasks {
-                task.abort();
-            }
-        }
-        if let Some((_, task)) = prefetch {
-            task.abort();
-        }
-        let interrupted: Vec<String> = {
-            let state = self.inner.lock();
-            state
-                .statuses
-                .iter()
-                .filter(|(_, s)| {
-                    matches!(s, LibrarySyncState::Queued | LibrarySyncState::Syncing(_))
-                })
-                .map(|(id, _)| id.clone())
-                .collect()
-        };
-        for library in interrupted.into_iter().chain(queued) {
-            self.inner.set_status(&library, LibrarySyncState::Idle);
-        }
-        if was_connected {
-            self.inner.set_connection(ConnectionState::Disconnected);
-        }
-        self.inner.idle.notify_waiters();
+        self.inner.disconnect();
     }
 
     /// Whether [`Self::connect`] was called and not undone.
@@ -763,6 +741,47 @@ impl Inner {
         }
     }
 
+    /// Stops the sync and the live events of the current connection.
+    fn disconnect(&self) {
+        let (connection, prefetch, queued) = {
+            let mut state = self.lock();
+            state.epoch += 1;
+            state.connecting = false;
+            state.again.clear();
+            state.retries.clear();
+            state.running.clear();
+            let queued: Vec<String> = state.pending.drain(..).collect();
+            (state.connection.take(), state.prefetch.take(), queued)
+        };
+        let was_connected = connection.is_some();
+        if let Some(connection) = connection {
+            for task in connection.tasks {
+                task.abort();
+            }
+        }
+        if let Some((_, task)) = prefetch {
+            task.abort();
+        }
+        let interrupted: Vec<String> = {
+            let state = self.lock();
+            state
+                .statuses
+                .iter()
+                .filter(|(_, s)| {
+                    matches!(s, LibrarySyncState::Queued | LibrarySyncState::Syncing(_))
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        for library in interrupted.into_iter().chain(queued) {
+            self.set_status(&library, LibrarySyncState::Idle);
+        }
+        if was_connected {
+            self.set_connection(ConnectionState::Disconnected);
+        }
+        self.idle.notify_waiters();
+    }
+
     /// Marks whether a connection attempt of `epoch` is fetching the libraries.
     fn set_connecting(&self, epoch: u64, connecting: bool) {
         {
@@ -793,11 +812,14 @@ impl Inner {
         let delay = RETRY_DELAY
             .saturating_mul(1 << (failures - 1).min(16))
             .min(MAX_RETRY_DELAY);
-        let inner = self.clone();
+        // Weak: a pending retry does not keep a dropped mirror alive.
+        let inner = Arc::downgrade(self);
         let library = library.to_owned();
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            if inner.lock().epoch == epoch {
+            if let Some(inner) = inner.upgrade()
+                && inner.lock().epoch == epoch
+            {
                 inner.enqueue(&library, false);
             }
         });

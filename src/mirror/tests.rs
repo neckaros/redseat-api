@@ -1072,6 +1072,26 @@ async fn a_list_shifted_past_the_overlap_scans_again() {
 }
 
 #[tokio::test]
+async fn dropping_the_last_mirror_stops_its_tasks() {
+    let Setup {
+        _dir, fake, mirror, ..
+    } = setup(vec![sample_library("lib")], |_| {}).await;
+    mirror.connect(server_api(fake.clone()));
+    synced(&mirror, "lib", None).await;
+    let state = Arc::downgrade(&mirror.inner);
+
+    // A clone keeps it connected.
+    let clone = mirror.clone();
+    drop(mirror);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(clone.is_connected());
+
+    // The last one gone, the tasks stop and let go of everything.
+    drop(clone);
+    until("the tasks to stop", async || state.upgrade().is_none()).await;
+}
+
+#[tokio::test]
 async fn the_priority_library_syncs_first() {
     let libraries = ["a", "b", "c", "d"]
         .into_iter()
