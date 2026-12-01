@@ -105,7 +105,16 @@ impl SseDecoder {
     }
 
     fn drain(&mut self) -> Vec<RawEvent> {
-        let (events, rest) = parse_sse_buffer(&self.text);
+        // A `\r` at the end may be the first half of a `\r\n` that the chunking cut:
+        // keep it back until the next chunk, or it would count as a line of its own.
+        let held_cr = self.text.ends_with('\r');
+        if held_cr {
+            self.text.pop();
+        }
+        let (events, mut rest) = parse_sse_buffer(&self.text);
+        if held_cr {
+            rest.push('\r');
+        }
         self.text = rest;
         events
     }
@@ -205,6 +214,46 @@ mod tests {
         }
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].data, "{\"name\":\"été\"}");
+    }
+
+    #[test]
+    fn decoder_keeps_a_crlf_cut_between_chunks() {
+        // The case from the review: the chunk ends in the middle of `\r\n`.
+        let mut decoder = SseDecoder::new();
+        assert!(decoder.push(b"event: medias\r").is_empty());
+        let events = decoder.push(b"\ndata: {\"medias\":[]}\r\n\r\n");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "medias");
+        assert_eq!(events[0].data, "{\"medias\":[]}");
+
+        // Any cut of a CRLF stream gives the same events as reading it whole.
+        let text = b"event: a\r\ndata: 1\r\n\r\nevent: b\r\ndata: 2\r\ndata: 3\r\n\r\n";
+        for size in 1..text.len() {
+            let mut decoder = SseDecoder::new();
+            let mut events = Vec::new();
+            for chunk in text.chunks(size) {
+                events.extend(decoder.push(chunk));
+            }
+            events.extend(decoder.finish());
+            let read: Vec<_> = events
+                .iter()
+                .map(|e| (e.event.as_str(), e.data.as_str()))
+                .collect();
+            assert_eq!(read, [("a", "1"), ("b", "2\n3")], "chunks of {size} bytes");
+        }
+    }
+
+    #[test]
+    fn decoder_still_ends_lines_on_a_lone_cr() {
+        let mut decoder = SseDecoder::new();
+        let mut events = decoder.push(b"event: a\rdata: 1\r\r");
+        events.extend(decoder.push(b"event: b\rdata: 2\r\r"));
+        events.extend(decoder.finish());
+        let read: Vec<_> = events
+            .iter()
+            .map(|e| (e.event.as_str(), e.data.as_str()))
+            .collect();
+        assert_eq!(read, [("a", "1"), ("b", "2")]);
     }
 
     #[test]
