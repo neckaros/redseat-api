@@ -48,6 +48,9 @@ struct FakeServer {
     failing: Mutex<Option<(String, usize)>>,
     /// `subscribe` never answers.
     hang_subscribe: std::sync::atomic::AtomicBool,
+    /// Before answering a page after the first of this list path, removes these
+    /// series positions (once): items deleted on the server between two pages.
+    shift_series: Mutex<Option<Vec<usize>>>,
     subscriptions: std::sync::atomic::AtomicUsize,
 }
 
@@ -190,15 +193,38 @@ impl FakeServer {
             let infos: Vec<Value> = state.libraries.iter().map(|l| l.info.clone()).collect();
             return Ok(json_response(Value::Array(infos)));
         }
+        let filter = || -> MediaQuery {
+            param(request, "filter")
+                .map_or_else(MediaQuery::default, |f| serde_json::from_str(f).unwrap())
+        };
+        let offset = param(request, "offset").map_or(0, |v| v.parse::<usize>().unwrap());
+        if path[2..] == ["series"]
+            && offset > 0
+            && let Some(positions) = self.shift_series.lock().unwrap().take()
+        {
+            let library = state
+                .libraries
+                .iter_mut()
+                .find(|l| l.info["id"] == path[1])
+                .unwrap();
+            library
+                .series
+                .sort_by_key(|item| (modified(item), item_id(item)));
+            // As on the server, a deletion is also listed at `/deleted`.
+            for at in positions.into_iter().rev() {
+                let removed = library.series.remove(at);
+                library.deleted.push(RsDeleted::new(
+                    ElementType::Serie,
+                    item_id(&removed),
+                    1_000_000,
+                ));
+            }
+        }
         let library = state
             .libraries
             .iter()
             .find(|l| l.info["id"] == path[1])
             .ok_or_else(|| crate::Error::from_status(404, Some(&request.path), b""))?;
-        let filter = || -> MediaQuery {
-            param(request, "filter")
-                .map_or_else(MediaQuery::default, |f| serde_json::from_str(f).unwrap())
-        };
         let value = match &path[2..] {
             ["tags"] => list(&library.tags, request),
             ["people"] => list(&library.people, request),
@@ -1002,6 +1028,47 @@ async fn a_thumbnail_record_always_describes_the_stored_bytes() {
     let data = inner.thumbs.read("lib", "m1").await.unwrap();
     assert_eq!(data, record.version.repeat(4096).into_bytes());
     assert_eq!(record.size, data.len() as u64);
+}
+
+fn many_series(count: usize) -> Vec<Value> {
+    (0..count)
+        .map(|i| serie(&format!("s{i:04}"), &format!("Serie {i}"), 10 + i as u64))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_list_shifted_between_two_pages_skips_nothing() {
+    let mut library = sample_library("lib");
+    library.series = many_series(1001);
+    let setup = setup(vec![library], |_| {}).await;
+    // One series of the first page deleted on the server before the second.
+    *setup.fake.shift_series.lock().unwrap() = Some(vec![10]);
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let series = mirror.series(lib()).await.unwrap();
+    // The last one is not skipped, and the deleted list removed the deleted one.
+    assert!(series.iter().any(|s| s.item.id == "s1000"));
+    assert!(!series.iter().any(|s| s.item.id == "s0010"));
+    assert_eq!(series.len(), 1000);
+}
+
+#[tokio::test]
+async fn a_list_shifted_past_the_overlap_scans_again() {
+    let mut library = sample_library("lib");
+    library.series = many_series(1500);
+    let setup = setup(vec![library], |_| {}).await;
+    // 60 series of the first page deleted before the second: more than the overlap.
+    *setup.fake.shift_series.lock().unwrap() = Some((100..160).collect());
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let series = mirror.series(lib()).await.unwrap();
+    // The scan started again on the shifted list: nothing past it is missing, and the
+    // deleted list removed the deleted ones.
+    assert_eq!(series.len(), 1440);
+    assert!(series.iter().any(|s| s.item.id == "s1499"));
+    assert!(!series.iter().any(|s| s.item.id == "s0120"));
 }
 
 #[tokio::test]

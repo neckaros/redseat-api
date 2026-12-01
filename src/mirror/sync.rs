@@ -26,11 +26,21 @@ use crate::types::tag::TagQuery;
 struct Page {
     changes: Changes,
     len: usize,
-    /// Identifies the page, to notice a server that ignores `offset`.
-    first: Option<String>,
+    /// The ids, in order: the first identifies the page (to notice a server that
+    /// ignores `offset`), the last must be in the next page (see `PAGE_OVERLAP`).
+    ids: Vec<String>,
     /// The largest `modified` (or deletion date) in it.
     max: i64,
 }
+
+/// Items each page of a list reads again from the previous one. Lists page by
+/// position: an item deleted or moved on the server between two pages shifts the
+/// rest, which would skip one. Reading the end of the previous page again absorbs up
+/// to this many shifts, and the previous page's last item must be in the new page.
+const PAGE_OVERLAP: u32 = 50;
+/// Scans of a list started again when it shifted more than `PAGE_OVERLAP`, before
+/// the sync fails (and is retried later).
+const MAX_SCAN_RESTARTS: usize = 3;
 
 impl Page {
     fn new<T>(
@@ -41,7 +51,7 @@ impl Page {
     ) -> Page {
         Page {
             len: items.len(),
-            first: items.first().map(&id),
+            ids: items.iter().map(&id).collect(),
             max: items.iter().map(&modified).max().unwrap_or(0),
             changes: into(items),
         }
@@ -201,7 +211,10 @@ async fn fetch_page(
             let deleted = api.get_deleted(&query).await?;
             Page {
                 len: deleted.len(),
-                first: deleted.first().map(|d| format!("{}:{}", d.id, d.date)),
+                ids: deleted
+                    .iter()
+                    .map(|d| format!("{}:{}", d.id, d.date))
+                    .collect(),
                 max: deleted.iter().map(|d| d.date).max().unwrap_or(0),
                 changes: Changes {
                     removed: deleted
@@ -327,27 +340,54 @@ impl Inner {
         let watermark = state.watermarks.get(&kind).copied();
         let full = watermark.is_none();
         let after = after(watermark);
-        let mut max = watermark.unwrap_or(0);
-        let mut offset: u32 = 0;
-        let mut fetched: u64 = 0;
-        let mut previous_first = None;
-        loop {
-            self.progress(library, kind, fetched, None, full);
-            let page = fetch_page(api, kind, after, offset).await?;
-            if page.len == 0 || (offset > 0 && page.first == previous_first) {
-                // Done, or a server that ignores `offset` sent the first page again.
-                break;
+        let mut restarts = 0;
+        let max = 'scan: loop {
+            let mut max = watermark.unwrap_or(0);
+            let mut offset: u32 = 0;
+            let mut fetched: u64 = 0;
+            // The first and last ids of the previous page.
+            let mut previous: Option<(String, String)> = None;
+            loop {
+                self.progress(library, kind, fetched, None, full);
+                let page = fetch_page(api, kind, after, offset).await?;
+                let mut fresh = page.len;
+                if let Some((first, last)) = &previous {
+                    if page.ids.first() == Some(first) {
+                        // A server that ignores `offset` sent the first page again.
+                        break 'scan max;
+                    }
+                    match page.ids.iter().position(|id| id == last) {
+                        Some(at) => fresh = page.len - at - 1,
+                        None => {
+                            // Shifted past the overlap: an item may have been skipped.
+                            restarts += 1;
+                            if restarts > MAX_SCAN_RESTARTS {
+                                return Err(Error::malformed(
+                                    format!(
+                                        "the {} list kept changing during the sync",
+                                        kind.name()
+                                    ),
+                                    None,
+                                ));
+                            }
+                            continue 'scan;
+                        }
+                    }
+                }
+                if page.len == 0 {
+                    break 'scan max;
+                }
+                max = max.max(page.max);
+                fetched += fresh as u64;
+                let len = page.len;
+                previous = page.ids.first().cloned().zip(page.ids.last().cloned());
+                self.write(library, state.generation, page.changes).await?;
+                if len < PAGE_SIZE as usize {
+                    break 'scan max;
+                }
+                offset += len as u32 - PAGE_OVERLAP;
             }
-            previous_first = page.first.clone();
-            max = max.max(page.max);
-            fetched += page.len as u64;
-            let len = page.len;
-            self.write(library, state.generation, page.changes).await?;
-            if len < PAGE_SIZE as usize {
-                break;
-            }
-            offset += len as u32;
-        }
+        };
         if full && kind != SyncKind::Deleted {
             self.sweep(library, kind, state.generation).await?;
         }
@@ -627,9 +667,16 @@ impl Inner {
         }
         let api = self.api(library).ok_or_else(super::not_connected)?;
         let data = api.get_thumb_raw(&media.id).await?;
-        self.publish_thumb(library, &media.id, version, &data)
-            .await?;
-        self.evict_thumbs().await?;
+        // A thumbnail that cannot be cached (its file is locked, the disk is full...)
+        // is still shown; its record keeps describing what is on disk, and the next
+        // read downloads it again.
+        if self
+            .publish_thumb(library, &media.id, version, &data)
+            .await
+            .is_ok()
+        {
+            self.evict_thumbs().await?;
+        }
         Ok(data)
     }
 

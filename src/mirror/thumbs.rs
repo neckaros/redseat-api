@@ -62,8 +62,8 @@ impl ThumbFiles {
     }
 
     /// Writes the file whole: to a temporary file of its own, then renamed over the
-    /// cached one. Two downloads of the same thumbnail at once (a prefetch and a cell on
-    /// screen) never share a temporary file; the last rename wins, with the same bytes.
+    /// cached one. A failed replacement is an error, so no record is written for bytes
+    /// that are not there. Callers hold [`Self::publish_lock`] with the record.
     pub(super) async fn write(&self, library: &str, media: &str, data: &[u8]) -> Result<()> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let storage = |e: std::io::Error| Error::storage(format!("thumbnail cache: {e}"));
@@ -81,19 +81,11 @@ impl ThumbFiles {
             let _ = tokio::fs::remove_file(&temporary).await;
             return Err(storage(error));
         }
-        match tokio::fs::rename(&temporary, &path).await {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                let _ = tokio::fs::remove_file(&temporary).await;
-                // Windows refuses to replace a file another reader has open: the copy
-                // already there came from an identical download, so it stays.
-                if tokio::fs::try_exists(&path).await.unwrap_or(false) {
-                    Ok(())
-                } else {
-                    Err(storage(error))
-                }
-            }
+        if let Err(error) = tokio::fs::rename(&temporary, &path).await {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(storage(error));
         }
+        Ok(())
     }
 
     pub(super) async fn remove(&self, library: &str, media: &str) {
@@ -111,7 +103,7 @@ mod tests {
     use super::{ThumbFiles, file_name};
 
     #[tokio::test]
-    async fn concurrent_writes_of_one_thumbnail_all_succeed() {
+    async fn writes_of_one_thumbnail_under_its_lock_all_succeed() {
         let dir = std::env::temp_dir().join(format!(
             "redseat-thumbs-test-{}-{}",
             std::process::id(),
@@ -123,7 +115,10 @@ mod tests {
             .map(|_| {
                 let files = files.clone();
                 let data = data.clone();
-                tokio::spawn(async move { files.write("lib", "media", &data).await })
+                tokio::spawn(async move {
+                    let _publishing = files.publish_lock("lib", "media").lock().await;
+                    files.write("lib", "media", &data).await
+                })
             })
             .collect();
         for write in writes {
