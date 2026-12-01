@@ -1,0 +1,950 @@
+//! A local copy of a server's libraries, kept in sync, read at once and offline
+//! (feature `mirror`, native only). Port of the Redseat phone app's sync
+//! (`redseat-gallery` `packages/core/src/services/sync.ts`, `sse-sync.ts`).
+//!
+//! - [`Mirror::open`] opens the copy: one SQLite file per server, at a path the app
+//!   chooses, with the thumbnails in a `thumbs` folder next to it. Reads work at once,
+//!   connected or not.
+//! - [`Mirror::connect`] starts the sync of every library in the background and applies
+//!   the server's live events. [`Mirror::disconnect`] stops it.
+//! - [`Mirror::set_priority`]: the library the user has open syncs first.
+//! - Reads: [`Mirror::medias`], [`Mirror::medias_at`], [`Mirror::count_medias`],
+//!   [`Mirror::media`], [`Mirror::tags`]... and [`Mirror::thumb`], from the disk cache.
+//! - [`Mirror::subscribe`]: what changed, and the sync progress.
+//!
+//! How the sync works:
+//! - Per library and kind of item (tags, people, series, movies, episodes, books,
+//!   medias, then the deletions list), the first sync is full. Later ones ask for what
+//!   was modified after the kind's watermark (the largest `modified` applied) minus
+//!   1 ms: the server's `after` is strict, so re-reading that millisecond catches items
+//!   saved in the same millisecond as the watermark.
+//! - A missing or unreadable sync state makes the next sync a full repair: every kind
+//!   is fetched again and what the server no longer has is removed.
+//! - Live events are applied as they come; when the event stream reconnects, every
+//!   library catches up.
+
+mod sqlite;
+mod store;
+mod sync;
+mod thumbs;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use tokio::sync::{Notify, broadcast};
+use tokio::task::JoinHandle;
+
+pub use sqlite::{SCHEMA_VERSION, SqliteStore};
+pub use store::{Changes, MirrorStore, Removal, SyncKind, SyncState, ThumbRecord};
+
+use crate::client::EventOptions;
+use crate::crypto::Key;
+use crate::error::{Error, Result};
+use crate::library::{LibraryApi, MediaItem, MediaPage, decrypt_media_data};
+use crate::server::ServerApi;
+use crate::types::ItemWithRelations;
+use crate::types::book::Book;
+use crate::types::episode::Episode;
+use crate::types::library::ServerLibraryForRead;
+use crate::types::media::{Media, MediaQuery};
+use crate::types::movie::Movie;
+use crate::types::person::Person;
+use crate::types::serie::Serie;
+use crate::types::tag::Tag;
+use thumbs::ThumbFiles;
+
+/// Default size limit of the thumbnail cache: 1 GiB.
+pub const DEFAULT_THUMBS_LIMIT: u64 = 1024 * 1024 * 1024;
+
+/// How to open a [`Mirror`].
+#[derive(Debug, Clone)]
+pub struct MirrorOptions {
+    /// The SQLite file of this server. Its folder holds the thumbnail cache too
+    /// (`thumbs/`): give each server its own folder.
+    pub path: PathBuf,
+    /// Size limit of the thumbnail cache, in bytes. Past it, the least recently used
+    /// thumbnails are removed.
+    pub thumbs_limit: u64,
+    /// Libraries synced at the same time.
+    pub concurrency: usize,
+    /// How many thumbnails of the priority library to fetch ahead after it synced
+    /// (the most recently added medias). 0: none, thumbnails are fetched when asked.
+    pub prefetch_thumbs: usize,
+}
+
+impl MirrorOptions {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        MirrorOptions {
+            path: path.into(),
+            thumbs_limit: DEFAULT_THUMBS_LIMIT,
+            concurrency: 2,
+            prefetch_thumbs: 0,
+        }
+    }
+
+    /// The thumbnail folder: `thumbs` next to the database.
+    pub fn thumbs_dir(&self) -> PathBuf {
+        thumbs_dir(&self.path)
+    }
+}
+
+fn thumbs_dir(path: &Path) -> PathBuf {
+    path.parent()
+        .map(|p| p.join("thumbs"))
+        .unwrap_or_else(|| PathBuf::from("thumbs"))
+}
+
+/// How the mirror reaches its server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionState {
+    /// Not connected: [`Mirror::connect`] was not called, or [`Mirror::disconnect`] was.
+    Disconnected,
+    Connecting,
+    /// Receiving live events.
+    Connected,
+    /// The server could not be reached or the event stream broke; it retries.
+    Offline(String),
+}
+
+/// Where the sync of one library stands.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LibrarySyncState {
+    /// Never synced since the mirror was opened.
+    Idle,
+    /// Waiting for its turn.
+    Queued,
+    Syncing(SyncProgress),
+    /// Synced at this time, in Unix milliseconds.
+    Synced(i64),
+    Failed(String),
+}
+
+/// Progress of a library sync.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SyncProgress {
+    pub library: String,
+    /// The kind being synced.
+    pub kind: SyncKind,
+    /// Items of this kind received so far.
+    pub fetched: u64,
+    /// How many there are to receive, when the server says.
+    pub total: Option<u64>,
+    /// Whether this is a full sync (the first one, or a repair).
+    pub full: bool,
+}
+
+/// What happened in a mirror. Get them with [`Mirror::subscribe`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum MirrorEvent {
+    /// The library list changed.
+    Libraries,
+    /// Items of a library changed: a sync page, a live event or a deletion.
+    Changed {
+        library: String,
+        kinds: Vec<SyncKind>,
+    },
+    /// A library's sync state changed.
+    Sync {
+        library: String,
+        state: LibrarySyncState,
+    },
+    Connection(ConnectionState),
+}
+
+/// The state of a mirror, at once.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MirrorStatus {
+    pub connection: ConnectionState,
+    pub libraries: BTreeMap<String, LibrarySyncState>,
+}
+
+impl MirrorStatus {
+    /// Libraries queued or syncing.
+    pub fn busy(&self) -> usize {
+        self.libraries
+            .values()
+            .filter(|s| matches!(s, LibrarySyncState::Queued | LibrarySyncState::Syncing(_)))
+            .count()
+    }
+}
+
+/// A local copy of one server's libraries. Cheap to clone; clones share it.
+#[derive(Clone)]
+pub struct Mirror {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Mirror {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mirror")
+            .field("path", &self.inner.options.path)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) struct Inner {
+    store: Arc<dyn MirrorStore>,
+    thumbs: ThumbFiles,
+    options: MirrorOptions,
+    events: broadcast::Sender<MirrorEvent>,
+    state: Mutex<State>,
+    /// Wakes the sync workers.
+    queue_changed: Notify,
+    /// Wakes [`Mirror::wait_idle`].
+    idle: Notify,
+}
+
+#[derive(Default)]
+struct State {
+    connection: Option<Connection>,
+    connection_state: Option<ConnectionState>,
+    /// Bumped by every connect and disconnect: tasks of an older connection stop.
+    epoch: u64,
+    libraries: Vec<ServerLibraryForRead>,
+    keys: HashMap<String, Key>,
+    pending: VecDeque<String>,
+    running: HashSet<String>,
+    /// Asked again while running: synced once more after.
+    again: HashSet<String>,
+    priority: Option<String>,
+    statuses: BTreeMap<String, LibrarySyncState>,
+    prefetch: Option<(String, JoinHandle<()>)>,
+}
+
+struct Connection {
+    server: ServerApi,
+    apis: HashMap<String, LibraryApi>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+/// The overlap of incremental syncs: the server's `after` is strict.
+pub(crate) const OVERLAP_MS: i64 = 1;
+/// Items per page.
+pub(crate) const PAGE_SIZE: u32 = 1000;
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
+
+fn not_connected() -> Error {
+    Error::Network {
+        message: "not connected to the server".to_owned(),
+        path: None,
+    }
+}
+
+impl Mirror {
+    /// Opens (or creates) the mirror at `options.path`. Its data reads at once, without
+    /// a connection.
+    pub async fn open(options: MirrorOptions) -> Result<Mirror> {
+        let path = options.path.clone();
+        let store = tokio::task::spawn_blocking(move || SqliteStore::open(&path))
+            .await
+            .map_err(|e| Error::storage(format!("local copy: {e}")))??;
+        Mirror::with_store(Arc::new(store), options).await
+    }
+
+    /// A mirror on another storage. Thumbnails still go to `options.thumbs_dir()`.
+    pub async fn with_store(store: Arc<dyn MirrorStore>, options: MirrorOptions) -> Result<Mirror> {
+        let libraries = store.libraries().await?;
+        let (events, _) = broadcast::channel(1024);
+        let statuses = libraries
+            .iter()
+            .map(|l| (l.id.clone(), LibrarySyncState::Idle))
+            .collect();
+        Ok(Mirror {
+            inner: Arc::new(Inner {
+                store,
+                thumbs: ThumbFiles::new(options.thumbs_dir()),
+                options,
+                events,
+                state: Mutex::new(State {
+                    libraries,
+                    statuses,
+                    ..Default::default()
+                }),
+                queue_changed: Notify::new(),
+                idle: Notify::new(),
+            }),
+        })
+    }
+
+    /// Removes the local data of a mirror (its database and thumbnails) that is not
+    /// open.
+    pub async fn delete_local_data(path: &Path) -> Result<()> {
+        let storage = |e: std::io::Error| Error::storage(format!("local copy: {e}"));
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = path.as_os_str().to_owned();
+            file.push(suffix);
+            match tokio::fs::remove_file(&file).await {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(storage(e)),
+                _ => {}
+            }
+        }
+        match tokio::fs::remove_dir_all(thumbs_dir(path)).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(storage(e)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Connects to the server: syncs every library in the background, the priority one
+    /// first, and applies live events. Replaces an earlier connection. Call it from a
+    /// tokio runtime.
+    pub fn connect(&self, server: ServerApi) {
+        self.disconnect();
+        let inner = &self.inner;
+        let epoch = {
+            let mut state = inner.lock();
+            state.epoch += 1;
+            let apis = state
+                .libraries
+                .iter()
+                .map(|library| {
+                    let api = server.library(library.clone());
+                    if let Some(key) = state.keys.get(&library.id) {
+                        api.set_key(*key);
+                    }
+                    (library.id.clone(), api)
+                })
+                .collect();
+            state.connection = Some(Connection {
+                server: server.clone(),
+                apis,
+                tasks: Vec::new(),
+            });
+            state.epoch
+        };
+        let mut tasks = vec![tokio::spawn(run_connection(inner.clone(), server, epoch))];
+        for _ in 0..inner.options.concurrency.max(1) {
+            tasks.push(tokio::spawn(run_worker(inner.clone(), epoch)));
+        }
+        if let Some(connection) = inner.lock().connection.as_mut() {
+            connection.tasks = tasks;
+        }
+    }
+
+    /// Stops the sync and the live events. The local data stays.
+    pub fn disconnect(&self) {
+        let (connection, prefetch, queued) = {
+            let mut state = self.inner.lock();
+            state.epoch += 1;
+            state.again.clear();
+            state.running.clear();
+            let queued: Vec<String> = state.pending.drain(..).collect();
+            (state.connection.take(), state.prefetch.take(), queued)
+        };
+        let was_connected = connection.is_some();
+        if let Some(connection) = connection {
+            for task in connection.tasks {
+                task.abort();
+            }
+        }
+        if let Some((_, task)) = prefetch {
+            task.abort();
+        }
+        let interrupted: Vec<String> = {
+            let state = self.inner.lock();
+            state
+                .statuses
+                .iter()
+                .filter(|(_, s)| {
+                    matches!(s, LibrarySyncState::Queued | LibrarySyncState::Syncing(_))
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        for library in interrupted.into_iter().chain(queued) {
+            self.inner.set_status(&library, LibrarySyncState::Idle);
+        }
+        if was_connected {
+            self.inner.set_connection(ConnectionState::Disconnected);
+        }
+        self.inner.idle.notify_waiters();
+    }
+
+    /// Whether [`Self::connect`] was called and not undone.
+    pub fn is_connected(&self) -> bool {
+        self.inner.lock().connection.is_some()
+    }
+
+    /// The library the user has open: it syncs before the others, so they wait the
+    /// least. A library already syncing finishes first. `None`: no priority.
+    pub fn set_priority(&self, library: Option<&str>) {
+        let previous = {
+            let mut state = self.inner.lock();
+            let previous = state
+                .prefetch
+                .take_if(|(id, _)| Some(id.as_str()) != library);
+            state.priority = library.map(str::to_owned);
+            previous
+        };
+        if let Some((_, task)) = previous {
+            task.abort();
+        }
+        if let Some(library) = library {
+            self.inner.enqueue(library, true);
+        }
+    }
+
+    /// The priority library.
+    pub fn priority(&self) -> Option<String> {
+        self.inner.lock().priority.clone()
+    }
+
+    /// Syncs a library now (after the priority one).
+    pub fn sync_library(&self, library: &str) {
+        self.inner.enqueue(library, false);
+    }
+
+    /// Syncs every library now, the priority one first.
+    pub fn sync_all(&self) {
+        self.inner.enqueue_all();
+    }
+
+    /// Waits until no sync is queued or running. Returns at once when not connected.
+    pub async fn wait_idle(&self) {
+        loop {
+            let notified = self.inner.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.inner.lock();
+                if state.connection.is_none()
+                    || (state.pending.is_empty() && state.running.is_empty())
+                {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// What happens in the mirror from now on. A receiver that falls behind gets
+    /// `Lagged`: reload what it shows.
+    pub fn subscribe(&self) -> broadcast::Receiver<MirrorEvent> {
+        self.inner.events.subscribe()
+    }
+
+    /// The connection and the sync state of each library.
+    pub fn status(&self) -> MirrorStatus {
+        let state = self.inner.lock();
+        MirrorStatus {
+            connection: state
+                .connection_state
+                .clone()
+                .unwrap_or(ConnectionState::Disconnected),
+            libraries: state.statuses.clone(),
+        }
+    }
+
+    /// The server API of a library while connected, sharing the passphrase set with
+    /// [`Self::set_passphrase`]: for what the mirror does not keep (whole files,
+    /// streams).
+    pub fn library_api(&self, library: &str) -> Option<LibraryApi> {
+        self.inner.api(library)
+    }
+
+    /// Sets the passphrase of an encrypted library. It is checked on a cached
+    /// thumbnail, or else with the server when connected; offline without a cached
+    /// thumbnail it is kept unchecked.
+    pub async fn set_passphrase(&self, library: &str, passphrase: &str) -> Result<()> {
+        let key = redseat_crypto::derive_key(passphrase);
+        match self.inner.cached_sample(library).await? {
+            Some((media, data)) => {
+                decrypt_media_data(&key, &media, &data).map_err(|_| Error::InvalidPassphrase)?;
+            }
+            None => {
+                if let Some(api) = self.inner.api(library) {
+                    api.set_passphrase(passphrase).await?;
+                }
+            }
+        }
+        if let Some(api) = self.inner.api(library) {
+            api.set_key(key);
+        }
+        self.inner.lock().keys.insert(library.to_owned(), key);
+        Ok(())
+    }
+
+    /// Whether the passphrase of a library is set.
+    pub fn has_passphrase(&self, library: &str) -> bool {
+        self.inner.lock().keys.contains_key(library)
+    }
+
+    // --- Reads
+
+    /// The libraries, in the server's order.
+    pub async fn libraries(&self) -> Result<Vec<ServerLibraryForRead>> {
+        Ok(self.inner.lock().libraries.clone())
+    }
+
+    /// A library by id.
+    pub async fn library(&self, library: &str) -> Result<Option<ServerLibraryForRead>> {
+        Ok(self.inner.library(library))
+    }
+
+    /// A page of medias matching `query`: filters, sort and order as on the server,
+    /// `limit` the page size. Give `next_page_key` back in `query.page_key` for the next
+    /// page (a server key, `<value>|<id>`, works too).
+    pub async fn medias(&self, library: &str, query: &MediaQuery) -> Result<MediaPage> {
+        let mut query = query.clone();
+        let offset = match query.page_key.as_deref().and_then(|k| k.strip_prefix('#')) {
+            Some(offset) => {
+                let offset = offset
+                    .parse::<usize>()
+                    .map_err(|_| Error::transport(format!("invalid page key #{offset}")))?;
+                query.page_key = None;
+                offset
+            }
+            None => 0,
+        };
+        let limit = query.limit;
+        let medias = self.inner.store.medias(library, query, offset).await?;
+        let full = limit.is_some_and(|limit| limit > 0 && medias.len() >= limit);
+        let next_page_key = full.then(|| format!("#{}", offset + medias.len()));
+        Ok(MediaPage {
+            medias,
+            next_page_key,
+        })
+    }
+
+    /// `limit` medias matching `query` from position `offset`: for a grid that shows
+    /// any part of the list. `query.page_key` and `query.limit` are ignored.
+    pub async fn medias_at(
+        &self,
+        library: &str,
+        query: &MediaQuery,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<MediaItem>> {
+        let query = MediaQuery {
+            page_key: None,
+            limit: Some(limit),
+            ..query.clone()
+        };
+        self.inner.store.medias(library, query, offset).await
+    }
+
+    /// The number of medias matching `query`.
+    pub async fn count_medias(&self, library: &str, query: &MediaQuery) -> Result<u64> {
+        let query = MediaQuery {
+            page_key: None,
+            limit: None,
+            ..query.clone()
+        };
+        self.inner.store.count_medias(library, query).await
+    }
+
+    /// A media by id.
+    pub async fn media(&self, library: &str, id: &str) -> Result<Option<MediaItem>> {
+        self.inner.store.media(library, id).await
+    }
+
+    /// The number of items of a kind in a library.
+    pub async fn count(&self, library: &str, kind: SyncKind) -> Result<u64> {
+        self.inner.store.count(library, kind).await
+    }
+
+    async fn items<T: serde::de::DeserializeOwned>(
+        &self,
+        library: &str,
+        kind: SyncKind,
+        serie: Option<&str>,
+    ) -> Result<Vec<T>> {
+        let values = self
+            .inner
+            .store
+            .items(library, kind, serie.map(str::to_owned))
+            .await?;
+        values
+            .into_iter()
+            .map(|value| {
+                serde_json::from_value(value).map_err(|e| {
+                    Error::storage(format!("local copy: unreadable {}: {e}", kind.name()))
+                })
+            })
+            .collect()
+    }
+
+    /// The tags of a library, by name.
+    pub async fn tags(&self, library: &str) -> Result<Vec<Tag>> {
+        self.items(library, SyncKind::Tags, None).await
+    }
+
+    /// The people of a library, by name.
+    pub async fn people(&self, library: &str) -> Result<Vec<Person>> {
+        self.items(library, SyncKind::People, None).await
+    }
+
+    /// The series of a library, by name, with their relations.
+    pub async fn series(&self, library: &str) -> Result<Vec<ItemWithRelations<Serie>>> {
+        self.items(library, SyncKind::Series, None).await
+    }
+
+    /// The movies of a library, by name, with their relations.
+    pub async fn movies(&self, library: &str) -> Result<Vec<ItemWithRelations<Movie>>> {
+        self.items(library, SyncKind::Movies, None).await
+    }
+
+    /// The episodes of a library (of one series when `serie` is given), by series,
+    /// season and number.
+    pub async fn episodes(&self, library: &str, serie: Option<&str>) -> Result<Vec<Episode>> {
+        self.items(library, SyncKind::Episodes, serie).await
+    }
+
+    /// The books of a library, by name, with their relations.
+    pub async fn books(&self, library: &str) -> Result<Vec<ItemWithRelations<Book>>> {
+        self.items(library, SyncKind::Books, None).await
+    }
+
+    /// The thumbnail of a media: from the disk cache, or fetched and cached. Decrypted
+    /// in an encrypted library (set its passphrase first); it stays encrypted on disk.
+    pub async fn thumb(&self, library: &str, media: &Media) -> Result<Vec<u8>> {
+        let encrypted = self.inner.library(library).is_some_and(|l| l.is_crypted());
+        let key = self.inner.lock().keys.get(library).copied();
+        if encrypted && key.is_none() {
+            return Err(Error::PassphraseRequired);
+        }
+        let data = self.inner.thumb_raw(library, media).await?;
+        match key {
+            Some(key) if encrypted => decrypt_media_data(&key, media, &data),
+            _ => Ok(data),
+        }
+    }
+
+    /// The total size of the thumbnail cache, in bytes.
+    pub async fn thumbs_size(&self) -> Result<u64> {
+        self.inner.store.thumbs_size().await
+    }
+}
+
+impl Inner {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn emit(&self, event: MirrorEvent) {
+        // No receiver is not an error.
+        let _ = self.events.send(event);
+    }
+
+    fn set_status(&self, library: &str, status: LibrarySyncState) {
+        self.lock()
+            .statuses
+            .insert(library.to_owned(), status.clone());
+        self.emit(MirrorEvent::Sync {
+            library: library.to_owned(),
+            state: status,
+        });
+    }
+
+    fn set_connection(&self, connection: ConnectionState) {
+        self.lock().connection_state = Some(connection.clone());
+        self.emit(MirrorEvent::Connection(connection));
+    }
+
+    fn library(&self, library: &str) -> Option<ServerLibraryForRead> {
+        self.lock()
+            .libraries
+            .iter()
+            .find(|l| l.id == library)
+            .cloned()
+    }
+
+    fn api(&self, library: &str) -> Option<LibraryApi> {
+        self.lock()
+            .connection
+            .as_ref()
+            .and_then(|c| c.apis.get(library).cloned())
+    }
+
+    /// Queues a library; `first` puts it at the front. A running one syncs again after.
+    fn enqueue(&self, library: &str, first: bool) {
+        {
+            let mut state = self.lock();
+            if state.connection.is_none() || !state.libraries.iter().any(|l| l.id == library) {
+                return;
+            }
+            if state.running.contains(library) {
+                state.again.insert(library.to_owned());
+                return;
+            }
+            state.pending.retain(|l| l != library);
+            if first {
+                state.pending.push_front(library.to_owned());
+            } else {
+                state.pending.push_back(library.to_owned());
+            }
+        }
+        self.set_status(library, LibrarySyncState::Queued);
+        self.queue_changed.notify_waiters();
+    }
+
+    /// Queues every library, the priority one first.
+    fn enqueue_all(&self) {
+        let (libraries, priority) = {
+            let state = self.lock();
+            let ids: Vec<String> = state.libraries.iter().map(|l| l.id.clone()).collect();
+            (ids, state.priority.clone())
+        };
+        for library in &libraries {
+            self.enqueue(library, false);
+        }
+        if let Some(priority) = priority {
+            self.enqueue(&priority, true);
+        }
+    }
+
+    /// The next library to sync: the priority one when it waits, else the oldest.
+    /// `None` when this connection ended, `Some(None)` when nothing waits.
+    fn next(&self, epoch: u64) -> Option<Option<(String, LibraryApi)>> {
+        let mut state = self.lock();
+        if state.epoch != epoch {
+            return None;
+        }
+        loop {
+            let index = state
+                .priority
+                .as_ref()
+                .and_then(|p| state.pending.iter().position(|l| l == p))
+                .unwrap_or(0);
+            let Some(library) = state.pending.remove(index) else {
+                return Some(None);
+            };
+            let api = state
+                .connection
+                .as_ref()
+                .and_then(|c| c.apis.get(&library).cloned());
+            // A library the server no longer lists is skipped.
+            if let Some(api) = api {
+                state.running.insert(library.clone());
+                return Some(Some((library, api)));
+            }
+        }
+    }
+
+    fn done(&self, library: &str, epoch: u64) {
+        let again = {
+            let mut state = self.lock();
+            if state.epoch != epoch {
+                return;
+            }
+            state.running.remove(library);
+            state.again.remove(library)
+        };
+        if again {
+            self.enqueue(library, false);
+        }
+        self.idle.notify_waiters();
+    }
+
+    /// Updates the library list from the server.
+    async fn refresh_libraries(self: &Arc<Self>, server: &ServerApi, epoch: u64) -> Result<()> {
+        let libraries = server.get_libraries().await?;
+        let removed = self.store.set_libraries(libraries.clone()).await?;
+        {
+            let mut state = self.lock();
+            if state.epoch != epoch {
+                return Ok(());
+            }
+            let keys = state.keys.clone();
+            if let Some(connection) = state.connection.as_mut() {
+                let mut apis = HashMap::new();
+                for library in &libraries {
+                    let api = server.library(library.clone());
+                    if let Some(key) = keys.get(&library.id) {
+                        api.set_key(*key);
+                    }
+                    apis.insert(library.id.clone(), api);
+                }
+                connection.apis = apis;
+            }
+            for library in &libraries {
+                state
+                    .statuses
+                    .entry(library.id.clone())
+                    .or_insert(LibrarySyncState::Idle);
+            }
+            for id in &removed {
+                state.statuses.remove(id);
+                state.keys.remove(id);
+                state.pending.retain(|l| l != id);
+            }
+            state.libraries = libraries;
+        }
+        for id in &removed {
+            self.thumbs.remove_library(id).await;
+        }
+        self.emit(MirrorEvent::Libraries);
+        Ok(())
+    }
+
+    /// Adds or updates one library (a live event).
+    async fn put_library(&self, library: ServerLibraryForRead) -> Result<()> {
+        self.store.put_library(library.clone()).await?;
+        let added = {
+            let mut state = self.lock();
+            let keys = state.keys.get(&library.id).copied();
+            if let Some(connection) = state.connection.as_mut() {
+                let api = connection.server.library(library.clone());
+                if let Some(key) = keys {
+                    api.set_key(key);
+                }
+                connection.apis.insert(library.id.clone(), api);
+            }
+            match state.libraries.iter_mut().find(|l| l.id == library.id) {
+                Some(existing) => {
+                    *existing = library.clone();
+                    false
+                }
+                None => {
+                    state
+                        .statuses
+                        .insert(library.id.clone(), LibrarySyncState::Idle);
+                    state.libraries.push(library.clone());
+                    true
+                }
+            }
+        };
+        self.emit(MirrorEvent::Libraries);
+        if added {
+            self.enqueue(&library.id, false);
+        }
+        Ok(())
+    }
+
+    /// Removes one library and its data (a live event).
+    async fn remove_library(&self, library: &str) -> Result<()> {
+        self.store.remove_library(library).await?;
+        {
+            let mut state = self.lock();
+            state.libraries.retain(|l| l.id != library);
+            state.statuses.remove(library);
+            state.keys.remove(library);
+            state.pending.retain(|l| l != library);
+            if let Some(connection) = state.connection.as_mut() {
+                connection.apis.remove(library);
+            }
+        }
+        self.thumbs.remove_library(library).await;
+        self.emit(MirrorEvent::Libraries);
+        Ok(())
+    }
+
+    /// Fetches the thumbnails of the newest medias of the priority library ahead.
+    fn start_prefetch(self: &Arc<Self>, library: &str) {
+        let count = self.options.prefetch_thumbs;
+        if count == 0 {
+            return;
+        }
+        let mut state = self.lock();
+        if state.priority.as_deref() != Some(library)
+            || state
+                .prefetch
+                .as_ref()
+                .is_some_and(|(id, task)| id == library && !task.is_finished())
+        {
+            return;
+        }
+        let inner = self.clone();
+        let id = library.to_owned();
+        let task = tokio::spawn(async move {
+            let query = MediaQuery {
+                sort: crate::types::media::RsSort::Added,
+                limit: Some(count),
+                ..Default::default()
+            };
+            let Ok(medias) = inner.store.medias(&id, query, 0).await else {
+                return;
+            };
+            let room = inner.options.thumbs_limit / 10 * 9;
+            for media in medias {
+                if inner.store.thumbs_size().await.unwrap_or(u64::MAX) >= room {
+                    break;
+                }
+                // A failed thumbnail is fetched again when shown.
+                let _ = inner.thumb_raw(&id, &media.item).await;
+            }
+        });
+        if let Some((_, previous)) = state.prefetch.replace((library.to_owned(), task)) {
+            previous.abort();
+        }
+    }
+}
+
+/// Syncs queued libraries until the connection ends.
+async fn run_worker(inner: Arc<Inner>, epoch: u64) {
+    loop {
+        let notified = inner.queue_changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let next = match inner.next(epoch) {
+            None => return,
+            Some(next) => next,
+        };
+        let Some((library, api)) = next else {
+            inner.idle.notify_waiters();
+            notified.await;
+            continue;
+        };
+        let result = inner.sync_library(&api).await;
+        if inner.lock().epoch != epoch {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                inner.set_status(&library, LibrarySyncState::Synced(crate::client::now_ms()));
+                inner.start_prefetch(&library);
+            }
+            Err(error) => inner.set_status(&library, LibrarySyncState::Failed(error.to_string())),
+        }
+        inner.done(&library, epoch);
+    }
+}
+
+/// Keeps the library list and the live events of a server, reconnecting with a
+/// growing delay. Each (re)connection queues every library: the catch-up of what the
+/// live events missed.
+async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        if inner.lock().epoch != epoch {
+            return;
+        }
+        inner.set_connection(ConnectionState::Connecting);
+        // Events first, so nothing changes unseen between the list and the stream.
+        let stream = server
+            .client()
+            .subscribe_events(EventOptions::default())
+            .await;
+        let connected = match stream {
+            Ok(stream) => match inner.refresh_libraries(&server, epoch).await {
+                Ok(()) => Ok(stream),
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        };
+        match connected {
+            Ok(mut stream) => {
+                inner.set_connection(ConnectionState::Connected);
+                inner.enqueue_all();
+                delay = Duration::from_secs(1);
+                while let Some(item) = stream.next().await {
+                    // An unreadable event is skipped; the next catch-up brings its change.
+                    if let Ok(event) = item {
+                        let _ = inner.apply_event(event).await;
+                    }
+                }
+                inner.set_connection(ConnectionState::Offline(
+                    "the event stream closed".to_owned(),
+                ));
+            }
+            Err(error) => inner.set_connection(ConnectionState::Offline(error.to_string())),
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(MAX_RECONNECT_DELAY);
+    }
+}

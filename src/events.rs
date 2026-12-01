@@ -5,15 +5,17 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::error::{Error, Result};
-use crate::library::library_from_json;
 use crate::transport::RawEvent;
 use crate::types::{
     backup::{BackupFileProgress, BackupMessage},
     book::BooksMessage,
     channel::ChannelMessage,
+    embedding::EmbeddingProgressMessage,
     episode::EpisodesMessage,
-    library::{LibraryMessage, LibraryStatusMessage},
+    library::{LibrarySocketMessage, LibraryStatusMessage},
     media::{ConvertMessage, MediasMessage, UploadProgressMessage},
+    media_progress::MediasProgressMessage,
+    media_rating::MediasRatingMessage,
     movie::MoviesMessage,
     person::PeopleMessage,
     request_processing::RequestProcessingMessage,
@@ -27,8 +29,9 @@ use crate::types::{
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum ServerEvent {
-    /// `library`. The library is read like [`crate::ServerApi::get_libraries`] reads it.
-    Library(LibraryMessage),
+    /// `library`: the library as the user sees it, like
+    /// [`crate::ServerApi::get_libraries`] gives it.
+    Library(LibrarySocketMessage),
     /// `library-status`.
     LibraryStatus(LibraryStatusMessage),
     /// `medias`.
@@ -63,9 +66,14 @@ pub enum ServerEvent {
     ViewProgress(ViewProgress),
     /// `request_processing`.
     RequestProcessing(RequestProcessingMessage),
-    /// Any other event, with its payload unwrapped but not typed: `media_progress`,
-    /// `media_rating` and `embedding_progress`, whose types are still private to the
-    /// server, and events newer than this crate.
+    /// `media_progress`: a user's playback position in a media changed.
+    MediaProgress(MediasProgressMessage),
+    /// `media_rating`: a user's rating of a media (or another element) changed.
+    MediaRating(MediasRatingMessage),
+    /// `embedding_progress`: a background embedding pass over a library advanced.
+    EmbeddingProgress(EmbeddingProgressMessage),
+    /// Any other event, with its payload unwrapped but not typed: events newer than
+    /// this crate.
     Other { name: String, data: Value },
 }
 
@@ -118,6 +126,9 @@ impl ServerEvent {
             ServerEvent::Unwatched(_) => UNWATCHED,
             ServerEvent::ViewProgress(_) => VIEW_PROGRESS,
             ServerEvent::RequestProcessing(_) => REQUEST_PROCESSING,
+            ServerEvent::MediaProgress(_) => MEDIA_PROGRESS,
+            ServerEvent::MediaRating(_) => MEDIA_RATING,
+            ServerEvent::EmbeddingProgress(_) => EMBEDDING_PROGRESS,
             ServerEvent::Other { name, .. } => name,
         }
     }
@@ -138,6 +149,9 @@ impl ServerEvent {
             ServerEvent::Tags(m) => Some(&m.library),
             ServerEvent::Channels(m) => Some(&m.library),
             ServerEvent::RequestProcessing(m) => Some(&m.library),
+            ServerEvent::MediaProgress(m) => Some(&m.library),
+            ServerEvent::MediaRating(m) => Some(&m.library),
+            ServerEvent::EmbeddingProgress(m) => Some(&m.library),
             ServerEvent::Other { data, .. } => data.get("library").and_then(Value::as_str),
             _ => None,
         }
@@ -156,7 +170,7 @@ impl ServerEvent {
         })?;
         let data = unwrap_payload(&raw.event, data);
         let event = match raw.event.as_str() {
-            LIBRARY => ServerEvent::Library(library_message(data)?),
+            LIBRARY => ServerEvent::Library(typed(&raw.event, data)?),
             LIBRARY_STATUS => ServerEvent::LibraryStatus(typed(&raw.event, data)?),
             MEDIAS => ServerEvent::Medias(typed(&raw.event, data)?),
             UPLOAD_PROGRESS => ServerEvent::UploadProgress(typed(&raw.event, data)?),
@@ -174,6 +188,9 @@ impl ServerEvent {
             UNWATCHED => ServerEvent::Unwatched(typed(&raw.event, data)?),
             VIEW_PROGRESS => ServerEvent::ViewProgress(typed(&raw.event, data)?),
             REQUEST_PROCESSING => ServerEvent::RequestProcessing(typed(&raw.event, data)?),
+            MEDIA_PROGRESS => ServerEvent::MediaProgress(typed(&raw.event, data)?),
+            MEDIA_RATING => ServerEvent::MediaRating(typed(&raw.event, data)?),
+            EMBEDDING_PROGRESS => ServerEvent::EmbeddingProgress(typed(&raw.event, data)?),
             _ => ServerEvent::Other {
                 name: raw.event.clone(),
                 data,
@@ -224,18 +241,6 @@ fn unwrap_payload(event: &str, data: Value) -> Value {
 fn typed<T: DeserializeOwned>(event: &str, data: Value) -> Result<T> {
     serde_json::from_value(data)
         .map_err(|e| Error::malformed(format!("unexpected `{event}` event: {e}"), None))
-}
-
-fn library_message(mut data: Value) -> Result<LibraryMessage> {
-    let library = data
-        .get_mut("library")
-        .map(Value::take)
-        .ok_or_else(|| Error::malformed("`library` event without a library", None))?;
-    let action = data.get_mut("action").map(Value::take).unwrap_or_default();
-    Ok(LibraryMessage {
-        action: typed(names::LIBRARY, action)?,
-        library: library_from_json(library)?,
-    })
 }
 
 #[cfg(test)]
@@ -305,13 +310,45 @@ mod tests {
                 .is_none()
         );
         let event = ServerEvent::from_raw(&raw(
-            "media_progress",
-            serde_json::json!({"mediaProgress": {"library": "lib1", "progress": {"progress": 3}}}),
+            "something_new",
+            serde_json::json!({"library": "lib1", "progress": 3}),
         ))
         .unwrap()
         .unwrap();
-        assert_eq!(event.name(), "media_progress");
+        assert_eq!(event.name(), "something_new");
         assert_eq!(event.library_id(), Some("lib1"));
+    }
+
+    #[test]
+    fn reads_progress_rating_and_embedding_events() {
+        let event = ServerEvent::from_raw(&raw(
+            "media_progress",
+            serde_json::json!({"mediaProgress": {"library": "lib1", "progress": {
+                "mediaRef": "m1", "userRef": "u1", "progress": 3, "modified": 10}}}),
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(matches!(event, ServerEvent::MediaProgress(ref m) if m.progress.progress == 3));
+        assert_eq!(event.library_id(), Some("lib1"));
+
+        let event = ServerEvent::from_raw(&raw(
+            "media_rating",
+            serde_json::json!({"mediaRating": {"library": "lib1", "rating": {
+                "type": "media", "refId": "m1", "userRef": "u1", "rating": 4.0, "modified": 10}}}),
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(matches!(event, ServerEvent::MediaRating(ref m) if m.rating.ref_id == "m1"));
+
+        let event = ServerEvent::from_raw(&raw(
+            "embedding_progress",
+            serde_json::json!({"embeddingProgress": {"library": "lib1", "state": "running",
+                "embedder": "clip", "processed": 1, "embedded": 1, "total": 2}}),
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(matches!(event, ServerEvent::EmbeddingProgress(ref m) if m.total == 2));
+        assert_eq!(event.name(), "embedding_progress");
     }
 
     #[test]

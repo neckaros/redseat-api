@@ -1,0 +1,1019 @@
+//! The mirror against a fake server holding small libraries in memory.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine;
+use serde_json::{Value, json};
+
+use super::*;
+use crate::client::{ClientOptions, RedseatClient};
+use crate::cloud::ServerToken;
+use crate::transport::{EventRequest, RawEvent, RawEventStream, Request, Response, Transport};
+use crate::types::deleted::RsDeleted;
+use crate::types::element_type::ElementType;
+use crate::types::media::{FileType, RsSort, SqlOrder};
+use crate::types::{book::Book, episode::Episode, movie::Movie, person::Person, serie::Serie};
+
+#[derive(Default, Clone)]
+struct FakeLibrary {
+    info: Value,
+    medias: Vec<Value>,
+    tags: Vec<Value>,
+    people: Vec<Value>,
+    series: Vec<Value>,
+    movies: Vec<Value>,
+    episodes: Vec<Value>,
+    books: Vec<Value>,
+    deleted: Vec<RsDeleted>,
+    thumbs: HashMap<String, Vec<u8>>,
+}
+
+#[derive(Default)]
+struct FakeState {
+    libraries: Vec<FakeLibrary>,
+    requests: Vec<Request>,
+    events: Option<tokio::sync::mpsc::UnboundedSender<crate::Result<RawEvent>>>,
+}
+
+/// A server with libraries in memory. Requests of the `gate` library wait while the
+/// gate is held.
+#[derive(Default)]
+struct FakeServer {
+    state: Mutex<FakeState>,
+    gate: tokio::sync::Mutex<()>,
+    gated: Mutex<Option<String>>,
+}
+
+fn param<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    request
+        .query
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
+}
+
+fn modified(value: &Value) -> i64 {
+    value["modified"].as_i64().unwrap_or(0)
+}
+
+fn item_id(value: &Value) -> String {
+    match value["id"].as_str() {
+        Some(id) => id.to_owned(),
+        // An episode.
+        None => format!(
+            "{}x{}x{}",
+            value["serie"].as_str().unwrap_or_default(),
+            value["season"],
+            value["number"]
+        ),
+    }
+}
+
+/// `after`, `limit` and `offset` of a list, as the server applies them.
+fn list(items: &[Value], request: &Request) -> Value {
+    let after = param(request, "after").and_then(|v| v.parse::<i64>().ok());
+    let mut items: Vec<&Value> = items
+        .iter()
+        .filter(|item| after.is_none_or(|after| modified(item) > after))
+        .collect();
+    items.sort_by_key(|item| (modified(item), item_id(item)));
+    let offset = param(request, "offset").map_or(0, |v| v.parse().unwrap());
+    let limit = param(request, "limit").map_or(usize::MAX, |v| v.parse().unwrap());
+    Value::Array(
+        items
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .cloned()
+            .collect(),
+    )
+}
+
+/// Medias by modified date with the server's page keys, as the sync asks them.
+fn medias(items: &[Value], query: &MediaQuery) -> Vec<Value> {
+    assert_eq!(query.sort, RsSort::Modified);
+    let mut items: Vec<&Value> = items
+        .iter()
+        .filter(|m| query.after.is_none_or(|after| modified(m) > after))
+        .filter(
+            |m| match query.page_key.as_deref().and_then(|k| k.split_once('|')) {
+                Some((value, id)) => {
+                    let value: i64 = value.parse().unwrap();
+                    modified(m) > value || (modified(m) == value && item_id(m).as_str() > id)
+                }
+                None => true,
+            },
+        )
+        .collect();
+    items.sort_by_key(|m| (modified(m), item_id(m)));
+    if query.order == SqlOrder::DESC {
+        items.reverse();
+    }
+    items
+        .into_iter()
+        .take(query.limit.unwrap_or(usize::MAX))
+        .cloned()
+        .collect()
+}
+
+fn json_response(value: Value) -> Response {
+    Response {
+        status: 200,
+        headers: Vec::new(),
+        body: value.to_string().into_bytes(),
+    }
+}
+
+impl FakeServer {
+    fn new(libraries: Vec<FakeLibrary>) -> Arc<Self> {
+        Arc::new(FakeServer {
+            state: Mutex::new(FakeState {
+                libraries,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+
+    fn edit(&self, library: &str, f: impl FnOnce(&mut FakeLibrary)) {
+        let mut state = self.state.lock().unwrap();
+        let library = state
+            .libraries
+            .iter_mut()
+            .find(|l| l.info["id"] == library)
+            .unwrap();
+        f(library);
+    }
+
+    fn requests(&self) -> Vec<Request> {
+        self.state.lock().unwrap().requests.clone()
+    }
+
+    fn clear_requests(&self) {
+        self.state.lock().unwrap().requests.clear();
+    }
+
+    /// Sends a live event, wrapped like the server does.
+    fn send_event(&self, name: &str, wrapper: &str, payload: Value) {
+        let state = self.state.lock().unwrap();
+        let sender = state.events.as_ref().expect("no event stream");
+        sender
+            .send(Ok(RawEvent {
+                event: name.to_owned(),
+                data: json!({ wrapper: payload }).to_string(),
+                ..Default::default()
+            }))
+            .unwrap();
+    }
+
+    fn has_event_stream(&self) -> bool {
+        self.state.lock().unwrap().events.is_some()
+    }
+
+    /// Closes the event stream: the mirror reconnects.
+    fn close_events(&self) {
+        self.state.lock().unwrap().events = None;
+    }
+
+    fn answer(&self, request: &Request) -> crate::Result<Response> {
+        let mut state = self.state.lock().unwrap();
+        state.requests.push(request.clone());
+        let path: Vec<&str> = request.path.trim_start_matches('/').split('/').collect();
+        if path == ["libraries"] {
+            let infos: Vec<Value> = state.libraries.iter().map(|l| l.info.clone()).collect();
+            return Ok(json_response(Value::Array(infos)));
+        }
+        let library = state
+            .libraries
+            .iter()
+            .find(|l| l.info["id"] == path[1])
+            .ok_or_else(|| crate::Error::from_status(404, Some(&request.path), b""))?;
+        let filter = || -> MediaQuery {
+            param(request, "filter")
+                .map_or_else(MediaQuery::default, |f| serde_json::from_str(f).unwrap())
+        };
+        let value = match &path[2..] {
+            ["tags"] => list(&library.tags, request),
+            ["people"] => list(&library.people, request),
+            ["series"] => list(&library.series, request),
+            ["movies"] => list(&library.movies, request),
+            ["series", "episodes"] => list(&library.episodes, request),
+            ["books"] => list(&library.books, request),
+            ["deleted"] => {
+                let after = param(request, "after").and_then(|v| v.parse::<i64>().ok());
+                let values: Vec<Value> = library
+                    .deleted
+                    .iter()
+                    .filter(|d| after.is_none_or(|after| d.date > after))
+                    .map(|d| serde_json::to_value(d).unwrap())
+                    .collect();
+                let offset = param(request, "offset").map_or(0, |v| v.parse().unwrap());
+                let limit = param(request, "limit").map_or(usize::MAX, |v| v.parse().unwrap());
+                Value::Array(values.into_iter().skip(offset).take(limit).collect())
+            }
+            ["medias"] => Value::Array(medias(&library.medias, &filter())),
+            ["medias", "count"] => {
+                let query = MediaQuery {
+                    limit: None,
+                    ..filter()
+                };
+                json!({"count": medias(&library.medias, &query).len()})
+            }
+            ["medias", id, "image"] => {
+                let data = library
+                    .thumbs
+                    .get(*id)
+                    .cloned()
+                    .ok_or_else(|| crate::Error::from_status(404, Some(&request.path), b""))?;
+                return Ok(Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: data,
+                });
+            }
+            other => panic!("unexpected request {other:?}"),
+        };
+        Ok(json_response(value))
+    }
+}
+
+#[async_trait::async_trait]
+impl Transport for FakeServer {
+    async fn request(&self, request: Request) -> crate::Result<Response> {
+        let gated = self.gated.lock().unwrap().clone();
+        let library = request.path.split('/').nth(2).map(str::to_owned);
+        if gated.is_some() && gated == library {
+            let _open = self.gate.lock().await;
+        }
+        self.answer(&request)
+    }
+
+    async fn subscribe(&self, _request: EventRequest) -> crate::Result<RawEventStream> {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        self.state.lock().unwrap().events = Some(sender);
+        Ok(Box::pin(futures_util::stream::unfold(
+            receiver,
+            |mut receiver| async move { receiver.recv().await.map(|item| (item, receiver)) },
+        )))
+    }
+}
+
+fn server_api(fake: Arc<FakeServer>) -> ServerApi {
+    let client = RedseatClient::new(ClientOptions::new(fake));
+    client.set_token(ServerToken {
+        token: "t".into(),
+        expires: i64::MAX,
+    });
+    ServerApi::new(client)
+}
+
+fn library_info(id: &str, crypt: bool) -> Value {
+    json!({"id": id, "name": format!("Library {id}"), "type": "photos", "crypt": crypt,
+        "roles": ["admin"], "passwordProtected": false})
+}
+
+fn media(id: &str, modified: i64, relations: Value) -> Value {
+    json!({"id": id, "name": format!("{id}.jpg"), "type": "photo", "mimetype": "image/jpeg",
+        "added": modified, "created": modified, "modified": modified, "thumbsize": 10,
+        "relations": relations})
+}
+
+fn tag(id: &str, parent: Option<&str>, modified: i64) -> Value {
+    json!({"id": id, "name": id, "parent": parent, "alt": null, "modified": modified,
+        "added": modified, "generated": false, "path": format!("/{id}")})
+}
+
+fn to_value(value: impl serde::Serialize) -> Value {
+    serde_json::to_value(value).unwrap()
+}
+
+fn serie(id: &str, name: &str, modified: u64) -> Value {
+    to_value(Serie {
+        id: id.into(),
+        name: name.into(),
+        modified,
+        ..Default::default()
+    })
+}
+
+fn with_relations(mut item: Value, relations: Value) -> Value {
+    item["relations"] = relations;
+    item
+}
+
+/// A library with a bit of everything.
+fn sample_library(id: &str) -> FakeLibrary {
+    FakeLibrary {
+        info: library_info(id, false),
+        medias: vec![
+            media(
+                "m1",
+                100,
+                json!({"tags": [{"id": "animals"}], "people": [{"id": "alice"}]}),
+            ),
+            media("m2", 200, json!({"tags": [{"id": "cats", "conf": 40}]})),
+            media(
+                "m3",
+                300,
+                json!({"series": [{"id": "show", "season": 1, "episode": 2}], "movies": ["film"]}),
+            ),
+        ],
+        tags: vec![tag("animals", None, 10), tag("cats", Some("animals"), 20)],
+        people: vec![to_value(Person {
+            id: "alice".into(),
+            name: "Alice".into(),
+            modified: 10,
+            ..Default::default()
+        })],
+        series: vec![with_relations(
+            serie("show", "Show", 10),
+            json!({"tags": [{"id": "animals"}]}),
+        )],
+        movies: vec![to_value(Movie {
+            id: "film".into(),
+            name: "Film".into(),
+            modified: 10,
+            ..Default::default()
+        })],
+        episodes: vec![to_value(Episode {
+            serie: "show".into(),
+            season: 1,
+            number: 2,
+            name: Some("Two".into()),
+            modified: 10,
+            ..Default::default()
+        })],
+        books: vec![to_value(Book {
+            id: "book".into(),
+            name: "Book".into(),
+            modified: 10,
+            ..Default::default()
+        })],
+        deleted: Vec::new(),
+        thumbs: (1..=3)
+            .map(|i| (format!("m{i}"), vec![i as u8; 10]))
+            .collect(),
+    }
+}
+
+struct Setup {
+    _dir: TempDir,
+    path: PathBuf,
+    fake: Arc<FakeServer>,
+    mirror: Mirror,
+}
+
+/// A folder removed at the end of the test.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "redseat-mirror-test-{}-{n}-{}",
+            std::process::id(),
+            crate::client::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn setup(libraries: Vec<FakeLibrary>, options: impl FnOnce(&mut MirrorOptions)) -> Setup {
+    let dir = TempDir::new();
+    let path = dir.0.join("server").join("mirror.db");
+    let mut mirror_options = MirrorOptions::new(&path);
+    options(&mut mirror_options);
+    let mirror = Mirror::open(mirror_options).await.unwrap();
+    Setup {
+        _dir: dir,
+        path,
+        fake: FakeServer::new(libraries),
+        mirror,
+    }
+}
+
+/// Waits until `check` holds, for at most 10 seconds.
+async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !check().await {
+        assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn synced_at(mirror: &Mirror, library: &str) -> Option<i64> {
+    match mirror.status().libraries.get(library) {
+        Some(LibrarySyncState::Synced(at)) => Some(*at),
+        _ => None,
+    }
+}
+
+/// Waits until `library` synced (again, when it had before).
+async fn synced(mirror: &Mirror, library: &str, before: Option<i64>) {
+    let mut events = mirror.subscribe();
+    if synced_at(mirror, library).is_some_and(|at| Some(at) != before) {
+        return;
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await {
+                Ok(MirrorEvent::Sync {
+                    library: id,
+                    state: LibrarySyncState::Synced(_),
+                }) if id == library => return,
+                Ok(MirrorEvent::Sync {
+                    library: id,
+                    state: LibrarySyncState::Failed(error),
+                }) if id == library => panic!("sync of {library} failed: {error}"),
+                Ok(_) => {}
+                Err(error) => panic!("events: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for a sync");
+}
+
+/// Syncs `library` once more and waits for it.
+async fn sync_again(mirror: &Mirror, library: &str) {
+    let before = synced_at(mirror, library);
+    let mut events = mirror.subscribe();
+    mirror.sync_library(library);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(MirrorEvent::Sync { library: id, state }) = events.recv().await
+                && id == library
+            {
+                match state {
+                    LibrarySyncState::Synced(at) if Some(at) != before || before.is_none() => {
+                        return;
+                    }
+                    LibrarySyncState::Synced(_) => return,
+                    LibrarySyncState::Failed(error) => panic!("sync failed: {error}"),
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for a sync");
+}
+
+fn ids(medias: &[MediaItem]) -> Vec<&str> {
+    medias.iter().map(|m| m.item.id.as_str()).collect()
+}
+
+fn media_requests(fake: &FakeServer, library: &str) -> Vec<MediaQuery> {
+    fake.requests()
+        .iter()
+        .filter(|r| r.path == format!("/libraries/{library}/medias"))
+        .map(|r| serde_json::from_str(param(r, "filter").unwrap()).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn the_first_sync_mirrors_everything_and_reads_offline() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    assert_eq!(mirror.libraries().await.unwrap()[0].id, "lib");
+    assert_eq!(mirror.count(lib(), SyncKind::Medias).await.unwrap(), 3);
+    assert_eq!(mirror.tags(lib()).await.unwrap().len(), 2);
+    assert_eq!(mirror.people(lib()).await.unwrap()[0].name, "Alice");
+    let series = mirror.series(lib()).await.unwrap();
+    assert!(series[0].relations.as_ref().unwrap().tags.is_some());
+    assert_eq!(mirror.movies(lib()).await.unwrap()[0].item.name, "Film");
+    assert_eq!(
+        mirror.episodes(lib(), Some("show")).await.unwrap()[0].number,
+        2
+    );
+    assert_eq!(mirror.books(lib()).await.unwrap()[0].item.name, "Book");
+    let m3 = mirror.media(lib(), "m3").await.unwrap().unwrap();
+    assert_eq!(m3.relations.unwrap().movies.unwrap(), ["film"]);
+
+    // The first sync is full: no `after`.
+    let tags = setup
+        .fake
+        .requests()
+        .into_iter()
+        .find(|r| r.path == "/libraries/lib/tags")
+        .unwrap();
+    assert_eq!(param(&tags, "after"), None);
+    assert_eq!(param(&tags, "limit"), Some("1000"));
+    assert_eq!(media_requests(&setup.fake, "lib")[0].page_key, None);
+
+    // Offline, another mirror on the same file reads the same.
+    mirror.disconnect();
+    let offline = Mirror::open(MirrorOptions::new(&setup.path)).await.unwrap();
+    assert!(!offline.is_connected());
+    assert_eq!(offline.count(lib(), SyncKind::Medias).await.unwrap(), 3);
+    let error = offline
+        .thumb(lib(), &m3_media(&offline).await)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::Network);
+}
+
+fn lib() -> &'static str {
+    "lib"
+}
+
+async fn m3_media(mirror: &Mirror) -> Media {
+    mirror.media(lib(), "m3").await.unwrap().unwrap().item
+}
+
+#[tokio::test]
+async fn incremental_syncs_overlap_the_watermark_by_one_millisecond() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    setup.fake.clear_requests();
+
+    // Saved in the same millisecond as the watermark (300), but after the sync read
+    // it: a strict `after = 300` would miss it.
+    setup.fake.edit("lib", |l| {
+        l.medias.push(media("m4", 300, json!({})));
+        l.medias.push(media("m5", 400, json!({})));
+        l.tags.push(tag("dogs", Some("animals"), 20));
+    });
+    sync_again(mirror, "lib").await;
+
+    let queries = media_requests(&setup.fake, "lib");
+    assert_eq!(queries[0].page_key.as_deref(), Some("299|"));
+    let tags = setup
+        .fake
+        .requests()
+        .into_iter()
+        .find(|r| r.path == "/libraries/lib/tags")
+        .unwrap();
+    assert_eq!(param(&tags, "after"), Some("19"));
+    assert!(mirror.media(lib(), "m4").await.unwrap().is_some());
+    assert!(mirror.media(lib(), "m5").await.unwrap().is_some());
+    assert_eq!(mirror.tags(lib()).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn applies_deletions_but_keeps_items_that_came_back() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let thumb_of_m2 = mirror
+        .thumb(
+            lib(),
+            &mirror.media(lib(), "m2").await.unwrap().unwrap().item,
+        )
+        .await
+        .unwrap();
+    assert_eq!(thumb_of_m2, vec![2u8; 10]);
+
+    setup.fake.edit("lib", |l| {
+        l.medias.retain(|m| m["id"] != "m2");
+        l.people.clear();
+        l.deleted = vec![
+            RsDeleted::new(ElementType::Media, "m2".into(), 500),
+            RsDeleted::new(ElementType::Person, "alice".into(), 500),
+            // Deleted long ago, then created again (modified 10): kept.
+            RsDeleted::new(ElementType::Episode, "showx1x2".into(), 5),
+        ];
+    });
+    sync_again(mirror, "lib").await;
+
+    assert!(mirror.media(lib(), "m2").await.unwrap().is_none());
+    assert!(mirror.people(lib()).await.unwrap().is_empty());
+    assert_eq!(mirror.episodes(lib(), None).await.unwrap().len(), 1);
+    assert_eq!(mirror.thumbs_size().await.unwrap(), 0);
+    let deleted = setup
+        .fake
+        .requests()
+        .into_iter()
+        .rfind(|r| r.path == "/libraries/lib/deleted")
+        .unwrap();
+    assert_eq!(param(&deleted, "order"), Some("ASC"));
+
+    // The next sync asks for deletions after the last one, minus the overlap.
+    setup.fake.clear_requests();
+    sync_again(mirror, "lib").await;
+    let deleted = setup
+        .fake
+        .requests()
+        .into_iter()
+        .find(|r| r.path == "/libraries/lib/deleted")
+        .unwrap();
+    assert_eq!(param(&deleted, "after"), Some("499"));
+}
+
+#[tokio::test]
+async fn applies_live_events_then_catches_up_after_a_reconnection() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let mut events = mirror.subscribe();
+
+    setup.fake.send_event(
+        "medias",
+        "medias",
+        json!({"library": "lib", "medias": [
+            {"action": "added", "media": media("live", 1000, json!({"tags": [{"id": "cats"}]}))},
+            {"action": "deleted", "media": media("m1", 1000, json!({}))}
+        ]}),
+    );
+    until("the live media", async || {
+        mirror.media(lib(), "live").await.unwrap().is_some()
+    })
+    .await;
+    assert!(mirror.media(lib(), "m1").await.unwrap().is_none());
+    loop {
+        if let MirrorEvent::Changed { library, kinds } = events.recv().await.unwrap() {
+            assert_eq!(library, "lib");
+            assert!(kinds.contains(&SyncKind::Medias));
+            break;
+        }
+    }
+    // A live event without relations keeps the stored ones.
+    setup.fake.send_event(
+        "series",
+        "series",
+        json!({"library": "lib", "series": [{"action": "updated",
+            "serie": serie("show", "Show renamed", 2000)}]}),
+    );
+    until("the renamed series", async || {
+        mirror.series(lib()).await.unwrap()[0].item.name == "Show renamed"
+    })
+    .await;
+    assert!(mirror.series(lib()).await.unwrap()[0].relations.is_some());
+
+    // Missed while the stream is down: the reconnection catches up.
+    let before = synced_at(mirror, "lib");
+    setup.fake.close_events();
+    setup
+        .fake
+        .edit("lib", |l| l.medias.push(media("missed", 3000, json!({}))));
+    synced(mirror, "lib", before).await;
+    until("the reconnection", async || setup.fake.has_event_stream()).await;
+    assert!(mirror.media(lib(), "missed").await.unwrap().is_some());
+    assert_eq!(mirror.status().connection, ConnectionState::Connected);
+}
+
+#[tokio::test]
+async fn the_priority_library_syncs_first() {
+    let libraries = ["a", "b", "c", "d"]
+        .into_iter()
+        .map(|id| FakeLibrary {
+            info: library_info(id, false),
+            medias: vec![media(&format!("{id}1"), 10, json!({}))],
+            ..Default::default()
+        })
+        .collect();
+    let setup = setup(libraries, |o| o.concurrency = 1).await;
+    let mirror = &setup.mirror;
+    let mut events = mirror.subscribe();
+
+    // `b` first, from the start.
+    mirror.set_priority(Some("b"));
+    // Hold `a` once it starts, to change the priority while it syncs.
+    *setup.fake.gated.lock().unwrap() = Some("a".into());
+    let gate = setup.fake.gate.lock().await;
+    mirror.connect(server_api(setup.fake.clone()));
+
+    let mut order = Vec::new();
+    let mut gate = Some(gate);
+    while order.len() < 4 {
+        match tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            MirrorEvent::Sync {
+                library,
+                state: LibrarySyncState::Syncing(_),
+            } if library == "a" && gate.is_some() => {
+                // `a` runs, `c` and `d` wait: `d` becomes the priority, `a` finishes.
+                mirror.set_priority(Some("d"));
+                assert_eq!(mirror.priority().as_deref(), Some("d"));
+                gate = None;
+            }
+            MirrorEvent::Sync {
+                library,
+                state: LibrarySyncState::Synced(_),
+            } => order.push(library),
+            _ => {}
+        }
+    }
+    assert_eq!(order, ["b", "a", "d", "c"]);
+}
+
+#[tokio::test]
+async fn a_lost_sync_state_makes_a_full_repair() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    // Deleted on the server while its deletion was lost (no record), and the sync state
+    // broken.
+    setup.fake.edit("lib", |l| {
+        l.medias.retain(|m| m["id"] != "m1");
+        l.tags.retain(|t| t["id"] != "cats");
+    });
+    let conn = rusqlite::Connection::open(&setup.path).unwrap();
+    conn.execute("UPDATE sync_state SET state = 'not json'", [])
+        .unwrap();
+    drop(conn);
+    setup.fake.clear_requests();
+    sync_again(mirror, "lib").await;
+
+    assert_eq!(media_requests(&setup.fake, "lib")[0].page_key, None);
+    assert!(mirror.media(lib(), "m1").await.unwrap().is_none());
+    assert!(mirror.media(lib(), "m2").await.unwrap().is_some());
+    assert_eq!(mirror.tags(lib()).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn reads_pages_sorts_and_filters_locally() {
+    let mut library = sample_library("lib");
+    for i in 0..22 {
+        let mut item = media(&format!("p{i:02}"), 1000 + i, json!({}));
+        item["name"] = json!(format!("z{:02}.mp4", 21 - i));
+        item["type"] = json!("video");
+        item["created"] = json!(5000 + i);
+        library.medias.push(item);
+    }
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.disconnect();
+
+    // All 25, newest first, in pages of 10.
+    let mut query = MediaQuery {
+        limit: Some(10),
+        ..Default::default()
+    };
+    let mut all = Vec::new();
+    loop {
+        let page = mirror.medias(lib(), &query).await.unwrap();
+        all.extend(page.medias);
+        match page.next_page_key {
+            Some(key) => query.page_key = Some(key),
+            None => break,
+        }
+    }
+    assert_eq!(all.len(), 25);
+    assert_eq!(all[0].item.id, "p21");
+    assert_eq!(all[24].item.id, "m1");
+
+    // A server key works too.
+    let query = MediaQuery {
+        sort: RsSort::Modified,
+        page_key: Some("1005|p05".into()),
+        limit: Some(2),
+        ..Default::default()
+    };
+    assert_eq!(
+        ids(&mirror.medias(lib(), &query).await.unwrap().medias),
+        ["p04", "p03"]
+    );
+
+    // By name, from a position.
+    let by_name = MediaQuery {
+        sort: RsSort::Name,
+        order: SqlOrder::ASC,
+        ..Default::default()
+    };
+    let window = mirror.medias_at(lib(), &by_name, 3, 2).await.unwrap();
+    assert_eq!(ids(&window), ["p21", "p20"]);
+
+    // Filters.
+    let count =
+        |query: MediaQuery| async move { mirror.count_medias(lib(), &query).await.unwrap() };
+    assert_eq!(
+        count(MediaQuery {
+            types: vec![FileType::Video],
+            ..Default::default()
+        })
+        .await,
+        22
+    );
+    // A tag includes its child tags.
+    let animals = MediaQuery {
+        tags: vec!["animals".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        ids(&mirror.medias(lib(), &animals).await.unwrap().medias),
+        ["m2", "m1"]
+    );
+    let confident = MediaQuery {
+        tags_confidence: Some(50),
+        ..animals
+    };
+    assert_eq!(
+        ids(&mirror.medias(lib(), &confident).await.unwrap().medias),
+        ["m1"]
+    );
+    assert_eq!(
+        count(MediaQuery {
+            people: vec!["alice".into()],
+            ..Default::default()
+        })
+        .await,
+        1
+    );
+    assert_eq!(
+        count(MediaQuery {
+            series: vec!["show|1|2".into()],
+            ..Default::default()
+        })
+        .await,
+        1
+    );
+    assert_eq!(
+        count(MediaQuery {
+            series: vec!["show|2".into()],
+            ..Default::default()
+        })
+        .await,
+        0
+    );
+    assert_eq!(
+        count(MediaQuery {
+            movie: Some("film".into()),
+            ..Default::default()
+        })
+        .await,
+        1
+    );
+    assert_eq!(
+        count(MediaQuery {
+            created_after: Some(5010),
+            ..Default::default()
+        })
+        .await,
+        11
+    );
+    assert_eq!(
+        count(MediaQuery {
+            sort: RsSort::Added,
+            before: Some(1000),
+            ..Default::default()
+        })
+        .await,
+        3
+    );
+}
+
+#[tokio::test]
+async fn evicts_the_least_recently_used_thumbnails() {
+    let setup = setup(vec![sample_library("lib")], |o| o.thumbs_limit = 25).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let media = async |id: &str| mirror.media(lib(), id).await.unwrap().unwrap().item;
+    let thumb_requests = || {
+        setup
+            .fake
+            .requests()
+            .iter()
+            .filter(|r| r.path.ends_with("/image"))
+            .count()
+    };
+
+    let (m1, m2, m3) = (media("m1").await, media("m2").await, media("m3").await);
+    assert_eq!(mirror.thumb(lib(), &m1).await.unwrap(), vec![1u8; 10]);
+    assert_eq!(mirror.thumb(lib(), &m2).await.unwrap(), vec![2u8; 10]);
+    // From the disk now: no request.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(mirror.thumb(lib(), &m1).await.unwrap(), vec![1u8; 10]);
+    assert_eq!(thumb_requests(), 2);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    // Past 25 bytes: m2, the least recently used, goes.
+    assert_eq!(mirror.thumb(lib(), &m3).await.unwrap(), vec![3u8; 10]);
+    assert_eq!(mirror.thumbs_size().await.unwrap(), 20);
+    let thumbs = setup.path.parent().unwrap().join("thumbs").join("lib");
+    assert!(thumbs.join("m1").exists());
+    assert!(!thumbs.join("m2").exists());
+    assert_eq!(mirror.thumb(lib(), &m2).await.unwrap(), vec![2u8; 10]);
+    assert_eq!(thumb_requests(), 4);
+
+    // A new thumbnail on the server (new version) is fetched again.
+    let mut changed = m3.clone();
+    changed.thumbv = Some(2);
+    mirror.thumb(lib(), &changed).await.unwrap();
+    assert_eq!(thumb_requests(), 5);
+}
+
+#[tokio::test]
+async fn keeps_encrypted_thumbnails_encrypted_and_decrypts_them_on_read() {
+    let key = redseat_crypto::derive_key("secret");
+    let iv = redseat_crypto::random_iv().unwrap();
+    let plain = b"\xff\xd8 a jpeg thumbnail".to_vec();
+    let encrypted = redseat_crypto::encrypt_buffer(&key, &iv, &plain);
+    let mut item = media("e1", 10, json!({}));
+    item["iv"] = json!(base64::engine::general_purpose::STANDARD.encode(iv));
+    item["thumbsize"] = json!(encrypted.len());
+    let library = FakeLibrary {
+        info: library_info("lib", true),
+        medias: vec![item],
+        thumbs: HashMap::from([("e1".to_owned(), encrypted.clone())]),
+        ..Default::default()
+    };
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let e1 = mirror.media(lib(), "e1").await.unwrap().unwrap().item;
+
+    let error = mirror.thumb(lib(), &e1).await.unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::PassphraseRequired);
+    // Checked with the server: nothing is cached yet.
+    let error = mirror.set_passphrase(lib(), "wrong").await.unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::InvalidPassphrase);
+    mirror.set_passphrase(lib(), "secret").await.unwrap();
+    assert!(mirror.library_api(lib()).unwrap().has_passphrase());
+    assert_eq!(mirror.thumb(lib(), &e1).await.unwrap(), plain);
+    let on_disk = std::fs::read(setup.path.parent().unwrap().join("thumbs/lib/e1")).unwrap();
+    assert_eq!(on_disk, encrypted);
+
+    // Offline, the passphrase is checked on the cached thumbnail.
+    mirror.disconnect();
+    let offline = Mirror::open(MirrorOptions::new(&setup.path)).await.unwrap();
+    let error = offline.set_passphrase(lib(), "wrong").await.unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::InvalidPassphrase);
+    offline.set_passphrase(lib(), "secret").await.unwrap();
+    assert_eq!(offline.thumb(lib(), &e1).await.unwrap(), plain);
+}
+
+#[tokio::test]
+async fn removes_libraries_gone_from_the_server_and_local_data_on_request() {
+    let setup = setup(vec![sample_library("lib"), sample_library("old")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "old", None).await;
+    synced(mirror, "lib", None).await;
+    assert_eq!(mirror.count("old", SyncKind::Medias).await.unwrap(), 3);
+
+    setup.fake.send_event(
+        "library",
+        "library",
+        json!({"action": "deleted", "library": library_info("old", false)}),
+    );
+    until("the library removal", async || {
+        mirror.libraries().await.unwrap().len() == 1
+    })
+    .await;
+    assert_eq!(mirror.count("old", SyncKind::Medias).await.unwrap(), 0);
+
+    let Setup {
+        _dir, path, mirror, ..
+    } = setup;
+    mirror.disconnect();
+    drop(mirror);
+    // The aborted tasks let go of the database.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    Mirror::delete_local_data(&path).await.unwrap();
+    assert!(!path.exists());
+    assert!(!path.parent().unwrap().join("thumbs").exists());
+}
+
+#[tokio::test]
+async fn prefetches_thumbnails_of_the_priority_library() {
+    let setup = setup(vec![sample_library("lib")], |o| o.prefetch_thumbs = 2).await;
+    let mirror = &setup.mirror;
+    mirror.set_priority(Some("lib"));
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    // The two most recently added medias.
+    until("the prefetch", async || {
+        mirror.thumbs_size().await.unwrap() == 20
+    })
+    .await;
+    let fetched: Vec<String> = setup
+        .fake
+        .requests()
+        .iter()
+        .filter(|r| r.path.ends_with("/image"))
+        .map(|r| r.path.clone())
+        .collect();
+    assert_eq!(
+        fetched,
+        [
+            "/libraries/lib/medias/m3/image",
+            "/libraries/lib/medias/m2/image"
+        ]
+    );
+}

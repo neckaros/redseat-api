@@ -15,10 +15,15 @@ use crate::encrypted::EncryptedMediaReader;
 use crate::error::{Error, Result};
 use crate::transport::Request;
 use crate::types::ItemWithRelations;
-use crate::types::library::ServerLibrary;
+use crate::types::book::{Book, BookQuery};
+use crate::types::deleted::{DeletedQuery, RsDeleted};
+use crate::types::episode::{Episode, EpisodeQuery};
+use crate::types::library::ServerLibraryForRead;
 use crate::types::media::{Media, MediaFileQuery, MediaQuery, RsSort};
-use crate::types::person::Person;
-use crate::types::tag::Tag;
+use crate::types::movie::{Movie, MovieQuery};
+use crate::types::person::{PeopleQuery, Person};
+use crate::types::serie::{Serie, SerieQuery};
+use crate::types::tag::{Tag, TagQuery};
 
 /// Timeout of [`LibraryApi::get_media`]: a whole file can take long to download.
 pub const MEDIA_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -38,20 +43,38 @@ pub struct MediaPage {
 #[derive(Debug, Clone)]
 pub struct LibraryApi {
     client: RedseatClient,
-    library: ServerLibrary,
+    library: ServerLibraryForRead,
     key: Arc<Mutex<Option<Key>>>,
 }
 
-/// Reads a library as the server sends it. The server sends its `ServerLibraryForRead`,
-/// which leaves out `settings` for users who do not administer the library; until that
-/// type is shared, a missing `settings` reads as the defaults.
-pub(crate) fn library_from_json(mut value: Value) -> Result<ServerLibrary> {
-    if let Value::Object(map) = &mut value {
-        map.entry("settings")
-            .or_insert_with(|| Value::Object(Default::default()));
+/// The query parameters of a list request: each field of `query` as the server reads
+/// it (its serde name), leaving out unset ones. A list repeats its key.
+pub(crate) fn query_params<T: serde::Serialize>(query: &T) -> Result<Vec<(String, String)>> {
+    let value =
+        serde_json::to_value(query).map_err(|e| Error::transport(format!("invalid query: {e}")))?;
+    let Value::Object(fields) = value else {
+        return Err(Error::transport("invalid query: not an object"));
+    };
+    let mut params = Vec::new();
+    for (name, value) in fields {
+        match value {
+            Value::Null | Value::Object(_) => {}
+            Value::String(text) => params.push((name, text)),
+            Value::Array(items) => {
+                for item in items {
+                    match item {
+                        Value::String(text) => params.push((name.clone(), text)),
+                        Value::Number(_) | Value::Bool(_) => {
+                            params.push((name.clone(), item.to_string()))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            other => params.push((name, other.to_string())),
+        }
     }
-    serde_json::from_value(value)
-        .map_err(|e| Error::malformed(format!("unexpected library: {e}"), None))
+    Ok(params)
 }
 
 /// Percent-encodes one path segment.
@@ -100,8 +123,17 @@ fn decode_iv(iv: &str) -> Result<Iv> {
     Ok(redseat_crypto::key::iv_from_slice(&bytes)?)
 }
 
+/// Decrypts data of `media` (its thumbnail, or its file) with `key` and the media's IV.
+pub(crate) fn decrypt_media_data(key: &Key, media: &Media, data: &[u8]) -> Result<Vec<u8>> {
+    let iv = media
+        .iv
+        .as_deref()
+        .ok_or_else(|| Error::malformed("encrypted media without IV", None))?;
+    Ok(redseat_crypto::decrypt_buffer(key, &decode_iv(iv)?, data)?)
+}
+
 impl LibraryApi {
-    pub fn new(client: RedseatClient, library: ServerLibrary) -> Self {
+    pub fn new(client: RedseatClient, library: ServerLibraryForRead) -> Self {
         LibraryApi {
             client,
             library,
@@ -113,7 +145,7 @@ impl LibraryApi {
         &self.library.id
     }
 
-    pub fn library(&self) -> &ServerLibrary {
+    pub fn library(&self) -> &ServerLibraryForRead {
         &self.library
     }
 
@@ -141,8 +173,9 @@ impl LibraryApi {
         self.path(&format!("/medias/{}", path_segment(media_id)))
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_key_for_tests(&self, key: Key) {
+    /// Sets the key of the passphrase, already checked.
+    #[cfg(any(test, all(feature = "mirror", not(target_arch = "wasm32"))))]
+    pub(crate) fn set_key(&self, key: Key) {
         *self.lock_key() = Some(key);
     }
 
@@ -206,11 +239,7 @@ impl LibraryApi {
             return Ok(data.to_vec());
         }
         let key = (*self.lock_key()).ok_or(Error::PassphraseRequired)?;
-        let iv = media
-            .iv
-            .as_deref()
-            .ok_or_else(|| Error::malformed("encrypted media without IV", None))?;
-        Ok(redseat_crypto::decrypt_buffer(&key, &decode_iv(iv)?, data)?)
+        decrypt_media_data(&key, media, data)
     }
 
     /// The file of a media, whole: decrypted in an encrypted library (set the
@@ -270,14 +299,70 @@ impl LibraryApi {
         .await
     }
 
-    /// The tags of the library.
-    pub async fn get_tags(&self) -> Result<Vec<Tag>> {
-        self.client.get_json(&self.path("/tags")).await
+    /// `GET <path>` with the fields of `query` as parameters, read as JSON.
+    async fn get_list<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &impl serde::Serialize,
+    ) -> Result<T> {
+        let mut request = Request::get(self.path(path));
+        request.query = query_params(query)?;
+        self.client.get_json_with(request).await
     }
 
-    /// The people of the library.
-    pub async fn get_people(&self) -> Result<Vec<Person>> {
-        self.client.get_json(&self.path("/people")).await
+    /// The number of medias matching `query` (its `limit` and `page_key` are ignored).
+    pub async fn count_medias(&self, query: &MediaQuery) -> Result<u64> {
+        #[derive(serde::Deserialize)]
+        struct Count {
+            count: u64,
+        }
+        let filter = serde_json::to_string(query)
+            .map_err(|e| Error::transport(format!("invalid media query: {e}")))?;
+        let request = Request::get(self.path("/medias/count")).query("filter", filter);
+        let count: Count = self.client.get_json_with(request).await?;
+        Ok(count.count)
+    }
+
+    /// The tags of the library matching `query`. With `after`, only those modified
+    /// strictly after it (Unix milliseconds); page with `limit` and `offset`.
+    pub async fn get_tags(&self, query: &TagQuery) -> Result<Vec<Tag>> {
+        self.get_list("/tags", query).await
+    }
+
+    /// The people of the library matching `query`, like [`Self::get_tags`].
+    pub async fn get_people(&self, query: &PeopleQuery) -> Result<Vec<Person>> {
+        self.get_list("/people", query).await
+    }
+
+    /// The series of the library matching `query`, with their relations, like
+    /// [`Self::get_tags`].
+    pub async fn get_series(&self, query: &SerieQuery) -> Result<Vec<ItemWithRelations<Serie>>> {
+        self.get_list("/series", query).await
+    }
+
+    /// The movies of the library matching `query`, with their relations, like
+    /// [`Self::get_tags`].
+    pub async fn get_movies(&self, query: &MovieQuery) -> Result<Vec<ItemWithRelations<Movie>>> {
+        self.get_list("/movies", query).await
+    }
+
+    /// The episodes of the library matching `query` (of all series without
+    /// `serie_ref`), like [`Self::get_tags`]. An episode's id is
+    /// [`Episode::id`]: series, season and number.
+    pub async fn get_episodes(&self, query: &EpisodeQuery) -> Result<Vec<Episode>> {
+        self.get_list("/series/episodes", query).await
+    }
+
+    /// The books of the library matching `query`, with their relations, like
+    /// [`Self::get_tags`].
+    pub async fn get_books(&self, query: &BookQuery) -> Result<Vec<ItemWithRelations<Book>>> {
+        self.get_list("/books", query).await
+    }
+
+    /// What was deleted from the library: with `after`, strictly after it (Unix
+    /// milliseconds). Page with `limit` and `offset`.
+    pub async fn get_deleted(&self, query: &DeletedQuery) -> Result<Vec<RsDeleted>> {
+        self.get_list("/deleted", query).await
     }
 
     /// Sets the passphrase of an encrypted library. It is checked on the thumbnail of
@@ -332,8 +417,8 @@ mod tests {
         client
     }
 
-    fn library(crypt: bool) -> ServerLibrary {
-        library_from_json(serde_json::json!({
+    fn library(crypt: bool) -> ServerLibraryForRead {
+        serde_json::from_value(serde_json::json!({
             "id": "lib 1", "name": "Photos", "source": "PathProvider", "type": "photos", "crypt": crypt
         }))
         .unwrap()
@@ -567,8 +652,114 @@ mod tests {
             }))
         });
         let api = LibraryApi::new(client(fake), library(false));
-        assert_eq!(api.get_tags().await.unwrap()[0].name, "beach");
-        assert_eq!(api.get_people().await.unwrap()[0].name, "Alice");
+        assert_eq!(
+            api.get_tags(&TagQuery::default()).await.unwrap()[0].name,
+            "beach"
+        );
+        assert_eq!(
+            api.get_people(&PeopleQuery::default()).await.unwrap()[0].name,
+            "Alice"
+        );
+    }
+
+    #[tokio::test]
+    async fn lists_with_after_and_pages() {
+        let fake = FakeTransport::new(|request| {
+            Ok(FakeTransport::json(match request.path.as_str() {
+                "/libraries/lib%201/medias/count" => serde_json::json!({"count": 7}),
+                _ => serde_json::json!([]),
+            }))
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        let pairs = |request: &Request| -> Vec<(String, String)> {
+            let mut pairs = request.query.clone();
+            pairs.sort();
+            pairs
+        };
+        let owned = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+
+        let tags = TagQuery {
+            after: Some(41),
+            limit: Some(1000),
+            offset: Some(2000),
+            ..Default::default()
+        };
+        api.get_tags(&tags).await.unwrap();
+        api.get_people(&PeopleQuery::from_after(5)).await.unwrap();
+        api.get_series(&SerieQuery::from_after(6)).await.unwrap();
+        api.get_movies(&MovieQuery::from_after(7)).await.unwrap();
+        let episodes = EpisodeQuery {
+            not_seasons: vec![0, 9],
+            ..EpisodeQuery::from_after(8)
+        };
+        api.get_episodes(&episodes).await.unwrap();
+        api.get_books(&BookQuery {
+            after: Some(9),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let deleted = DeletedQuery {
+            after: Some(10),
+            kind: Some(crate::types::element_type::ElementType::Media),
+            order: SqlOrder::ASC,
+            limit: Some(1000),
+            offset: Some(0),
+        };
+        api.get_deleted(&deleted).await.unwrap();
+        let count = api.count_medias(&MediaQuery::from_after(11)).await.unwrap();
+        assert_eq!(count, 7);
+
+        let requests = fake.requests();
+        let paths: Vec<&str> = requests.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/libraries/lib%201/tags",
+                "/libraries/lib%201/people",
+                "/libraries/lib%201/series",
+                "/libraries/lib%201/movies",
+                "/libraries/lib%201/series/episodes",
+                "/libraries/lib%201/books",
+                "/libraries/lib%201/deleted",
+                "/libraries/lib%201/medias/count",
+            ]
+        );
+        assert_eq!(
+            pairs(&requests[0]),
+            owned(&[("after", "41"), ("limit", "1000"), ("offset", "2000")])
+        );
+        assert_eq!(pairs(&requests[1]), owned(&[("after", "5")]));
+        // Defaults the server reads too; the movie sort's default is left out.
+        assert_eq!(
+            pairs(&requests[2]),
+            owned(&[("after", "6"), ("order", "DESC"), ("sort", "modified")])
+        );
+        assert_eq!(pairs(&requests[3]), owned(&[("after", "7")]));
+        assert_eq!(
+            pairs(&requests[4]),
+            owned(&[("after", "8"), ("notSeasons", "0"), ("notSeasons", "9")])
+        );
+        assert_eq!(
+            pairs(&requests[5]),
+            owned(&[("after", "9"), ("order", "DESC"), ("sort", "modified")])
+        );
+        assert_eq!(
+            pairs(&requests[6]),
+            owned(&[
+                ("after", "10"),
+                ("limit", "1000"),
+                ("offset", "0"),
+                ("order", "ASC"),
+                ("type", "media")
+            ])
+        );
+        assert_eq!(filter_of(&requests[7])["after"], 11);
     }
 
     #[tokio::test]

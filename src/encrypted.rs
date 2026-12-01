@@ -228,7 +228,7 @@ mod tests {
     use super::span;
     use crate::client::{ClientOptions, RedseatClient};
     use crate::cloud::ServerToken;
-    use crate::library::{LibraryApi, library_from_json};
+    use crate::library::LibraryApi;
     use crate::test_support::FakeTransport;
     use crate::transport::{Request, Response};
     use crate::types::media::Media;
@@ -282,12 +282,12 @@ mod tests {
             token: "t".into(),
             expires: i64::MAX,
         });
-        let library = library_from_json(serde_json::json!({
+        let library = serde_json::from_value(serde_json::json!({
             "id": "lib", "name": "Vault", "source": "PathProvider", "type": "photos", "crypt": true
         }))
         .unwrap();
         let api = LibraryApi::new(client, library);
-        api.set_key_for_tests(key);
+        api.set_key(key);
         api
     }
 
