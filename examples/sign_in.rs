@@ -2,9 +2,13 @@
 //! first server and the first 10 medias of its first library.
 //!
 //! ```text
-//! REDSEAT_GOOGLE_DESKTOP_CLIENT_ID=... REDSEAT_GOOGLE_DESKTOP_CLIENT_SECRET=... \
+//! REDSEAT_GOOGLE_CLIENT_FILE=path/to/client_secret_....json \
 //!     cargo run --example sign_in --features open-browser
 //! ```
+//!
+//! The file is the JSON Google Cloud gives for a "Desktop app" OAuth client.
+//! `REDSEAT_GOOGLE_DESKTOP_CLIENT_ID` and `REDSEAT_GOOGLE_DESKTOP_CLIENT_SECRET`
+//! work too.
 //!
 //! Optional: `REDSEAT_CLOUD_URL` (default `https://www.redseat.cloud`).
 
@@ -20,17 +24,14 @@ fn env(name: &str) -> Option<String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let (Some(client_id), Some(client_secret)) = (
-        env("REDSEAT_GOOGLE_DESKTOP_CLIENT_ID"),
-        env("REDSEAT_GOOGLE_DESKTOP_CLIENT_SECRET"),
-    ) else {
-        eprintln!(
-            "Set REDSEAT_GOOGLE_DESKTOP_CLIENT_ID and REDSEAT_GOOGLE_DESKTOP_CLIENT_SECRET \
-             to a Google OAuth client of type \"Desktop app\"."
-        );
-        return ExitCode::from(2);
+    let config = match google_config() {
+        Ok(config) => config,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(2);
+        }
     };
-    match run(client_id, client_secret).await {
+    match run(config).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error ({:?}): {error}", error.kind());
@@ -39,8 +40,30 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(client_id: String, client_secret: String) -> redseat_api::Result<()> {
-    let sign_in = GoogleSignIn::start(GoogleDesktopConfig::new(client_id, client_secret)).await?;
+/// The Google "Desktop app" client, from its JSON file or from two variables.
+fn google_config() -> Result<GoogleDesktopConfig, String> {
+    if let Some(path) = env("REDSEAT_GOOGLE_CLIENT_FILE") {
+        let json = std::fs::read_to_string(&path).map_err(|error| format!("{path}: {error}"))?;
+        return GoogleDesktopConfig::from_json(&json).map_err(|error| format!("{path}: {error}"));
+    }
+    match (
+        env("REDSEAT_GOOGLE_DESKTOP_CLIENT_ID"),
+        env("REDSEAT_GOOGLE_DESKTOP_CLIENT_SECRET"),
+    ) {
+        (Some(client_id), Some(client_secret)) => {
+            Ok(GoogleDesktopConfig::new(client_id, client_secret))
+        }
+        _ => Err(
+            "Set REDSEAT_GOOGLE_CLIENT_FILE to the JSON file of a Google OAuth client of \
+                  type \"Desktop app\" (or REDSEAT_GOOGLE_DESKTOP_CLIENT_ID and \
+                  REDSEAT_GOOGLE_DESKTOP_CLIENT_SECRET)."
+                .to_owned(),
+        ),
+    }
+}
+
+async fn run(config: GoogleDesktopConfig) -> redseat_api::Result<()> {
+    let sign_in = GoogleSignIn::start(config).await?;
     let url = sign_in.authorization_url().to_owned();
     #[cfg(feature = "open-browser")]
     if redseat_api::google::open_browser(&url).is_err() {

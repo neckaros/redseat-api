@@ -54,6 +54,35 @@ impl GoogleDesktopConfig {
             token_url: GOOGLE_TOKEN_URL.to_owned(),
         }
     }
+
+    /// Reads the JSON file Google Cloud gives for a "Desktop app" OAuth client
+    /// (`{"installed": {"client_id": ..., "client_secret": ..., ...}}`).
+    pub fn from_json(json: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct File {
+            installed: Option<Installed>,
+        }
+        #[derive(Deserialize)]
+        struct Installed {
+            client_id: String,
+            client_secret: String,
+            auth_uri: Option<String>,
+            token_uri: Option<String>,
+        }
+        let file: File = serde_json::from_str(json)
+            .map_err(|error| Error::sign_in(format!("invalid Google client file: {error}")))?;
+        let installed = file.installed.ok_or_else(|| {
+            Error::sign_in("the Google client file is not for a \"Desktop app\" client")
+        })?;
+        let mut config = Self::new(installed.client_id, installed.client_secret);
+        if let Some(auth_url) = installed.auth_uri {
+            config.auth_url = auth_url;
+        }
+        if let Some(token_url) = installed.token_uri {
+            config.token_url = token_url;
+        }
+        Ok(config)
+    }
 }
 
 /// Tokens from Google. `id_token` is what the cloud wants.
@@ -324,6 +353,25 @@ pub fn open_browser(url: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reads_the_google_desktop_client_file() {
+        let config = GoogleDesktopConfig::from_json(
+            r#"{"installed":{"client_id":"id.apps.googleusercontent.com","project_id":"p",
+            "auth_uri":"https://accounts.google.com/o/oauth2/auth",
+            "token_uri":"https://oauth2.googleapis.com/token","client_secret":"secret",
+            "redirect_uris":["http://localhost"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(config.client_id, "id.apps.googleusercontent.com");
+        assert_eq!(config.client_secret, "secret");
+        assert_eq!(config.auth_url, "https://accounts.google.com/o/oauth2/auth");
+
+        let web =
+            GoogleDesktopConfig::from_json(r#"{"web":{"client_id":"a","client_secret":"b"}}"#);
+        assert!(matches!(web, Err(Error::SignIn { .. })));
+        assert!(GoogleDesktopConfig::from_json("not json").is_err());
+    }
+
     use super::*;
     use crate::test_support::serve_http;
 
