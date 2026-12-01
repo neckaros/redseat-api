@@ -1091,6 +1091,33 @@ async fn dropping_the_last_mirror_stops_its_tasks() {
     until("the tasks to stop", async || state.upgrade().is_none()).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_connects_and_disconnects_leave_no_task_behind() {
+    let Setup {
+        _dir, fake, mirror, ..
+    } = setup(vec![sample_library("lib")], |_| {}).await;
+    let state = Arc::downgrade(&mirror.inner);
+    let calls: Vec<_> = (0..50)
+        .map(|i| {
+            let mirror = mirror.clone();
+            let server = server_api(fake.clone());
+            tokio::spawn(async move {
+                if i % 2 == 0 {
+                    mirror.connect(server);
+                } else {
+                    mirror.disconnect();
+                }
+            })
+        })
+        .collect();
+    for call in calls {
+        call.await.unwrap();
+    }
+    // Whatever the interleaving, once the last handle goes nothing keeps running.
+    drop(mirror);
+    until("every task to stop", async || state.upgrade().is_none()).await;
+}
+
 #[tokio::test]
 async fn the_priority_library_syncs_first() {
     let libraries = ["a", "b", "c", "d"]

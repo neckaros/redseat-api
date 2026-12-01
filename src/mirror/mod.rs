@@ -331,9 +331,14 @@ impl Mirror {
     pub fn connect(&self, server: ServerApi) {
         self.disconnect();
         let inner = &self.inner;
-        let epoch = {
-            let mut state = inner.lock();
-            state.epoch += 1;
+        // The connection and its tasks are installed in one step, under the lock: a
+        // `disconnect` (or another `connect`) from another clone sees both or neither,
+        // so no task is left running unregistered. The tasks wait for the lock as they
+        // start; nothing here awaits.
+        let mut state = inner.lock();
+        state.epoch += 1;
+        let epoch = state.epoch;
+        {
             let apis = state
                 .libraries
                 .iter()
@@ -345,20 +350,25 @@ impl Mirror {
                     (library.id.clone(), api)
                 })
                 .collect();
-            state.connection = Some(Connection {
-                server: server.clone(),
+            let mut tasks = vec![tokio::spawn(run_connection(
+                inner.clone(),
+                server.clone(),
+                epoch,
+            ))];
+            for _ in 0..inner.options.concurrency.max(1) {
+                tasks.push(tokio::spawn(run_worker(inner.clone(), epoch)));
+            }
+            // Another clone's `connect` may have come in since `disconnect` above: the
+            // connection replaced here stops too.
+            let replaced = state.connection.replace(Connection {
+                server,
                 apis,
-                tasks: Vec::new(),
+                tasks,
             });
+            for task in replaced.into_iter().flat_map(|c| c.tasks) {
+                task.abort();
+            }
             state.connecting = true;
-            state.epoch
-        };
-        let mut tasks = vec![tokio::spawn(run_connection(inner.clone(), server, epoch))];
-        for _ in 0..inner.options.concurrency.max(1) {
-            tasks.push(tokio::spawn(run_worker(inner.clone(), epoch)));
-        }
-        if let Some(connection) = inner.lock().connection.as_mut() {
-            connection.tasks = tasks;
         }
     }
 
@@ -1052,6 +1062,10 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
                         inner.set_connection(ConnectionState::Connected);
                         delay = Duration::from_secs(1);
                         while let Some(item) = stream.next().await {
+                            // A replaced or ended connection applies nothing more.
+                            if inner.lock().epoch != epoch {
+                                return;
+                            }
                             // An unreadable event is skipped; the next catch-up brings
                             // its change.
                             if let Ok(event) = item {
