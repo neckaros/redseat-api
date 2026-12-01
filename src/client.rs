@@ -107,6 +107,51 @@ pub struct EventOptions {
 /// be read (the stream goes on) or for a broken connection (the stream ends).
 pub type ServerEventStream = BoxStream<Result<ServerEvent>>;
 
+/// A server URL with the token that opens it, for code that fetches the file itself
+/// (a video player, a browser). Send the token in a header with
+/// [`Self::authorization`], or in the URL with [`Self::with_token_query`] when the
+/// fetcher cannot set headers. The token expires at [`Self::expires`]: ask for a new
+/// URL before then.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthorizedUrl {
+    /// The URL, without the token.
+    pub url: String,
+    /// The server token.
+    pub token: String,
+    /// When the token expires, in Unix milliseconds.
+    pub expires: i64,
+}
+
+impl AuthorizedUrl {
+    /// The `Authorization` header value: `Bearer <token>`.
+    pub fn authorization(&self) -> String {
+        format!("Bearer {}", self.token)
+    }
+
+    /// The URL with the token in its `token` query parameter, which the server also
+    /// reads.
+    pub fn with_token_query(&self) -> String {
+        match url::Url::parse(&self.url) {
+            Ok(mut url) => {
+                url.query_pairs_mut().append_pair("token", &self.token);
+                url.into()
+            }
+            // Built by `authorized_url` from a parsed URL: cannot happen.
+            Err(_) => self.url.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for AuthorizedUrl {
+    // Never print the token.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorizedUrl")
+            .field("url", &self.url)
+            .field("expires", &self.expires)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Client of one Redseat server. Cheap to clone; clones share the token.
 #[derive(Clone)]
 pub struct RedseatClient {
@@ -191,6 +236,34 @@ impl RedseatClient {
             message: "not authenticated: no server token".to_owned(),
             status: None,
             path: None,
+        })
+    }
+
+    /// The absolute URL of `path` with `query`, and a valid token to open it. Fails
+    /// when the transport is not HTTP (see [`Transport::http_base_url`]).
+    pub async fn authorized_url(
+        &self,
+        path: &str,
+        query: &[(String, String)],
+    ) -> Result<AuthorizedUrl> {
+        let base = self.inner.transport.http_base_url().ok_or_else(|| {
+            Error::transport("this transport cannot give URLs: the server is not reached over HTTP")
+        })?;
+        let slash = if path.starts_with('/') { "" } else { "/" };
+        let absolute = format!("{}{slash}{path}", base.trim_end_matches('/'));
+        let mut url = url::Url::parse(&absolute).map_err(|e| Error::Transport {
+            message: format!("invalid URL {absolute}: {e}"),
+            status: None,
+            path: Some(path.to_owned()),
+        })?;
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
+        let token = self.valid_token().await?;
+        Ok(AuthorizedUrl {
+            url: url.into(),
+            token: token.token,
+            expires: token.expires,
         })
     }
 

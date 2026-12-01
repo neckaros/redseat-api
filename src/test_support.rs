@@ -13,6 +13,7 @@ pub struct FakeTransport {
     requests: Mutex<Vec<Request>>,
     subscriptions: Mutex<Vec<EventRequest>>,
     events: Mutex<Vec<Result<RawEvent>>>,
+    base_url: Mutex<Option<String>>,
 }
 
 impl FakeTransport {
@@ -24,6 +25,7 @@ impl FakeTransport {
             requests: Mutex::new(Vec::new()),
             subscriptions: Mutex::new(Vec::new()),
             events: Mutex::new(Vec::new()),
+            base_url: Mutex::new(None),
         })
     }
 
@@ -52,6 +54,13 @@ impl FakeTransport {
             .lock()
             .map(|r| r.clone())
             .unwrap_or_default()
+    }
+
+    /// Makes the transport an HTTP one at `base_url` (see `Transport::http_base_url`).
+    pub fn set_base_url(&self, base_url: &str) {
+        if let Ok(mut current) = self.base_url.lock() {
+            *current = Some(base_url.to_owned());
+        }
     }
 
     pub fn set_events(&self, events: Vec<Result<RawEvent>>) {
@@ -129,5 +138,9 @@ impl Transport for FakeTransport {
             .map(|mut e| std::mem::take(&mut *e))
             .unwrap_or_default();
         Ok(Box::pin(futures_util::stream::iter(events)))
+    }
+
+    fn http_base_url(&self) -> Option<String> {
+        self.base_url.lock().ok().and_then(|url| url.clone())
     }
 }

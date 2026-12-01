@@ -69,7 +69,7 @@ pub mod google;
 mod test_support;
 
 pub use client::{
-    ClientOptions, CloudTokenSource, EventOptions, RedseatClient, ServerEventStream,
+    AuthorizedUrl, ClientOptions, CloudTokenSource, EventOptions, RedseatClient, ServerEventStream,
     ServerTokenSource,
 };
 pub use cloud::{CloudClient, CloudServer, CloudSession, CloudUser, ServerToken};

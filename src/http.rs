@@ -300,6 +300,10 @@ impl Transport for HttpTransport {
     fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
     }
+
+    fn http_base_url(&self) -> Option<String> {
+        Some(self.base_url())
+    }
 }
 
 #[cfg(test)]
