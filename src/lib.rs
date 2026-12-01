@@ -52,6 +52,7 @@ pub use redseat_crypto as crypto;
 pub mod client;
 pub mod cloud;
 pub mod direct;
+pub mod encrypted;
 pub mod error;
 pub mod events;
 pub mod library;
@@ -73,6 +74,7 @@ pub use client::{
     ServerTokenSource,
 };
 pub use cloud::{CloudClient, CloudServer, CloudSession, CloudUser, ServerToken};
+pub use encrypted::EncryptedMediaReader;
 pub use error::{Error, ErrorKind, Result};
 pub use events::ServerEvent;
 pub use library::{LibraryApi, MediaItem, MediaPage};

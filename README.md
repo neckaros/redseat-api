@@ -14,7 +14,7 @@ let page = server.library(libraries[0].clone())
     .await?;
 ```
 
-A media's file: `library.get_media(&media, &MediaFileQuery::default())` downloads it whole (decrypted in an encrypted library), and `library.media_url(&media.id, ...)` gives its URL with a server token, for a video player that streams it with range requests.
+A media's file: `library.get_media(&media, &MediaFileQuery::default())` downloads it whole (decrypted in an encrypted library), and `library.media_url(&media.id, ...)` gives its URL with a server token, for a video player that streams it with range requests. In an encrypted library, `library.open_encrypted_media(&media)` reads its plaintext by ranges (`read_at`), decrypting only what is read.
 
 Desktop apps can get the Google ID token with `google::GoogleSignIn` (browser sign-in with a loopback redirect and PKCE). See `examples/sign_in.rs`.
 

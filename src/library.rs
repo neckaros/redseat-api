@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use crate::client::{AuthorizedUrl, RedseatClient};
 use crate::crypto::{Iv, Key};
+use crate::encrypted::EncryptedMediaReader;
 use crate::error::{Error, Result};
 use crate::transport::Request;
 use crate::types::ItemWithRelations;
@@ -135,6 +136,16 @@ impl LibraryApi {
         format!("/libraries/{}{rest}", path_segment(&self.library.id))
     }
 
+    /// The path of a media's file.
+    pub(crate) fn media_path(&self, media_id: &str) -> String {
+        self.path(&format!("/medias/{}", path_segment(media_id)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_key_for_tests(&self, key: Key) {
+        *self.lock_key() = Some(key);
+    }
+
     fn lock_key(&self) -> std::sync::MutexGuard<'_, Option<Key>> {
         self.key.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -232,6 +243,31 @@ impl LibraryApi {
         self.client
             .authorized_url(&path, &media_file_params(query))
             .await
+    }
+
+    /// Opens a media of an encrypted library for reading by ranges, decrypted: for a
+    /// player that streams and seeks (see [`EncryptedMediaReader`]). Set the
+    /// passphrase first. Needs a server that answers range requests on encrypted
+    /// files; an older one gives an error saying it needs an update.
+    pub async fn open_encrypted_media(&self, media: &Media) -> Result<EncryptedMediaReader> {
+        if !self.is_encrypted() {
+            return Err(Error::transport(
+                "this library is not encrypted: stream its files with media_url",
+            ));
+        }
+        let key = (*self.lock_key()).ok_or(Error::PassphraseRequired)?;
+        let iv = media
+            .iv
+            .as_deref()
+            .ok_or_else(|| Error::malformed("encrypted media without IV", None))?;
+        EncryptedMediaReader::open(
+            self.clone(),
+            media.id.clone(),
+            key,
+            decode_iv(iv)?,
+            media.size,
+        )
+        .await
     }
 
     /// The tags of the library.
