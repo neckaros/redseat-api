@@ -44,6 +44,11 @@ struct FakeServer {
     state: Mutex<FakeState>,
     gate: tokio::sync::Mutex<()>,
     gated: Mutex<Option<String>>,
+    /// The next requests of a library that fail (library, how many).
+    failing: Mutex<Option<(String, usize)>>,
+    /// `subscribe` never answers.
+    hang_subscribe: std::sync::atomic::AtomicBool,
+    subscriptions: std::sync::atomic::AtomicUsize,
 }
 
 fn param<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
@@ -242,6 +247,17 @@ impl FakeServer {
 #[async_trait::async_trait]
 impl Transport for FakeServer {
     async fn request(&self, request: Request) -> crate::Result<Response> {
+        {
+            let mut failing = self.failing.lock().unwrap();
+            let library = request.path.split('/').nth(2);
+            if let Some((id, left)) = failing.as_mut()
+                && Some(id.as_str()) == library
+                && *left > 0
+            {
+                *left -= 1;
+                return Err(crate::Error::from_status(503, Some(&request.path), b""));
+            }
+        }
         let gated = self.gated.lock().unwrap().clone();
         let library = request.path.split('/').nth(2).map(str::to_owned);
         if gated.is_some() && gated == library {
@@ -251,6 +267,14 @@ impl Transport for FakeServer {
     }
 
     async fn subscribe(&self, _request: EventRequest) -> crate::Result<RawEventStream> {
+        self.subscriptions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self
+            .hang_subscribe
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            std::future::pending::<()>().await;
+        }
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         self.state.lock().unwrap().events = Some(sender);
         Ok(Box::pin(futures_util::stream::unfold(
@@ -721,6 +745,63 @@ async fn a_sync_running_when_its_library_is_removed_writes_nothing_back() {
     assert_eq!(mirror.count("old", SyncKind::Medias).await.unwrap(), 0);
     assert_eq!(mirror.count("old", SyncKind::Tags).await.unwrap(), 0);
     assert!(mirror.media("old", "m1").await.unwrap().is_none());
+    assert_eq!(mirror.count("lib", SyncKind::Medias).await.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn retries_a_failed_sync_while_the_event_stream_stays_connected() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    // The first list request of `lib` fails: its first sync fails.
+    *setup.fake.failing.lock().unwrap() = Some(("lib".into(), 1));
+    let mirror = &setup.mirror;
+    let mut events = mirror.subscribe();
+    mirror.connect(server_api(setup.fake.clone()));
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut failed = false;
+        loop {
+            match events.recv().await.unwrap() {
+                MirrorEvent::Sync {
+                    state: LibrarySyncState::Failed(_),
+                    ..
+                } => failed = true,
+                MirrorEvent::Sync {
+                    state: LibrarySyncState::Synced(_),
+                    ..
+                } => {
+                    assert!(failed, "synced without failing first");
+                    return;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the failed sync was not retried");
+    assert_eq!(mirror.count("lib", SyncKind::Medias).await.unwrap(), 3);
+    // Retried without a reconnection of the event stream.
+    assert_eq!(
+        setup
+            .fake
+            .subscriptions
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
+#[tokio::test]
+async fn syncs_even_when_the_event_stream_never_opens() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    setup
+        .fake
+        .hang_subscribe
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    until("the sync without events", async || {
+        synced_at(mirror, "lib").is_some()
+    })
+    .await;
     assert_eq!(mirror.count("lib", SyncKind::Medias).await.unwrap(), 3);
 }
 

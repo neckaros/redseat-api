@@ -215,6 +215,8 @@ struct State {
     running: HashSet<String>,
     /// Asked again while running: synced once more after.
     again: HashSet<String>,
+    /// Failed syncs in a row, by library: the delay of the next retry.
+    retries: HashMap<String, u32>,
     priority: Option<String>,
     statuses: BTreeMap<String, LibrarySyncState>,
     prefetch: Option<(String, JoinHandle<()>)>,
@@ -231,6 +233,22 @@ pub(crate) const OVERLAP_MS: i64 = 1;
 /// Items per page.
 pub(crate) const PAGE_SIZE: u32 = 1000;
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
+/// First delay before a failed library sync is tried again; it doubles each time, up
+/// to [`MAX_RETRY_DELAY`], and starts over after a success.
+const RETRY_DELAY: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(5)
+};
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
+/// How long opening the event stream may take. Past it, the libraries sync without
+/// live events and the stream is tried again at the next reconnection; an open stream
+/// has no limit.
+const SUBSCRIBE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(20)
+};
 
 fn not_connected() -> Error {
     Error::Network {
@@ -337,6 +355,7 @@ impl Mirror {
             state.epoch += 1;
             state.connecting = false;
             state.again.clear();
+            state.retries.clear();
             state.running.clear();
             let queued: Vec<String> = state.pending.drain(..).collect();
             (state.connection.take(), state.prefetch.take(), queued)
@@ -758,6 +777,32 @@ impl Inner {
         }
     }
 
+    /// Queues a failed library again after a delay that grows with each failure in a
+    /// row: without it, a sync that failed once would wait for a reconnection of the
+    /// event stream, which may never come.
+    fn schedule_retry(self: &Arc<Self>, library: &str, epoch: u64) {
+        let failures = {
+            let mut state = self.lock();
+            if state.epoch != epoch {
+                return;
+            }
+            let failures = state.retries.entry(library.to_owned()).or_insert(0);
+            *failures = failures.saturating_add(1);
+            *failures
+        };
+        let delay = RETRY_DELAY
+            .saturating_mul(1 << (failures - 1).min(16))
+            .min(MAX_RETRY_DELAY);
+        let inner = self.clone();
+        let library = library.to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if inner.lock().epoch == epoch {
+                inner.enqueue(&library, false);
+            }
+        });
+    }
+
     fn done(&self, library: &str, epoch: u64) {
         let again = {
             let mut state = self.lock();
@@ -926,14 +971,22 @@ async fn run_worker(inner: Arc<Inner>, epoch: u64) {
         if inner.lock().epoch != epoch {
             return;
         }
-        match result {
+        let failed = match result {
             Ok(()) => {
+                inner.lock().retries.remove(&library);
                 inner.set_status(&library, LibrarySyncState::Synced(crate::client::now_ms()));
                 inner.start_prefetch(&library);
+                false
             }
-            Err(error) => inner.set_status(&library, LibrarySyncState::Failed(error.to_string())),
-        }
+            Err(error) => {
+                inner.set_status(&library, LibrarySyncState::Failed(error.to_string()));
+                true
+            }
+        };
         inner.done(&library, epoch);
+        if failed {
+            inner.schedule_retry(&library, epoch);
+        }
     }
 }
 
@@ -948,11 +1001,20 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
         }
         inner.set_connecting(epoch, true);
         inner.set_connection(ConnectionState::Connecting);
-        // Events first, so nothing changes unseen between the stream and the sync.
-        let stream = server
-            .client()
-            .subscribe_events(EventOptions::default())
-            .await;
+        // Events first, so nothing changes unseen between the stream and the sync. A
+        // server that never answers the subscription must not hold the sync back.
+        let stream = match tokio::time::timeout(
+            SUBSCRIBE_TIMEOUT,
+            server.client().subscribe_events(EventOptions::default()),
+        )
+        .await
+        {
+            Ok(stream) => stream,
+            Err(_) => Err(Error::Timeout {
+                message: "the server did not open the event stream".to_owned(),
+                path: None,
+            }),
+        };
         match inner.refresh_libraries(&server, epoch).await {
             Err(error) => {
                 inner.set_connecting(epoch, false);
