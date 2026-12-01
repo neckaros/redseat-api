@@ -475,14 +475,15 @@ impl Inner {
                 for change in kept {
                     let mut media = change.media;
                     // From the server's database, no relations means none. But some
-                    // events (the server's update of several medias) leave them out:
-                    // the stored ones stay until a sync of the library reads them back.
-                    if media.relations.is_none()
-                        && let Some(stored) =
+                    // events (the server's update of several medias) leave them out,
+                    // even ones the update added: the stored ones stay, and a sync of
+                    // the library reads the real ones back.
+                    if media.relations.is_none() {
+                        if let Some(stored) =
                             self.store.media(&message.library, &media.item.id).await?
-                        && stored.relations.is_some()
-                    {
-                        media.relations = stored.relations;
+                        {
+                            media.relations = stored.relations;
+                        }
                         catch_up = true;
                     }
                     medias.push(media);
@@ -626,17 +627,35 @@ impl Inner {
         }
         let api = self.api(library).ok_or_else(super::not_connected)?;
         let data = api.get_thumb_raw(&media.id).await?;
-        self.thumbs.write(library, &media.id, &data).await?;
-        self.store
-            .put_thumb(ThumbRecord {
-                library: library.to_owned(),
-                media: media.id.clone(),
-                size: data.len() as u64,
-                version,
-            })
+        self.publish_thumb(library, &media.id, version, &data)
             .await?;
         self.evict_thumbs().await?;
         Ok(data)
+    }
+
+    /// Stores a downloaded thumbnail and its version record as one step per media.
+    /// Two downloads of different versions can finish in any order; without the lock,
+    /// one's file and the other's record could end up together, and old bytes would
+    /// pass for the current version. With it, the last publication wins whole: if that
+    /// is the older version, the next read of the current one sees the mismatch and
+    /// downloads again.
+    pub(super) async fn publish_thumb(
+        &self,
+        library: &str,
+        media: &str,
+        version: String,
+        data: &[u8],
+    ) -> Result<()> {
+        let _publishing = self.thumbs.publish_lock(library, media).lock().await;
+        self.thumbs.write(library, media, data).await?;
+        self.store
+            .put_thumb(ThumbRecord {
+                library: library.to_owned(),
+                media: media.to_owned(),
+                size: data.len() as u64,
+                version,
+            })
+            .await
     }
 
     /// Removes the least recently used thumbnails past the size limit.

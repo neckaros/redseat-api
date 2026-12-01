@@ -932,6 +932,79 @@ async fn a_file_covering_several_episodes_matches_each_of_them() {
 }
 
 #[tokio::test]
+async fn a_bulk_update_without_relations_catches_up_a_first_relation() {
+    let mut library = sample_library("lib");
+    library.medias.push(
+        media("plain", 400, json!({}))
+            .as_object()
+            .cloned()
+            .map_or_else(
+                || unreachable!(),
+                |mut m| {
+                    m.remove("relations");
+                    Value::Object(m)
+                },
+            ),
+    );
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    until("the event stream", async || setup.fake.has_event_stream()).await;
+    let by_tag = MediaQuery {
+        tags: vec!["animals".into()],
+        ..Default::default()
+    };
+    // `animals` includes its child tag `cats` (m2).
+    assert_eq!(
+        ids(&mirror.medias(lib(), &by_tag).await.unwrap().medias),
+        ["m2", "m1"]
+    );
+
+    // A bulk update gives `plain` its first tag, and its event leaves relations out.
+    let mut tagged = media("plain", 1200, json!({"tags": [{"id": "animals"}]}));
+    setup.fake.edit("lib", |l| l.medias[3] = tagged.clone());
+    tagged.as_object_mut().unwrap().remove("relations");
+    setup.fake.send_event(
+        "medias",
+        "medias",
+        json!({"library": "lib", "medias": [{"action": "updated", "media": tagged}]}),
+    );
+    until("the new tag", async || {
+        ids(&mirror.medias(lib(), &by_tag).await.unwrap().medias) == ["plain", "m2", "m1"]
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_thumbnail_record_always_describes_the_stored_bytes() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    // Records are only kept for a library in the mirror.
+    setup.mirror.connect(server_api(setup.fake.clone()));
+    synced(&setup.mirror, "lib", None).await;
+    setup.mirror.disconnect();
+    let inner = setup.mirror.inner.clone();
+    // Overlapping publications of two versions, each with its own bytes.
+    let publications: Vec<_> = (0..64)
+        .map(|i| {
+            let inner = inner.clone();
+            tokio::spawn(async move {
+                let version = format!("v{}", i % 2);
+                let data = version.repeat(4096).into_bytes();
+                inner.publish_thumb("lib", "m1", version, &data).await
+            })
+        })
+        .collect();
+    for publication in publications {
+        publication.await.unwrap().unwrap();
+    }
+    let record = inner.store.thumb("lib", "m1").await.unwrap().unwrap();
+    let data = inner.thumbs.read("lib", "m1").await.unwrap();
+    assert_eq!(data, record.version.repeat(4096).into_bytes());
+    assert_eq!(record.size, data.len() as u64);
+}
+
+#[tokio::test]
 async fn the_priority_library_syncs_first() {
     let libraries = ["a", "b", "c", "d"]
         .into_iter()

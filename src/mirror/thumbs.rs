@@ -8,7 +8,11 @@ use crate::error::{Error, Result};
 
 pub(super) struct ThumbFiles {
     dir: PathBuf,
+    /// Serializes storing a thumbnail with its record, per media (striped by hash).
+    publishing: Vec<tokio::sync::Mutex<()>>,
 }
+
+const PUBLISH_STRIPES: usize = 64;
 
 /// A file name for an id: the id itself when it is plain, else its hex form.
 fn file_name(id: &str) -> String {
@@ -28,7 +32,20 @@ fn file_name(id: &str) -> String {
 
 impl ThumbFiles {
     pub(super) fn new(dir: PathBuf) -> Self {
-        ThumbFiles { dir }
+        ThumbFiles {
+            dir,
+            publishing: (0..PUBLISH_STRIPES)
+                .map(|_| tokio::sync::Mutex::new(()))
+                .collect(),
+        }
+    }
+
+    /// The lock to hold while storing the thumbnail of `media` with its record.
+    pub(super) fn publish_lock(&self, library: &str, media: &str) -> &tokio::sync::Mutex<()> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (library, media).hash(&mut hasher);
+        &self.publishing[hasher.finish() as usize % PUBLISH_STRIPES]
     }
 
     fn library_dir(&self, library: &str) -> PathBuf {
