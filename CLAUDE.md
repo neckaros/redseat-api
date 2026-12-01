@@ -25,13 +25,14 @@ Used by `C:\Devs\redseat_gpui` (desktop app) and meant to be embedded in other a
 | `cloud` | mobile `core/src/services/auth.ts`, `api-http/src/control-plane.ts` | Cloud sign-in (better-auth), session, server list, server token. Cloud types (`CloudServer`, `ServerToken`...) live here |
 | `client` | `api/src/client.ts` | `RedseatClient`: auth header, token refresh before expiry and after a 401, typed `/sse` stream |
 | `server`, `library` | `api/src/server.ts`, `api/src/library.ts` | `ServerApi`, `LibraryApi`: libraries, medias pages, thumbnails, passphrase, whole media files (`get_media`), stream URLs for players (`media_url`), tags, people |
+| `encrypted` | none (the TS client downloads encrypted files whole) | `EncryptedMediaReader`: the plaintext of an encrypted media by ranges, decrypting only the CBC blocks read |
 | `events` | `api/src/sse-types.ts` | `ServerEvent`, server event names |
 | `sse` | `api-http/src/sse-fetch.ts` | SSE parsing, transport-neutral |
 | `direct` | `api-http/src/direct.ts` | Server address candidates and probing |
 | `http` (feature `http`) | `api-http/src/http-transport.ts`, `client.ts` | reqwest + rustls transport, `connect` picks the address |
 | `google` (feature `desktop-auth`, native only) | none | Google sign-in in the browser: loopback redirect, PKCE |
 
-Media files: `media_url` gives a URL and the server token (`AuthorizedUrl`) for players that stream with HTTP range requests; it needs a transport with `Transport::http_base_url`. In an encrypted (`crypt`) library the server sends the file after its header and thumb, ignoring ranges: fetch it whole with `get_media`, which decrypts it.
+Media files: `media_url` gives a URL and the server token (`AuthorizedUrl`) for players that stream with HTTP range requests; it needs a transport with `Transport::http_base_url`. In an encrypted (`crypt`) library the server sends the file after its header and thumb: fetch it whole with `get_media`, which decrypts it, or read it by ranges with `open_encrypted_media` (servers with range support for encrypted files, redseat_rust #75).
 
 Features: `http` and `desktop-auth` are default; `open-browser` adds `google::open_browser`. Library code never unwraps (`deny(clippy::unwrap_used...)`).
 
