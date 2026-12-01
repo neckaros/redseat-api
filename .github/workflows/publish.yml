@@ -16,41 +16,52 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
       - name: Select stable Rust
-        run: |
-          rustup update stable
-          rustup default stable
-          rustup component add clippy rustfmt
-          rustup target add wasm32-unknown-unknown
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Cache build
+        uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --check
       - name: Test all features
         run: cargo test --all-features --locked
       - name: Clippy
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - name: Verify package contents
+        run: cargo publish --dry-run --locked
+
+  wasm:
+    name: Check wasm
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+      - name: Select stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Cache build
+        uses: Swatinem/rust-cache@v2
       - name: Check wasm (core and http)
         run: |
           cargo check --locked --target wasm32-unknown-unknown --no-default-features
           cargo check --locked --target wasm32-unknown-unknown --no-default-features --features http
-      - name: Verify package contents
-        run: cargo publish --dry-run --locked
 
   publish:
     name: Publish new version
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    needs: test
+    needs: [test, wasm]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
       - name: Select stable Rust
-        run: |
-          rustup update stable
-          rustup default stable
+        uses: dtolnay/rust-toolchain@stable
       - name: Check whether this version is already published
         id: version
         shell: bash
