@@ -51,7 +51,3 @@ tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "net", "io-
 [[example]]
 name = "sign_in"
 required-features = ["http", "desktop-auth"]
-
-# Temporary: rs-plugin-common-interfaces 0.46.0 is not published yet. Remove once it is.
-[patch.crates-io]
-rs-plugin-common-interfaces = { path = "../redseat-interfaces/rs-plugin-common-interfaces" }
