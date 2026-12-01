@@ -7,13 +7,20 @@ use std::sync::{Arc, Mutex, PoisonError};
 use base64::Engine;
 use serde_json::Value;
 
-use crate::client::RedseatClient;
+use std::time::Duration;
+
+use crate::client::{AuthorizedUrl, RedseatClient};
 use crate::crypto::{Iv, Key};
 use crate::error::{Error, Result};
 use crate::transport::Request;
 use crate::types::ItemWithRelations;
 use crate::types::library::ServerLibrary;
-use crate::types::media::{Media, MediaQuery, RsSort};
+use crate::types::media::{Media, MediaFileQuery, MediaQuery, RsSort};
+use crate::types::person::Person;
+use crate::types::tag::Tag;
+
+/// Timeout of [`LibraryApi::get_media`]: a whole file can take long to download.
+pub const MEDIA_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// A media of a list, with its relations (tags, people, series...).
 pub type MediaItem = ItemWithRelations<Media>;
@@ -67,6 +74,23 @@ pub fn next_page_key(sort: &RsSort, last: &Media) -> Option<String> {
     Some(format!("{value}|{}", last.id))
 }
 
+/// The query parameters of a media file request, as the server reads them
+/// (`unsupportedMime` repeated, `page`, `raw`).
+fn media_file_params(query: &MediaFileQuery) -> Vec<(String, String)> {
+    let mut params: Vec<(String, String)> = query
+        .unsupported_mime
+        .iter()
+        .map(|mime| ("unsupportedMime".to_owned(), mime.clone()))
+        .collect();
+    if let Some(page) = query.page {
+        params.push(("page".to_owned(), page.to_string()));
+    }
+    if query.raw {
+        params.push(("raw".to_owned(), "true".to_owned()));
+    }
+    params
+}
+
 fn decode_iv(iv: &str) -> Result<Iv> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(iv)
@@ -90,6 +114,11 @@ impl LibraryApi {
 
     pub fn library(&self) -> &ServerLibrary {
         &self.library
+    }
+
+    /// The client of the library's server.
+    pub fn client(&self) -> &RedseatClient {
+        &self.client
     }
 
     /// Whether files are encrypted on the client side (`crypt`).
@@ -158,7 +187,8 @@ impl LibraryApi {
         self.decrypt_thumb(media, &data)
     }
 
-    /// Decrypts a thumbnail of `media` fetched with [`Self::get_thumb_raw`]. Returns it
+    /// Decrypts a thumbnail of `media` fetched with [`Self::get_thumb_raw`] (or its
+    /// file, fetched without `raw`: both are encrypted with the media's IV). Returns it
     /// unchanged when the library is not encrypted.
     pub fn decrypt_thumb(&self, media: &Media, data: &[u8]) -> Result<Vec<u8>> {
         if !self.is_encrypted() {
@@ -170,6 +200,48 @@ impl LibraryApi {
             .as_deref()
             .ok_or_else(|| Error::malformed("encrypted media without IV", None))?;
         Ok(redseat_crypto::decrypt_buffer(&key, &decode_iv(iv)?, data)?)
+    }
+
+    /// The file of a media, whole: decrypted in an encrypted library (set the
+    /// passphrase first). With `query.unsupported_mime`, the server converts photos
+    /// of those types (or of any type a browser cannot show, with `"all"`) to WebP;
+    /// it cannot in an encrypted library.
+    pub async fn get_media(&self, media: &Media, query: &MediaFileQuery) -> Result<Vec<u8>> {
+        let decrypt = self.is_encrypted() && !query.raw;
+        if decrypt && !self.has_passphrase() {
+            return Err(Error::PassphraseRequired);
+        }
+        let path = self.path(&format!("/medias/{}", path_segment(&media.id)));
+        let mut request = Request::get(path);
+        request.query = media_file_params(query);
+        request.timeout = Some(MEDIA_TIMEOUT);
+        let data = self.client.request(request).await?.body;
+        if decrypt {
+            self.decrypt_thumb(media, &data)
+        } else {
+            Ok(data)
+        }
+    }
+
+    /// The URL of a media file and a token to open it, for a player that streams it
+    /// itself with HTTP range requests. The bytes are the stored ones: in an encrypted
+    /// library they are encrypted, and the server does not answer range requests, so
+    /// use [`Self::get_media`] there.
+    pub async fn media_url(&self, media_id: &str, query: &MediaFileQuery) -> Result<AuthorizedUrl> {
+        let path = self.path(&format!("/medias/{}", path_segment(media_id)));
+        self.client
+            .authorized_url(&path, &media_file_params(query))
+            .await
+    }
+
+    /// The tags of the library.
+    pub async fn get_tags(&self) -> Result<Vec<Tag>> {
+        self.client.get_json(&self.path("/tags")).await
+    }
+
+    /// The people of the library.
+    pub async fn get_people(&self) -> Result<Vec<Person>> {
+        self.client.get_json(&self.path("/people")).await
     }
 
     /// Sets the passphrase of an encrypted library. It is checked on the thumbnail of
@@ -350,6 +422,117 @@ mod tests {
         let error = api.set_passphrase("wrong").await.unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::InvalidPassphrase);
         assert!(!api.has_passphrase());
+    }
+
+    #[tokio::test]
+    async fn downloads_and_decrypts_media_files() {
+        let key = redseat_crypto::derive_key("secret");
+        let iv = redseat_crypto::random_iv().unwrap();
+        let content = b"\x00\x00\x00\x18ftypmp42 a whole video file".repeat(40);
+        let file = redseat_crypto::encrypt_file_bytes(
+            &key,
+            &iv,
+            &content,
+            Some("video/mp4"),
+            Some((b"thumb", "image/jpeg")),
+            None,
+        )
+        .unwrap();
+        // Without `raw`, the server sends the file after its header and thumb.
+        let header = redseat_crypto::FileHeader::decode(&file).unwrap();
+        let data = file[header.data_offset() as usize..].to_vec();
+        let fake = FakeTransport::new(move |request| {
+            assert_eq!(request.path, "/libraries/lib%201/medias/m%201");
+            Ok(FakeTransport::bytes(data.clone()))
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(true));
+        let media = Media {
+            id: "m 1".into(),
+            iv: Some(base64::engine::general_purpose::STANDARD.encode(iv)),
+            ..Default::default()
+        };
+        let query = MediaFileQuery::default();
+        let error = api.get_media(&media, &query).await.unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::PassphraseRequired);
+
+        *api.lock_key() = Some(key);
+        assert_eq!(api.get_media(&media, &query).await.unwrap(), content);
+        let request = &fake.requests()[0];
+        assert!(request.query.is_empty());
+        assert_eq!(request.timeout, Some(MEDIA_TIMEOUT));
+    }
+
+    #[tokio::test]
+    async fn asks_the_server_to_convert_unsupported_photos() {
+        let fake = FakeTransport::new(|_| Ok(FakeTransport::bytes(b"webp".to_vec())));
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        let media = Media {
+            id: "m1".into(),
+            ..Default::default()
+        };
+        let query = MediaFileQuery {
+            unsupported_mime: vec!["image/heic".into(), "all".into()],
+            page: Some(2),
+            raw: true,
+        };
+        assert_eq!(api.get_media(&media, &query).await.unwrap(), b"webp");
+        let requests = fake.requests();
+        let pairs: Vec<(&str, &str)> = requests[0]
+            .query
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("unsupportedMime", "image/heic"),
+                ("unsupportedMime", "all"),
+                ("page", "2"),
+                ("raw", "true")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn gives_media_urls_with_a_token() {
+        let fake = FakeTransport::new(|_| Ok(FakeTransport::bytes(Vec::new())));
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        let query = MediaFileQuery::default();
+        // Not an HTTP transport: no URL.
+        assert!(api.media_url("m 1", &query).await.is_err());
+
+        fake.set_base_url("https://host:7080/");
+        let url = api.media_url("m 1", &query).await.unwrap();
+        assert_eq!(url.url, "https://host:7080/libraries/lib%201/medias/m%201");
+        assert_eq!(url.authorization(), "Bearer t");
+        assert_eq!(url.expires, i64::MAX);
+        assert_eq!(
+            url.with_token_query(),
+            "https://host:7080/libraries/lib%201/medias/m%201?token=t"
+        );
+        assert!(!format!("{url:?}").contains("Bearer"));
+    }
+
+    #[tokio::test]
+    async fn lists_tags_and_people() {
+        let fake = FakeTransport::new(|request| {
+            Ok(FakeTransport::json(match request.path.as_str() {
+                "/libraries/lib%201/tags" => serde_json::json!([
+                    {"id": "t1", "name": "beach", "parent": null, "alt": null, "modified": 1,
+                        "added": 1, "generated": false, "path": "/beach"}
+                ]),
+                "/libraries/lib%201/people" => serde_json::json!([serde_json::to_value(Person {
+                    id: "p1".into(),
+                    name: "Alice".into(),
+                    ..Default::default()
+                })
+                .unwrap()]),
+                other => panic!("unexpected {other}"),
+            }))
+        });
+        let api = LibraryApi::new(client(fake), library(false));
+        assert_eq!(api.get_tags().await.unwrap()[0].name, "beach");
+        assert_eq!(api.get_people().await.unwrap()[0].name, "Alice");
     }
 
     #[tokio::test]

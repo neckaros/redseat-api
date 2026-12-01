@@ -195,4 +195,12 @@ pub trait Transport: MaybeSend {
 
     /// Stops the transport. Later calls fail.
     fn close(&self) {}
+
+    /// The `http(s)://host:port` base of the server, when it is reachable over plain
+    /// HTTP. Lets code that fetches files itself (a video player) build URLs for them,
+    /// see [`crate::RedseatClient::authorized_url`]. `None` (the default) for
+    /// transports that are not HTTP.
+    fn http_base_url(&self) -> Option<String> {
+        None
+    }
 }
