@@ -806,6 +806,132 @@ async fn syncs_even_when_the_event_stream_never_opens() {
 }
 
 #[tokio::test]
+async fn a_media_update_without_relations_keeps_them_until_the_catch_up() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    until("the event stream", async || setup.fake.has_event_stream()).await;
+    let by_person = MediaQuery {
+        people: vec!["alice".into()],
+        ..Default::default()
+    };
+    let by_tag = MediaQuery {
+        tags: vec!["cats".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        ids(&mirror.medias(lib(), &by_person).await.unwrap().medias),
+        ["m1"]
+    );
+    assert_eq!(
+        ids(&mirror.medias(lib(), &by_tag).await.unwrap().medias),
+        ["m2"]
+    );
+
+    // A rename sent without its relations, as the server's update of several medias
+    // does: `m1` keeps its person, before and after the catch-up.
+    let mut renamed = media("m1", 1000, json!({}));
+    renamed["name"] = json!("renamed.jpg");
+    renamed.as_object_mut().unwrap().remove("relations");
+    let mut on_server = renamed.clone();
+    on_server["relations"] = json!({"tags": [{"id": "animals"}], "people": [{"id": "alice"}]});
+    setup.fake.edit("lib", |l| l.medias[0] = on_server);
+    let before = synced_at(mirror, "lib");
+    setup.fake.send_event(
+        "medias",
+        "medias",
+        json!({"library": "lib", "medias": [{"action": "updated", "media": renamed}]}),
+    );
+    until("the rename", async || {
+        mirror
+            .media(lib(), "m1")
+            .await
+            .unwrap()
+            .is_some_and(|m| m.item.name == "renamed.jpg")
+    })
+    .await;
+    assert_eq!(
+        ids(&mirror.medias(lib(), &by_person).await.unwrap().medias),
+        ["m1"]
+    );
+    synced(mirror, "lib", before).await;
+    assert_eq!(
+        ids(&mirror.medias(lib(), &by_person).await.unwrap().medias),
+        ["m1"]
+    );
+
+    // Its tag removed on the server, which then lists it without relations: the
+    // catch-up drops the tag.
+    let mut untagged = media("m2", 1100, json!({}));
+    untagged.as_object_mut().unwrap().remove("relations");
+    setup.fake.edit("lib", |l| l.medias[1] = untagged.clone());
+    setup.fake.send_event(
+        "medias",
+        "medias",
+        json!({"library": "lib", "medias": [{"action": "updated", "media": untagged}]}),
+    );
+    until("the tag removal", async || {
+        mirror
+            .medias(lib(), &by_tag)
+            .await
+            .unwrap()
+            .medias
+            .is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_file_covering_several_episodes_matches_each_of_them() {
+    let mut library = sample_library("lib");
+    library.medias.push(media(
+        "double",
+        400,
+        json!({"series": [{"id": "show", "season": 1, "episode": 2, "episodeTo": 3}]}),
+    ));
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let episode = |key: &str| MediaQuery {
+        series: vec![key.into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        ids(&mirror
+            .medias(lib(), &episode("show|1|2"))
+            .await
+            .unwrap()
+            .medias),
+        ["double", "m3"]
+    );
+    assert_eq!(
+        ids(&mirror
+            .medias(lib(), &episode("show|1|3"))
+            .await
+            .unwrap()
+            .medias),
+        ["double"]
+    );
+    assert!(
+        mirror
+            .medias(lib(), &episode("show|1|4"))
+            .await
+            .unwrap()
+            .medias
+            .is_empty()
+    );
+    assert_eq!(
+        mirror
+            .count_medias(lib(), &episode("show|1|3"))
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn the_priority_library_syncs_first() {
     let libraries = ["a", "b", "c", "d"]
         .into_iter()

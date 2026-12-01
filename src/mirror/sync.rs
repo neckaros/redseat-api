@@ -454,6 +454,8 @@ impl Inner {
             (kept, removed)
         }
 
+        // A live media update that left its relations out: synced again, to read them.
+        let mut catch_up = false;
         let (library, changes) = match event {
             ServerEvent::Library(LibrarySocketMessage { action, library }) => {
                 return if action == ElementAction::Deleted {
@@ -469,7 +471,22 @@ impl Inner {
                     |m| &m.action,
                     |m| m.media.item.id.clone(),
                 );
-                let medias = kept.into_iter().map(|m| m.media).collect();
+                let mut medias = Vec::with_capacity(kept.len());
+                for change in kept {
+                    let mut media = change.media;
+                    // From the server's database, no relations means none. But some
+                    // events (the server's update of several medias) leave them out:
+                    // the stored ones stay until a sync of the library reads them back.
+                    if media.relations.is_none()
+                        && let Some(stored) =
+                            self.store.media(&message.library, &media.item.id).await?
+                        && stored.relations.is_some()
+                    {
+                        media.relations = stored.relations;
+                        catch_up = true;
+                    }
+                    medias.push(media);
+                }
                 (
                     message.library,
                     Changes {
@@ -586,7 +603,11 @@ impl Inner {
             .sync_state(&library)
             .await?
             .map_or(0, |state| state.generation);
-        self.write(&library, generation, changes).await
+        self.write(&library, generation, changes).await?;
+        if catch_up {
+            self.enqueue(&library, false);
+        }
+        Ok(())
     }
 
     /// The thumbnail as stored on the server (encrypted in an encrypted library): from

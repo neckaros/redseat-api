@@ -616,11 +616,15 @@ fn media_where(library: &str, query: &MediaQuery, with_page_key: bool) -> (Strin
         let mut clause =
             "m.id IN (SELECT media FROM media_series WHERE library = ? AND serie = ?".to_owned();
         values.extend([text(library), text(id)]);
-        for column in ["season", "episode"] {
-            if let Some(number) = parts.next().and_then(|p| p.parse::<i64>().ok()) {
-                clause.push_str(&format!(" AND {column} = ?"));
-                values.push(SqlValue::Integer(number));
-            }
+        if let Some(season) = parts.next().and_then(|p| p.parse::<i64>().ok()) {
+            clause.push_str(" AND season = ?");
+            values.push(SqlValue::Integer(season));
+        }
+        if let Some(episode) = parts.next().and_then(|p| p.parse::<i64>().ok()) {
+            // A file covering several episodes (`episode` to `episode_to`) matches each
+            // of them, as on the server.
+            clause.push_str(" AND (episode = ? OR (episode <= ? AND episode_to >= ?))");
+            values.extend(std::iter::repeat_n(SqlValue::Integer(episode), 3));
         }
         clause.push(')');
         clauses.push(clause);
