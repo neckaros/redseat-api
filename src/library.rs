@@ -19,14 +19,15 @@ use crate::types::book::{Book, BookForUpdate, BookQuery};
 use crate::types::deleted::{DeletedQuery, RsDeleted};
 use crate::types::episode::{Episode, EpisodeQuery};
 use crate::types::library::ServerLibraryForRead;
-use crate::types::media::{Media, MediaFileQuery, MediaQuery, RsSort};
+use crate::types::media::{Media, MediaFileQuery, MediaForUpdate, MediaQuery, RsSort};
+use crate::types::media_progress::RsMediaProgress;
 use crate::types::movie::{Movie, MovieForUpdate, MovieQuery};
 use crate::types::person::{PeopleQuery, Person, PersonWithRoles};
 use crate::types::serie::{Serie, SerieQuery};
 use crate::types::tag::{Tag, TagForUpdate, TagQuery};
 use crate::types::view_progress::ViewProgressLigh;
 use crate::types::watched::WatchedLight;
-use rs_plugin_common_interfaces::request::RsRequest;
+use rs_plugin_common_interfaces::request::{RsGroupDownload, RsRequest};
 
 /// Timeout of [`LibraryApi::get_media`]: a whole file can take long to download.
 pub const MEDIA_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -257,6 +258,19 @@ impl LibraryApi {
         self.client.get_json_with(request).await
     }
 
+    /// `GET path`, the answer read as text: a share token.
+    async fn get_share_token(&self, request: Request) -> Result<String> {
+        let path = request.path.clone();
+        let response = self.client.request(request).await?;
+        String::from_utf8(response.body)
+            .map_err(|e| Error::malformed(format!("share token: {e}"), Some(&path)))
+    }
+
+    /// The URL of `path` on the server, with `query`. Needs an HTTP transport.
+    async fn url(&self, path: &str, query: &[(String, String)]) -> Result<String> {
+        Ok(self.client.authorized_url(path, query).await?.url)
+    }
+
     /// Sets the key of the passphrase, already checked.
     #[cfg(any(test, feature = "mirror"))]
     pub(crate) fn set_key(&self, key: Key) {
@@ -381,6 +395,90 @@ impl LibraryApi {
             media.size,
         )
         .await
+    }
+
+    /// One media with its relations, its faces and its backups. `None` when the
+    /// library has no media with this id.
+    pub async fn get_media_metadata(&self, media_id: &str) -> Result<Option<MediaItem>> {
+        let request = Request::get(format!("{}/metadata", self.media_path(media_id)));
+        self.client.get_json_with(request).await
+    }
+
+    /// The media whose file has this hash, the one the server keeps in `Media::md5`
+    /// (or had it before the server changed the file). `None` when there is none.
+    pub async fn get_media_by_hash(&self, hash: &str) -> Result<Option<MediaItem>> {
+        #[derive(serde::Deserialize)]
+        struct Exist {
+            media: Option<MediaItem>,
+        }
+        let request = Request::get(self.path("/medias/exist")).query("hash", hash);
+        let exist: Exist = self.client.get_json_with(request).await?;
+        Ok(exist.media)
+    }
+
+    /// Changes a media and returns it. Only the set fields change; `add_tags`,
+    /// `remove_tags`, `add_people`, `add_series`... change its relations.
+    pub async fn update_media(&self, media_id: &str, update: &MediaForUpdate) -> Result<Media> {
+        let request = Request::patch(self.media_path(media_id));
+        self.client.get_json_with(with_json(request, update)?).await
+    }
+
+    /// Saves how far the user is in a media (a position in a video, a page of a
+    /// book...). The server stores `progress` as given.
+    pub async fn set_media_progress(
+        &self,
+        media_id: &str,
+        progress: u64,
+    ) -> Result<RsMediaProgress> {
+        let request = Request::patch(format!("{}/progress", self.media_path(media_id)))
+            .json(serde_json::json!({ "progress": progress }));
+        self.client.get_json_with(request).await
+    }
+
+    /// Removes medias, with their files. Returns those removed: an id the library does
+    /// not have is skipped.
+    pub async fn remove_medias(&self, media_ids: &[String]) -> Result<Vec<Media>> {
+        let request =
+            Request::delete(self.path("/medias")).json(serde_json::json!({ "ids": media_ids }));
+        self.client.get_json_with(request).await
+    }
+
+    /// A URL of a media file that anyone can open for 6 hours, without the user's
+    /// token: for a download manager, another app or a cast device. Needs an HTTP
+    /// transport.
+    pub async fn media_share_url(&self, media_id: &str) -> Result<String> {
+        let path = self.media_path(media_id);
+        let token = self
+            .get_share_token(Request::get(format!("{path}/sharetoken")))
+            .await?;
+        self.url(&path, &[("sharetoken".to_owned(), token)]).await
+    }
+
+    /// Adds medias from URLs: the server downloads the requests of `download` (as one
+    /// media with `group`) and returns the medias created. It can take long: see
+    /// [`Self::download_medias_in_background`]. When a request holds several files and
+    /// none is selected, the server asks for a selection and this is an error.
+    pub async fn download_medias(&self, download: &RsGroupDownload) -> Result<Vec<Media>> {
+        let path = self.path("/medias/download");
+        let mut request = with_json(Request::post(path.clone()), download)?;
+        request.timeout = Some(DOWNLOAD_TIMEOUT);
+        let answer: Value = self.client.get_json_with(request).await?;
+        if answer.get("needFileSelection").is_some() {
+            return Err(Error::malformed(
+                "the server needs a file selection: set selected_file on the request",
+                Some(&path),
+            ));
+        }
+        serde_json::from_value(answer)
+            .map_err(|e| Error::malformed(format!("unexpected answer: {e}"), Some(&path)))
+    }
+
+    /// Like [`Self::download_medias`], without waiting: the server downloads in the
+    /// background, and the medias come with the `medias` events.
+    pub async fn download_medias_in_background(&self, download: &RsGroupDownload) -> Result<()> {
+        let request = Request::post(self.path("/medias/download")).query("spawn", "true");
+        self.client.request(with_json(request, download)?).await?;
+        Ok(())
     }
 
     /// `GET <path>` with the fields of `query` as parameters, read as JSON.
@@ -1476,6 +1574,151 @@ mod tests {
         assert!(request.query.is_empty());
         let body = request.body.as_ref().unwrap();
         assert_eq!(multipart_files(body).await, [image]);
+    }
+
+    #[tokio::test]
+    async fn reads_changes_and_removes_medias() {
+        let fake = FakeTransport::new(|request| {
+            let media = media_json("m 1", 100);
+            Ok(FakeTransport::json(match request.path.as_str() {
+                "/libraries/lib%201/medias/m%201/metadata" => {
+                    let mut media = media;
+                    media["relations"] = serde_json::json!({"tags": [{"id": "t1"}]});
+                    media["faces"] = serde_json::json!([]);
+                    media
+                }
+                "/libraries/lib%201/medias/missing/metadata" => serde_json::Value::Null,
+                "/libraries/lib%201/medias/exist" => {
+                    let known = request.query[0].1 == "abc";
+                    serde_json::json!({"exist": known, "media": known.then_some(media)})
+                }
+                "/libraries/lib%201/medias/m%201/progress" => serde_json::json!({
+                    "mediaRef": "m 1", "userRef": "u1", "progress": 42, "modified": 5}),
+                "/libraries/lib%201/medias" => serde_json::json!([media]),
+                _ => media,
+            }))
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        let media = api.get_media_metadata("m 1").await.unwrap().unwrap();
+        assert!(media.relations.is_some());
+        assert_eq!(api.get_media_metadata("missing").await.unwrap(), None);
+        let found = api.get_media_by_hash("abc").await.unwrap().unwrap();
+        assert_eq!(found.item.id, "m 1");
+        assert_eq!(api.get_media_by_hash("def").await.unwrap(), None);
+        let update = MediaForUpdate {
+            rating: Some(8),
+            remove_tags: Some(vec!["t1".into()]),
+            ..Default::default()
+        };
+        assert_eq!(api.update_media("m 1", &update).await.unwrap().id, "m 1");
+        let progress = api.set_media_progress("m 1", 42).await.unwrap();
+        assert_eq!(progress.progress, 42);
+        let removed = api
+            .remove_medias(&["m 1".to_owned(), "gone".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(removed.len(), 1);
+
+        let requests = fake.requests();
+        let one = "/libraries/lib%201/medias/m%201";
+        assert_sent(
+            &requests[0],
+            Method::Get,
+            &format!("{one}/metadata"),
+            &[],
+            None,
+        );
+        assert_sent(
+            &requests[2],
+            Method::Get,
+            "/libraries/lib%201/medias/exist",
+            &[("hash", "abc")],
+            None,
+        );
+        assert_eq!(requests[4].method, Method::Patch);
+        assert_eq!(requests[4].path, one);
+        let Some(Body::Json(sent)) = &requests[4].body else {
+            panic!("no JSON body");
+        };
+        assert_eq!(sent["rating"], 8);
+        assert_eq!(sent["removeTags"], serde_json::json!(["t1"]));
+        assert_sent(
+            &requests[5],
+            Method::Patch,
+            &format!("{one}/progress"),
+            &[],
+            Some(serde_json::json!({"progress": 42})),
+        );
+        assert_sent(
+            &requests[6],
+            Method::Delete,
+            "/libraries/lib%201/medias",
+            &[],
+            Some(serde_json::json!({"ids": ["m 1", "gone"]})),
+        );
+    }
+
+    #[tokio::test]
+    async fn gives_share_urls_of_medias() {
+        let fake = FakeTransport::new(|request| {
+            assert_eq!(request.path, "/libraries/lib%201/medias/m%201/sharetoken");
+            // The token is the whole body, as text.
+            Ok(FakeTransport::bytes(b"v4.local.a+b".to_vec()))
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        // Not an HTTP transport: no URL.
+        assert!(api.media_share_url("m 1").await.is_err());
+
+        fake.set_base_url("https://host:7080");
+        assert_eq!(
+            api.media_share_url("m 1").await.unwrap(),
+            "https://host:7080/libraries/lib%201/medias/m%201?sharetoken=v4.local.a%2Bb"
+        );
+    }
+
+    #[tokio::test]
+    async fn downloads_medias_from_urls() {
+        let fake = FakeTransport::new(|request| {
+            let url = match &request.body {
+                Some(Body::Json(body)) => body["requests"][0]["url"].as_str().unwrap().to_owned(),
+                _ => panic!("no JSON body"),
+            };
+            Ok(FakeTransport::json(if !request.query.is_empty() {
+                serde_json::json!({"downloading": true})
+            } else if url.ends_with(".zip") {
+                serde_json::json!({"needFileSelection": true, "request": {"url": url}})
+            } else {
+                serde_json::json!([media_json("m1", 100)])
+            }))
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        let download = |url: &str| RsGroupDownload {
+            requests: vec![RsRequest {
+                url: url.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let medias = api.download_medias(&download("https://e.com/a.jpg")).await;
+        assert_eq!(medias.unwrap()[0].id, "m1");
+        let error = api
+            .download_medias(&download("https://e.com/a.zip"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("file selection"));
+        api.download_medias_in_background(&download("https://e.com/a.jpg"))
+            .await
+            .unwrap();
+
+        let requests = fake.requests();
+        for request in &requests {
+            assert_eq!(request.method, Method::Post);
+            assert_eq!(request.path, "/libraries/lib%201/medias/download");
+        }
+        assert!(requests[0].query.is_empty());
+        assert_eq!(requests[0].timeout, Some(DOWNLOAD_TIMEOUT));
+        assert_eq!(requests[2].query, [("spawn".to_owned(), "true".to_owned())]);
+        assert_eq!(requests[2].timeout, None);
     }
 
     #[tokio::test]
