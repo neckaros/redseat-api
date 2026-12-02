@@ -23,6 +23,7 @@ use crate::types::media::{Media, MediaFileQuery, MediaForUpdate, MediaQuery, RsS
 use crate::types::media_progress::RsMediaProgress;
 use crate::types::movie::{Movie, MovieForUpdate, MovieQuery};
 use crate::types::person::{PeopleQuery, Person, PersonWithRoles};
+use crate::types::request_processing::RsRequestProcessing;
 use crate::types::serie::{Serie, SerieQuery};
 use crate::types::tag::{Tag, TagForUpdate, TagQuery};
 use crate::types::view_progress::ViewProgressLigh;
@@ -840,6 +841,61 @@ impl LibraryApi {
         let request = Request::delete(self.item_path("channels", channel_id, "/hls"));
         self.client.request(request).await?;
         Ok(())
+    }
+
+    /// Runs a request through the library's plugins and returns it processed: a link
+    /// turned into a direct one, a status that says what to do next
+    /// ([`RsRequest::status`])...
+    pub async fn process_request(&self, request: &RsRequest) -> Result<RsRequest> {
+        let path = self.path("/plugins/requests/process");
+        self.client
+            .get_json_with(with_json(Request::post(path), request)?)
+            .await
+    }
+
+    /// Runs a request through the library's plugins and returns what it gives, whole:
+    /// an image behind a protected link, for example.
+    pub async fn process_request_bytes(&self, request: &RsRequest) -> Result<Vec<u8>> {
+        let path = self.path("/plugins/requests/process/stream");
+        let mut http = with_json(Request::post(path), request)?;
+        http.timeout = Some(MEDIA_TIMEOUT);
+        Ok(self.client.request(http).await?.body)
+    }
+
+    /// Asks the library's plugins for a link to `request` that does not expire, to
+    /// keep it. Returns the request with that link and `permanent` set.
+    pub async fn check_request_permanent(&self, request: &RsRequest) -> Result<RsRequest> {
+        let path = self.path("/plugins/requests/permanent");
+        self.client
+            .get_json_with(with_json(Request::post(path), request)?)
+            .await
+    }
+
+    /// Hands a request to a plugin that prepares it in the background (a debrid
+    /// service fetching a torrent, for example). Returns the task; its progress comes
+    /// with the `request_processing` events. `media_ref` ties it to a media.
+    pub async fn add_request(
+        &self,
+        request: &RsRequest,
+        media_ref: Option<&str>,
+    ) -> Result<RsRequestProcessing> {
+        let body = serde_json::json!({ "request": request, "mediaRef": media_ref });
+        let http = Request::post(self.path("/plugins/requests/add")).json(body);
+        self.client.get_json_with(http).await
+    }
+
+    /// A URL that streams what the request URL `url` gives, through the server and
+    /// its plugins, that anyone can open for 6 hours without the user's token: for a
+    /// player. Needs an HTTP transport.
+    pub async fn request_share_url(&self, url: &str) -> Result<String> {
+        let token = Request::get(self.path("/plugins/requests/url/sharetoken")).query("url", url);
+        let token = self.get_share_token(token).await?;
+        let query = [
+            ("sharetoken".to_owned(), token),
+            ("url".to_owned(), url.to_owned()),
+        ];
+        self.url(&self.path("/plugins/requests/url/stream"), &query)
+            .await
     }
 
     /// What was deleted from the library: with `after`, strictly after it (Unix
@@ -1823,6 +1879,94 @@ mod tests {
         assert_eq!(
             hls.with_token_query(),
             format!("https://host:7080{channel}/hls/playlist.m3u8?quality=720p&token=t")
+        );
+    }
+
+    #[tokio::test]
+    async fn processes_requests_through_plugins() {
+        let fake = FakeTransport::new(|request| {
+            Ok(match request.path.as_str() {
+                "/libraries/lib%201/plugins/requests/process/stream" => {
+                    FakeTransport::bytes(b"\xff\xd8 jpeg".to_vec())
+                }
+                "/libraries/lib%201/plugins/requests/url/sharetoken" => {
+                    FakeTransport::bytes(b"v4.local.share".to_vec())
+                }
+                "/libraries/lib%201/plugins/requests/add" => {
+                    FakeTransport::json(serde_json::json!({"id": "rp1", "processingId": "42",
+                        "pluginId": "debrid", "progress": 0, "status": "pending",
+                        "mediaRef": "m1", "modified": 2, "added": 1}))
+                }
+                _ => FakeTransport::json(serde_json::json!({"url": "https://cdn.e.com/f.mkv",
+                    "status": "finalPublic", "permanent": true, "mime": "video/x-matroska"})),
+            })
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        let request = RsRequest {
+            url: "https://e.com/f".into(),
+            ..Default::default()
+        };
+        let processed = api.process_request(&request).await.unwrap();
+        assert_eq!(processed.url, "https://cdn.e.com/f.mkv");
+        assert_eq!(
+            processed.status,
+            rs_plugin_common_interfaces::request::RsRequestStatus::FinalPublic
+        );
+        let image = api.process_request_bytes(&request).await.unwrap();
+        assert_eq!(image, b"\xff\xd8 jpeg");
+        assert!(
+            api.check_request_permanent(&request)
+                .await
+                .unwrap()
+                .permanent
+        );
+        let task = api.add_request(&request, Some("m1")).await.unwrap();
+        assert_eq!(task.id, "rp1");
+        assert_eq!(task.media_ref.as_deref(), Some("m1"));
+        api.add_request(&request, None).await.unwrap();
+
+        let requests = fake.requests();
+        let plugins = "/libraries/lib%201/plugins/requests";
+        for (request, rest) in requests
+            .iter()
+            .zip(["process", "process/stream", "permanent"])
+        {
+            assert_eq!(request.method, Method::Post);
+            assert_eq!(request.path, format!("{plugins}/{rest}"));
+            let Some(Body::Json(sent)) = &request.body else {
+                panic!("no JSON body");
+            };
+            assert_eq!(sent["url"], "https://e.com/f");
+        }
+        assert_eq!(requests[3].method, Method::Post);
+        assert_eq!(requests[3].path, format!("{plugins}/add"));
+        let Some(Body::Json(sent)) = &requests[3].body else {
+            panic!("no JSON body");
+        };
+        assert_eq!(sent["request"]["url"], "https://e.com/f");
+        assert_eq!(sent["mediaRef"], "m1");
+        let Some(Body::Json(sent)) = &requests[4].body else {
+            panic!("no JSON body");
+        };
+        assert_eq!(sent["mediaRef"], serde_json::Value::Null);
+
+        // Not an HTTP transport: no URL.
+        assert!(api.request_share_url("https://e.com/f?a=1").await.is_err());
+        fake.set_base_url("https://host:7080");
+        assert_eq!(
+            api.request_share_url("https://e.com/f?a=1").await.unwrap(),
+            format!(
+                "https://host:7080{plugins}/url/stream?sharetoken=v4.local.share\
+                 &url=https%3A%2F%2Fe.com%2Ff%3Fa%3D1"
+            )
+        );
+        let token = fake.requests().pop().unwrap();
+        assert_sent(
+            &token,
+            Method::Get,
+            &format!("{plugins}/url/sharetoken"),
+            &[("url", "https://e.com/f?a=1")],
+            None,
         );
     }
 
