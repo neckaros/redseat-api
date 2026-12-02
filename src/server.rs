@@ -1,4 +1,5 @@
-//! Server-wide calls. Port of the start of `@redseat/api` `server.ts`.
+//! Server-wide calls. Port of `@redseat/api` `server.ts`, for the calls the Redseat
+//! apps use.
 
 use std::time::Duration;
 

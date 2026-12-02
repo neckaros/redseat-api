@@ -1,6 +1,6 @@
-//! Calls on one library. Port of the media list, thumbnail and key parts of
-//! `@redseat/api` `library.ts`; the next-page key follows the web app's
-//! `MediasList.svelte`.
+//! Calls on one library. Port of `@redseat/api` `library.ts`, for the calls the
+//! Redseat apps use; the next-page key follows the web app's `MediasList.svelte`.
+//! The server's routes are the reference for each call, not the TypeScript client.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -405,8 +405,9 @@ impl LibraryApi {
         self.client.get_json_with(request).await
     }
 
-    /// The media whose file has this hash, the one the server keeps in `Media::md5`
-    /// (or had it before the server changed the file). `None` when there is none.
+    /// The media whose file has this hash: the one the server keeps in `Media::md5`, or
+    /// the hash of the original file when the server converted it. `None` when the
+    /// library has none.
     pub async fn get_media_by_hash(&self, hash: &str) -> Result<Option<MediaItem>> {
         #[derive(serde::Deserialize)]
         struct Exist {
