@@ -20,7 +20,7 @@ Lists for a sync: `get_tags`, `get_people`, `get_series`, `get_movies`, `get_epi
 
 ## Mirror (feature `mirror`)
 
-A local SQLite copy of a server's libraries, kept in sync in the background and read at once, offline too, like the Redseat phone app does. Native targets only.
+A local SQLite copy of a server's libraries, kept in sync in the background and read at once, offline too, like the Redseat phone app does.
 
 ```rust
 use redseat_api::mirror::{Mirror, MirrorEvent, MirrorOptions};
@@ -44,7 +44,7 @@ mirror.disconnect();                             // sign-out: stop syncing, keep
 - The first sync is full; later ones fetch what changed since the last one (with a 1 ms overlap) and apply the deletions. Live events are applied as they come, and a reconnection catches up. A lost sync state means one full repair.
 - Encrypted libraries are stored as the server sends them; `set_passphrase` then decrypts thumbnails on read. They stay encrypted on disk.
 - Hidden libraries (a per-user preference on the server) are kept with `hidden` set; `set_library_hidden` hides or shows one again, on the server then in the local copy.
-- The storage is behind the `MirrorStore` trait (`SqliteStore` here).
+- `Mirror::open` is for native targets: SQLite, thumbnail files and tokio. `Mirror::with_parts` takes the app's own `MirrorStore` (items), `ThumbStore` (thumbnail bytes) and `Runtime` (background tasks and timers), for another runtime or for `wasm32-unknown-unknown`. This crate has no web implementation of them yet.
 
 Desktop apps can get the Google ID token with `google::GoogleSignIn` (browser sign-in with a loopback redirect and PKCE). See `examples/sign_in.rs`.
 

@@ -31,17 +31,18 @@ Used by `C:\Devs\redseat_gpui` (desktop app) and meant to be embedded in other a
 | `direct` | `api-http/src/direct.ts` | Server address candidates and probing |
 | `http` (feature `http`) | `api-http/src/http-transport.ts`, `client.ts` | reqwest + rustls transport, `connect` picks the address |
 | `google` (feature `desktop-auth`, native only) | none | Google sign-in in the browser: loopback redirect, PKCE |
-| `mirror` (feature `mirror`, native only) | phone app `redseat-gallery/packages/core/src/services/sync.ts`, `sse-sync.ts`, `db/migrations.ts` | Local SQLite copy of a server's libraries: background sync with a priority library, live events, local reads, thumbnail disk cache. See "Mirror" below |
+| `mirror` (feature `mirror`) | phone app `redseat-gallery/packages/core/src/services/sync.ts`, `sse-sync.ts`, `db/migrations.ts` | Local SQLite copy of a server's libraries: background sync with a priority library, live events, local reads, thumbnail disk cache. SQLite, files and tokio on native targets; on another runtime or on wasm, the app gives the storage and the runtime. See "Mirror" below |
 
 Media files: `media_url` gives a URL and the server token (`AuthorizedUrl`) for players that stream with HTTP range requests; it needs a transport with `Transport::http_base_url`. In an encrypted (`crypt`) library the server sends the file after its header and thumb: fetch it whole with `get_media`, which decrypts it, or read it by ranges with `open_encrypted_media` (servers with range support for encrypted files, redseat_rust #75).
 
-Features: `http` and `desktop-auth` are default; `open-browser` adds `google::open_browser`; `mirror` adds the local copy (rusqlite `bundled`, the 0.31 that `rs-plugin-common-interfaces`' own `rusqlite` feature uses, so one SQLite is linked). Library code never unwraps (`deny(clippy::unwrap_used...)`).
+Features: `http` and `desktop-auth` are default; `open-browser` adds `google::open_browser`; `mirror` adds the local copy (on native targets with rusqlite `bundled`, the 0.31 that `rs-plugin-common-interfaces`' own `rusqlite` feature uses, so one SQLite is linked). Library code never unwraps (`deny(clippy::unwrap_used...)`).
 
 ## Mirror
 
 `Mirror` keeps one server's libraries in a SQLite file the app chooses (one per server), with the thumbnails in `thumbs/` next to it.
 
-- **Files**: `mod.rs` (public API, scheduler, connection loop), `sync.rs` (sync of one library, live events, thumbnail fetch), `sqlite.rs` (schema, migrations, queries), `store.rs` (`MirrorStore` trait: storage is swappable, an IndexedDB backend can come later), `thumbs.rs` (thumbnail files), `tests.rs` (a fake server in memory).
+- **Files**: `mod.rs` (public API, scheduler, connection loop), `sync.rs` (sync of one library, live events, thumbnail fetch), `sqlite.rs` (schema, migrations, queries), `store.rs` (`MirrorStore` trait: storage is swappable, an IndexedDB backend can come later), `thumbs.rs` (`ThumbStore` trait for thumbnail bytes, `ThumbDir`: files), `runtime.rs` (`Runtime` trait: background tasks and timers, `TokioRuntime`), `tests.rs` (a fake server in memory).
+- **Parts**: `Mirror::open` (native) is SQLite + `ThumbDir` + `TokioRuntime`. `Mirror::with_parts` takes a `MirrorParts` (`MirrorStore`, `ThumbStore`, `Runtime`) and builds on every target. The engine (`mod.rs`, `sync.rs`) never starts a task, waits or touches a file itself: it goes through the three traits, and uses tokio only for `tokio::sync` (channels and locks, which build for wasm). `sqlite.rs`, `ThumbDir`, `TokioRuntime`, `Mirror::open`, `with_store` and `delete_local_data` are native only. The wasm checks below fail when the engine uses a native API.
 - **Schema** (`sqlite.rs`, version in `user_version`, migrations in `MIGRATIONS`): one table per kind (`medias`, `tags`, `people`, `series`, `movies`, `episodes`, `books`) with the columns queries need (library, id, name, dates, type, rating, size...) and `data`, the item as JSON of its shared type. A new server field needs no migration; a new filtered or sorted column does. Media relations also go in `media_tags`, `media_people`, `media_series`, `media_movies`, `media_books`. Plus `libraries`, `sync_state` (one JSON `SyncState` per library) and `thumbs` (size, version, last use).
 - **Sync** (`sync.rs`): per library, kinds in `SyncKind::ALL` order. A kind without a watermark is fetched in full, then what was not fetched again is removed (rows carry the `generation` of the sync state). With a watermark, `after = watermark - 1 ms` (the server's `after` is strict). Medias page by `modified` with the server's page keys (`<modified>|<id>`), the others by `limit`/`offset`, deletions last (an item modified after its deletion date came back and is kept). Writes never replace a newer `modified` (a live event may have landed first).
 - **Scheduling** (`mod.rs`): `connect` starts `concurrency` workers on a queue. `set_priority` moves a library to the front; a running sync finishes first. Each (re)connection of the event stream refreshes the library list and queues every library (the catch-up).
@@ -57,6 +58,8 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --check
 cargo check --target wasm32-unknown-unknown --no-default-features
 cargo check --target wasm32-unknown-unknown --no-default-features --features http
+cargo check --target wasm32-unknown-unknown --no-default-features --features mirror
+cargo check --target wasm32-unknown-unknown --no-default-features --features http,mirror
 cargo test --all-features mirror                         # the mirror against a fake server
 cargo run --example sign_in --features open-browser   # needs REDSEAT_GOOGLE_DESKTOP_CLIENT_ID/_SECRET
 ```
