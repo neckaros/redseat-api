@@ -18,6 +18,40 @@ A media's file: `library.get_media(&media, &MediaFileQuery::default())` download
 
 Lists for a sync: `get_tags`, `get_people`, `get_series`, `get_movies`, `get_episodes` and `get_books` take the server's queries; with `after`, only what was modified strictly after it comes back, paged with `limit` and `offset`. `get_deleted` lists deletions the same way.
 
+The other calls of a library, and of a server (`ping`, `get_history`):
+
+| | Calls |
+|---|---|
+| Tags | `create_tag`, `update_tag` (rename, move, alternative names, external ids), `merge_tag`, `remove_tag` |
+| People | `get_person`, `create_person`, `update_person`, `remove_person`, `merge_people`, `get_movie_people`, `get_serie_people`, `get_book_people` |
+| Series | `create_serie`, `update_serie`, `remove_serie`, `set_episode_watched`, `set_episode_progress`, `add_searched_episode_media` |
+| Movies | `create_movie`, `update_movie`, `remove_movie`, `set_movie_watched`, `set_movie_progress`, `add_searched_movie_media` |
+| Books | `get_book`, `create_book`, `update_book`, `remove_book`, `set_book_watched`, `update_book_poster` |
+| Medias | `get_media_metadata`, `get_media_by_hash`, `update_media`, `set_media_progress`, `remove_medias`, `media_share_url`, `download_medias`, `download_medias_in_background` |
+| Channels | `get_channels`, `add_tag_to_channel`, `remove_tag_from_channel`, `channel_stream_url`, `channel_hls_url`, `stop_channel_hls` |
+| Images | `get_serie_image`, `get_episode_image`, `get_movie_image`, `get_book_image`, `get_person_image`, `get_channel_image` (bytes), `channel_image_url` |
+| Requests through plugins | `process_request`, `process_request_bytes`, `check_request_permanent`, `add_request`, `request_share_url` |
+
+Ids, flags and dates are plain arguments; items to create (`TagForAdd`, `PersonForAdd`), their changes (`TagForUpdate`, `MediaForUpdate`...), image options (`ImageRequestOptions`) and requests (`RsRequest`, `RsGroupDownload`, in `redseat_api::rs_plugin_common_interfaces::request`) are the server's types.
+
+Coming from the TypeScript client `@redseat/api`, where a call has no method of the same name here:
+
+| TypeScript | Rust |
+|---|---|
+| `setKey(passphrase)` | `library.set_passphrase(passphrase)` |
+| `decryptMedia(passphrase, data, iv)` | `library.decrypt_thumb(&media, &data)` once the passphrase is set, or `crypto::decrypt_buffer(&crypto::derive_key(passphrase), &iv, &data)` |
+| `encryptText(passphrase, text)` | `crypto::encrypt_text(&crypto::derive_text_key(passphrase), text)` |
+| `decryptText(passphrase, text)` | `crypto::decrypt_text(&crypto::derive_text_key(passphrase), text)` |
+| `renameTag`, `tagChangeParent`, `tagAddAlt`, `tagRemoveAlt`, `tagAddOtherId`, `tagRemoveOtherId` | `update_tag` with the matching field of `TagForUpdate` |
+| `getAllEpisodes(query)` | `get_episodes`, paged with `limit` and `offset` |
+| `mediaUpdateProgress` | `set_media_progress` |
+| `uploadGroup(download, { spawn })` | `download_medias`, or `download_medias_in_background` with `spawn` |
+| `processRequestBlob` | `process_request_bytes` |
+| `getMediaShareUrl`, `getRequestShareUrl` | `media_share_url`, `request_share_url` |
+| `getChannelStreamUrl`, `getChannelHlsUrl`, `getChannelImageUrl` | `channel_stream_url`, `channel_hls_url`, `channel_image_url` (`AuthorizedUrl`: the token is apart from the URL) |
+| `client.get('/libraries/:id/<kind>/:id/image?...')` | `get_serie_image`, `get_movie_image`... with `ImageRequestOptions` |
+| `client.getFullUrl(path)` with `getValidAuthToken()` | `client.authorized_url(path, &[])` |
+
 ## Mirror (feature `mirror`)
 
 A local SQLite copy of a server's libraries, kept in sync in the background and read at once, offline too, like the Redseat phone app does.

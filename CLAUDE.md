@@ -24,7 +24,7 @@ Used by `C:\Devs\redseat_gpui` (desktop app) and meant to be embedded in other a
 | `error` | `RedseatErrorKind` | One `Error` enum, `ErrorKind`, `Error::from_status` |
 | `cloud` | mobile `core/src/services/auth.ts`, `api-http/src/control-plane.ts` | Cloud sign-in (better-auth), session, server list, server token. Cloud types (`CloudServer`, `ServerToken`...) live here |
 | `client` | `api/src/client.ts` | `RedseatClient`: auth header, token refresh before expiry and after a 401, typed `/sse` stream |
-| `server`, `library` | `api/src/server.ts`, `api/src/library.ts` | `ServerApi`, `LibraryApi`: libraries (`ServerLibraryForRead`), medias pages and count, thumbnails, passphrase, hiding a library for the user (`set_library_hidden`), whole media files (`get_media`), stream URLs for players (`media_url`), lists with `after` for a sync (tags, people, series, movies, episodes, books) and deletions (`get_deleted`) |
+| `server`, `library` | `api/src/server.ts`, `api/src/library.ts` | `ServerApi`, `LibraryApi`: libraries (`ServerLibraryForRead`), medias pages and count, thumbnails, passphrase, hiding a library for the user (`set_library_hidden`), whole media files (`get_media`), stream URLs for players (`media_url`), lists with `after` for a sync (tags, people, series, movies, episodes, books) and deletions (`get_deleted`). Plus the calls the gallery apps use, see "Calls" below |
 | `encrypted` | none (the TS client downloads encrypted files whole) | `EncryptedMediaReader`: the plaintext of an encrypted media by ranges, decrypting only the CBC blocks read |
 | `events` | `api/src/sse-types.ts` | `ServerEvent`, server event names |
 | `sse` | `api-http/src/sse-fetch.ts` | SSE parsing, transport-neutral |
@@ -36,6 +36,25 @@ Used by `C:\Devs\redseat_gpui` (desktop app) and meant to be embedded in other a
 Media files: `media_url` gives a URL and the server token (`AuthorizedUrl`) for players that stream with HTTP range requests; it needs a transport with `Transport::http_base_url`. In an encrypted (`crypt`) library the server sends the file after its header and thumb: fetch it whole with `get_media`, which decrypts it, or read it by ranges with `open_encrypted_media` (servers with range support for encrypted files, redseat_rust #75).
 
 Features: `http` and `desktop-auth` are default; `open-browser` adds `google::open_browser`; `mirror` adds the local copy (on native targets with rusqlite `bundled`, the 0.31 that `rs-plugin-common-interfaces`' own `rusqlite` feature uses, so one SQLite is linked). Library code never unwraps (`deny(clippy::unwrap_used...)`).
+
+## Calls
+
+`ServerApi` and `LibraryApi` port the calls that the gallery apps use (`C:\Devs\redseat-gallery`: `apps/phone`, `apps/tv`, `packages/core`), not all of the TypeScript client. The server (`C:\Devs\redseat_rust\src\routes`) is the reference for a path, a body or an answer, not the TypeScript client: they differ in places (`mediaUpdate` answers one media, `POST /people/merge` reads `sourcePersonId` and `targetPersonId`).
+
+- **Arguments**: ids, flags and dates are plain arguments (`remove_serie(id, delete_medias)`), as in `set_library_hidden`. Items to create (`TagForAdd`, `PersonForAdd`), their changes (`TagForUpdate`, `PersonForUpdate`, `SerieForUpdate`, `MovieForUpdate`, `BookForUpdate`, `MediaForUpdate`), list queries and requests (`RsRequest`, `RsGroupDownload`) are the shared types. A call whose type is still private to the server waits for it in the shared crate.
+- **Server**: `ping`, `get_history`.
+- **Tags**: `create_tag`, `update_tag` (one call for the TS `renameTag`, `tagChangeParent`, `tagAddAlt`...), `merge_tag`, `remove_tag`.
+- **People**: `get_person`, `create_person`, `update_person`, `remove_person`, `merge_people`, `get_movie_people`, `get_serie_people`, `get_book_people`.
+- **Series**: `create_serie`, `update_serie`, `remove_serie`, `set_episode_watched`, `set_episode_progress`, `add_searched_episode_media`.
+- **Movies**: `create_movie`, `update_movie`, `remove_movie`, `set_movie_watched`, `set_movie_progress`, `add_searched_movie_media`.
+- **Books**: `get_book`, `create_book`, `update_book`, `remove_book`, `set_book_watched`, `update_book_poster`.
+- **Medias**: `get_media_metadata`, `get_media_by_hash`, `update_media`, `set_media_progress`, `remove_medias`, `media_share_url`, `download_medias`, `download_medias_in_background`.
+- **Channels**: `get_channels`, `add_tag_to_channel`, `remove_tag_from_channel`, `channel_stream_url`, `channel_hls_url`, `stop_channel_hls`.
+- **Images**: `get_serie_image`, `get_episode_image`, `get_movie_image`, `get_book_image`, `get_person_image`, `get_channel_image` give the bytes; `channel_image_url` gives a URL and its token. They take the server's `ImageRequestOptions` (`size`, `type`, `defaulting`). A `Custom` size or type is refused: the server cannot read one from a query. The gallery's `v` parameter is not sent: the server does not read it, it only keys an HTTP cache.
+- **Requests through plugins**: `process_request`, `process_request_bytes`, `check_request_permanent`, `add_request`, `request_share_url`.
+- **Encryption helpers of the TS client** (`encryptText`, `decryptText`, `decryptMedia`): `redseat-crypto` has them (`crypto::encrypt_text` with `derive_text_key`, `crypto::decrypt_buffer`); nothing is added here.
+- **Image uploads** (`update_book_poster`) go as a `multipart/form-data` body built in memory and sent as `Body::Bytes` (`multipart_file` in `library.rs`): the transport knows nothing of multipart. A test reads it back with `multer`, the server's parser.
+- **Not ported yet**, used by the gallery: the search streams (`search*Stream`: their results have no shared type, the raw events come from `RedseatClient::subscribe_raw`); media uploads (`POST /medias` with a file: the transport has no streamed body or progress yet).
 
 ## Mirror
 

@@ -6,7 +6,8 @@
 //!   for desktop apps.
 //! - [`RedseatClient`]: requests to one server through a [`Transport`], with the server
 //!   token refreshed before it expires, and its events as a typed stream.
-//! - [`ServerApi`] and [`LibraryApi`]: libraries, medias, thumbnails.
+//! - [`ServerApi`] and [`LibraryApi`]: libraries, medias and their files, tags, people,
+//!   series, movies, books, channels, watch history, requests through plugins.
 //! - [`http`] (feature `http`, default): the HTTP + SSE transport, and the choice of
 //!   the server address.
 //!
@@ -45,6 +46,10 @@
 
 /// Data exchanged with the server: libraries, medias, movies, series, events...
 pub use rs_plugin_common_interfaces::domain as types;
+
+/// The crate the data types come from, for those outside [`types`]:
+/// `request::RsRequest` and `request::RsGroupDownload`, `MediaType`, `url::RsLink`...
+pub use rs_plugin_common_interfaces;
 
 /// Encryption of encrypted libraries, byte-compatible with the server.
 pub use redseat_crypto as crypto;
