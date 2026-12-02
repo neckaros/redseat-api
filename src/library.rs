@@ -23,7 +23,7 @@ use crate::types::media::{Media, MediaFileQuery, MediaQuery, RsSort};
 use crate::types::movie::{Movie, MovieQuery};
 use crate::types::person::{PeopleQuery, Person};
 use crate::types::serie::{Serie, SerieQuery};
-use crate::types::tag::{Tag, TagQuery};
+use crate::types::tag::{Tag, TagForUpdate, TagQuery};
 
 /// Timeout of [`LibraryApi::get_media`]: a whole file can take long to download.
 pub const MEDIA_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -115,6 +115,13 @@ fn media_file_params(query: &MediaFileQuery) -> Vec<(String, String)> {
     params
 }
 
+/// `request` with `body` as its JSON body.
+fn with_json(request: Request, body: &impl serde::Serialize) -> Result<Request> {
+    let body = serde_json::to_value(body)
+        .map_err(|e| Error::transport(format!("invalid request body: {e}")))?;
+    Ok(request.json(body))
+}
+
 fn decode_iv(iv: &str) -> Result<Iv> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(iv)
@@ -171,6 +178,12 @@ impl LibraryApi {
     /// The path of a media's file.
     pub(crate) fn media_path(&self, media_id: &str) -> String {
         self.path(&format!("/medias/{}", path_segment(media_id)))
+    }
+
+    /// The path of one item of a list (`kind`: `tags`, `people`...), or under it with
+    /// `rest` (`/merge`).
+    fn item_path(&self, kind: &str, id: &str, rest: &str) -> String {
+        self.path(&format!("/{kind}/{}{rest}", path_segment(id)))
     }
 
     /// Sets the key of the passphrase, already checked.
@@ -329,6 +342,29 @@ impl LibraryApi {
         self.get_list("/tags", query).await
     }
 
+    /// Changes a tag and returns it. Only the set fields change: `name` renames it,
+    /// `parent` moves it under another tag (an empty id moves it to the root), and
+    /// `add_alts`, `remove_alts`, `add_otherids` and `remove_otherids` change its
+    /// alternative names and external ids. Needs the admin role on the library.
+    pub async fn update_tag(&self, tag_id: &str, update: &TagForUpdate) -> Result<Tag> {
+        let request = Request::patch(self.item_path("tags", tag_id, ""));
+        self.client.get_json_with(with_json(request, update)?).await
+    }
+
+    /// Merges the tag `tag_id` into the tag `into` and removes it. Returns the tag
+    /// kept.
+    pub async fn merge_tag(&self, tag_id: &str, into: &str) -> Result<Tag> {
+        let request = Request::patch(self.item_path("tags", tag_id, "/merge"))
+            .json(serde_json::json!({ "into": into }));
+        self.client.get_json_with(request).await
+    }
+
+    /// Removes a tag and returns it as it was.
+    pub async fn remove_tag(&self, tag_id: &str) -> Result<Tag> {
+        let request = Request::delete(self.item_path("tags", tag_id, ""));
+        self.client.get_json_with(request).await
+    }
+
     /// The people of the library matching `query`, like [`Self::get_tags`].
     pub async fn get_people(&self, query: &PeopleQuery) -> Result<Vec<Person>> {
         self.get_list("/people", query).await
@@ -405,7 +441,7 @@ mod tests {
     use crate::client::ClientOptions;
     use crate::cloud::ServerToken;
     use crate::test_support::FakeTransport;
-    use crate::transport::Transport;
+    use crate::transport::{Body, Method, Transport};
     use crate::types::media::{FileType, SqlOrder};
 
     fn client(transport: Arc<dyn Transport>) -> RedseatClient {
@@ -427,6 +463,37 @@ mod tests {
     fn media_json(id: &str, added: i64) -> serde_json::Value {
         serde_json::json!({"id": id, "name": format!("{id}.jpg"), "type": "photo",
             "mimetype": "image/jpeg", "added": added, "modified": added, "created": added})
+    }
+
+    /// A library on a server that answers every request with `answer`.
+    fn api_answering(answer: serde_json::Value) -> (LibraryApi, Arc<FakeTransport>) {
+        let fake = FakeTransport::new(move |_| Ok(FakeTransport::json(answer.clone())));
+        (LibraryApi::new(client(fake.clone()), library(false)), fake)
+    }
+
+    /// Checks the method, path, query and JSON body of a request.
+    #[track_caller]
+    fn assert_sent(
+        request: &Request,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<serde_json::Value>,
+    ) {
+        assert_eq!(request.method, method);
+        assert_eq!(request.path, path);
+        let sent: Vec<(&str, &str)> = request
+            .query
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(sent, query);
+        assert_eq!(request.body, body.map(Body::Json));
+    }
+
+    fn tag_json(id: &str, name: &str) -> serde_json::Value {
+        serde_json::json!({"id": id, "name": name, "parent": null, "alt": ["sea"],
+            "modified": 2, "added": 1, "generated": false, "path": "/"})
     }
 
     fn filter_of(request: &Request) -> serde_json::Value {
@@ -760,6 +827,48 @@ mod tests {
             ])
         );
         assert_eq!(filter_of(&requests[7])["after"], 11);
+    }
+
+    #[tokio::test]
+    async fn changes_merges_and_removes_tags() {
+        let (api, fake) = api_answering(tag_json("t 1", "beach"));
+        let update = TagForUpdate {
+            name: Some("beach".into()),
+            parent: Some(String::new()),
+            add_alts: Some(vec!["sea".into()]),
+            ..Default::default()
+        };
+        assert_eq!(api.update_tag("t 1", &update).await.unwrap().name, "beach");
+        assert_eq!(api.merge_tag("t 1", "t2").await.unwrap().id, "t 1");
+        assert_eq!(
+            api.remove_tag("t 1").await.unwrap().alt,
+            Some(vec!["sea".to_owned()])
+        );
+
+        let requests = fake.requests();
+        assert_eq!(requests[0].method, Method::Patch);
+        assert_eq!(requests[0].path, "/libraries/lib%201/tags/t%201");
+        let Some(Body::Json(sent)) = &requests[0].body else {
+            panic!("no JSON body");
+        };
+        assert_eq!(sent["name"], "beach");
+        assert_eq!(sent["parent"], "");
+        assert_eq!(sent["addAlts"], serde_json::json!(["sea"]));
+        assert_eq!(sent["removeAlts"], serde_json::Value::Null);
+        assert_sent(
+            &requests[1],
+            Method::Patch,
+            "/libraries/lib%201/tags/t%201/merge",
+            &[],
+            Some(serde_json::json!({"into": "t2"})),
+        );
+        assert_sent(
+            &requests[2],
+            Method::Delete,
+            "/libraries/lib%201/tags/t%201",
+            &[],
+            None,
+        );
     }
 
     #[tokio::test]
