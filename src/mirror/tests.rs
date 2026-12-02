@@ -193,6 +193,9 @@ impl FakeServer {
             let infos: Vec<Value> = state.libraries.iter().map(|l| l.info.clone()).collect();
             return Ok(json_response(Value::Array(infos)));
         }
+        if path == ["users", "me", "hidelibrary"] || path == ["users", "me", "unhidelibrary"] {
+            return Ok(json_response(serde_json::json!({"ok": true})));
+        }
         let filter = || -> MediaQuery {
             param(request, "filter")
                 .map_or_else(MediaQuery::default, |f| serde_json::from_str(f).unwrap())
@@ -574,6 +577,43 @@ async fn the_first_sync_mirrors_everything_and_reads_offline() {
         .await
         .unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::Network);
+}
+
+#[tokio::test]
+async fn hides_a_library_on_the_server_then_in_the_local_copy() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    // Offline, it cannot.
+    let error = mirror.set_library_hidden(lib(), true).await.unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::Network);
+
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let mut events = mirror.subscribe();
+    mirror.set_library_hidden(lib(), true).await.unwrap();
+
+    let hide = setup
+        .fake
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|r| r.path.starts_with("/users/"));
+    assert_eq!(hide.unwrap().path, "/users/me/hidelibrary");
+    assert!(mirror.library(lib()).await.unwrap().unwrap().hidden);
+    // Other events (sync statuses) may come first.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(events.recv().await.unwrap(), MirrorEvent::Libraries) {}
+    })
+    .await
+    .expect("a Libraries event");
+
+    mirror.set_library_hidden(lib(), false).await.unwrap();
+    assert!(!mirror.libraries().await.unwrap()[0].hidden);
+    // Kept in the local copy.
+    mirror.set_library_hidden(lib(), true).await.unwrap();
+    mirror.disconnect();
+    let offline = Mirror::open(MirrorOptions::new(&setup.path)).await.unwrap();
+    assert!(offline.library(lib()).await.unwrap().unwrap().hidden);
 }
 
 fn lib() -> &'static str {

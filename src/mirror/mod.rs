@@ -482,6 +482,29 @@ impl Mirror {
         Ok(())
     }
 
+    /// Hides `library` from the user's lists (`hidden`), or shows it again, on the
+    /// server ([`ServerApi::set_library_hidden`]), then in the local copy: its
+    /// [`ServerLibraryForRead::hidden`] changes and [`MirrorEvent::Libraries`] is sent.
+    /// The server sends no event for it. Needs the connection.
+    pub async fn set_library_hidden(&self, library: &str, hidden: bool) -> Result<()> {
+        let server = self
+            .inner
+            .lock()
+            .connection
+            .as_ref()
+            .map(|connection| connection.server.clone())
+            .ok_or_else(|| Error::Network {
+                message: "not connected to the server".to_owned(),
+                path: None,
+            })?;
+        server.set_library_hidden(library, hidden).await?;
+        if let Some(mut stored) = self.inner.library(library) {
+            stored.hidden = hidden;
+            self.inner.put_library(stored).await?;
+        }
+        Ok(())
+    }
+
     /// Whether the passphrase of a library is set.
     pub fn has_passphrase(&self, library: &str) -> bool {
         self.inner.lock().keys.contains_key(library)

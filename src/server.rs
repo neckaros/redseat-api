@@ -3,6 +3,7 @@
 use crate::client::RedseatClient;
 use crate::error::Result;
 use crate::library::LibraryApi;
+use crate::transport::Request;
 use crate::types::library::ServerLibraryForRead;
 
 /// Calls on a whole server.
@@ -26,6 +27,21 @@ impl ServerApi {
         self.client.get_json("/libraries").await
     }
 
+    /// Hides `library` from the user's library lists (`hidden`), or shows it again: a
+    /// preference of the user, kept by the server. The library, and what its other
+    /// users see, do not change; [`ServerLibraryForRead::hidden`] says it in later
+    /// lists.
+    pub async fn set_library_hidden(&self, library: &str, hidden: bool) -> Result<()> {
+        let path = if hidden {
+            "/users/me/hidelibrary"
+        } else {
+            "/users/me/unhidelibrary"
+        };
+        let request = Request::post(path).json(serde_json::json!({ "library": library }));
+        self.client.request(request).await?;
+        Ok(())
+    }
+
     /// A [`LibraryApi`] for `library`.
     pub fn library(&self, library: ServerLibraryForRead) -> LibraryApi {
         LibraryApi::new(self.client.clone(), library)
@@ -38,7 +54,30 @@ mod tests {
     use crate::client::ClientOptions;
     use crate::cloud::ServerToken;
     use crate::test_support::FakeTransport;
+    use crate::transport::{Body, Method};
     use crate::types::library::LibraryType;
+
+    #[tokio::test]
+    async fn hides_and_shows_a_library_again() {
+        let fake = FakeTransport::new(|_| Ok(FakeTransport::json(serde_json::json!({"ok": true}))));
+        let client = crate::RedseatClient::new(ClientOptions::new(fake.clone()));
+        client.set_token(ServerToken {
+            token: "t".into(),
+            expires: i64::MAX,
+        });
+        let server = ServerApi::new(client);
+        server.set_library_hidden("lib1", true).await.unwrap();
+        server.set_library_hidden("lib1", false).await.unwrap();
+
+        let requests = fake.requests();
+        let body = Some(Body::Json(serde_json::json!({"library": "lib1"})));
+        assert_eq!(requests[0].method, Method::Post);
+        assert_eq!(requests[0].path, "/users/me/hidelibrary");
+        assert_eq!(requests[0].body, body);
+        assert_eq!(requests[1].method, Method::Post);
+        assert_eq!(requests[1].path, "/users/me/unhidelibrary");
+        assert_eq!(requests[1].body, body);
+    }
 
     #[tokio::test]
     async fn reads_libraries_with_and_without_settings() {
