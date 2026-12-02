@@ -22,16 +22,17 @@ The other calls of a library, and of a server (`ping`, `get_history`):
 
 | | Calls |
 |---|---|
-| Tags | `update_tag` (rename, move, alternative names, external ids), `merge_tag`, `remove_tag` |
-| People | `get_person`, `remove_person`, `merge_people`, `get_movie_people`, `get_serie_people`, `get_book_people` |
-| Series | `create_serie`, `remove_serie`, `set_episode_watched`, `set_episode_progress`, `add_searched_episode_media` |
+| Tags | `create_tag`, `update_tag` (rename, move, alternative names, external ids), `merge_tag`, `remove_tag` |
+| People | `get_person`, `create_person`, `update_person`, `remove_person`, `merge_people`, `get_movie_people`, `get_serie_people`, `get_book_people` |
+| Series | `create_serie`, `update_serie`, `remove_serie`, `set_episode_watched`, `set_episode_progress`, `add_searched_episode_media` |
 | Movies | `create_movie`, `update_movie`, `remove_movie`, `set_movie_watched`, `set_movie_progress`, `add_searched_movie_media` |
 | Books | `get_book`, `create_book`, `update_book`, `remove_book`, `set_book_watched`, `update_book_poster` |
 | Medias | `get_media_metadata`, `get_media_by_hash`, `update_media`, `set_media_progress`, `remove_medias`, `media_share_url`, `download_medias`, `download_medias_in_background` |
-| Channels | `add_tag_to_channel`, `remove_tag_from_channel`, `channel_stream_url`, `channel_hls_url`, `stop_channel_hls` |
+| Channels | `get_channels`, `add_tag_to_channel`, `remove_tag_from_channel`, `channel_stream_url`, `channel_hls_url`, `stop_channel_hls` |
+| Images | `get_serie_image`, `get_episode_image`, `get_movie_image`, `get_book_image`, `get_person_image`, `get_channel_image` (bytes), `channel_image_url` |
 | Requests through plugins | `process_request`, `process_request_bytes`, `check_request_permanent`, `add_request`, `request_share_url` |
 
-Ids, flags and dates are plain arguments; items, their changes (`TagForUpdate`, `MediaForUpdate`...) and requests (`RsRequest`, `RsGroupDownload`, in `redseat_api::rs_plugin_common_interfaces::request`) are the server's types.
+Ids, flags and dates are plain arguments; items to create (`TagForAdd`, `PersonForAdd`), their changes (`TagForUpdate`, `MediaForUpdate`...), image options (`ImageRequestOptions`) and requests (`RsRequest`, `RsGroupDownload`, in `redseat_api::rs_plugin_common_interfaces::request`) are the server's types.
 
 Coming from the TypeScript client `@redseat/api`, where a call has no method of the same name here:
 
@@ -47,7 +48,8 @@ Coming from the TypeScript client `@redseat/api`, where a call has no method of 
 | `uploadGroup(download, { spawn })` | `download_medias`, or `download_medias_in_background` with `spawn` |
 | `processRequestBlob` | `process_request_bytes` |
 | `getMediaShareUrl`, `getRequestShareUrl` | `media_share_url`, `request_share_url` |
-| `getChannelStreamUrl`, `getChannelHlsUrl` | `channel_stream_url`, `channel_hls_url` (`AuthorizedUrl`: the token is apart from the URL) |
+| `getChannelStreamUrl`, `getChannelHlsUrl`, `getChannelImageUrl` | `channel_stream_url`, `channel_hls_url`, `channel_image_url` (`AuthorizedUrl`: the token is apart from the URL) |
+| `client.get('/libraries/:id/<kind>/:id/image?...')` | `get_serie_image`, `get_movie_image`... with `ImageRequestOptions` |
 | `client.getFullUrl(path)` with `getValidAuthToken()` | `client.authorized_url(path, &[])` |
 
 ## Mirror (feature `mirror`)

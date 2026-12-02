@@ -16,16 +16,19 @@ use crate::error::{Error, Result};
 use crate::transport::{Body, Request};
 use crate::types::ItemWithRelations;
 use crate::types::book::{Book, BookForUpdate, BookQuery};
+use crate::types::channel::{Channel, ChannelQuery};
 use crate::types::deleted::{DeletedQuery, RsDeleted};
 use crate::types::episode::{Episode, EpisodeQuery};
+use crate::types::external_images::ImageType;
+use crate::types::image::{ImageRequestOptions, ImageSize};
 use crate::types::library::ServerLibraryForRead;
 use crate::types::media::{Media, MediaFileQuery, MediaForUpdate, MediaQuery, RsSort};
 use crate::types::media_progress::RsMediaProgress;
 use crate::types::movie::{Movie, MovieForUpdate, MovieQuery};
-use crate::types::person::{PeopleQuery, Person, PersonWithRoles};
+use crate::types::person::{PeopleQuery, Person, PersonForAdd, PersonForUpdate, PersonWithRoles};
 use crate::types::request_processing::RsRequestProcessing;
-use crate::types::serie::{Serie, SerieQuery};
-use crate::types::tag::{Tag, TagForUpdate, TagQuery};
+use crate::types::serie::{Serie, SerieForUpdate, SerieQuery};
+use crate::types::tag::{Tag, TagForAdd, TagForUpdate, TagQuery};
 use crate::types::view_progress::ViewProgressLigh;
 use crate::types::watched::WatchedLight;
 use rs_plugin_common_interfaces::request::{RsGroupDownload, RsRequest};
@@ -121,6 +124,19 @@ fn media_file_params(query: &MediaFileQuery) -> Vec<(String, String)> {
         params.push(("raw".to_owned(), "true".to_owned()));
     }
     params
+}
+
+/// The query parameters of an image request, as the server reads them. A `Custom`
+/// size or type is an error: the server cannot read one from a query.
+fn image_params(options: &ImageRequestOptions) -> Result<Vec<(String, String)>> {
+    if matches!(options.size, Some(ImageSize::Custom(_)))
+        || matches!(options.kind, Some(ImageType::Custom(_)))
+    {
+        return Err(Error::transport(
+            "an image request takes no custom size or type",
+        ));
+    }
+    query_params(options)
 }
 
 /// `request` with `body` as its JSON body.
@@ -270,6 +286,13 @@ impl LibraryApi {
     /// The URL of `path` on the server, with `query`. Needs an HTTP transport.
     async fn url(&self, path: &str, query: &[(String, String)]) -> Result<String> {
         Ok(self.client.authorized_url(path, query).await?.url)
+    }
+
+    /// `GET path` with `options` as its query: the bytes of an image.
+    async fn get_image(&self, path: String, options: &ImageRequestOptions) -> Result<Vec<u8>> {
+        let mut request = Request::get(path);
+        request.query = image_params(options)?;
+        Ok(self.client.request(request).await?.body)
     }
 
     /// Sets the key of the passphrase, already checked.
@@ -513,6 +536,13 @@ impl LibraryApi {
         self.get_list("/tags", query).await
     }
 
+    /// Adds a tag to the library and returns it as created. The server chooses its
+    /// `id`; `parent` puts it under another tag.
+    pub async fn create_tag(&self, tag: &TagForAdd) -> Result<Tag> {
+        let request = with_json(Request::post(self.path("/tags")), tag)?;
+        self.client.get_json_with(request).await
+    }
+
     /// Changes a tag and returns it. Only the set fields change: `name` renames it,
     /// `parent` moves it under another tag (an empty id moves it to the root), and
     /// `add_alts`, `remove_alts`, `add_otherids` and `remove_otherids` change its
@@ -545,6 +575,32 @@ impl LibraryApi {
     pub async fn get_person(&self, person_id: &str) -> Result<Option<Person>> {
         let request = Request::get(self.item_path("people", person_id, ""));
         self.client.get_json_with(request).await
+    }
+
+    /// Adds a person to the library and returns them as created. The server chooses
+    /// their `id`.
+    pub async fn create_person(&self, person: &PersonForAdd) -> Result<Person> {
+        let request = with_json(Request::post(self.path("/people")), person)?;
+        self.client.get_json_with(request).await
+    }
+
+    /// Changes a person and returns them. Only the set fields change; `add_alts`,
+    /// `remove_alts`, `add_socials`, `add_otherids`... change their alternative names,
+    /// links and external ids.
+    pub async fn update_person(&self, person_id: &str, update: &PersonForUpdate) -> Result<Person> {
+        let request = Request::patch(self.item_path("people", person_id, ""));
+        self.client.get_json_with(with_json(request, update)?).await
+    }
+
+    /// The portrait of a person, as the bytes of an image file. The server has no
+    /// other image for a person: it does not read `defaulting`.
+    pub async fn get_person_image(
+        &self,
+        person_id: &str,
+        options: &ImageRequestOptions,
+    ) -> Result<Vec<u8>> {
+        self.get_image(self.item_path("people", person_id, "/image"), options)
+            .await
     }
 
     /// Removes a person and returns them as they were. Needs the admin role on the
@@ -606,6 +662,43 @@ impl LibraryApi {
     ) -> Result<ItemWithRelations<Serie>> {
         let request = with_json(Request::post(self.path("/series")), serie)?;
         self.client.get_json_with(request).await
+    }
+
+    /// Changes a series and returns it, with its relations. Only the set fields
+    /// change. Needs the admin role on the library.
+    pub async fn update_serie(
+        &self,
+        serie_id: &str,
+        update: &SerieForUpdate,
+    ) -> Result<ItemWithRelations<Serie>> {
+        let request = Request::patch(self.item_path("series", serie_id, ""));
+        self.client.get_json_with(with_json(request, update)?).await
+    }
+
+    /// An image of a series, as the bytes of an image file: its poster, or the
+    /// `options.kind` asked. With `defaulting`, the background stands in for a missing
+    /// card.
+    pub async fn get_serie_image(
+        &self,
+        serie_id: &str,
+        options: &ImageRequestOptions,
+    ) -> Result<Vec<u8>> {
+        self.get_image(self.item_path("series", serie_id, "/image"), options)
+            .await
+    }
+
+    /// The still of an episode, as the bytes of an image file. The server does not
+    /// read `options.kind`. With `defaulting`, the card of the series, or else its
+    /// background, stands in for a missing still.
+    pub async fn get_episode_image(
+        &self,
+        serie_id: &str,
+        season: u32,
+        number: u32,
+        options: &ImageRequestOptions,
+    ) -> Result<Vec<u8>> {
+        let path = self.episode_path(serie_id, season, number, "/image");
+        self.get_image(path, options).await
     }
 
     /// Removes a series and returns it as it was. With `delete_medias`, its medias are
@@ -677,6 +770,18 @@ impl LibraryApi {
     ) -> Result<ItemWithRelations<Movie>> {
         let request = Request::patch(self.item_path("movies", movie_id, ""));
         self.client.get_json_with(with_json(request, update)?).await
+    }
+
+    /// An image of a movie, as the bytes of an image file: its poster, or the
+    /// `options.kind` asked. With `defaulting`, the background stands in for a missing
+    /// card.
+    pub async fn get_movie_image(
+        &self,
+        movie_id: &str,
+        options: &ImageRequestOptions,
+    ) -> Result<Vec<u8>> {
+        self.get_image(self.item_path("movies", movie_id, "/image"), options)
+            .await
     }
 
     /// Removes a movie and returns it as it was. With `delete_medias`, its medias are
@@ -761,6 +866,18 @@ impl LibraryApi {
         self.client.get_json_with(with_json(request, update)?).await
     }
 
+    /// An image of a book, as the bytes of an image file: its poster, or the
+    /// `options.kind` asked. With `defaulting`, the poster stands in for a missing
+    /// image of another type.
+    pub async fn get_book_image(
+        &self,
+        book_id: &str,
+        options: &ImageRequestOptions,
+    ) -> Result<Vec<u8>> {
+        self.get_image(self.item_path("books", book_id, "/image"), options)
+            .await
+    }
+
     /// Removes a book and returns it as it was. With `delete_medias`, its medias are
     /// removed too, with their files (a virtual file's source stays).
     pub async fn remove_book(&self, book_id: &str, delete_medias: bool) -> Result<Book> {
@@ -781,6 +898,36 @@ impl LibraryApi {
         request.body = Some(multipart_file(image));
         self.client.request(request).await?;
         Ok(())
+    }
+
+    /// The channels of the library matching `query`, with their tags and their
+    /// variants (one per quality). Page with `limit` and `offset`.
+    pub async fn get_channels(&self, query: &ChannelQuery) -> Result<Vec<Channel>> {
+        self.get_list("/channels", query).await
+    }
+
+    /// The logo of a channel, as the bytes of an image file. The server has no other
+    /// image for a channel: it does not read `defaulting`.
+    pub async fn get_channel_image(
+        &self,
+        channel_id: &str,
+        options: &ImageRequestOptions,
+    ) -> Result<Vec<u8>> {
+        self.get_image(self.item_path("channels", channel_id, "/image"), options)
+            .await
+    }
+
+    /// The URL of a channel's logo and a token to open it, for an image view that
+    /// fetches it itself. Needs an HTTP transport.
+    pub async fn channel_image_url(
+        &self,
+        channel_id: &str,
+        options: &ImageRequestOptions,
+    ) -> Result<AuthorizedUrl> {
+        let path = self.item_path("channels", channel_id, "/image");
+        self.client
+            .authorized_url(&path, &image_params(options)?)
+            .await
     }
 
     /// Adds a tag to a channel.
@@ -1969,6 +2116,234 @@ mod tests {
             &[("url", "https://e.com/f?a=1")],
             None,
         );
+    }
+
+    fn person_json(id: &str, name: &str) -> serde_json::Value {
+        serde_json::json!({"id": id, "name": name, "socials": null, "portrait": null,
+            "params": null, "birthday": null, "modified": 2, "added": 1, "posterv": 0,
+            "generated": false, "type": "Actor"})
+    }
+
+    #[tokio::test]
+    async fn creates_a_tag() {
+        let (api, fake) = api_answering(tag_json("t 1", "beach"));
+        let tag = TagForAdd {
+            name: "beach".into(),
+            parent: Some("t0".into()),
+            alt: Some(vec!["sea".into()]),
+            ..Default::default()
+        };
+        assert_eq!(api.create_tag(&tag).await.unwrap().id, "t 1");
+
+        let request = &fake.requests()[0];
+        assert_eq!(request.method, Method::Post);
+        assert_eq!(request.path, "/libraries/lib%201/tags");
+        let Some(Body::Json(sent)) = &request.body else {
+            panic!("no JSON body");
+        };
+        assert_eq!(sent["name"], "beach");
+        assert_eq!(sent["parent"], "t0");
+        assert_eq!(sent["alt"], serde_json::json!(["sea"]));
+        assert_eq!(sent["generated"], false);
+    }
+
+    #[tokio::test]
+    async fn creates_and_changes_people() {
+        let (api, fake) = api_answering(person_json("p 1", "Alice"));
+        let person = PersonForAdd {
+            name: "Alice".into(),
+            kind: Some(PersonType::Actor),
+            birthday: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(api.create_person(&person).await.unwrap().id, "p 1");
+        let update = PersonForUpdate {
+            name: Some("Alicia".into()),
+            add_alts: Some(vec!["Al".into()]),
+            ..Default::default()
+        };
+        let updated = api.update_person("p 1", &update).await.unwrap();
+        assert_eq!(updated.kind, Some(PersonType::Actor));
+
+        let requests = fake.requests();
+        assert_eq!(requests[0].method, Method::Post);
+        assert_eq!(requests[0].path, "/libraries/lib%201/people");
+        let Some(Body::Json(sent)) = &requests[0].body else {
+            panic!("no JSON body");
+        };
+        assert_eq!(sent["name"], "Alice");
+        assert_eq!(sent["type"], "Actor");
+        assert_eq!(sent["birthday"], 0);
+        assert_eq!(requests[1].method, Method::Patch);
+        assert_eq!(requests[1].path, "/libraries/lib%201/people/p%201");
+        let Some(Body::Json(sent)) = &requests[1].body else {
+            panic!("no JSON body");
+        };
+        assert_eq!(sent["name"], "Alicia");
+        assert_eq!(sent["addAlts"], serde_json::json!(["Al"]));
+        assert_eq!(sent["removeAlts"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn changes_a_serie() {
+        let (api, fake) = api_answering(serde_json::json!({"id": "s 1", "name": "Dark",
+            "modified": 2, "added": 1, "posterv": 0, "backgroundv": 0, "cardv": 0,
+            "relations": {"tags": [{"id": "t1"}]}}));
+        let update = SerieForUpdate {
+            name: Some("Dark".into()),
+            add_alts: Some(vec!["Dunkel".into()]),
+            year: Some(2017),
+            ..Default::default()
+        };
+        let updated = api.update_serie("s 1", &update).await.unwrap();
+        assert_eq!(updated.item.name, "Dark");
+        assert!(updated.relations.is_some());
+
+        let request = &fake.requests()[0];
+        assert_eq!(request.method, Method::Patch);
+        assert_eq!(request.path, "/libraries/lib%201/series/s%201");
+        let Some(Body::Json(sent)) = &request.body else {
+            panic!("no JSON body");
+        };
+        assert_eq!(sent["name"], "Dark");
+        assert_eq!(sent["addAlts"], serde_json::json!(["Dunkel"]));
+        assert_eq!(sent["year"], 2017);
+    }
+
+    #[tokio::test]
+    async fn lists_channels() {
+        let (api, fake) = api_answering(serde_json::json!([{"id": "c1", "name": "TF1",
+            "tvgId": "TF1.fr", "country": "FR", "tags": ["t1"], "channelNumber": 1,
+            "posterv": 2, "modified": 2, "added": 1, "variants": [{"id": "v1",
+            "channelRef": "c1", "quality": "HD", "streamUrl": "http://e.com/tf1"}]}]));
+        let query = ChannelQuery {
+            tag: Some("t1".into()),
+            limit: Some(100),
+            offset: Some(200),
+            ..Default::default()
+        };
+        let channels = api.get_channels(&query).await.unwrap();
+        assert_eq!(channels[0].name, "TF1");
+        assert_eq!(channels[0].tags, Some(vec!["t1".to_owned()]));
+        let variants = channels[0].variants.as_ref().unwrap();
+        assert_eq!(variants[0].quality.as_deref(), Some("HD"));
+
+        let request = &fake.requests()[0];
+        assert_eq!(request.method, Method::Get);
+        assert_eq!(request.path, "/libraries/lib%201/channels");
+        let mut sent = request.query.clone();
+        sent.sort();
+        let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        assert_eq!(
+            sent,
+            [
+                pair("limit", "100"),
+                pair("offset", "200"),
+                pair("tag", "t1")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetches_images() {
+        let fake = FakeTransport::new(|_| Ok(FakeTransport::bytes(b"\xff\xd8 jpeg".to_vec())));
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        let thumb = ImageRequestOptions {
+            size: Some(ImageSize::Thumb),
+            ..Default::default()
+        };
+        let backdrop = ImageRequestOptions {
+            size: Some(ImageSize::Large),
+            kind: Some(ImageType::Background),
+            defaulting: true,
+        };
+        let original = ImageRequestOptions::default();
+        assert_eq!(
+            api.get_serie_image("s 1", &backdrop).await.unwrap(),
+            b"\xff\xd8 jpeg"
+        );
+        api.get_episode_image("s 1", 2, 3, &thumb).await.unwrap();
+        api.get_movie_image("m 1", &original).await.unwrap();
+        api.get_book_image("b 1", &thumb).await.unwrap();
+        api.get_person_image("p 1", &thumb).await.unwrap();
+        api.get_channel_image("c 1", &thumb).await.unwrap();
+
+        let requests = fake.requests();
+        let sent: Vec<(&str, String)> = requests
+            .iter()
+            .map(|request| {
+                assert_eq!(request.method, Method::Get);
+                let mut query: Vec<String> = request
+                    .query
+                    .iter()
+                    .map(|(name, value)| format!("{name}={value}"))
+                    .collect();
+                query.sort();
+                (request.path.as_str(), query.join("&"))
+            })
+            .collect();
+        let thumb_query = "defaulting=false&size=thumb".to_owned();
+        assert_eq!(
+            sent,
+            [
+                (
+                    "/libraries/lib%201/series/s%201/image",
+                    "defaulting=true&size=large&type=background".to_owned()
+                ),
+                (
+                    "/libraries/lib%201/series/s%201/seasons/2/episodes/3/image",
+                    thumb_query.clone()
+                ),
+                (
+                    "/libraries/lib%201/movies/m%201/image",
+                    "defaulting=false".to_owned()
+                ),
+                ("/libraries/lib%201/books/b%201/image", thumb_query.clone()),
+                ("/libraries/lib%201/people/p%201/image", thumb_query.clone()),
+                ("/libraries/lib%201/channels/c%201/image", thumb_query),
+            ]
+        );
+
+        // The server reads no custom size or type from a query.
+        let custom = ImageRequestOptions {
+            size: Some(ImageSize::Custom(300)),
+            ..Default::default()
+        };
+        assert!(api.get_movie_image("m 1", &custom).await.is_err());
+        let custom = ImageRequestOptions {
+            kind: Some(ImageType::Custom("fanart".into())),
+            ..Default::default()
+        };
+        assert!(api.get_movie_image("m 1", &custom).await.is_err());
+        assert_eq!(fake.requests().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn gives_the_url_of_a_channel_logo() {
+        let fake = FakeTransport::new(|_| Ok(FakeTransport::bytes(Vec::new())));
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        let options = ImageRequestOptions {
+            size: Some(ImageSize::Thumb),
+            ..Default::default()
+        };
+        // Not an HTTP transport: no URL.
+        assert!(api.channel_image_url("c 1", &options).await.is_err());
+
+        fake.set_base_url("https://host:7080");
+        let logo = api.channel_image_url("c 1", &options).await.unwrap();
+        let url = url::Url::parse(&logo.url).unwrap();
+        assert_eq!(url.path(), "/libraries/lib%201/channels/c%201/image");
+        let mut query: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+        query.sort();
+        assert_eq!(
+            query,
+            [
+                ("defaulting".to_owned(), "false".to_owned()),
+                ("size".to_owned(), "thumb".to_owned())
+            ]
+        );
+        assert_eq!(logo.authorization(), "Bearer t");
+        assert!(fake.requests().is_empty());
     }
 
     #[tokio::test]

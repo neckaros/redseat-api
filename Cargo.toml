@@ -22,7 +22,7 @@ mirror = ["dep:rusqlite", "dep:tokio"]
 
 [dependencies]
 # Shared with the server, so client and server compile against the same types and crypto.
-rs-plugin-common-interfaces = "0.46.0"
+rs-plugin-common-interfaces = "0.47.0"
 redseat-crypto = "0.2.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

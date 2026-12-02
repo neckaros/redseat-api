@@ -41,19 +41,20 @@ Features: `http` and `desktop-auth` are default; `open-browser` adds `google::op
 
 `ServerApi` and `LibraryApi` port the calls that the gallery apps use (`C:\Devs\redseat-gallery`: `apps/phone`, `apps/tv`, `packages/core`), not all of the TypeScript client. The server (`C:\Devs\redseat_rust\src\routes`) is the reference for a path, a body or an answer, not the TypeScript client: they differ in places (`mediaUpdate` answers one media, `POST /people/merge` reads `sourcePersonId` and `targetPersonId`).
 
-- **Arguments**: ids, flags and dates are plain arguments (`remove_serie(id, delete_medias)`), as in `set_library_hidden`. Items, their changes (`TagForUpdate`, `MovieForUpdate`, `BookForUpdate`, `MediaForUpdate`), list queries and requests (`RsRequest`, `RsGroupDownload`) are the shared types. A call whose type is still private to the server waits for it in the shared crate.
+- **Arguments**: ids, flags and dates are plain arguments (`remove_serie(id, delete_medias)`), as in `set_library_hidden`. Items to create (`TagForAdd`, `PersonForAdd`), their changes (`TagForUpdate`, `PersonForUpdate`, `SerieForUpdate`, `MovieForUpdate`, `BookForUpdate`, `MediaForUpdate`), list queries and requests (`RsRequest`, `RsGroupDownload`) are the shared types. A call whose type is still private to the server waits for it in the shared crate.
 - **Server**: `ping`, `get_history`.
-- **Tags**: `update_tag` (one call for the TS `renameTag`, `tagChangeParent`, `tagAddAlt`...), `merge_tag`, `remove_tag`.
-- **People**: `get_person`, `remove_person`, `merge_people`, `get_movie_people`, `get_serie_people`, `get_book_people`.
-- **Series**: `create_serie`, `remove_serie`, `set_episode_watched`, `set_episode_progress`, `add_searched_episode_media`.
+- **Tags**: `create_tag`, `update_tag` (one call for the TS `renameTag`, `tagChangeParent`, `tagAddAlt`...), `merge_tag`, `remove_tag`.
+- **People**: `get_person`, `create_person`, `update_person`, `remove_person`, `merge_people`, `get_movie_people`, `get_serie_people`, `get_book_people`.
+- **Series**: `create_serie`, `update_serie`, `remove_serie`, `set_episode_watched`, `set_episode_progress`, `add_searched_episode_media`.
 - **Movies**: `create_movie`, `update_movie`, `remove_movie`, `set_movie_watched`, `set_movie_progress`, `add_searched_movie_media`.
 - **Books**: `get_book`, `create_book`, `update_book`, `remove_book`, `set_book_watched`, `update_book_poster`.
 - **Medias**: `get_media_metadata`, `get_media_by_hash`, `update_media`, `set_media_progress`, `remove_medias`, `media_share_url`, `download_medias`, `download_medias_in_background`.
-- **Channels**: `add_tag_to_channel`, `remove_tag_from_channel`, `channel_stream_url`, `channel_hls_url`, `stop_channel_hls`.
+- **Channels**: `get_channels`, `add_tag_to_channel`, `remove_tag_from_channel`, `channel_stream_url`, `channel_hls_url`, `stop_channel_hls`.
+- **Images**: `get_serie_image`, `get_episode_image`, `get_movie_image`, `get_book_image`, `get_person_image`, `get_channel_image` give the bytes; `channel_image_url` gives a URL and its token. They take the server's `ImageRequestOptions` (`size`, `type`, `defaulting`). A `Custom` size or type is refused: the server cannot read one from a query. The gallery's `v` parameter is not sent: the server does not read it, it only keys an HTTP cache.
 - **Requests through plugins**: `process_request`, `process_request_bytes`, `check_request_permanent`, `add_request`, `request_share_url`.
 - **Encryption helpers of the TS client** (`encryptText`, `decryptText`, `decryptMedia`): `redseat-crypto` has them (`crypto::encrypt_text` with `derive_text_key`, `crypto::decrypt_buffer`); nothing is added here.
 - **Image uploads** (`update_book_poster`) go as a `multipart/form-data` body built in memory and sent as `Body::Bytes` (`multipart_file` in `library.rs`): the transport knows nothing of multipart. A test reads it back with `multer`, the server's parser.
-- **Not ported yet**, used by the gallery: `createTag`, `createPerson`, `updatePerson`, `updateSerie`, the channel list and the images of series, movies, books, people, channels and episodes (their types, `TagForAdd`, `PersonForAdd`, `PersonForUpdate`, `SerieForUpdate`, `ChannelQuery`, `ImageSize` and `ImageRequestOptions`, come with `rs-plugin-common-interfaces` 0.47.0, neckaros/rs-plugin-common-interfaces#14); the search streams (`search*Stream`: their results have no shared type, the raw events come from `RedseatClient::subscribe_raw`); media uploads (`POST /medias` with a file: the transport has no streamed body or progress yet).
+- **Not ported yet**, used by the gallery: the search streams (`search*Stream`: their results have no shared type, the raw events come from `RedseatClient::subscribe_raw`); media uploads (`POST /medias` with a file: the transport has no streamed body or progress yet).
 
 ## Mirror
 
