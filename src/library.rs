@@ -5,6 +5,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use base64::Engine;
+use futures_util::StreamExt;
 use serde_json::Value;
 
 use std::time::Duration;
@@ -13,7 +14,7 @@ use crate::client::{AuthorizedUrl, RedseatClient};
 use crate::crypto::{Iv, Key};
 use crate::encrypted::EncryptedMediaReader;
 use crate::error::{Error, Result};
-use crate::transport::{Body, Request};
+use crate::transport::{Body, BoxStream, EventRequest, Request};
 use crate::types::ItemWithRelations;
 use crate::types::book::{Book, BookForUpdate, BookQuery};
 use crate::types::channel::{Channel, ChannelQuery};
@@ -31,7 +32,17 @@ use crate::types::serie::{Serie, SerieForUpdate, SerieQuery};
 use crate::types::tag::{Tag, TagForAdd, TagForUpdate, TagQuery};
 use crate::types::view_progress::ViewProgressLigh;
 use crate::types::watched::WatchedLight;
+use rs_plugin_common_interfaces::lookup::{
+    RsLookupBook, RsLookupMovie, RsLookupPerson, RsLookupPersonFilter, RsLookupSerie,
+    RsLookupSerieFilter, RsLookupTagFilter, SearchResultGroup, SseLookupSearchEvent,
+};
 use rs_plugin_common_interfaces::request::{RsGroupDownload, RsRequest};
+
+/// The results of a search that the server runs through several sources (plugins): one
+/// item per answer of a source, as it arrives. An item is an error for results that
+/// could not be read (the stream goes on) or for a broken connection (the stream
+/// ends). The stream ends when every source answered; drop it to stop the search.
+pub type SearchStream<T> = BoxStream<Result<T>>;
 
 /// Timeout of [`LibraryApi::get_media`]: a whole file can take long to download.
 pub const MEDIA_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -137,6 +148,32 @@ fn image_params(options: &ImageRequestOptions) -> Result<Vec<(String, String)>> 
         ));
     }
     query_params(options)
+}
+
+/// The query parameters of a search: those of `fields` that are set, then `sources`
+/// (source paths or plugin ids) joined in `source` when there are some.
+fn search_params(fields: &[(&str, Option<&str>)], sources: &[String]) -> Vec<(String, String)> {
+    let mut params: Vec<(String, String)> = fields
+        .iter()
+        .filter_map(|(name, value)| Some(((*name).to_owned(), (*value)?.to_owned())))
+        .collect();
+    if !sources.is_empty() {
+        params.push(("source".to_owned(), sources.join(",")));
+    }
+    params
+}
+
+/// The relation filters of a metadata search, as the JSON the server reads in its
+/// `filters` parameter. `None` without filters.
+fn lookup_filters(
+    people: &Option<Vec<RsLookupPersonFilter>>,
+    series: &Option<Vec<RsLookupSerieFilter>>,
+    tags: &Option<Vec<RsLookupTagFilter>>,
+) -> Option<String> {
+    if people.is_none() && series.is_none() && tags.is_none() {
+        return None;
+    }
+    Some(serde_json::json!({ "people": people, "series": series, "tags": tags }).to_string())
 }
 
 /// `request` with `body` as its JSON body.
@@ -293,6 +330,33 @@ impl LibraryApi {
         let mut request = Request::get(path);
         request.query = image_params(options)?;
         Ok(self.client.request(request).await?.body)
+    }
+
+    /// Opens the event stream of a search at `path` and reads its `results` events as
+    /// `T`. Other events are left out.
+    async fn search_stream<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        path: String,
+        query: Vec<(String, String)>,
+    ) -> Result<SearchStream<T>> {
+        let request = EventRequest {
+            path: path.clone(),
+            query,
+            ..Default::default()
+        };
+        let raw = self.client.subscribe_raw(request).await?;
+        Ok(Box::pin(raw.filter_map(move |item| {
+            let item = match item {
+                Ok(event) if event.event == "results" => {
+                    Some(serde_json::from_str(&event.data).map_err(|e| {
+                        Error::malformed(format!("unexpected search results: {e}"), Some(&path))
+                    }))
+                }
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            };
+            std::future::ready(item)
+        })))
     }
 
     /// Sets the key of the passphrase, already checked.
@@ -991,6 +1055,134 @@ impl LibraryApi {
         Ok(())
     }
 
+    /// Searches the library's metadata sources (plugins) for movies: by `lookup.name`,
+    /// narrowed by its `people`, `series` and `tags`. Each item is what one source
+    /// found. `sources` keeps only these sources (source paths or plugin ids; empty:
+    /// all). For more results of a source, send its `next_page_key` back in
+    /// `lookup.page_key`, with that source alone in `sources`. The server reads no
+    /// `lookup.ids` here.
+    pub async fn search_movies_stream(
+        &self,
+        lookup: &RsLookupMovie,
+        sources: &[String],
+    ) -> Result<SearchStream<SearchResultGroup>> {
+        let filters = lookup_filters(&lookup.people, &lookup.series, &lookup.tags);
+        let fields = [
+            ("name", lookup.name.as_deref()),
+            ("pageKey", lookup.page_key.as_deref()),
+            ("filters", filters.as_deref()),
+        ];
+        let query = search_params(&fields, sources);
+        self.search_stream(self.path("/movies/searchstream"), query)
+            .await
+    }
+
+    /// Searches the library's metadata sources for series, like
+    /// [`Self::search_movies_stream`].
+    pub async fn search_series_stream(
+        &self,
+        lookup: &RsLookupSerie,
+        sources: &[String],
+    ) -> Result<SearchStream<SearchResultGroup>> {
+        let filters = lookup_filters(&lookup.people, &lookup.series, &lookup.tags);
+        let fields = [
+            ("name", lookup.name.as_deref()),
+            ("pageKey", lookup.page_key.as_deref()),
+            ("filters", filters.as_deref()),
+        ];
+        let query = search_params(&fields, sources);
+        self.search_stream(self.path("/series/searchstream"), query)
+            .await
+    }
+
+    /// Searches the library's metadata sources for books, like
+    /// [`Self::search_movies_stream`], also by `lookup.author` and by the ISBN-13 of
+    /// `lookup.ids` (the only id the server reads here). The server refuses a search
+    /// with none of a name, an author, an ISBN or a filter.
+    pub async fn search_books_stream(
+        &self,
+        lookup: &RsLookupBook,
+        sources: &[String],
+    ) -> Result<SearchStream<SearchResultGroup>> {
+        let filters = lookup_filters(&lookup.people, &lookup.series, &lookup.tags);
+        let fields = [
+            ("name", lookup.name.as_deref()),
+            ("author", lookup.author.as_deref()),
+            ("isbn13", lookup.ids.as_ref().and_then(|ids| ids.isbn13())),
+            ("pageKey", lookup.page_key.as_deref()),
+            ("filters", filters.as_deref()),
+        ];
+        let query = search_params(&fields, sources);
+        self.search_stream(self.path("/books/searchstream"), query)
+            .await
+    }
+
+    /// Searches the library's metadata sources for people by `lookup.name`, like
+    /// [`Self::search_movies_stream`], without filters.
+    pub async fn search_people_stream(
+        &self,
+        lookup: &RsLookupPerson,
+        sources: &[String],
+    ) -> Result<SearchStream<SearchResultGroup>> {
+        let fields = [
+            ("name", lookup.name.as_deref()),
+            ("pageKey", lookup.page_key.as_deref()),
+        ];
+        let query = search_params(&fields, sources);
+        self.search_stream(self.path("/people/searchstream"), query)
+            .await
+    }
+
+    /// Searches the library's sources (plugins) for files of a movie. Each item is
+    /// what one source found: its `downloads`, and their requests one by one in
+    /// `results`. Add one to the library with [`Self::add_searched_movie_media`].
+    /// `name` replaces the movie's name in the search. `sources` keeps only these
+    /// sources (source paths or plugin ids; empty: all). For more results of a
+    /// source, send its `next_page_key` back in `page_key`, with that source alone
+    /// in `sources`: the server refuses a page key otherwise.
+    pub async fn search_movie_medias_stream(
+        &self,
+        movie_id: &str,
+        name: Option<&str>,
+        sources: &[String],
+        page_key: Option<&str>,
+    ) -> Result<SearchStream<SseLookupSearchEvent>> {
+        let query = search_params(&[("name", name), ("pageKey", page_key)], sources);
+        self.search_stream(self.item_path("movies", movie_id, "/searchstream"), query)
+            .await
+    }
+
+    /// Searches the library's sources for files of an episode, like
+    /// [`Self::search_movie_medias_stream`]; `name` replaces the name of the series.
+    /// Add one with [`Self::add_searched_episode_media`].
+    pub async fn search_episode_medias_stream(
+        &self,
+        serie_id: &str,
+        season: u32,
+        number: u32,
+        name: Option<&str>,
+        sources: &[String],
+        page_key: Option<&str>,
+    ) -> Result<SearchStream<SseLookupSearchEvent>> {
+        let query = search_params(&[("name", name), ("pageKey", page_key)], sources);
+        let path = self.episode_path(serie_id, season, number, "/searchstream");
+        self.search_stream(path, query).await
+    }
+
+    /// Searches the library's sources for files of a book, like
+    /// [`Self::search_movie_medias_stream`]. Add one with [`Self::download_medias`].
+    pub async fn search_book_medias_stream(
+        &self,
+        book_id: &str,
+        name: Option<&str>,
+        sources: &[String],
+        page_key: Option<&str>,
+    ) -> Result<SearchStream<SseLookupSearchEvent>> {
+        let query = search_params(&[("name", name), ("pageKey", page_key)], sources);
+        self.search_stream(self.item_path("books", book_id, "/searchstream"), query)
+            .await
+    }
+
     /// Runs a request through the library's plugins and returns it processed: a link
     /// turned into a direct one, a status that says what to do next
     /// ([`RsRequest::status`])...
@@ -1092,9 +1284,10 @@ mod tests {
     use crate::client::ClientOptions;
     use crate::cloud::ServerToken;
     use crate::test_support::FakeTransport;
-    use crate::transport::{Body, Method, Transport};
+    use crate::transport::{Body, Method, RawEvent, Transport};
     use crate::types::media::{FileType, SqlOrder};
     use crate::types::person::PersonType;
+    use rs_plugin_common_interfaces::lookup::{RsLookupMatchType, RsLookupMetadataResult};
 
     fn client(transport: Arc<dyn Transport>) -> RedseatClient {
         let client = RedseatClient::new(ClientOptions::new(transport));
@@ -2344,6 +2537,292 @@ mod tests {
         );
         assert_eq!(logo.authorization(), "Bearer t");
         assert!(fake.requests().is_empty());
+    }
+
+    fn results_event(data: serde_json::Value) -> Result<RawEvent> {
+        Ok(RawEvent {
+            event: "results".into(),
+            data: data.to_string(),
+            ..Default::default()
+        })
+    }
+
+    /// A library on a server whose next event stream gives `events`.
+    fn api_streaming(events: Vec<Result<RawEvent>>) -> (LibraryApi, Arc<FakeTransport>) {
+        let fake = FakeTransport::new(|_| Ok(FakeTransport::bytes(Vec::new())));
+        fake.set_events(events);
+        (LibraryApi::new(client(fake.clone()), library(false)), fake)
+    }
+
+    /// The path and the query of the last event stream opened.
+    fn subscribed(fake: &FakeTransport) -> (String, Vec<(String, String)>) {
+        let request = fake.subscriptions().pop().unwrap();
+        assert!(
+            request
+                .headers
+                .contains(&("Authorization".to_owned(), "Bearer t".to_owned()))
+        );
+        (request.path, request.query)
+    }
+
+    fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn streams_the_results_of_a_movie_search() {
+        let (api, fake) = api_streaming(vec![
+            results_event(serde_json::json!({
+                "sourceId": "plugin-1", "sourceName": "TMDB",
+                "results": [{
+                    "metadata": {"movie": {"id": "tmdb:348", "name": "Alien", "type": null,
+                        "year": 1979, "modified": 0, "added": 0, "posterv": 0,
+                        "backgroundv": 0, "cardv": 0}},
+                    "relations": {"tags": [{"id": "t1"}]},
+                    "matchType": "exactText"
+                }],
+                "nextPageKey": "2"
+            })),
+            // Not results: left out.
+            Ok(RawEvent {
+                event: "other".into(),
+                data: "{}".into(),
+                ..Default::default()
+            }),
+            // Results that cannot be read: an error, and the stream goes on.
+            results_event(serde_json::json!({"sourceId": "plugin-2"})),
+            results_event(serde_json::json!({
+                "sourceId": "plugin-3", "sourceName": "IMDb", "results": []
+            })),
+            Err(Error::transport("connection lost")),
+        ]);
+        let lookup = RsLookupMovie {
+            name: Some("Alien".into()),
+            people: Some(vec![RsLookupPersonFilter {
+                name: Some("Ridley Scott".into()),
+                role: Some(PersonType::Director),
+                ..Default::default()
+            }]),
+            page_key: Some("1".into()),
+            ..Default::default()
+        };
+        let sources = ["plugin-1".to_owned()];
+        let stream = api.search_movies_stream(&lookup, &sources).await.unwrap();
+        let items: Vec<_> = stream.collect().await;
+
+        assert_eq!(items.len(), 4);
+        let first = items[0].as_ref().unwrap();
+        assert_eq!(first.source_id, "plugin-1");
+        assert_eq!(first.source_name, "TMDB");
+        assert_eq!(first.data.next_page_key.as_deref(), Some("2"));
+        let result = &first.data.results[0];
+        let RsLookupMetadataResult::Movie(movie) = &result.metadata else {
+            panic!("not a movie");
+        };
+        assert_eq!(movie.name, "Alien");
+        assert_eq!(result.match_type, Some(RsLookupMatchType::ExactText));
+        assert!(result.relations.is_some());
+        assert!(items[1].is_err());
+        let third = items[2].as_ref().unwrap();
+        assert_eq!(third.source_name, "IMDb");
+        assert_eq!(third.data.next_page_key, None);
+        assert!(items[3].is_err());
+
+        let (path, query) = subscribed(&fake);
+        assert_eq!(path, "/libraries/lib%201/movies/searchstream");
+        assert_eq!(query[0], ("name".to_owned(), "Alien".to_owned()));
+        assert_eq!(query[1], ("pageKey".to_owned(), "1".to_owned()));
+        assert_eq!(query[2].0, "filters");
+        // The filters, as the server reads them: JSON in one parameter.
+        let filters: serde_json::Value = serde_json::from_str(&query[2].1).unwrap();
+        assert_eq!(
+            filters,
+            serde_json::json!({
+                "people": [{"name": "Ridley Scott", "role": "Director"}],
+                "series": null, "tags": null
+            })
+        );
+        assert_eq!(query[3], ("source".to_owned(), "plugin-1".to_owned()));
+        assert_eq!(query.len(), 4);
+        assert!(fake.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn searches_series_books_and_people() {
+        let serie = serde_json::json!({"serie": {"id": "s1", "name": "Dark", "modified": 0,
+            "added": 0, "posterv": 0, "backgroundv": 0, "cardv": 0}});
+        let book = serde_json::json!({"book": {"id": "b1", "name": "Dune", "year": 1965,
+            "modified": 0, "added": 0}});
+        let person = serde_json::json!({ "person": person_json("p1", "Frank Herbert") });
+        let event = |metadata: &serde_json::Value| {
+            vec![results_event(serde_json::json!({
+                "sourceId": "plugin-1", "sourceName": "Source",
+                "results": [{"metadata": metadata}]
+            }))]
+        };
+        let (api, fake) = api_streaming(event(&serie));
+
+        let lookup = RsLookupSerie {
+            name: Some("Dark".into()),
+            ..Default::default()
+        };
+        let stream = api.search_series_stream(&lookup, &[]).await.unwrap();
+        let items: Vec<_> = stream.collect().await;
+        let found = &items[0].as_ref().unwrap().data.results[0].metadata;
+        assert!(matches!(found, RsLookupMetadataResult::Serie(serie) if serie.name == "Dark"));
+        assert_eq!(
+            subscribed(&fake),
+            (
+                "/libraries/lib%201/series/searchstream".to_owned(),
+                pairs(&[("name", "Dark")])
+            )
+        );
+
+        fake.set_events(event(&book));
+        let mut ids = crate::types::rs_ids::RsIds::default();
+        ids.set("isbn13", "9780441172719");
+        let lookup = RsLookupBook {
+            author: Some("Frank Herbert".into()),
+            ids: Some(ids),
+            tags: Some(vec![RsLookupTagFilter {
+                name: Some("Science fiction".into()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let sources = ["plugin-1".to_owned(), "plugin-2".to_owned()];
+        let stream = api.search_books_stream(&lookup, &sources).await.unwrap();
+        let items: Vec<_> = stream.collect().await;
+        let found = &items[0].as_ref().unwrap().data.results[0].metadata;
+        assert!(matches!(found, RsLookupMetadataResult::Book(book) if book.name == "Dune"));
+        let (path, query) = subscribed(&fake);
+        assert_eq!(path, "/libraries/lib%201/books/searchstream");
+        assert_eq!(
+            query,
+            pairs(&[
+                ("author", "Frank Herbert"),
+                ("isbn13", "9780441172719"),
+                (
+                    "filters",
+                    r#"{"people":null,"series":null,"tags":[{"name":"Science fiction"}]}"#
+                ),
+                ("source", "plugin-1,plugin-2"),
+            ])
+        );
+
+        fake.set_events(event(&person));
+        let lookup = RsLookupPerson {
+            name: Some("Frank Herbert".into()),
+            page_key: Some("2".into()),
+            ..Default::default()
+        };
+        let stream = api.search_people_stream(&lookup, &[]).await.unwrap();
+        let items: Vec<_> = stream.collect().await;
+        let found = &items[0].as_ref().unwrap().data.results[0].metadata;
+        assert!(matches!(found, RsLookupMetadataResult::Person(person) if person.id == "p1"));
+        assert_eq!(
+            subscribed(&fake),
+            (
+                "/libraries/lib%201/people/searchstream".to_owned(),
+                pairs(&[("name", "Frank Herbert"), ("pageKey", "2")])
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn streams_the_files_found_for_a_movie_an_episode_and_a_book() {
+        // One source's answer, as the server sends it: the downloads, and their
+        // requests one by one.
+        let found = || {
+            vec![
+                results_event(serde_json::json!({
+                    "sourceId": "plugin-1", "sourceName": "Indexer",
+                    "results": [
+                        {"request": {"url": "https://e.com/a.cd1.mkv", "movie": "m 1"},
+                            "matchType": "exactId"},
+                        {"request": {"url": "https://e.com/a.cd2.mkv", "movie": "m 1"},
+                            "matchType": "exactId"}
+                    ],
+                    "downloads": [{
+                        "group": true,
+                        "requests": [
+                            {"url": "https://e.com/a.cd1.mkv", "movie": "m 1"},
+                            {"url": "https://e.com/a.cd2.mkv", "movie": "m 1"}
+                        ],
+                        "infos": {"movie": "m 1"},
+                        "matchType": "exactId"
+                    }],
+                    "nextPageKey": "cursor-2"
+                })),
+                results_event(serde_json::json!({
+                    "sourceId": "plugin-2", "sourceName": "Other",
+                    "results": [{"request": {"url": "https://e.com/b.mkv"}, "matchType": null}],
+                    "downloads": [{"group": false, "requests": [{"url": "https://e.com/b.mkv"}]}]
+                })),
+            ]
+        };
+        let (api, fake) = api_streaming(found());
+
+        let stream = api.search_movie_medias_stream("m 1", None, &[], None);
+        let items: Vec<_> = stream.await.unwrap().collect().await;
+        assert_eq!(items.len(), 2);
+        let first = items[0].as_ref().unwrap();
+        assert_eq!(first.source_name, "Indexer");
+        assert_eq!(first.next_page_key.as_deref(), Some("cursor-2"));
+        assert_eq!(first.results.len(), 2);
+        assert_eq!(first.results[1].request.url, "https://e.com/a.cd2.mkv");
+        assert_eq!(
+            first.results[1].match_type,
+            Some(RsLookupMatchType::ExactId)
+        );
+        assert!(first.downloads[0].group);
+        assert_eq!(first.downloads[0].requests.len(), 2);
+        let infos = first.downloads[0].infos.as_ref().unwrap();
+        assert_eq!(infos.movie.as_deref(), Some("m 1"));
+        let second = items[1].as_ref().unwrap();
+        assert_eq!(second.results[0].match_type, None);
+        assert_eq!(second.next_page_key, None);
+        assert_eq!(
+            subscribed(&fake),
+            (
+                "/libraries/lib%201/movies/m%201/searchstream".to_owned(),
+                Vec::new()
+            )
+        );
+
+        // The next results of one source, with another name.
+        fake.set_events(found());
+        let sources = ["plugin-1".to_owned()];
+        let stream = api
+            .search_episode_medias_stream("s 1", 2, 3, Some("Dark (2017)"), &sources, Some("c2"))
+            .await
+            .unwrap();
+        assert_eq!(stream.collect::<Vec<_>>().await.len(), 2);
+        assert_eq!(
+            subscribed(&fake),
+            (
+                "/libraries/lib%201/series/s%201/seasons/2/episodes/3/searchstream".to_owned(),
+                pairs(&[
+                    ("name", "Dark (2017)"),
+                    ("pageKey", "c2"),
+                    ("source", "plugin-1")
+                ])
+            )
+        );
+
+        fake.set_events(found());
+        let stream = api.search_book_medias_stream("b 1", None, &sources, None);
+        assert_eq!(stream.await.unwrap().collect::<Vec<_>>().await.len(), 2);
+        assert_eq!(
+            subscribed(&fake),
+            (
+                "/libraries/lib%201/books/b%201/searchstream".to_owned(),
+                pairs(&[("source", "plugin-1")])
+            )
+        );
     }
 
     #[tokio::test]
