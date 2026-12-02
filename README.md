@@ -31,6 +31,19 @@ The other calls of a library, and of a server (`ping`, `get_history`):
 | Channels | `get_channels`, `add_tag_to_channel`, `remove_tag_from_channel`, `channel_stream_url`, `channel_hls_url`, `stop_channel_hls` |
 | Images | `get_serie_image`, `get_episode_image`, `get_movie_image`, `get_book_image`, `get_person_image`, `get_channel_image` (bytes), `channel_image_url` |
 | Requests through plugins | `process_request`, `process_request_bytes`, `check_request_permanent`, `add_request`, `request_share_url` |
+| Searches through plugins, as streams | `search_movies_stream`, `search_series_stream`, `search_books_stream`, `search_people_stream` (metadata), `search_movie_medias_stream`, `search_episode_medias_stream`, `search_book_medias_stream` (files) |
+
+A search stream gives what each source (plugin) found as it answers, and ends when all did:
+
+```rust
+use futures_util::StreamExt;
+
+let lookup = RsLookupMovie { name: Some("Alien".into()), ..Default::default() };
+let mut results = library.search_movies_stream(&lookup, &[]).await?;
+while let Some(group) = results.next().await {
+    let group = group?; // SearchResultGroup: source_name, data.results, data.next_page_key
+}
+```
 
 Ids, flags and dates are plain arguments; items to create (`TagForAdd`, `PersonForAdd`), their changes (`TagForUpdate`, `MediaForUpdate`...), image options (`ImageRequestOptions`) and requests (`RsRequest`, `RsGroupDownload`, in `redseat_api::rs_plugin_common_interfaces::request`) are the server's types.
 

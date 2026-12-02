@@ -7,7 +7,8 @@
 //! - [`RedseatClient`]: requests to one server through a [`Transport`], with the server
 //!   token refreshed before it expires, and its events as a typed stream.
 //! - [`ServerApi`] and [`LibraryApi`]: libraries, medias and their files, tags, people,
-//!   series, movies, books, channels, watch history, requests through plugins.
+//!   series, movies, books, channels, watch history, requests and searches through
+//!   plugins.
 //! - [`http`] (feature `http`, default): the HTTP + SSE transport, and the choice of
 //!   the server address.
 //!
@@ -84,7 +85,7 @@ pub use cloud::{CloudClient, CloudServer, CloudSession, CloudUser, ServerToken};
 pub use encrypted::EncryptedMediaReader;
 pub use error::{Error, ErrorKind, Result};
 pub use events::ServerEvent;
-pub use library::{LibraryApi, MediaItem, MediaPage};
+pub use library::{LibraryApi, MediaItem, MediaPage, SearchStream};
 #[cfg(feature = "mirror")]
 pub use mirror::{Mirror, MirrorEvent, MirrorOptions};
 pub use server::ServerApi;
