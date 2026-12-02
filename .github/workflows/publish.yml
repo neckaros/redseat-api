@@ -44,10 +44,12 @@ jobs:
           targets: wasm32-unknown-unknown
       - name: Cache build
         uses: Swatinem/rust-cache@v2
-      - name: Check wasm (core and http)
+      - name: Check wasm (core, http and mirror)
         run: |
           cargo check --locked --target wasm32-unknown-unknown --no-default-features
           cargo check --locked --target wasm32-unknown-unknown --no-default-features --features http
+          cargo check --locked --target wasm32-unknown-unknown --no-default-features --features mirror
+          cargo check --locked --target wasm32-unknown-unknown --no-default-features --features http,mirror
 
   publish:
     name: Publish new version

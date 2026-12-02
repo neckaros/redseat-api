@@ -174,7 +174,7 @@ impl LibraryApi {
     }
 
     /// Sets the key of the passphrase, already checked.
-    #[cfg(any(test, all(feature = "mirror", not(target_arch = "wasm32"))))]
+    #[cfg(any(test, feature = "mirror"))]
     pub(crate) fn set_key(&self, key: Key) {
         *self.lock_key() = Some(key);
     }

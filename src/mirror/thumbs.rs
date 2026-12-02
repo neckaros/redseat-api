@@ -1,20 +1,89 @@
-//! Thumbnail files: `<thumbs>/<library>/<media>`, as the server stores them (still
-//! encrypted in an encrypted library). Their sizes and last use are in the store.
+//! Thumbnail bytes, behind [`ThumbStore`]: files ([`ThumbDir`]) on native targets,
+//! `<thumbs>/<library>/<media>`, as the server stores them (still encrypted in an
+//! encrypted library). Their sizes and last use are in the [`super::MirrorStore`].
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::error::{Error, Result};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::error::Error;
+use crate::error::Result;
+use crate::transport::MaybeSend;
 
-pub(super) struct ThumbFiles {
-    dir: PathBuf,
+/// Where the mirror keeps thumbnail bytes, by library and media id. It decides
+/// nothing: the mirror tells it what to keep and what to remove.
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+pub trait ThumbStore: MaybeSend {
+    /// The thumbnail, when it is there.
+    async fn read(&self, library: &str, media: &str) -> Option<Vec<u8>>;
+    /// Stores the thumbnail whole, replacing an earlier one: a read never gets part of
+    /// it. After an error, it is not stored.
+    async fn write(&self, library: &str, media: &str, data: &[u8]) -> Result<()>;
+    /// Removes the thumbnail. Already gone is fine.
+    async fn remove(&self, library: &str, media: &str);
+    /// Removes every thumbnail of a library.
+    async fn remove_library(&self, library: &str);
+}
+
+/// The mirror's thumbnails: their [`ThumbStore`], and the locks that keep a
+/// thumbnail and its record together.
+pub(super) struct Thumbs {
+    store: Arc<dyn ThumbStore>,
     /// Serializes storing a thumbnail with its record, per media (striped by hash).
     publishing: Vec<tokio::sync::Mutex<()>>,
 }
 
 const PUBLISH_STRIPES: usize = 64;
 
+impl Thumbs {
+    pub(super) fn new(store: Arc<dyn ThumbStore>) -> Self {
+        Thumbs {
+            store,
+            publishing: (0..PUBLISH_STRIPES)
+                .map(|_| tokio::sync::Mutex::new(()))
+                .collect(),
+        }
+    }
+
+    /// The lock to hold while storing the thumbnail of `media` with its record.
+    pub(super) fn publish_lock(&self, library: &str, media: &str) -> &tokio::sync::Mutex<()> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (library, media).hash(&mut hasher);
+        &self.publishing[hasher.finish() as usize % PUBLISH_STRIPES]
+    }
+
+    pub(super) async fn read(&self, library: &str, media: &str) -> Option<Vec<u8>> {
+        self.store.read(library, media).await
+    }
+
+    /// Callers hold [`Self::publish_lock`] with the record.
+    pub(super) async fn write(&self, library: &str, media: &str, data: &[u8]) -> Result<()> {
+        self.store.write(library, media, data).await
+    }
+
+    pub(super) async fn remove(&self, library: &str, media: &str) {
+        self.store.remove(library, media).await;
+    }
+
+    pub(super) async fn remove_library(&self, library: &str) {
+        self.store.remove_library(library).await;
+    }
+}
+
+/// [`ThumbStore`] in a folder: one file per thumbnail, `<dir>/<library>/<media>`.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone)]
+pub struct ThumbDir {
+    dir: PathBuf,
+}
+
 /// A file name for an id: the id itself when it is plain, else its hex form.
+#[cfg(not(target_arch = "wasm32"))]
 fn file_name(id: &str) -> String {
     let plain = !id.is_empty()
         && id.len() <= 100
@@ -30,22 +99,10 @@ fn file_name(id: &str) -> String {
     }
 }
 
-impl ThumbFiles {
-    pub(super) fn new(dir: PathBuf) -> Self {
-        ThumbFiles {
-            dir,
-            publishing: (0..PUBLISH_STRIPES)
-                .map(|_| tokio::sync::Mutex::new(()))
-                .collect(),
-        }
-    }
-
-    /// The lock to hold while storing the thumbnail of `media` with its record.
-    pub(super) fn publish_lock(&self, library: &str, media: &str) -> &tokio::sync::Mutex<()> {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (library, media).hash(&mut hasher);
-        &self.publishing[hasher.finish() as usize % PUBLISH_STRIPES]
+#[cfg(not(target_arch = "wasm32"))]
+impl ThumbDir {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        ThumbDir { dir: dir.into() }
     }
 
     fn library_dir(&self, library: &str) -> PathBuf {
@@ -55,16 +112,19 @@ impl ThumbFiles {
     fn path(&self, library: &str, media: &str) -> PathBuf {
         self.library_dir(library).join(file_name(media))
     }
+}
 
-    /// The file, when it is there.
-    pub(super) async fn read(&self, library: &str, media: &str) -> Option<Vec<u8>> {
+#[cfg(not(target_arch = "wasm32"))]
+#[async_trait::async_trait]
+impl ThumbStore for ThumbDir {
+    async fn read(&self, library: &str, media: &str) -> Option<Vec<u8>> {
         tokio::fs::read(self.path(library, media)).await.ok()
     }
 
     /// Writes the file whole: to a temporary file of its own, then renamed over the
     /// cached one. A failed replacement is an error, so no record is written for bytes
-    /// that are not there. Callers hold [`Self::publish_lock`] with the record.
-    pub(super) async fn write(&self, library: &str, media: &str, data: &[u8]) -> Result<()> {
+    /// that are not there.
+    async fn write(&self, library: &str, media: &str, data: &[u8]) -> Result<()> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let storage = |e: std::io::Error| Error::storage(format!("thumbnail cache: {e}"));
         let path = self.path(library, media);
@@ -88,19 +148,19 @@ impl ThumbFiles {
         Ok(())
     }
 
-    pub(super) async fn remove(&self, library: &str, media: &str) {
+    async fn remove(&self, library: &str, media: &str) {
         // Already gone is fine.
         let _ = tokio::fs::remove_file(self.path(library, media)).await;
     }
 
-    pub(super) async fn remove_library(&self, library: &str) {
+    async fn remove_library(&self, library: &str) {
         let _ = tokio::fs::remove_dir_all(self.library_dir(library)).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ThumbFiles, file_name};
+    use super::{ThumbDir, Thumbs, file_name};
 
     #[tokio::test]
     async fn writes_of_one_thumbnail_under_its_lock_all_succeed() {
@@ -109,7 +169,8 @@ mod tests {
             std::process::id(),
             line!()
         ));
-        let files = std::sync::Arc::new(ThumbFiles::new(dir.clone()));
+        let files =
+            std::sync::Arc::new(Thumbs::new(std::sync::Arc::new(ThumbDir::new(dir.clone()))));
         let data = vec![7u8; 64 * 1024];
         let writes: Vec<_> = (0..16)
             .map(|_| {

@@ -1,10 +1,12 @@
 //! A local copy of a server's libraries, kept in sync, read at once and offline
-//! (feature `mirror`, native only). Port of the Redseat phone app's sync
+//! (feature `mirror`). Port of the Redseat phone app's sync
 //! (`redseat-gallery` `packages/core/src/services/sync.ts`, `sse-sync.ts`).
 //!
-//! - [`Mirror::open`] opens the copy: one SQLite file per server, at a path the app
-//!   chooses, with the thumbnails in a `thumbs` folder next to it. Reads work at once,
-//!   connected or not.
+//! - [`Mirror::open`] (native targets) opens the copy: one SQLite file per server, at
+//!   a path the app chooses, with the thumbnails in a `thumbs` folder next to it, on
+//!   tokio. Reads work at once, connected or not.
+//! - [`Mirror::with_parts`] opens it on the app's own storage and runtime
+//!   ([`MirrorParts`]): on every target, the web included.
 //! - [`Mirror::connect`] starts the sync of every library in the background and applies
 //!   the server's live events. [`Mirror::disconnect`] stops it.
 //! - [`Mirror::set_priority`]: the library the user has open syncs first.
@@ -23,6 +25,8 @@
 //! - Live events are applied as they come; when the event stream reconnects, every
 //!   library catches up.
 
+mod runtime;
+#[cfg(not(target_arch = "wasm32"))]
 mod sqlite;
 mod store;
 mod sync;
@@ -38,10 +42,16 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use tokio::sync::{Notify, broadcast};
-use tokio::task::JoinHandle;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use runtime::TokioRuntime;
+pub use runtime::{BoxFuture, Runtime};
+#[cfg(not(target_arch = "wasm32"))]
 pub use sqlite::{SCHEMA_VERSION, SqliteStore};
 pub use store::{Changes, MirrorStore, Removal, SyncKind, SyncState, ThumbRecord};
+#[cfg(not(target_arch = "wasm32"))]
+pub use thumbs::ThumbDir;
+pub use thumbs::ThumbStore;
 
 use crate::client::EventOptions;
 use crate::crypto::Key;
@@ -57,7 +67,8 @@ use crate::types::movie::Movie;
 use crate::types::person::Person;
 use crate::types::serie::Serie;
 use crate::types::tag::Tag;
-use thumbs::ThumbFiles;
+use runtime::Task;
+use thumbs::Thumbs;
 
 /// Default size limit of the thumbnail cache: 1 GiB.
 pub const DEFAULT_THUMBS_LIMIT: u64 = 1024 * 1024 * 1024;
@@ -66,7 +77,8 @@ pub const DEFAULT_THUMBS_LIMIT: u64 = 1024 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct MirrorOptions {
     /// The SQLite file of this server. Its folder holds the thumbnail cache too
-    /// (`thumbs/`): give each server its own folder.
+    /// (`thumbs/`): give each server its own folder. [`Mirror::with_parts`] opens
+    /// nothing there: it only names the mirror.
     pub path: PathBuf,
     /// Size limit of the thumbnail cache, in bytes. Past it, the least recently used
     /// thumbnails are removed.
@@ -98,6 +110,19 @@ fn thumbs_dir(path: &Path) -> PathBuf {
     path.parent()
         .map(|p| p.join("thumbs"))
         .unwrap_or_else(|| PathBuf::from("thumbs"))
+}
+
+/// What a mirror stands on: where it keeps its data and how it runs its background
+/// work. [`Mirror::open`] uses SQLite, files and tokio; an app on another runtime, or
+/// in a browser, gives its own to [`Mirror::with_parts`].
+#[derive(Clone)]
+pub struct MirrorParts {
+    /// The libraries and their items, and the records of the cached thumbnails.
+    pub store: Arc<dyn MirrorStore>,
+    /// The bytes of the cached thumbnails.
+    pub thumbs: Arc<dyn ThumbStore>,
+    /// Background tasks and timers.
+    pub runtime: Arc<dyn Runtime>,
 }
 
 /// How the mirror reaches its server.
@@ -202,7 +227,8 @@ impl std::fmt::Debug for Mirror {
 
 pub(crate) struct Inner {
     store: Arc<dyn MirrorStore>,
-    thumbs: ThumbFiles,
+    thumbs: Thumbs,
+    runtime: Arc<dyn Runtime>,
     options: MirrorOptions,
     events: broadcast::Sender<MirrorEvent>,
     state: Mutex<State>,
@@ -231,13 +257,13 @@ struct State {
     retries: HashMap<String, u32>,
     priority: Option<String>,
     statuses: BTreeMap<String, LibrarySyncState>,
-    prefetch: Option<(String, JoinHandle<()>)>,
+    prefetch: Option<(String, Task)>,
 }
 
 struct Connection {
     server: ServerApi,
     apis: HashMap<String, LibraryApi>,
-    tasks: Vec<JoinHandle<()>>,
+    tasks: Vec<Task>,
 }
 
 /// The overlap of incremental syncs: the server's `after` is strict.
@@ -270,8 +296,9 @@ fn not_connected() -> Error {
 }
 
 impl Mirror {
-    /// Opens (or creates) the mirror at `options.path`. Its data reads at once, without
-    /// a connection.
+    /// Opens (or creates) the mirror at `options.path`, on tokio. Its data reads at
+    /// once, without a connection.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn open(options: MirrorOptions) -> Result<Mirror> {
         let path = options.path.clone();
         let store = tokio::task::spawn_blocking(move || SqliteStore::open(&path))
@@ -280,8 +307,26 @@ impl Mirror {
         Mirror::with_store(Arc::new(store), options).await
     }
 
-    /// A mirror on another storage. Thumbnails still go to `options.thumbs_dir()`.
+    /// A mirror on another storage, on tokio. Thumbnails still go to
+    /// `options.thumbs_dir()`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn with_store(store: Arc<dyn MirrorStore>, options: MirrorOptions) -> Result<Mirror> {
+        let parts = MirrorParts {
+            store,
+            thumbs: Arc::new(ThumbDir::new(options.thumbs_dir())),
+            runtime: Arc::new(TokioRuntime),
+        };
+        Mirror::with_parts(parts, options).await
+    }
+
+    /// A mirror on the storage and the runtime the app gives: for a runtime other than
+    /// tokio, and for the web. Nothing is opened at `options.path`.
+    pub async fn with_parts(parts: MirrorParts, options: MirrorOptions) -> Result<Mirror> {
+        let MirrorParts {
+            store,
+            thumbs,
+            runtime,
+        } = parts;
         let libraries = store.libraries().await?;
         let (events, _) = broadcast::channel(1024);
         let statuses = libraries
@@ -290,7 +335,8 @@ impl Mirror {
             .collect();
         let inner = Arc::new(Inner {
             store,
-            thumbs: ThumbFiles::new(options.thumbs_dir()),
+            thumbs: Thumbs::new(thumbs),
+            runtime,
             options,
             events,
             state: Mutex::new(State {
@@ -308,7 +354,8 @@ impl Mirror {
     }
 
     /// Removes the local data of a mirror (its database and thumbnails) that is not
-    /// open.
+    /// open: what [`Self::open`] made at `path`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn delete_local_data(path: &Path) -> Result<()> {
         let storage = |e: std::io::Error| Error::storage(format!("local copy: {e}"));
         for suffix in ["", "-wal", "-shm"] {
@@ -326,8 +373,9 @@ impl Mirror {
     }
 
     /// Connects to the server: syncs every library in the background, the priority one
-    /// first, and applies live events. Replaces an earlier connection. Call it from a
-    /// tokio runtime.
+    /// first, and applies live events. Replaces an earlier connection. A mirror on
+    /// tokio ([`Self::open`], [`Self::with_store`]) must be connected from a tokio
+    /// runtime.
     pub fn connect(&self, server: ServerApi) {
         self.disconnect();
         let inner = &self.inner;
@@ -350,13 +398,16 @@ impl Mirror {
                     (library.id.clone(), api)
                 })
                 .collect();
-            let mut tasks = vec![tokio::spawn(run_connection(
-                inner.clone(),
-                server.clone(),
-                epoch,
-            ))];
+            let runtime = inner.runtime.as_ref();
+            let mut tasks = vec![runtime::spawn(
+                runtime,
+                Box::pin(run_connection(inner.clone(), server.clone(), epoch)),
+            )];
             for _ in 0..inner.options.concurrency.max(1) {
-                tasks.push(tokio::spawn(run_worker(inner.clone(), epoch)));
+                tasks.push(runtime::spawn(
+                    runtime,
+                    Box::pin(run_worker(inner.clone(), epoch)),
+                ));
             }
             // Another clone's `connect` may have come in since `disconnect` above: the
             // connection replaced here stops too.
@@ -420,8 +471,7 @@ impl Mirror {
     /// the libraries to queue. Returns at once when not connected.
     pub async fn wait_idle(&self) {
         loop {
-            let notified = self.inner.idle.notified();
-            tokio::pin!(notified);
+            let mut notified = std::pin::pin!(self.inner.idle.notified());
             notified.as_mut().enable();
             {
                 let state = self.inner.lock();
@@ -848,14 +898,15 @@ impl Inner {
         // Weak: a pending retry does not keep a dropped mirror alive.
         let inner = Arc::downgrade(self);
         let library = library.to_owned();
-        tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
+        let sleep = self.runtime.sleep(delay);
+        self.runtime.spawn(Box::pin(async move {
+            sleep.await;
             if let Some(inner) = inner.upgrade()
                 && inner.lock().epoch == epoch
             {
                 inner.enqueue(&library, false);
             }
-        });
+        }));
     }
 
     fn done(&self, library: &str, epoch: u64) {
@@ -983,7 +1034,7 @@ impl Inner {
         }
         let inner = self.clone();
         let id = library.to_owned();
-        let task = tokio::spawn(async move {
+        let prefetch = Box::pin(async move {
             let query = MediaQuery {
                 sort: crate::types::media::RsSort::Added,
                 limit: Some(count),
@@ -1001,6 +1052,7 @@ impl Inner {
                 let _ = inner.thumb_raw(&id, &media.item).await;
             }
         });
+        let task = runtime::spawn(self.runtime.as_ref(), prefetch);
         if let Some((_, previous)) = state.prefetch.replace((library.to_owned(), task)) {
             previous.abort();
         }
@@ -1010,8 +1062,7 @@ impl Inner {
 /// Syncs queued libraries until the connection ends.
 async fn run_worker(inner: Arc<Inner>, epoch: u64) {
     loop {
-        let notified = inner.queue_changed.notified();
-        tokio::pin!(notified);
+        let mut notified = std::pin::pin!(inner.queue_changed.notified());
         notified.as_mut().enable();
         let next = match inner.next(epoch) {
             None => return,
@@ -1058,18 +1109,18 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
         inner.set_connection(ConnectionState::Connecting);
         // Events first, so nothing changes unseen between the stream and the sync. A
         // server that never answers the subscription must not hold the sync back.
-        let stream = match tokio::time::timeout(
+        let stream = runtime::timeout(
+            inner.runtime.as_ref(),
             SUBSCRIBE_TIMEOUT,
             server.client().subscribe_events(EventOptions::default()),
         )
         .await
-        {
-            Ok(stream) => stream,
-            Err(_) => Err(Error::Timeout {
+        .unwrap_or_else(|| {
+            Err(Error::Timeout {
                 message: "the server did not open the event stream".to_owned(),
                 path: None,
-            }),
-        };
+            })
+        });
         match inner.refresh_libraries(&server, epoch).await {
             Err(error) => {
                 inner.set_connecting(epoch, false);
@@ -1103,7 +1154,7 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
                 }
             }
         }
-        tokio::time::sleep(delay).await;
+        inner.runtime.sleep(delay).await;
         delay = (delay * 2).min(MAX_RECONNECT_DELAY);
     }
 }

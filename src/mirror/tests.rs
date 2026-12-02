@@ -1513,3 +1513,98 @@ async fn prefetches_thumbnails_of_the_priority_library() {
         ]
     );
 }
+
+/// Thumbnails in memory.
+#[derive(Default)]
+struct MemoryThumbs(Mutex<HashMap<(String, String), Vec<u8>>>);
+
+#[async_trait::async_trait]
+impl ThumbStore for MemoryThumbs {
+    async fn read(&self, library: &str, media: &str) -> Option<Vec<u8>> {
+        let key = (library.to_owned(), media.to_owned());
+        self.0.lock().unwrap().get(&key).cloned()
+    }
+
+    async fn write(&self, library: &str, media: &str, data: &[u8]) -> crate::Result<()> {
+        let key = (library.to_owned(), media.to_owned());
+        self.0.lock().unwrap().insert(key, data.to_vec());
+        Ok(())
+    }
+
+    async fn remove(&self, library: &str, media: &str) {
+        let key = (library.to_owned(), media.to_owned());
+        self.0.lock().unwrap().remove(&key);
+    }
+
+    async fn remove_library(&self, library: &str) {
+        self.0.lock().unwrap().retain(|(l, _), _| l != library);
+    }
+}
+
+/// Tokio, counting what the mirror asks of it.
+#[derive(Default)]
+struct CountingRuntime {
+    tasks: std::sync::atomic::AtomicUsize,
+    sleeps: std::sync::atomic::AtomicUsize,
+}
+
+impl Runtime for CountingRuntime {
+    fn spawn(&self, future: BoxFuture<()>) {
+        self.tasks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::spawn(future);
+    }
+
+    fn sleep(&self, duration: Duration) -> BoxFuture<()> {
+        self.sleeps
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        TokioRuntime.sleep(duration)
+    }
+}
+
+#[tokio::test]
+async fn runs_on_the_storage_and_the_runtime_it_is_given() {
+    let dir = TempDir::new();
+    let path = dir.0.join("server").join("mirror.db");
+    let thumbs = Arc::new(MemoryThumbs::default());
+    let runtime = Arc::new(CountingRuntime::default());
+    let parts = MirrorParts {
+        store: Arc::new(SqliteStore::open(&path).unwrap()),
+        thumbs: thumbs.clone(),
+        runtime: runtime.clone(),
+    };
+    let options = MirrorOptions::new(&path);
+    let workers = options.concurrency;
+    let mirror = Mirror::with_parts(parts, options).await.unwrap();
+    let fake = FakeServer::new(vec![sample_library("lib")]);
+    mirror.connect(server_api(fake.clone()));
+    synced(&mirror, "lib", None).await;
+
+    // Its tasks (the connection and the sync workers) and its timers (the limit on
+    // opening the event stream) went through the given runtime.
+    let count = |counter: &std::sync::atomic::AtomicUsize| {
+        counter.load(std::sync::atomic::Ordering::SeqCst)
+    };
+    assert_eq!(count(&runtime.tasks), 1 + workers);
+    assert!(count(&runtime.sleeps) >= 1);
+
+    // Thumbnails go to the given store, and are read back from it offline.
+    let m1 = mirror.media(lib(), "m1").await.unwrap().unwrap().item;
+    assert_eq!(mirror.thumb(lib(), &m1).await.unwrap(), vec![1u8; 10]);
+    let key = ("lib".to_owned(), "m1".to_owned());
+    assert_eq!(thumbs.0.lock().unwrap().get(&key), Some(&vec![1u8; 10]));
+    assert!(!path.parent().unwrap().join("thumbs").exists());
+    mirror.disconnect();
+    assert_eq!(mirror.thumb(lib(), &m1).await.unwrap(), vec![1u8; 10]);
+
+    // A library removed from the server takes its thumbnails with it.
+    fake.state.lock().unwrap().libraries.clear();
+    mirror.connect(server_api(fake.clone()));
+    until("the library removal", async || {
+        mirror.libraries().await.unwrap().is_empty()
+    })
+    .await;
+    until("its thumbnails to go", async || {
+        thumbs.0.lock().unwrap().is_empty()
+    })
+    .await;
+}
