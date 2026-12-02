@@ -23,6 +23,7 @@ Used by `C:\Devs\redseat_gpui` (desktop app) and meant to be embedded in other a
 | `transport` | `api/src/transport.ts` | `Transport` trait, `Request`/`Response`, raw events |
 | `error` | `RedseatErrorKind` | One `Error` enum, `ErrorKind`, `Error::from_status` |
 | `cloud` | mobile `core/src/services/auth.ts`, `api-http/src/control-plane.ts` | Cloud sign-in (better-auth), session, server list, server token. Cloud types (`CloudServer`, `ServerToken`...) live here |
+| `call` | none | `Call<T>`: one request and the reader of its answer, without I/O. See "Calls without I/O" below |
 | `client` | `api/src/client.ts` | `RedseatClient`: auth header, token refresh before expiry and after a 401, typed `/sse` stream |
 | `server`, `library` | `api/src/server.ts`, `api/src/library.ts` | `ServerApi`, `LibraryApi`: libraries (`ServerLibraryForRead`), medias pages and count, thumbnails, passphrase, hiding a library for the user (`set_library_hidden`), whole media files (`get_media`), stream URLs for players (`media_url`), lists with `after` for a sync (tags, people, series, movies, episodes, books) and deletions (`get_deleted`). Plus the calls the gallery apps use, see "Calls" below |
 | `encrypted` | none (the TS client downloads encrypted files whole) | `EncryptedMediaReader`: the plaintext of an encrypted media by ranges, decrypting only the CBC blocks read |
@@ -56,6 +57,15 @@ Features: `http` and `desktop-auth` are default; `open-browser` adds `google::op
 - **Image uploads** (`update_book_poster`) go as a `multipart/form-data` body built in memory and sent as `Body::Bytes` (`multipart_file` in `library.rs`): the transport knows nothing of multipart. A test reads it back with `multer`, the server's parser.
 - **Search streams**: `search_movies_stream`, `search_series_stream`, `search_books_stream`, `search_people_stream` (metadata: a `SearchStream<SearchResultGroup>`) and `search_movie_medias_stream`, `search_episode_medias_stream`, `search_book_medias_stream` (files: a `SearchStream<SseLookupSearchEvent>`). The server asks several plugins and sends each one's results in a `results` event; the stream ends when the server closes it (there is no end event), and dropping it stops the search. `search_stream` in `library.rs` builds them on `RedseatClient::subscribe_raw`, like `subscribe_events`. A metadata search takes the shared lookup type of its kind (`RsLookupMovie`, `RsLookupSerie`, `RsLookupBook`, `RsLookupPerson`): its name and page key go as query parameters, and its `people`, `series` and `tags` as JSON in `filters`, as the server reads them. The server reads no `ids` from these routes, except the ISBN-13 of a book.
 - **Not ported yet**, used by the gallery: media uploads (`POST /medias` with a file: the transport has no streamed body or progress yet).
+
+## Calls without I/O
+
+Every one-request call is written once, as a builder in a `calls` module (`server::calls`, `library::calls` with the library id first, `cloud::calls`) that returns a `Call<T>`: the `Request` and a pure reader of the `Response`. The async method is `self.client.run(calls::name(...)?)`. A host that sends requests itself (Exact on the web, where the WebAssembly module can only hand over a request and read the reply later; a UniFFI binding) sends `call.request` with `Request::bearer(token)` and reads the answer with `call.parse(response)`, which maps a non-2xx status like the transports do (`Error::from_status`).
+
+- A new call: add its builder to the `calls` module, then the async method as a one-line wrapper. Do not build a request in the async method.
+- Built requests to a server carry no token: `RedseatClient` adds it, refreshes it before expiry (`ServerToken::expires_within`) and retries once after a 401. `parse` takes `&self`, so a host can read the retried answer with the same call. Cloud calls carry the session token they are given.
+- Several requests in a row: the reader of the first step gives the next `Call` (`cloud::calls::sign_in_with_google_id_token` is a `Call<Call<CloudSession>>`). Calls that need the transport's base URL (token URLs, share URLs), a key (`get_thumb`, `get_media`), several requests (`set_passphrase`), ranges or a stream stay async-only.
+- `call.rs`, the builders and their readers must build on `wasm32-unknown-unknown` without features.
 
 ## Mirror
 

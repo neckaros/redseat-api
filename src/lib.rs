@@ -11,6 +11,9 @@
 //!   plugins.
 //! - [`http`] (feature `http`, default): the HTTP + SSE transport, and the choice of
 //!   the server address.
+//! - [`Call`] and the `calls` modules ([`server::calls`], [`library::calls`],
+//!   [`cloud::calls`]): each call without its I/O, a request and the reader of its
+//!   answer, for a host that sends requests itself.
 //!
 //! The data types are the server's own, from `rs-plugin-common-interfaces`
 //! ([`types`]), and encrypted libraries use the server's own implementation, from
@@ -55,6 +58,7 @@ pub use rs_plugin_common_interfaces;
 /// Encryption of encrypted libraries, byte-compatible with the server.
 pub use redseat_crypto as crypto;
 
+pub mod call;
 pub mod client;
 pub mod cloud;
 pub mod direct;
@@ -77,6 +81,7 @@ pub mod google;
 #[cfg(test)]
 mod test_support;
 
+pub use call::Call;
 pub use client::{
     AuthorizedUrl, ClientOptions, CloudTokenSource, EventOptions, RedseatClient, ServerEventStream,
     ServerTokenSource,

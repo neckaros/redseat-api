@@ -69,7 +69,8 @@ pub enum Body {
 }
 
 /// A request. `path` is relative to the transport's base URL (`/libraries`), or absolute.
-#[derive(Debug, Clone, PartialEq)]
+/// Its `Debug` hides the `Authorization` header.
+#[derive(Clone, PartialEq)]
 pub struct Request {
     pub method: Method,
     pub path: String,
@@ -78,6 +79,31 @@ pub struct Request {
     pub body: Option<Body>,
     /// Overrides the transport's default timeout.
     pub timeout: Option<Duration>,
+}
+
+impl std::fmt::Debug for Request {
+    // Never print a token.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                if name.eq_ignore_ascii_case("authorization") {
+                    (name.as_str(), "<hidden>")
+                } else {
+                    (name.as_str(), value.as_str())
+                }
+            })
+            .collect();
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("headers", &headers)
+            .field("query", &self.query)
+            .field("body", &self.body)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl Request {

@@ -65,6 +65,29 @@ Coming from the TypeScript client `@redseat/api`, where a call has no method of 
 | `client.get('/libraries/:id/<kind>/:id/image?...')` | `get_serie_image`, `get_movie_image`... with `ImageRequestOptions` |
 | `client.getFullUrl(path)` with `getValidAuthToken()` | `client.authorized_url(path, &[])` |
 
+## Calls from a host that sends requests itself
+
+Each call also comes without its I/O, for a host that cannot run the async client (a WebAssembly module that may not block or run async code, a binding to another language): a `Call<T>` holds the `Request` to send and reads its `Response` into the typed result. `server::calls`, `library::calls` (the library id first) and `cloud::calls` build them; the async methods are these same calls run by `RedseatClient::run` and `CloudClient::run`. They need no feature, on every target.
+
+```rust
+use redseat_api::library::calls;
+
+let call = calls::get_tags(&library_id, &TagQuery::default())?;
+// The async client: the token is added and refreshed for you.
+let tags = client.run(call).await?;
+
+// A host that sends the request itself: add the server token, send, read the answer.
+let call = calls::get_tags(&library_id, &TagQuery::default())?;
+let request = call.request.clone().bearer(&token.token); // path relative to the server
+let response = send(request);                            // the host's own HTTP: status, body
+let tags = call.parse(response)?;                        // any status: 401 is ErrorKind::Unauthorized
+```
+
+- Requests to a server carry no token. A host gets one with `cloud::calls::fetch_server_token`, asks for a new one when `ServerToken::expires_within(now, margin)` says so, and after a refusal (`ErrorKind::Unauthorized`) sends the request once more with a new token: `parse` reads the second answer too. `Request`'s `Debug` hides the `Authorization` header.
+- The cloud sign-in is two requests: `cloud::calls::sign_in_with_google_id_token` exchanges the Google ID token, and its answer is the second call, which reads the new session back.
+- Files come as the server sends them: in an encrypted library, decrypt a thumbnail (`get_thumb_raw`) or a file (`get_media_file`) with `library::decrypt_media_data`.
+- Async only: the URLs with a token (`media_url`, `channel_*_url`) and the share URLs (they need the transport's base URL), `set_passphrase` (several requests and a check), `get_thumb` and `get_media` (a call then the decryption), reading encrypted media by ranges, the event and search streams, the mirror and the Google desktop sign-in.
+
 ## Mirror (feature `mirror`)
 
 A local SQLite copy of a server's libraries, kept in sync in the background and read at once, offline too, like the Redseat phone app does.

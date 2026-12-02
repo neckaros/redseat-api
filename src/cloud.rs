@@ -9,14 +9,15 @@
 //! to a Redseat server. Servers get the short-lived [`ServerToken`] instead.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::call::Call;
 use crate::error::{Error, Result};
-use crate::library::path_segment;
-use crate::transport::{Request, Response, Transport};
+use crate::transport::{Response, Transport};
 
 /// Default cloud address.
 pub const DEFAULT_CLOUD_URL: &str = "https://www.redseat.cloud";
@@ -98,6 +99,16 @@ pub struct ServerToken {
     pub expires: i64,
 }
 
+impl ServerToken {
+    /// Whether the token expires within `margin` of `now` (Unix milliseconds): time to
+    /// get a new one. [`crate::RedseatClient`] does with
+    /// [`crate::client::DEFAULT_REFRESH_THRESHOLD`].
+    pub fn expires_within(&self, now: i64, margin: Duration) -> bool {
+        let margin = i64::try_from(margin.as_millis()).unwrap_or(i64::MAX);
+        now >= self.expires.saturating_sub(margin)
+    }
+}
+
 /// Client of the Redseat cloud. Cheap to clone.
 #[derive(Clone)]
 pub struct CloudClient {
@@ -153,64 +164,31 @@ impl CloudClient {
     /// Exchanges a Google ID token for a cloud session. The token's audience must be one
     /// of the cloud's Google clients (web, TV or desktop).
     pub async fn sign_in_with_google_id_token(&self, id_token: &str) -> Result<CloudSession> {
-        let request = Request::post("/api/auth/sign-in/social").json(serde_json::json!({
-            "provider": "google",
-            "idToken": { "token": id_token },
-        }));
-        let response = self
-            .transport
-            .request(request)
-            .await
-            .map_err(sign_in_error)?;
-
-        #[derive(Deserialize)]
-        struct SignInAnswer {
-            token: Option<String>,
-        }
-        let answer: SignInAnswer = response.json()?;
-        let token = answer
-            .token
-            .filter(|t| !t.is_empty())
-            .ok_or_else(|| Error::sign_in("Sign-in failed: no session token"))?;
-        // The sign-in answer has no expiry: read the session back.
-        self.get_session(&token)
-            .await?
-            .ok_or_else(|| Error::sign_in("Sign-in failed: the new session was not found"))
+        let read_session = self
+            .run(calls::sign_in_with_google_id_token(id_token))
+            .await?;
+        self.run(read_session).await
     }
 
     /// The session of `token`, extended by the cloud when it is more than a day old.
     /// `None` when the session expired or was revoked.
     pub async fn get_session(&self, token: &str) -> Result<Option<CloudSession>> {
-        let request = Request::get("/api/auth/get-session").bearer(token);
-        let response = match self.transport.request(request).await {
-            Ok(response) => response,
-            Err(Error::Unauthorized { .. }) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        parse_session(token, &response)
+        self.run(calls::get_session(token)).await
     }
 
     /// Revokes the session on the cloud.
     pub async fn sign_out(&self, token: &str) -> Result<()> {
-        let request = Request::post("/api/auth/sign-out")
-            .bearer(token)
-            .json(serde_json::json!({}));
-        self.transport.request(request).await?;
-        Ok(())
+        self.run(calls::sign_out(token)).await
     }
 
     /// The servers of the user: owned, shared, and only saved.
     pub async fn list_servers(&self, session_token: &str) -> Result<Vec<CloudServer>> {
-        self.get_json("/api/servers", session_token).await
+        self.run(calls::list_servers(session_token)).await
     }
 
     /// One server.
     pub async fn get_server(&self, server_id: &str, session_token: &str) -> Result<CloudServer> {
-        self.get_json(
-            &format!("/api/servers/{}", path_segment(server_id)),
-            session_token,
-        )
-        .await
+        self.run(calls::get_server(server_id, session_token)).await
     }
 
     /// A token for `server_id`, to send to that server as `Authorization: Bearer`.
@@ -219,23 +197,88 @@ impl CloudClient {
         server_id: &str,
         session_token: &str,
     ) -> Result<ServerToken> {
-        self.get_json(
-            &format!("/servers/{}/token", path_segment(server_id)),
-            session_token,
-        )
-        .await
+        self.run(calls::fetch_server_token(server_id, session_token))
+            .await
     }
 
-    async fn get_json<T: serde::de::DeserializeOwned>(
-        &self,
-        path: &str,
-        session_token: &str,
-    ) -> Result<T> {
-        let response = self
-            .transport
-            .request(Request::get(path).bearer(session_token))
-            .await?;
-        response.json()
+    /// Runs `call` (one of [`calls`]): sends its request to the cloud and reads the
+    /// answer.
+    pub async fn run<T>(&self, call: Call<T>) -> Result<T> {
+        let (request, read) = call.into_parts();
+        read(self.transport.request(request).await)
+    }
+}
+
+/// The cloud calls of [`CloudClient`] as [`Call`]s, for a host that sends requests
+/// itself. Their requests carry the session token given, as `Authorization: Bearer`.
+pub mod calls {
+    use serde::Deserialize;
+
+    use super::{CloudServer, CloudSession, ServerToken, parse_session, sign_in_error};
+    use crate::call::Call;
+    use crate::error::{Error, Result};
+    use crate::library::path_segment;
+    use crate::transport::{Request, Response};
+
+    /// The first step of [`super::CloudClient::sign_in_with_google_id_token`]: the
+    /// exchange of the Google ID token. Its answer is the second step, the call that
+    /// reads the new session back (the exchange gives no expiry).
+    pub fn sign_in_with_google_id_token(id_token: &str) -> Call<Call<CloudSession>> {
+        let request = Request::post("/api/auth/sign-in/social").json(serde_json::json!({
+            "provider": "google",
+            "idToken": { "token": id_token },
+        }));
+        Call::new(request, |result| {
+            #[derive(Deserialize)]
+            struct SignInAnswer {
+                token: Option<String>,
+            }
+            let answer: SignInAnswer = result.map_err(sign_in_error)?.json()?;
+            let token = answer
+                .token
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| Error::sign_in("Sign-in failed: no session token"))?;
+            Ok(get_session(&token).map(|session| {
+                session
+                    .ok_or_else(|| Error::sign_in("Sign-in failed: the new session was not found"))
+            }))
+        })
+    }
+
+    /// [`super::CloudClient::get_session`]: `None` when the cloud refuses the token.
+    pub fn get_session(token: &str) -> Call<Option<CloudSession>> {
+        let request = Request::get("/api/auth/get-session").bearer(token);
+        let token = token.to_owned();
+        Call::new(request, move |result: Result<Response>| match result {
+            Ok(response) => parse_session(&token, &response),
+            Err(Error::Unauthorized { .. }) => Ok(None),
+            Err(error) => Err(error),
+        })
+    }
+
+    /// [`super::CloudClient::sign_out`].
+    pub fn sign_out(token: &str) -> Call<()> {
+        let request = Request::post("/api/auth/sign-out")
+            .bearer(token)
+            .json(serde_json::json!({}));
+        Call::empty(request)
+    }
+
+    /// [`super::CloudClient::list_servers`].
+    pub fn list_servers(session_token: &str) -> Call<Vec<CloudServer>> {
+        Call::json(Request::get("/api/servers").bearer(session_token))
+    }
+
+    /// [`super::CloudClient::get_server`].
+    pub fn get_server(server_id: &str, session_token: &str) -> Call<CloudServer> {
+        let path = format!("/api/servers/{}", path_segment(server_id));
+        Call::json(Request::get(path).bearer(session_token))
+    }
+
+    /// [`super::CloudClient::fetch_server_token`]: a token for `server_id`.
+    pub fn fetch_server_token(server_id: &str, session_token: &str) -> Call<ServerToken> {
+        let path = format!("/servers/{}/token", path_segment(server_id));
+        Call::json(Request::get(path).bearer(session_token))
     }
 }
 
@@ -379,6 +422,70 @@ mod tests {
                 token: "jwt".into(),
                 expires: 123
             }
+        );
+    }
+
+    fn answer(status: u16, body: serde_json::Value) -> Response {
+        Response {
+            status,
+            headers: Vec::new(),
+            body: body.to_string().into_bytes(),
+        }
+    }
+
+    #[test]
+    fn signs_in_step_by_step_without_a_transport() {
+        let exchange = calls::sign_in_with_google_id_token("gid");
+        assert_eq!(exchange.request.method, Method::Post);
+        assert_eq!(exchange.request.path, "/api/auth/sign-in/social");
+        assert_eq!(
+            exchange.request.body,
+            Some(Body::Json(serde_json::json!({
+                "provider": "google",
+                "idToken": {"token": "gid"}
+            })))
+        );
+
+        let read_back = exchange
+            .parse(answer(200, serde_json::json!({"token": "sess1"})))
+            .unwrap();
+        assert_eq!(read_back.request.path, "/api/auth/get-session");
+        assert!(
+            read_back
+                .request
+                .headers
+                .contains(&("Authorization".into(), "Bearer sess1".into()))
+        );
+        let session = read_back.parse(answer(200, session_json())).unwrap();
+        assert_eq!(session.token, "sess1");
+        assert_eq!(session.user.id, "uid1");
+
+        // A refused exchange is a sign-in error, an unknown new session too.
+        let refused = exchange
+            .parse(answer(401, serde_json::json!({"message": "Invalid token"})))
+            .unwrap_err();
+        assert_eq!(refused.kind(), crate::ErrorKind::SignIn);
+        assert_eq!(refused.to_string(), "Sign-in failed: Invalid token");
+        let missing = read_back.parse(answer(401, serde_json::Value::Null));
+        assert_eq!(missing.unwrap_err().kind(), crate::ErrorKind::SignIn);
+
+        // The server token, then when to get a new one.
+        let call = calls::fetch_server_token("srv 1", "sess1");
+        assert_eq!(call.request.path, "/servers/srv%201/token");
+        let token = call
+            .parse(answer(
+                200,
+                serde_json::json!({"token": "jwt", "expires": 10_000}),
+            ))
+            .unwrap();
+        let margin = Duration::from_secs(5);
+        assert!(!token.expires_within(4_999, margin));
+        assert!(token.expires_within(5_000, margin));
+        assert_eq!(
+            calls::get_session("old")
+                .parse(answer(401, serde_json::Value::Null))
+                .unwrap(),
+            None
         );
     }
 }
