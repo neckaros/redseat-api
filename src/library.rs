@@ -20,7 +20,7 @@ use crate::types::deleted::{DeletedQuery, RsDeleted};
 use crate::types::episode::{Episode, EpisodeQuery};
 use crate::types::library::ServerLibraryForRead;
 use crate::types::media::{Media, MediaFileQuery, MediaQuery, RsSort};
-use crate::types::movie::{Movie, MovieQuery};
+use crate::types::movie::{Movie, MovieForUpdate, MovieQuery};
 use crate::types::person::{PeopleQuery, Person, PersonWithRoles};
 use crate::types::serie::{Serie, SerieQuery};
 use crate::types::tag::{Tag, TagForUpdate, TagQuery};
@@ -532,6 +532,57 @@ impl LibraryApi {
     /// [`Self::get_tags`].
     pub async fn get_movies(&self, query: &MovieQuery) -> Result<Vec<ItemWithRelations<Movie>>> {
         self.get_list("/movies", query).await
+    }
+
+    /// Adds a movie to the library, with its relations (tags, people), and returns it
+    /// as created. The server chooses its `id`, and refuses a movie whose external
+    /// ids (imdb, tmdb...) the library already has.
+    pub async fn create_movie(
+        &self,
+        movie: &ItemWithRelations<Movie>,
+    ) -> Result<ItemWithRelations<Movie>> {
+        let request = with_json(Request::post(self.path("/movies")), movie)?;
+        self.client.get_json_with(request).await
+    }
+
+    /// Changes a movie and returns it, with its relations. Only the set fields change.
+    pub async fn update_movie(
+        &self,
+        movie_id: &str,
+        update: &MovieForUpdate,
+    ) -> Result<ItemWithRelations<Movie>> {
+        let request = Request::patch(self.item_path("movies", movie_id, ""));
+        self.client.get_json_with(with_json(request, update)?).await
+    }
+
+    /// Removes a movie and returns it as it was. With `delete_medias`, its medias are
+    /// removed too, with their files (a virtual file's source stays).
+    pub async fn remove_movie(&self, movie_id: &str, delete_medias: bool) -> Result<Movie> {
+        self.remove_title("movies", movie_id, delete_medias).await
+    }
+
+    /// Marks a movie watched by the user at `date` (Unix milliseconds), or not watched
+    /// with a `date` of 0.
+    pub async fn set_movie_watched(&self, movie_id: &str, date: i64) -> Result<()> {
+        let path = self.item_path("movies", movie_id, "/watched");
+        self.post_watched(path, date).await
+    }
+
+    /// Saves how far the user is in a movie. The server stores `progress` as given.
+    pub async fn set_movie_progress(&self, movie_id: &str, progress: u64) -> Result<()> {
+        let path = self.item_path("movies", movie_id, "/progress");
+        self.post_progress(path, progress).await
+    }
+
+    /// Adds a file found by a source search to a movie: the server downloads
+    /// `request` and returns the media created.
+    pub async fn add_searched_movie_media(
+        &self,
+        movie_id: &str,
+        request: &RsRequest,
+    ) -> Result<Media> {
+        let path = self.item_path("movies", movie_id, "/search");
+        self.post_searched_media(path, request).await
     }
 
     /// The episodes of the library matching `query` (of all series without
@@ -1159,6 +1210,92 @@ mod tests {
             panic!("no JSON body");
         };
         assert_eq!(sent["url"], "https://example.com/e.mkv");
+    }
+
+    #[tokio::test]
+    async fn creates_changes_and_removes_movies() {
+        let (api, fake) = api_answering(serde_json::json!({"id": "m 1", "name": "Alien",
+            "type": null, "year": 1979, "modified": 2, "added": 1, "posterv": 0,
+            "backgroundv": 0, "cardv": 0, "relations": {"tags": [{"id": "t1"}]}}));
+        let movie = ItemWithRelations {
+            item: Movie {
+                name: "Alien".into(),
+                ..Default::default()
+            },
+            relations: None,
+        };
+        assert_eq!(api.create_movie(&movie).await.unwrap().item.id, "m 1");
+        let update = MovieForUpdate {
+            name: Some("Aliens".into()),
+            ..Default::default()
+        };
+        let updated = api.update_movie("m 1", &update).await.unwrap();
+        assert!(updated.relations.is_some());
+        assert_eq!(
+            api.remove_movie("m 1", false).await.unwrap().year,
+            Some(1979)
+        );
+
+        let requests = fake.requests();
+        assert_eq!(requests[0].method, Method::Post);
+        assert_eq!(requests[0].path, "/libraries/lib%201/movies");
+        let Some(Body::Json(sent)) = &requests[0].body else {
+            panic!("no JSON body");
+        };
+        assert_eq!(sent["name"], "Alien");
+        assert_eq!(requests[1].method, Method::Patch);
+        assert_eq!(requests[1].path, "/libraries/lib%201/movies/m%201");
+        let Some(Body::Json(sent)) = &requests[1].body else {
+            panic!("no JSON body");
+        };
+        assert_eq!(sent["name"], "Aliens");
+        assert_sent(
+            &requests[2],
+            Method::Delete,
+            "/libraries/lib%201/movies/m%201",
+            &[("deleteMedias", "false")],
+            None,
+        );
+    }
+
+    #[tokio::test]
+    async fn sets_movie_history_and_adds_a_searched_file() {
+        let fake = FakeTransport::new(|request| {
+            Ok(if request.path.ends_with("/search") {
+                FakeTransport::json(media_json("m1", 100))
+            } else {
+                FakeTransport::bytes(Vec::new())
+            })
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        api.set_movie_watched("m 1", 0).await.unwrap();
+        api.set_movie_progress("m 1", 42).await.unwrap();
+        let request = RsRequest {
+            url: "https://example.com/m.mkv".into(),
+            ..Default::default()
+        };
+        let media = api.add_searched_movie_media("m 1", &request).await.unwrap();
+        assert_eq!(media.id, "m1");
+
+        let requests = fake.requests();
+        let movie = "/libraries/lib%201/movies/m%201";
+        assert_sent(
+            &requests[0],
+            Method::Post,
+            &format!("{movie}/watched"),
+            &[],
+            Some(serde_json::json!({"date": 0})),
+        );
+        assert_sent(
+            &requests[1],
+            Method::Post,
+            &format!("{movie}/progress"),
+            &[],
+            Some(serde_json::json!({"progress": 42})),
+        );
+        assert_eq!(requests[2].method, Method::Post);
+        assert_eq!(requests[2].path, format!("{movie}/search"));
+        assert_eq!(requests[2].timeout, Some(DOWNLOAD_TIMEOUT));
     }
 
     #[tokio::test]
