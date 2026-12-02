@@ -24,7 +24,7 @@ Used by `C:\Devs\redseat_gpui` (desktop app) and meant to be embedded in other a
 | `error` | `RedseatErrorKind` | One `Error` enum, `ErrorKind`, `Error::from_status` |
 | `cloud` | mobile `core/src/services/auth.ts`, `api-http/src/control-plane.ts` | Cloud sign-in (better-auth), session, server list, server token. Cloud types (`CloudServer`, `ServerToken`...) live here |
 | `client` | `api/src/client.ts` | `RedseatClient`: auth header, token refresh before expiry and after a 401, typed `/sse` stream |
-| `server`, `library` | `api/src/server.ts`, `api/src/library.ts` | `ServerApi`, `LibraryApi`: libraries (`ServerLibraryForRead`), medias pages and count, thumbnails, passphrase, whole media files (`get_media`), stream URLs for players (`media_url`), lists with `after` for a sync (tags, people, series, movies, episodes, books) and deletions (`get_deleted`) |
+| `server`, `library` | `api/src/server.ts`, `api/src/library.ts` | `ServerApi`, `LibraryApi`: libraries (`ServerLibraryForRead`), medias pages and count, thumbnails, passphrase, hiding a library for the user (`set_library_hidden`), whole media files (`get_media`), stream URLs for players (`media_url`), lists with `after` for a sync (tags, people, series, movies, episodes, books) and deletions (`get_deleted`) |
 | `encrypted` | none (the TS client downloads encrypted files whole) | `EncryptedMediaReader`: the plaintext of an encrypted media by ranges, decrypting only the CBC blocks read |
 | `events` | `api/src/sse-types.ts` | `ServerEvent`, server event names |
 | `sse` | `api-http/src/sse-fetch.ts` | SSE parsing, transport-neutral |
@@ -46,6 +46,7 @@ Features: `http` and `desktop-auth` are default; `open-browser` adds `google::op
 - **Sync** (`sync.rs`): per library, kinds in `SyncKind::ALL` order. A kind without a watermark is fetched in full, then what was not fetched again is removed (rows carry the `generation` of the sync state). With a watermark, `after = watermark - 1 ms` (the server's `after` is strict). Medias page by `modified` with the server's page keys (`<modified>|<id>`), the others by `limit`/`offset`, deletions last (an item modified after its deletion date came back and is kept). Writes never replace a newer `modified` (a live event may have landed first).
 - **Scheduling** (`mod.rs`): `connect` starts `concurrency` workers on a queue. `set_priority` moves a library to the front; a running sync finishes first. Each (re)connection of the event stream refreshes the library list and queues every library (the catch-up).
 - **Encrypted libraries**: stored as sent; thumbnails stay encrypted on disk and are decrypted on read with the key from `set_passphrase` (checked on a cached thumbnail, else with the server).
+- **Hidden libraries**: the list keeps them, with `hidden` set (the user's preference, from the server). `Mirror::set_library_hidden` calls `ServerApi::set_library_hidden` (`POST /users/me/hidelibrary` or `unhidelibrary`), then updates the stored library and sends `MirrorEvent::Libraries`: the server sends no event for it.
 - Not mirrored: watch history, channels, and the `media_progress` and `media_rating` events (per user; the medias the next sync brings carry the requesting user's values).
 
 ## Commands
