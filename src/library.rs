@@ -781,6 +781,67 @@ impl LibraryApi {
         Ok(())
     }
 
+    /// Adds a tag to a channel.
+    pub async fn add_tag_to_channel(&self, channel_id: &str, tag_id: &str) -> Result<()> {
+        let request = Request::post(self.item_path("channels", channel_id, "/tags"))
+            .json(serde_json::json!({ "tagId": tag_id }));
+        self.client.request(request).await?;
+        Ok(())
+    }
+
+    /// Removes a tag from a channel.
+    pub async fn remove_tag_from_channel(&self, channel_id: &str, tag_id: &str) -> Result<()> {
+        let rest = format!("/tags/{}", path_segment(tag_id));
+        let request = Request::delete(self.item_path("channels", channel_id, &rest));
+        self.client.request(request).await?;
+        Ok(())
+    }
+
+    /// The URL of a channel's stream and a token to open it, for a player. `quality`
+    /// picks one of the channel's variants; without it the server picks the best.
+    /// Needs an HTTP transport.
+    pub async fn channel_stream_url(
+        &self,
+        channel_id: &str,
+        quality: Option<&str>,
+    ) -> Result<AuthorizedUrl> {
+        self.channel_url(channel_id, "/stream", quality).await
+    }
+
+    /// The URL of a channel's HLS playlist and a token to open it, for players that
+    /// need HLS: the server starts converting the stream when the playlist is read.
+    /// Stop it with [`Self::stop_channel_hls`]. Needs an HTTP transport.
+    pub async fn channel_hls_url(
+        &self,
+        channel_id: &str,
+        quality: Option<&str>,
+    ) -> Result<AuthorizedUrl> {
+        self.channel_url(channel_id, "/hls/playlist.m3u8", quality)
+            .await
+    }
+
+    async fn channel_url(
+        &self,
+        channel_id: &str,
+        rest: &str,
+        quality: Option<&str>,
+    ) -> Result<AuthorizedUrl> {
+        let query: Vec<(String, String)> = quality
+            .map(|quality| ("quality".to_owned(), quality.to_owned()))
+            .into_iter()
+            .collect();
+        let path = self.item_path("channels", channel_id, rest);
+        self.client.authorized_url(&path, &query).await
+    }
+
+    /// Stops the HLS conversion of a channel, started by reading
+    /// [`Self::channel_hls_url`].
+    pub async fn stop_channel_hls(&self, channel_id: &str) -> Result<()> {
+        let request = Request::delete(self.item_path("channels", channel_id, "/hls"));
+        self.client.request(request).await?;
+        Ok(())
+    }
+
     /// What was deleted from the library: with `after`, strictly after it (Unix
     /// milliseconds). Page with `limit` and `offset`.
     pub async fn get_deleted(&self, query: &DeletedQuery) -> Result<Vec<RsDeleted>> {
@@ -1719,6 +1780,50 @@ mod tests {
         assert_eq!(requests[0].timeout, Some(DOWNLOAD_TIMEOUT));
         assert_eq!(requests[2].query, [("spawn".to_owned(), "true".to_owned())]);
         assert_eq!(requests[2].timeout, None);
+    }
+
+    #[tokio::test]
+    async fn tags_channels_and_gives_their_stream_urls() {
+        let (api, fake) = api_answering(serde_json::json!({"status": "ok"}));
+        api.add_tag_to_channel("c 1", "t 1").await.unwrap();
+        api.remove_tag_from_channel("c 1", "t 1").await.unwrap();
+        api.stop_channel_hls("c 1").await.unwrap();
+
+        let requests = fake.requests();
+        let channel = "/libraries/lib%201/channels/c%201";
+        assert_sent(
+            &requests[0],
+            Method::Post,
+            &format!("{channel}/tags"),
+            &[],
+            Some(serde_json::json!({"tagId": "t 1"})),
+        );
+        assert_sent(
+            &requests[1],
+            Method::Delete,
+            &format!("{channel}/tags/t%201"),
+            &[],
+            None,
+        );
+        assert_sent(
+            &requests[2],
+            Method::Delete,
+            &format!("{channel}/hls"),
+            &[],
+            None,
+        );
+
+        // Not an HTTP transport: no URL.
+        assert!(api.channel_stream_url("c 1", None).await.is_err());
+        fake.set_base_url("https://host:7080");
+        let stream = api.channel_stream_url("c 1", None).await.unwrap();
+        assert_eq!(stream.url, format!("https://host:7080{channel}/stream"));
+        assert_eq!(stream.authorization(), "Bearer t");
+        let hls = api.channel_hls_url("c 1", Some("720p")).await.unwrap();
+        assert_eq!(
+            hls.with_token_query(),
+            format!("https://host:7080{channel}/hls/playlist.m3u8?quality=720p&token=t")
+        );
     }
 
     #[tokio::test]
