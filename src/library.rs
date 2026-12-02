@@ -21,7 +21,7 @@ use crate::types::episode::{Episode, EpisodeQuery};
 use crate::types::library::ServerLibraryForRead;
 use crate::types::media::{Media, MediaFileQuery, MediaQuery, RsSort};
 use crate::types::movie::{Movie, MovieQuery};
-use crate::types::person::{PeopleQuery, Person};
+use crate::types::person::{PeopleQuery, Person, PersonWithRoles};
 use crate::types::serie::{Serie, SerieQuery};
 use crate::types::tag::{Tag, TagForUpdate, TagQuery};
 
@@ -370,6 +370,56 @@ impl LibraryApi {
         self.get_list("/people", query).await
     }
 
+    /// One person, `None` when the library has no person with this id.
+    pub async fn get_person(&self, person_id: &str) -> Result<Option<Person>> {
+        let request = Request::get(self.item_path("people", person_id, ""));
+        self.client.get_json_with(request).await
+    }
+
+    /// Removes a person and returns them as they were. Needs the admin role on the
+    /// library.
+    pub async fn remove_person(&self, person_id: &str) -> Result<Person> {
+        let request = Request::delete(self.item_path("people", person_id, ""));
+        self.client.get_json_with(request).await
+    }
+
+    /// Merges the person `source` into the person `target`, who gets their faces;
+    /// `source` is then removed. Returns the number of faces moved. Needs the admin
+    /// role on the library.
+    pub async fn merge_people(&self, source: &str, target: &str) -> Result<u64> {
+        #[derive(serde::Deserialize)]
+        struct Merged {
+            faces_transferred: u64,
+        }
+        let request = Request::post(self.path("/people/merge")).json(serde_json::json!({
+            "sourcePersonId": source,
+            "targetPersonId": target,
+        }));
+        let merged: Merged = self.client.get_json_with(request).await?;
+        Ok(merged.faces_transferred)
+    }
+
+    /// The people of a title (`kind`: `movies`, `series` or `books`), with their roles.
+    async fn get_title_people(&self, kind: &str, id: &str) -> Result<Vec<PersonWithRoles>> {
+        let request = Request::get(self.item_path(kind, id, "/people"));
+        self.client.get_json_with(request).await
+    }
+
+    /// The people of a movie (cast and crew), with their roles in it.
+    pub async fn get_movie_people(&self, movie_id: &str) -> Result<Vec<PersonWithRoles>> {
+        self.get_title_people("movies", movie_id).await
+    }
+
+    /// The people of a series (cast and crew), with their roles in it.
+    pub async fn get_serie_people(&self, serie_id: &str) -> Result<Vec<PersonWithRoles>> {
+        self.get_title_people("series", serie_id).await
+    }
+
+    /// The people of a book (authors...), with their roles in it.
+    pub async fn get_book_people(&self, book_id: &str) -> Result<Vec<PersonWithRoles>> {
+        self.get_title_people("books", book_id).await
+    }
+
     /// The series of the library matching `query`, with their relations, like
     /// [`Self::get_tags`].
     pub async fn get_series(&self, query: &SerieQuery) -> Result<Vec<ItemWithRelations<Serie>>> {
@@ -443,6 +493,7 @@ mod tests {
     use crate::test_support::FakeTransport;
     use crate::transport::{Body, Method, Transport};
     use crate::types::media::{FileType, SqlOrder};
+    use crate::types::person::PersonType;
 
     fn client(transport: Arc<dyn Transport>) -> RedseatClient {
         let client = RedseatClient::new(ClientOptions::new(transport));
@@ -869,6 +920,61 @@ mod tests {
             &[],
             None,
         );
+    }
+
+    #[tokio::test]
+    async fn reads_removes_and_merges_people() {
+        let fake = FakeTransport::new(|request| {
+            Ok(FakeTransport::json(match request.path.as_str() {
+                "/libraries/lib%201/people/missing" => serde_json::Value::Null,
+                "/libraries/lib%201/people/merge" => {
+                    serde_json::json!({"status": "merged", "faces_transferred": 4})
+                }
+                "/libraries/lib%201/people/p%201" => {
+                    serde_json::json!({"id": "p 1", "name": "Alice", "socials": null,
+                        "portrait": null, "params": null, "birthday": null, "modified": 2,
+                        "added": 1, "posterv": 0, "generated": false, "type": "Actor"})
+                }
+                // A person of a title: the person, with their roles in it.
+                _ => serde_json::json!([{"id": "p 1", "name": "Alice", "socials": null,
+                    "portrait": null, "params": null, "birthday": null, "modified": 2,
+                    "added": 1, "posterv": 0, "generated": false,
+                    "roles": ["Actor"], "characters": ["Ripley"], "rank": 0}]),
+            }))
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        let person = api.get_person("p 1").await.unwrap().unwrap();
+        assert_eq!(person.name, "Alice");
+        assert_eq!(person.kind, Some(PersonType::Actor));
+        assert_eq!(api.get_person("missing").await.unwrap(), None);
+        assert_eq!(api.remove_person("p 1").await.unwrap().id, "p 1");
+        assert_eq!(api.merge_people("p 1", "p2").await.unwrap(), 4);
+        let cast = api.get_movie_people("m 1").await.unwrap();
+        assert_eq!(cast[0].person.name, "Alice");
+        assert_eq!(cast[0].roles, Some(vec![PersonType::Actor]));
+        assert_eq!(cast[0].characters, Some(vec!["Ripley".to_owned()]));
+        api.get_serie_people("s 1").await.unwrap();
+        api.get_book_people("b 1").await.unwrap();
+
+        let requests = fake.requests();
+        let person = "/libraries/lib%201/people/p%201";
+        assert_sent(&requests[0], Method::Get, person, &[], None);
+        assert_sent(&requests[2], Method::Delete, person, &[], None);
+        assert_sent(
+            &requests[3],
+            Method::Post,
+            "/libraries/lib%201/people/merge",
+            &[],
+            Some(serde_json::json!({"sourcePersonId": "p 1", "targetPersonId": "p2"})),
+        );
+        let people = [
+            "/libraries/lib%201/movies/m%201/people",
+            "/libraries/lib%201/series/s%201/people",
+            "/libraries/lib%201/books/b%201/people",
+        ];
+        for (request, path) in requests[4..].iter().zip(people) {
+            assert_sent(request, Method::Get, path, &[], None);
+        }
     }
 
     #[tokio::test]
