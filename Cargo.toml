@@ -52,6 +52,8 @@ futures-timer = { version = "3.0.3", features = ["wasm-bindgen"], optional = tru
 
 [dev-dependencies]
 tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs"] }
+# The multipart parser of the server (through axum), to check the bodies of image uploads.
+multer = "3.1"
 
 [[example]]
 name = "sign_in"

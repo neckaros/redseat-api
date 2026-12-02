@@ -13,9 +13,9 @@ use crate::client::{AuthorizedUrl, RedseatClient};
 use crate::crypto::{Iv, Key};
 use crate::encrypted::EncryptedMediaReader;
 use crate::error::{Error, Result};
-use crate::transport::Request;
+use crate::transport::{Body, Request};
 use crate::types::ItemWithRelations;
-use crate::types::book::{Book, BookQuery};
+use crate::types::book::{Book, BookForUpdate, BookQuery};
 use crate::types::deleted::{DeletedQuery, RsDeleted};
 use crate::types::episode::{Episode, EpisodeQuery};
 use crate::types::library::ServerLibraryForRead;
@@ -126,6 +126,30 @@ fn with_json(request: Request, body: &impl serde::Serialize) -> Result<Request> 
     let body = serde_json::to_value(body)
         .map_err(|e| Error::transport(format!("invalid request body: {e}")))?;
     Ok(request.json(body))
+}
+
+/// A `multipart/form-data` body with `data` as its one file: the form of the server's
+/// image uploads. The server reads the bytes only, not the part's name or type.
+fn multipart_file(data: &[u8]) -> Body {
+    // A boundary that the data does not contain.
+    let mut boundary = String::from("redseat-api-boundary");
+    while data
+        .windows(boundary.len())
+        .any(|window| window == boundary.as_bytes())
+    {
+        boundary.push('x');
+    }
+    let mut body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"file\"\r\n\
+         Content-Type: application/octet-stream\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(data);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    Body::Bytes {
+        content_type: format!("multipart/form-data; boundary={boundary}"),
+        data: body,
+    }
 }
 
 fn decode_iv(iv: &str) -> Result<Iv> {
@@ -596,6 +620,67 @@ impl LibraryApi {
     /// [`Self::get_tags`].
     pub async fn get_books(&self, query: &BookQuery) -> Result<Vec<ItemWithRelations<Book>>> {
         self.get_list("/books", query).await
+    }
+
+    /// One book, with its relations.
+    pub async fn get_book(&self, book_id: &str) -> Result<ItemWithRelations<Book>> {
+        let request = Request::get(self.item_path("books", book_id, ""));
+        self.client.get_json_with(request).await
+    }
+
+    /// Adds a book to the library, with its relations, and returns it as created. The
+    /// server chooses its `id`. With `upsert_tags`, `upsert_people` or `upsert_serie`,
+    /// the tags, people or series its relations give in full (`tags_details`,
+    /// `people_details`, `series_details`) are created when the library lacks them.
+    pub async fn create_book(
+        &self,
+        book: &ItemWithRelations<Book>,
+        upsert_tags: bool,
+        upsert_people: bool,
+        upsert_serie: bool,
+    ) -> Result<ItemWithRelations<Book>> {
+        let mut request = with_json(Request::post(self.path("/books")), book)?;
+        let options = [
+            ("upsertTags", upsert_tags),
+            ("upsertPeople", upsert_people),
+            ("upsertSerie", upsert_serie),
+        ];
+        for (name, _) in options.iter().filter(|(_, set)| *set) {
+            request = request.query(*name, "true");
+        }
+        self.client.get_json_with(request).await
+    }
+
+    /// Changes a book and returns it, with its relations. Only the set fields change.
+    pub async fn update_book(
+        &self,
+        book_id: &str,
+        update: &BookForUpdate,
+    ) -> Result<ItemWithRelations<Book>> {
+        let request = Request::patch(self.item_path("books", book_id, ""));
+        self.client.get_json_with(with_json(request, update)?).await
+    }
+
+    /// Removes a book and returns it as it was. With `delete_medias`, its medias are
+    /// removed too, with their files (a virtual file's source stays).
+    pub async fn remove_book(&self, book_id: &str, delete_medias: bool) -> Result<Book> {
+        self.remove_title("books", book_id, delete_medias).await
+    }
+
+    /// Marks a book read by the user at `date` (Unix milliseconds), or not read with a
+    /// `date` of 0.
+    pub async fn set_book_watched(&self, book_id: &str, date: i64) -> Result<()> {
+        let path = self.item_path("books", book_id, "/watched");
+        self.post_watched(path, date).await
+    }
+
+    /// Sets the poster of a book to `image`, the bytes of an image file (JPEG, PNG,
+    /// WebP...): the server converts it.
+    pub async fn update_book_poster(&self, book_id: &str, image: &[u8]) -> Result<()> {
+        let mut request = Request::post(self.item_path("books", book_id, "/image"));
+        request.body = Some(multipart_file(image));
+        self.client.request(request).await?;
+        Ok(())
     }
 
     /// What was deleted from the library: with `after`, strictly after it (Unix
@@ -1296,6 +1381,101 @@ mod tests {
         assert_eq!(requests[2].method, Method::Post);
         assert_eq!(requests[2].path, format!("{movie}/search"));
         assert_eq!(requests[2].timeout, Some(DOWNLOAD_TIMEOUT));
+    }
+
+    #[tokio::test]
+    async fn reads_creates_changes_and_removes_books() {
+        let (api, fake) = api_answering(serde_json::json!({"id": "b 1", "name": "Dune",
+            "year": 1965, "modified": 2, "added": 1, "relations": {"people": [{"id": "p1"}]}}));
+        assert_eq!(api.get_book("b 1").await.unwrap().item.name, "Dune");
+        let book = ItemWithRelations {
+            item: Book {
+                name: "Dune".into(),
+                ..Default::default()
+            },
+            relations: None,
+        };
+        let created = api.create_book(&book, true, false, true).await.unwrap();
+        assert_eq!(created.item.id, "b 1");
+        api.create_book(&book, false, false, false).await.unwrap();
+        let update = BookForUpdate {
+            name: Some("Dune Messiah".into()),
+            ..Default::default()
+        };
+        let updated = api.update_book("b 1", &update).await.unwrap();
+        assert!(updated.relations.is_some());
+        assert_eq!(api.remove_book("b 1", true).await.unwrap().year, Some(1965));
+        api.set_book_watched("b 1", 1700).await.unwrap();
+
+        let requests = fake.requests();
+        let one = "/libraries/lib%201/books/b%201";
+        assert_sent(&requests[0], Method::Get, one, &[], None);
+        assert_eq!(requests[1].method, Method::Post);
+        assert_eq!(requests[1].path, "/libraries/lib%201/books");
+        assert_eq!(
+            requests[1].query,
+            [
+                ("upsertTags".to_owned(), "true".to_owned()),
+                ("upsertSerie".to_owned(), "true".to_owned())
+            ]
+        );
+        let Some(Body::Json(sent)) = &requests[1].body else {
+            panic!("no JSON body");
+        };
+        assert_eq!(sent["name"], "Dune");
+        assert!(requests[2].query.is_empty());
+        assert_eq!(requests[3].method, Method::Patch);
+        assert_eq!(requests[3].path, one);
+        let Some(Body::Json(sent)) = &requests[3].body else {
+            panic!("no JSON body");
+        };
+        assert_eq!(sent["name"], "Dune Messiah");
+        assert_sent(
+            &requests[4],
+            Method::Delete,
+            one,
+            &[("deleteMedias", "true")],
+            None,
+        );
+        assert_sent(
+            &requests[5],
+            Method::Post,
+            &format!("{one}/watched"),
+            &[],
+            Some(serde_json::json!({"date": 1700})),
+        );
+    }
+
+    /// The files of a multipart body, read with the parser the server uses (multer,
+    /// through axum).
+    async fn multipart_files(body: &Body) -> Vec<Vec<u8>> {
+        let Body::Bytes { content_type, data } = body else {
+            panic!("not a bytes body");
+        };
+        let boundary = multer::parse_boundary(content_type).unwrap();
+        let stream = futures_util::stream::iter([Ok::<_, std::convert::Infallible>(data.clone())]);
+        let mut multipart = multer::Multipart::new(stream, boundary);
+        let mut files = Vec::new();
+        while let Some(field) = multipart.next_field().await.unwrap() {
+            assert_eq!(field.name(), Some("file"));
+            files.push(field.bytes().await.unwrap().to_vec());
+        }
+        files
+    }
+
+    #[tokio::test]
+    async fn uploads_a_book_poster_as_multipart() {
+        let (api, fake) = api_answering(serde_json::json!({"data": "ok"}));
+        // An image that holds line breaks, dashes and the usual boundary itself.
+        let image = b"\xff\xd8\r\n--redseat-api-boundary--\r\n jpeg".to_vec();
+        api.update_book_poster("b 1", &image).await.unwrap();
+
+        let request = &fake.requests()[0];
+        assert_eq!(request.method, Method::Post);
+        assert_eq!(request.path, "/libraries/lib%201/books/b%201/image");
+        assert!(request.query.is_empty());
+        let body = request.body.as_ref().unwrap();
+        assert_eq!(multipart_files(body).await, [image]);
     }
 
     #[tokio::test]
