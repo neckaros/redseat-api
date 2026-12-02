@@ -46,10 +46,22 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Check wasm (core, http and mirror)
         run: |
-          cargo check --locked --target wasm32-unknown-unknown --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown --no-default-features --features js
           cargo check --locked --target wasm32-unknown-unknown --no-default-features --features http
-          cargo check --locked --target wasm32-unknown-unknown --no-default-features --features mirror
+          cargo check --locked --target wasm32-unknown-unknown --no-default-features --features js,mirror
           cargo check --locked --target wasm32-unknown-unknown --no-default-features --features http,mirror
+      - name: Check wasm without wasm-bindgen (host clock and random numbers)
+        shell: bash
+        run: |
+          for features in "" "mirror"; do
+            if cargo tree --locked -i wasm-bindgen --target wasm32-unknown-unknown --no-default-features --features "$features" 2>/dev/null | grep -q wasm-bindgen; then
+              echo "wasm-bindgen in the tree with features '$features'" >&2
+              exit 1
+            fi
+          done
+          export RUSTFLAGS='--cfg getrandom_backend="custom"'
+          cargo check --locked --target wasm32-unknown-unknown --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown --no-default-features --features mirror
 
   publish:
     name: Publish new version

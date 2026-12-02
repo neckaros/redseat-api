@@ -1,6 +1,6 @@
 [package]
 name = "redseat-api"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.90"
 description = "Rust client for Redseat media servers"
@@ -10,7 +10,11 @@ repository = "https://github.com/neckaros/redseat-api"
 [features]
 default = ["http", "desktop-auth"]
 # HTTP + SSE transport (reqwest with rustls), the cloud client and the server address choice.
-http = ["dep:reqwest", "dep:futures-timer"]
+http = ["dep:reqwest", "dep:futures-timer", "js"]
+# On wasm32, the browser's clock and random numbers (through wasm-bindgen). Without it,
+# the app gives both: `set_clock`, and a getrandom backend (`getrandom_backend="custom"`).
+# No effect on other targets.
+js = ["dep:web-time", "redseat-crypto/wasm_js"]
 # Google sign-in in the browser for desktop apps (loopback redirect + PKCE). Not on wasm.
 desktop-auth = ["http", "dep:tokio", "dep:sha2", "dep:getrandom"]
 # `open_browser` helper for the desktop sign-in.
@@ -23,7 +27,7 @@ mirror = ["dep:rusqlite", "dep:tokio"]
 [dependencies]
 # Shared with the server, so client and server compile against the same types and crypto.
 rs-plugin-common-interfaces = "0.48.0"
-redseat-crypto = "0.2.1"
+redseat-crypto = { version = "0.2.2", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 async-trait = "0.1.89"
@@ -32,7 +36,6 @@ futures-util = { version = "0.3.31", default-features = false, features = ["std"
 thiserror = "2"
 time = { version = "0.3.41", default-features = false, features = ["std", "parsing"] }
 url = "2.5"
-web-time = "1.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "charset", "system-proxy", "stream"], optional = true }
 # On every target: the mirror's channels and locks. The native features are below.
 tokio = { version = "1.47", default-features = false, features = ["sync"], optional = true }
@@ -49,6 +52,7 @@ rusqlite = { version = "0.31", features = ["bundled"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 futures-timer = { version = "3.0.3", features = ["wasm-bindgen"], optional = true }
+web-time = { version = "1.1", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs"] }

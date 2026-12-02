@@ -121,5 +121,6 @@ Desktop apps can get the Google ID token with `google::GoogleSignIn` (browser si
 - Data types are the server's own, from [`rs-plugin-common-interfaces`](https://crates.io/crates/rs-plugin-common-interfaces) (`redseat_api::types`).
 - Encrypted libraries use the server's own implementation, from [`redseat-crypto`](https://crates.io/crates/redseat-crypto) (`redseat_api::crypto`).
 - Builds for `wasm32-unknown-unknown`. UniFFI and wasm-bindgen bindings are planned.
+- On wasm, the feature `js` (implied by `http`) takes the clock and random numbers from the browser, through `wasm-bindgen`. Without it (`default-features = false`, with or without `mirror`), nothing brings `wasm-bindgen`, for a host that refuses its imports (Expo's Exact). The host then gives both: the random numbers through a getrandom backend (build with `--cfg getrandom_backend="custom"`, see the [getrandom docs](https://docs.rs/getrandom/0.3/#custom-backend)), and the clock with `redseat_api::set_clock(now_ms)`, once at start. Without a clock the time is 0: a server token is refreshed only after a 401, and the mirror's repair sync removes no stale items and reports `Synced(0)`.
 
 Licensed under MIT or Apache-2.0, at your option.

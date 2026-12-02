@@ -10,7 +10,7 @@ Used by `C:\Devs\redseat_gpui` (desktop app) and meant to be embedded in other a
 - **No hand-written API types.** Data types come from `rs-plugin-common-interfaces` (`crate::types`), the crate the server itself uses. A type the client needs that is still private to the server (`redseat_rust/src/domain` or `src/model`) is moved to that shared crate, not copied here.
 - **Crypto is shared too.** Encrypted libraries use `redseat-crypto` (`crate::crypto`), the implementation the server uses. Never reimplement encryption here.
 - **No UI or runtime ties.** No GPUI dependency. Async API; the app owns the runtime (the GPUI app runs tokio on a background thread).
-- **Future bindings.** UniFFI (Swift, Kotlin, Python, React Native) and wasm-bindgen (web) wrappers are a future target. Keep the public API to plain data and async functions, and keep `cargo check --target wasm32-unknown-unknown` passing.
+- **Future bindings.** UniFFI (Swift, Kotlin, Python, React Native) and wasm-bindgen (web) wrappers are a future target. Keep the public API to plain data and async functions, and keep the wasm checks below passing. Without the `js` feature (which `http` implies), nothing may bring `wasm-bindgen`: the host (Expo's Exact) gives the clock (`set_clock`) and the random numbers (`getrandom_backend="custom"`).
 
 ## Dependencies
 
@@ -36,7 +36,7 @@ Used by `C:\Devs\redseat_gpui` (desktop app) and meant to be embedded in other a
 
 Media files: `media_url` gives a URL and the server token (`AuthorizedUrl`) for players that stream with HTTP range requests; it needs a transport with `Transport::http_base_url`. In an encrypted (`crypt`) library the server sends the file after its header and thumb: fetch it whole with `get_media`, which decrypts it, or read it by ranges with `open_encrypted_media` (servers with range support for encrypted files, redseat_rust #75).
 
-Features: `http` and `desktop-auth` are default; `open-browser` adds `google::open_browser`; `mirror` adds the local copy (on native targets with rusqlite `bundled`, the 0.31 that `rs-plugin-common-interfaces`' own `rusqlite` feature uses, so one SQLite is linked). Library code never unwraps (`deny(clippy::unwrap_used...)`).
+Features: `http` and `desktop-auth` are default; `js` gives, on wasm32, the browser's clock (`web-time`) and random numbers (`redseat-crypto/wasm_js`), both through `wasm-bindgen`, and `http` implies it (no effect on native, where the clock is `std`); `open-browser` adds `google::open_browser`; `mirror` adds the local copy (on native targets with rusqlite `bundled`, the 0.31 that `rs-plugin-common-interfaces`' own `rusqlite` feature uses, so one SQLite is linked). Library code never unwraps (`deny(clippy::unwrap_used...)`).
 
 ## Calls
 
@@ -65,7 +65,7 @@ Every one-request call is written once, as a builder in a `calls` module (`serve
 - A new call: add its builder to the `calls` module, then the async method as a one-line wrapper. Do not build a request in the async method.
 - Built requests to a server carry no token: `RedseatClient` adds it, refreshes it before expiry (`ServerToken::expires_within`) and retries once after a 401. `parse` takes `&self`, so a host can read the retried answer with the same call. Cloud calls carry the session token they are given.
 - Several requests in a row: the reader of the first step gives the next `Call` (`cloud::calls::sign_in_with_google_id_token` is a `Call<Call<CloudSession>>`). Calls that need the transport's base URL (token URLs, share URLs), a key (`get_thumb`, `get_media`), several requests (`set_passphrase`), ranges or a stream stay async-only.
-- `call.rs`, the builders and their readers must build on `wasm32-unknown-unknown` without features.
+- `call.rs`, the builders and their readers must build on `wasm32-unknown-unknown` without features (with `--cfg getrandom_backend="custom"`, and no `wasm-bindgen`).
 
 ## Mirror
 
@@ -86,10 +86,14 @@ Every one-request call is written once, as a builder in a `calls` module (`serve
 cargo test
 cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --check
-cargo check --target wasm32-unknown-unknown --no-default-features
+cargo check --target wasm32-unknown-unknown --no-default-features --features js
 cargo check --target wasm32-unknown-unknown --no-default-features --features http
-cargo check --target wasm32-unknown-unknown --no-default-features --features mirror
+cargo check --target wasm32-unknown-unknown --no-default-features --features js,mirror
 cargo check --target wasm32-unknown-unknown --no-default-features --features http,mirror
+# Without wasm-bindgen, as in Expo's Exact: the host gives the clock and random numbers.
+RUSTFLAGS='--cfg getrandom_backend="custom"' cargo check --target wasm32-unknown-unknown --no-default-features
+RUSTFLAGS='--cfg getrandom_backend="custom"' cargo check --target wasm32-unknown-unknown --no-default-features --features mirror
+cargo tree -i wasm-bindgen --target wasm32-unknown-unknown --no-default-features [--features mirror]   # must find nothing
 cargo test --all-features mirror                         # the mirror against a fake server
 cargo run --example sign_in --features open-browser   # needs REDSEAT_GOOGLE_DESKTOP_CLIENT_ID/_SECRET
 ```
