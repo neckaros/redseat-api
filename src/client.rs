@@ -176,12 +176,42 @@ impl std::fmt::Debug for RedseatClient {
     }
 }
 
-/// Now, in Unix milliseconds.
+static CLOCK: std::sync::OnceLock<fn() -> i64> = std::sync::OnceLock::new();
+
+/// Gives the crate its clock, in Unix milliseconds. Only the first call counts.
+///
+/// Needed on `wasm32` without the `js` feature, where the crate has no clock of its
+/// own (Expo's Exact gives its own). Without it, the time is 0 there: a server token
+/// is refreshed only after a 401, and the mirror's repair sync removes no stale items
+/// and reports `Synced(0)`. On other builds the clock replaces the system one.
+pub fn set_clock(now_ms: fn() -> i64) {
+    let _ = CLOCK.set(now_ms);
+}
+
+/// Now, in Unix milliseconds: the clock of [`set_clock`], else the system's.
 pub(crate) fn now_ms() -> i64 {
-    web_time::SystemTime::now()
-        .duration_since(web_time::UNIX_EPOCH)
+    match CLOCK.get() {
+        Some(clock) => clock(),
+        None => system_ms(),
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "js"))]
+fn system_ms() -> i64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    use std::time::{SystemTime, UNIX_EPOCH};
+    #[cfg(target_arch = "wasm32")]
+    use web_time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// No clock on wasm without `js`: see [`set_clock`].
+#[cfg(all(target_arch = "wasm32", not(feature = "js")))]
+fn system_ms() -> i64 {
+    0
 }
 
 impl RedseatClient {

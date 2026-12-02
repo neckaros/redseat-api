@@ -84,7 +84,7 @@ mod test_support;
 pub use call::Call;
 pub use client::{
     AuthorizedUrl, ClientOptions, CloudTokenSource, EventOptions, RedseatClient, ServerEventStream,
-    ServerTokenSource,
+    ServerTokenSource, set_clock,
 };
 pub use cloud::{CloudClient, CloudServer, CloudSession, CloudUser, ServerToken};
 pub use encrypted::EncryptedMediaReader;
