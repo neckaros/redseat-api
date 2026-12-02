@@ -24,9 +24,15 @@ use crate::types::movie::{Movie, MovieQuery};
 use crate::types::person::{PeopleQuery, Person, PersonWithRoles};
 use crate::types::serie::{Serie, SerieQuery};
 use crate::types::tag::{Tag, TagForUpdate, TagQuery};
+use crate::types::view_progress::ViewProgressLigh;
+use crate::types::watched::WatchedLight;
+use rs_plugin_common_interfaces::request::RsRequest;
 
 /// Timeout of [`LibraryApi::get_media`]: a whole file can take long to download.
 pub const MEDIA_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Timeout of the calls that wait while the server downloads files itself (TS: 2 h).
+pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// A media of a list, with its relations (tags, people, series...).
 pub type MediaItem = ItemWithRelations<Media>;
@@ -184,6 +190,47 @@ impl LibraryApi {
     /// `rest` (`/merge`).
     fn item_path(&self, kind: &str, id: &str, rest: &str) -> String {
         self.path(&format!("/{kind}/{}{rest}", path_segment(id)))
+    }
+
+    /// The path of one episode, or under it with `rest` (`/watched`).
+    fn episode_path(&self, serie_id: &str, season: u32, number: u32, rest: &str) -> String {
+        let rest = format!("/seasons/{season}/episodes/{number}{rest}");
+        self.item_path("series", serie_id, &rest)
+    }
+
+    /// `POST path` with `date` as a watched date. The server answers with no body.
+    async fn post_watched(&self, path: String, date: i64) -> Result<()> {
+        let request = with_json(Request::post(path), &WatchedLight { date })?;
+        self.client.request(request).await?;
+        Ok(())
+    }
+
+    /// `POST path` with `progress` as a view progress. The server answers with no body.
+    async fn post_progress(&self, path: String, progress: u64) -> Result<()> {
+        let request = with_json(Request::post(path), &ViewProgressLigh { progress })?;
+        self.client.request(request).await?;
+        Ok(())
+    }
+
+    /// `POST path` with a request found by a source search: the server downloads it
+    /// and answers with the media created.
+    async fn post_searched_media(&self, path: String, request: &RsRequest) -> Result<Media> {
+        let mut http = with_json(Request::post(path), request)?;
+        http.timeout = Some(DOWNLOAD_TIMEOUT);
+        self.client.get_json_with(http).await
+    }
+
+    /// `DELETE` of a title (`kind`: `series`, `movies` or `books`), the answer read as
+    /// the title removed.
+    async fn remove_title<T: serde::de::DeserializeOwned>(
+        &self,
+        kind: &str,
+        id: &str,
+        delete_medias: bool,
+    ) -> Result<T> {
+        let request = Request::delete(self.item_path(kind, id, ""))
+            .query("deleteMedias", delete_medias.to_string());
+        self.client.get_json_with(request).await
     }
 
     /// Sets the key of the passphrase, already checked.
@@ -424,6 +471,61 @@ impl LibraryApi {
     /// [`Self::get_tags`].
     pub async fn get_series(&self, query: &SerieQuery) -> Result<Vec<ItemWithRelations<Serie>>> {
         self.get_list("/series", query).await
+    }
+
+    /// Adds a series to the library, with its relations (tags, people), and returns it
+    /// as created. The server chooses its `id`, and refuses a series whose external
+    /// ids (imdb, tmdb...) the library already has.
+    pub async fn create_serie(
+        &self,
+        serie: &ItemWithRelations<Serie>,
+    ) -> Result<ItemWithRelations<Serie>> {
+        let request = with_json(Request::post(self.path("/series")), serie)?;
+        self.client.get_json_with(request).await
+    }
+
+    /// Removes a series and returns it as it was. With `delete_medias`, its medias are
+    /// removed too, with their files (a virtual file's source stays).
+    pub async fn remove_serie(&self, serie_id: &str, delete_medias: bool) -> Result<Serie> {
+        self.remove_title("series", serie_id, delete_medias).await
+    }
+
+    /// Marks an episode watched by the user at `date` (Unix milliseconds), or not
+    /// watched with a `date` of 0.
+    pub async fn set_episode_watched(
+        &self,
+        serie_id: &str,
+        season: u32,
+        number: u32,
+        date: i64,
+    ) -> Result<()> {
+        let path = self.episode_path(serie_id, season, number, "/watched");
+        self.post_watched(path, date).await
+    }
+
+    /// Saves how far the user is in an episode. The server stores `progress` as given.
+    pub async fn set_episode_progress(
+        &self,
+        serie_id: &str,
+        season: u32,
+        number: u32,
+        progress: u64,
+    ) -> Result<()> {
+        let path = self.episode_path(serie_id, season, number, "/progress");
+        self.post_progress(path, progress).await
+    }
+
+    /// Adds a file found by a source search to an episode: the server downloads
+    /// `request` and returns the media created.
+    pub async fn add_searched_episode_media(
+        &self,
+        serie_id: &str,
+        season: u32,
+        number: u32,
+        request: &RsRequest,
+    ) -> Result<Media> {
+        let path = self.episode_path(serie_id, season, number, "/search");
+        self.post_searched_media(path, request).await
     }
 
     /// The movies of the library matching `query`, with their relations, like
@@ -975,6 +1077,88 @@ mod tests {
         for (request, path) in requests[4..].iter().zip(people) {
             assert_sent(request, Method::Get, path, &[], None);
         }
+    }
+
+    #[tokio::test]
+    async fn creates_and_removes_series() {
+        let (api, fake) = api_answering(serde_json::json!({"id": "s 1", "name": "Dark",
+            "modified": 2, "added": 1, "posterv": 0, "backgroundv": 0, "cardv": 0,
+            "relations": {"tags": [{"id": "t1"}]}}));
+        let serie = ItemWithRelations {
+            item: Serie {
+                name: "Dark".into(),
+                ..Default::default()
+            },
+            relations: None,
+        };
+        let created = api.create_serie(&serie).await.unwrap();
+        assert_eq!(created.item.id, "s 1");
+        assert!(created.relations.is_some());
+        assert_eq!(api.remove_serie("s 1", true).await.unwrap().name, "Dark");
+
+        let requests = fake.requests();
+        assert_eq!(requests[0].method, Method::Post);
+        assert_eq!(requests[0].path, "/libraries/lib%201/series");
+        let Some(Body::Json(sent)) = &requests[0].body else {
+            panic!("no JSON body");
+        };
+        // The series and its relations are one flat object, as the server reads it.
+        assert_eq!(sent["name"], "Dark");
+        assert_sent(
+            &requests[1],
+            Method::Delete,
+            "/libraries/lib%201/series/s%201",
+            &[("deleteMedias", "true")],
+            None,
+        );
+    }
+
+    #[tokio::test]
+    async fn sets_episode_history_and_adds_a_searched_file() {
+        let fake = FakeTransport::new(|request| {
+            Ok(if request.path.ends_with("/search") {
+                FakeTransport::json(media_json("m1", 100))
+            } else {
+                // The history routes answer with an empty body.
+                FakeTransport::bytes(Vec::new())
+            })
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        api.set_episode_watched("s 1", 2, 3, 1700).await.unwrap();
+        api.set_episode_progress("s 1", 2, 3, 42).await.unwrap();
+        let request = RsRequest {
+            url: "https://example.com/e.mkv".into(),
+            ..Default::default()
+        };
+        let media = api
+            .add_searched_episode_media("s 1", 2, 3, &request)
+            .await
+            .unwrap();
+        assert_eq!(media.id, "m1");
+
+        let requests = fake.requests();
+        let episode = "/libraries/lib%201/series/s%201/seasons/2/episodes/3";
+        assert_sent(
+            &requests[0],
+            Method::Post,
+            &format!("{episode}/watched"),
+            &[],
+            Some(serde_json::json!({"date": 1700})),
+        );
+        assert_sent(
+            &requests[1],
+            Method::Post,
+            &format!("{episode}/progress"),
+            &[],
+            Some(serde_json::json!({"progress": 42})),
+        );
+        assert_eq!(requests[2].method, Method::Post);
+        assert_eq!(requests[2].path, format!("{episode}/search"));
+        assert_eq!(requests[2].timeout, Some(DOWNLOAD_TIMEOUT));
+        let Some(Body::Json(sent)) = &requests[2].body else {
+            panic!("no JSON body");
+        };
+        assert_eq!(sent["url"], "https://example.com/e.mkv");
     }
 
     #[tokio::test]
