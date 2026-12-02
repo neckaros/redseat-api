@@ -6,7 +6,6 @@ use std::time::Duration;
 use crate::client::RedseatClient;
 use crate::error::Result;
 use crate::library::LibraryApi;
-use crate::transport::Request;
 use crate::types::library::ServerLibraryForRead;
 use crate::types::watched::Watched;
 
@@ -28,16 +27,13 @@ impl ServerApi {
     /// The libraries the user can read, as the user sees them: the server leaves out
     /// `settings` and `root` for libraries the user does not administer.
     pub async fn get_libraries(&self) -> Result<Vec<ServerLibraryForRead>> {
-        self.client.get_json("/libraries").await
+        self.client.run(calls::get_libraries()).await
     }
 
     /// Checks that the server answers, within `timeout` when given (else the
     /// transport's own).
     pub async fn ping(&self, timeout: Option<Duration>) -> Result<()> {
-        let mut request = Request::get("/ping");
-        request.timeout = timeout;
-        self.client.request(request).await?;
-        Ok(())
+        self.client.run(calls::ping(timeout)).await
     }
 
     /// What the user watched or read, on all the libraries of the server: one entry
@@ -45,7 +41,7 @@ impl ServerApi {
     /// (`movie:imdb/tt0078748`, `episode:imdb/tt0903747/1/2`...), not the id of an
     /// item of a library.
     pub async fn get_history(&self) -> Result<Vec<Watched>> {
-        self.client.get_json("/users/me/history").await
+        self.client.run(calls::get_history()).await
     }
 
     /// Hides `library` from the user's library lists (`hidden`), or shows it again: a
@@ -53,19 +49,52 @@ impl ServerApi {
     /// users see, do not change; [`ServerLibraryForRead::hidden`] says it in later
     /// lists.
     pub async fn set_library_hidden(&self, library: &str, hidden: bool) -> Result<()> {
-        let path = if hidden {
-            "/users/me/hidelibrary"
-        } else {
-            "/users/me/unhidelibrary"
-        };
-        let request = Request::post(path).json(serde_json::json!({ "library": library }));
-        self.client.request(request).await?;
-        Ok(())
+        self.client
+            .run(calls::set_library_hidden(library, hidden))
+            .await
     }
 
     /// A [`LibraryApi`] for `library`.
     pub fn library(&self, library: ServerLibraryForRead) -> LibraryApi {
         LibraryApi::new(self.client.clone(), library)
+    }
+}
+
+/// The calls of [`ServerApi`] as [`Call`](crate::Call)s, for a host that sends
+/// requests itself (see [`crate::call`]). Their requests carry no token.
+pub mod calls {
+    use std::time::Duration;
+
+    use crate::call::Call;
+    use crate::transport::Request;
+    use crate::types::library::ServerLibraryForRead;
+    use crate::types::watched::Watched;
+
+    /// [`super::ServerApi::get_libraries`].
+    pub fn get_libraries() -> Call<Vec<ServerLibraryForRead>> {
+        Call::json(Request::get("/libraries"))
+    }
+
+    /// [`super::ServerApi::ping`].
+    pub fn ping(timeout: Option<Duration>) -> Call<()> {
+        let mut request = Request::get("/ping");
+        request.timeout = timeout;
+        Call::empty(request)
+    }
+
+    /// [`super::ServerApi::get_history`].
+    pub fn get_history() -> Call<Vec<Watched>> {
+        Call::json(Request::get("/users/me/history"))
+    }
+
+    /// [`super::ServerApi::set_library_hidden`].
+    pub fn set_library_hidden(library: &str, hidden: bool) -> Call<()> {
+        let path = if hidden {
+            "/users/me/hidelibrary"
+        } else {
+            "/users/me/unhidelibrary"
+        };
+        Call::empty(Request::post(path).json(serde_json::json!({ "library": library })))
     }
 }
 

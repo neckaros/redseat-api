@@ -7,6 +7,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 
+use crate::call::Call;
 use crate::cloud::{CloudClient, ServerToken};
 use crate::error::{Error, Result};
 use crate::events::ServerEvent;
@@ -293,6 +294,13 @@ impl RedseatClient {
         }
     }
 
+    /// Runs `call`: sends its request, authenticated as with [`Self::request`], and reads
+    /// the answer.
+    pub async fn run<T>(&self, call: Call<T>) -> Result<T> {
+        let (request, read) = call.into_parts();
+        read(self.request(request).await)
+    }
+
     /// `GET path` read as JSON.
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         self.get_json_with(Request::get(path)).await
@@ -377,8 +385,7 @@ impl RedseatClient {
     }
 
     fn expires_soon(&self, token: &ServerToken) -> bool {
-        let threshold = self.inner.refresh_threshold.as_millis() as i64;
-        now_ms() >= token.expires - threshold
+        token.expires_within(now_ms(), self.inner.refresh_threshold)
     }
 
     async fn ensure_valid_token(&self) -> Result<()> {

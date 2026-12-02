@@ -30,8 +30,6 @@ use crate::types::person::{PeopleQuery, Person, PersonForAdd, PersonForUpdate, P
 use crate::types::request_processing::RsRequestProcessing;
 use crate::types::serie::{Serie, SerieForUpdate, SerieQuery};
 use crate::types::tag::{Tag, TagForAdd, TagForUpdate, TagQuery};
-use crate::types::view_progress::ViewProgressLigh;
-use crate::types::watched::WatchedLight;
 use rs_plugin_common_interfaces::lookup::{
     RsLookupBook, RsLookupMovie, RsLookupPerson, RsLookupPersonFilter, RsLookupSerie,
     RsLookupSerieFilter, RsLookupTagFilter, SearchResultGroup, SseLookupSearchEvent,
@@ -215,8 +213,31 @@ fn decode_iv(iv: &str) -> Result<Iv> {
     Ok(redseat_crypto::key::iv_from_slice(&bytes)?)
 }
 
-/// Decrypts data of `media` (its thumbnail, or its file) with `key` and the media's IV.
-pub(crate) fn decrypt_media_data(key: &Key, media: &Media, data: &[u8]) -> Result<Vec<u8>> {
+/// The path of `rest` in the library.
+fn library_path(library: &str, rest: &str) -> String {
+    format!("/libraries/{}{rest}", path_segment(library))
+}
+
+/// The path of a media's file.
+fn media_path(library: &str, media_id: &str) -> String {
+    library_path(library, &format!("/medias/{}", path_segment(media_id)))
+}
+
+/// The path of one item of a list (`kind`: `tags`, `people`...), or under it with
+/// `rest` (`/merge`).
+fn item_path(library: &str, kind: &str, id: &str, rest: &str) -> String {
+    library_path(library, &format!("/{kind}/{}{rest}", path_segment(id)))
+}
+
+/// The path of one episode, or under it with `rest` (`/watched`).
+fn episode_path(library: &str, serie_id: &str, season: u32, number: u32, rest: &str) -> String {
+    let rest = format!("/seasons/{season}/episodes/{number}{rest}");
+    item_path(library, "series", serie_id, &rest)
+}
+
+/// Decrypts data of `media` (its thumbnail, or its file sent without `raw`) with `key`
+/// (from the library's passphrase, [`crate::crypto::derive_key`]) and the media's IV.
+pub fn decrypt_media_data(key: &Key, media: &Media, data: &[u8]) -> Result<Vec<u8>> {
     let iv = media
         .iv
         .as_deref()
@@ -257,79 +278,28 @@ impl LibraryApi {
     }
 
     fn path(&self, rest: &str) -> String {
-        format!("/libraries/{}{rest}", path_segment(&self.library.id))
+        library_path(self.id(), rest)
     }
 
     /// The path of a media's file.
     pub(crate) fn media_path(&self, media_id: &str) -> String {
-        self.path(&format!("/medias/{}", path_segment(media_id)))
+        media_path(self.id(), media_id)
     }
 
     /// The path of one item of a list (`kind`: `tags`, `people`...), or under it with
     /// `rest` (`/merge`).
     fn item_path(&self, kind: &str, id: &str, rest: &str) -> String {
-        self.path(&format!("/{kind}/{}{rest}", path_segment(id)))
+        item_path(self.id(), kind, id, rest)
     }
 
     /// The path of one episode, or under it with `rest` (`/watched`).
     fn episode_path(&self, serie_id: &str, season: u32, number: u32, rest: &str) -> String {
-        let rest = format!("/seasons/{season}/episodes/{number}{rest}");
-        self.item_path("series", serie_id, &rest)
-    }
-
-    /// `POST path` with `date` as a watched date. The server answers with no body.
-    async fn post_watched(&self, path: String, date: i64) -> Result<()> {
-        let request = with_json(Request::post(path), &WatchedLight { date })?;
-        self.client.request(request).await?;
-        Ok(())
-    }
-
-    /// `POST path` with `progress` as a view progress. The server answers with no body.
-    async fn post_progress(&self, path: String, progress: u64) -> Result<()> {
-        let request = with_json(Request::post(path), &ViewProgressLigh { progress })?;
-        self.client.request(request).await?;
-        Ok(())
-    }
-
-    /// `POST path` with a request found by a source search: the server downloads it
-    /// and answers with the media created.
-    async fn post_searched_media(&self, path: String, request: &RsRequest) -> Result<Media> {
-        let mut http = with_json(Request::post(path), request)?;
-        http.timeout = Some(DOWNLOAD_TIMEOUT);
-        self.client.get_json_with(http).await
-    }
-
-    /// `DELETE` of a title (`kind`: `series`, `movies` or `books`), the answer read as
-    /// the title removed.
-    async fn remove_title<T: serde::de::DeserializeOwned>(
-        &self,
-        kind: &str,
-        id: &str,
-        delete_medias: bool,
-    ) -> Result<T> {
-        let request = Request::delete(self.item_path(kind, id, ""))
-            .query("deleteMedias", delete_medias.to_string());
-        self.client.get_json_with(request).await
-    }
-
-    /// `GET path`, the answer read as text: a share token.
-    async fn get_share_token(&self, request: Request) -> Result<String> {
-        let path = request.path.clone();
-        let response = self.client.request(request).await?;
-        String::from_utf8(response.body)
-            .map_err(|e| Error::malformed(format!("share token: {e}"), Some(&path)))
+        episode_path(self.id(), serie_id, season, number, rest)
     }
 
     /// The URL of `path` on the server, with `query`. Needs an HTTP transport.
     async fn url(&self, path: &str, query: &[(String, String)]) -> Result<String> {
         Ok(self.client.authorized_url(path, query).await?.url)
-    }
-
-    /// `GET path` with `options` as its query: the bytes of an image.
-    async fn get_image(&self, path: String, options: &ImageRequestOptions) -> Result<Vec<u8>> {
-        let mut request = Request::get(path);
-        request.query = image_params(options)?;
-        Ok(self.client.request(request).await?.body)
     }
 
     /// Opens the event stream of a search at `path` and reads its `results` events as
@@ -371,40 +341,22 @@ impl LibraryApi {
 
     /// Medias matching `query`. Timestamps are Unix milliseconds.
     pub async fn get_medias(&self, query: &MediaQuery) -> Result<Vec<MediaItem>> {
-        let filter = serde_json::to_string(query)
-            .map_err(|e| Error::transport(format!("invalid media query: {e}")))?;
-        let request = Request::get(self.path("/medias")).query("filter", filter);
-        self.client.get_json_with(request).await
+        self.client.run(calls::get_medias(self.id(), query)?).await
     }
 
     /// A page of medias. Set `query.limit` to the page size, then pass
     /// `next_page_key` back in `query.page_key` for the next page.
     pub async fn get_medias_page(&self, query: &MediaQuery) -> Result<MediaPage> {
-        let medias = self.get_medias(query).await?;
-        let full = query
-            .limit
-            .is_some_and(|limit| medias.len() >= limit && limit > 0);
-        let next_page_key = if full {
-            medias
-                .last()
-                .and_then(|last| next_page_key(&query.sort, &last.item))
-        } else {
-            None
-        };
-        Ok(MediaPage {
-            medias,
-            next_page_key,
-        })
+        self.client
+            .run(calls::get_medias_page(self.id(), query)?)
+            .await
     }
 
     /// The thumbnail as the server stores it: encrypted in an encrypted library.
     pub async fn get_thumb_raw(&self, media_id: &str) -> Result<Vec<u8>> {
-        let path = self.path(&format!("/medias/{}/image", path_segment(media_id)));
-        let response = self
-            .client
-            .request(Request::get(path).query("size", "thumb"))
-            .await?;
-        Ok(response.body)
+        self.client
+            .run(calls::get_thumb_raw(self.id(), media_id))
+            .await
     }
 
     /// The thumbnail of `media`, decrypted in an encrypted library (set the passphrase
@@ -437,11 +389,8 @@ impl LibraryApi {
         if decrypt && !self.has_passphrase() {
             return Err(Error::PassphraseRequired);
         }
-        let path = self.path(&format!("/medias/{}", path_segment(&media.id)));
-        let mut request = Request::get(path);
-        request.query = media_file_params(query);
-        request.timeout = Some(MEDIA_TIMEOUT);
-        let data = self.client.request(request).await?.body;
+        let call = calls::get_media_file(self.id(), &media.id, query);
+        let data = self.client.run(call).await?;
         if decrypt {
             self.decrypt_thumb(media, &data)
         } else {
@@ -454,7 +403,7 @@ impl LibraryApi {
     /// library they are encrypted, and the server does not answer range requests, so
     /// use [`Self::get_media`] there.
     pub async fn media_url(&self, media_id: &str, query: &MediaFileQuery) -> Result<AuthorizedUrl> {
-        let path = self.path(&format!("/medias/{}", path_segment(media_id)));
+        let path = self.media_path(media_id);
         self.client
             .authorized_url(&path, &media_file_params(query))
             .await
@@ -488,28 +437,26 @@ impl LibraryApi {
     /// One media with its relations, its faces and its backups. `None` when the
     /// library has no media with this id.
     pub async fn get_media_metadata(&self, media_id: &str) -> Result<Option<MediaItem>> {
-        let request = Request::get(format!("{}/metadata", self.media_path(media_id)));
-        self.client.get_json_with(request).await
+        self.client
+            .run(calls::get_media_metadata(self.id(), media_id))
+            .await
     }
 
     /// The media whose file has this hash: the one the server keeps in `Media::md5`, or
     /// the hash of the original file when the server converted it. `None` when the
     /// library has none.
     pub async fn get_media_by_hash(&self, hash: &str) -> Result<Option<MediaItem>> {
-        #[derive(serde::Deserialize)]
-        struct Exist {
-            media: Option<MediaItem>,
-        }
-        let request = Request::get(self.path("/medias/exist")).query("hash", hash);
-        let exist: Exist = self.client.get_json_with(request).await?;
-        Ok(exist.media)
+        self.client
+            .run(calls::get_media_by_hash(self.id(), hash))
+            .await
     }
 
     /// Changes a media and returns it. Only the set fields change; `add_tags`,
     /// `remove_tags`, `add_people`, `add_series`... change its relations.
     pub async fn update_media(&self, media_id: &str, update: &MediaForUpdate) -> Result<Media> {
-        let request = Request::patch(self.media_path(media_id));
-        self.client.get_json_with(with_json(request, update)?).await
+        self.client
+            .run(calls::update_media(self.id(), media_id, update)?)
+            .await
     }
 
     /// Saves how far the user is in a media (a position in a video, a page of a
@@ -519,17 +466,17 @@ impl LibraryApi {
         media_id: &str,
         progress: u64,
     ) -> Result<RsMediaProgress> {
-        let request = Request::patch(format!("{}/progress", self.media_path(media_id)))
-            .json(serde_json::json!({ "progress": progress }));
-        self.client.get_json_with(request).await
+        self.client
+            .run(calls::set_media_progress(self.id(), media_id, progress))
+            .await
     }
 
     /// Removes medias, with their files. Returns those removed: an id the library does
     /// not have is skipped.
     pub async fn remove_medias(&self, media_ids: &[String]) -> Result<Vec<Media>> {
-        let request =
-            Request::delete(self.path("/medias")).json(serde_json::json!({ "ids": media_ids }));
-        self.client.get_json_with(request).await
+        self.client
+            .run(calls::remove_medias(self.id(), media_ids))
+            .await
     }
 
     /// A URL of a media file that anyone can open for 6 hours, without the user's
@@ -537,9 +484,8 @@ impl LibraryApi {
     /// transport.
     pub async fn media_share_url(&self, media_id: &str) -> Result<String> {
         let path = self.media_path(media_id);
-        let token = self
-            .get_share_token(Request::get(format!("{path}/sharetoken")))
-            .await?;
+        let token = calls::share_token(Request::get(format!("{path}/sharetoken")));
+        let token = self.client.run(token).await?;
         self.url(&path, &[("sharetoken".to_owned(), token)]).await
     }
 
@@ -548,63 +494,36 @@ impl LibraryApi {
     /// [`Self::download_medias_in_background`]. When a request holds several files and
     /// none is selected, the server asks for a selection and this is an error.
     pub async fn download_medias(&self, download: &RsGroupDownload) -> Result<Vec<Media>> {
-        let path = self.path("/medias/download");
-        let mut request = with_json(Request::post(path.clone()), download)?;
-        request.timeout = Some(DOWNLOAD_TIMEOUT);
-        let answer: Value = self.client.get_json_with(request).await?;
-        if answer.get("needFileSelection").is_some() {
-            return Err(Error::malformed(
-                "the server needs a file selection: set selected_file on the request",
-                Some(&path),
-            ));
-        }
-        serde_json::from_value(answer)
-            .map_err(|e| Error::malformed(format!("unexpected answer: {e}"), Some(&path)))
+        self.client
+            .run(calls::download_medias(self.id(), download)?)
+            .await
     }
 
     /// Like [`Self::download_medias`], without waiting: the server downloads in the
     /// background, and the medias come with the `medias` events.
     pub async fn download_medias_in_background(&self, download: &RsGroupDownload) -> Result<()> {
-        let request = Request::post(self.path("/medias/download")).query("spawn", "true");
-        self.client.request(with_json(request, download)?).await?;
-        Ok(())
-    }
-
-    /// `GET <path>` with the fields of `query` as parameters, read as JSON.
-    async fn get_list<T: serde::de::DeserializeOwned>(
-        &self,
-        path: &str,
-        query: &impl serde::Serialize,
-    ) -> Result<T> {
-        let mut request = Request::get(self.path(path));
-        request.query = query_params(query)?;
-        self.client.get_json_with(request).await
+        self.client
+            .run(calls::download_medias_in_background(self.id(), download)?)
+            .await
     }
 
     /// The number of medias matching `query` (its `limit` and `page_key` are ignored).
     pub async fn count_medias(&self, query: &MediaQuery) -> Result<u64> {
-        #[derive(serde::Deserialize)]
-        struct Count {
-            count: u64,
-        }
-        let filter = serde_json::to_string(query)
-            .map_err(|e| Error::transport(format!("invalid media query: {e}")))?;
-        let request = Request::get(self.path("/medias/count")).query("filter", filter);
-        let count: Count = self.client.get_json_with(request).await?;
-        Ok(count.count)
+        self.client
+            .run(calls::count_medias(self.id(), query)?)
+            .await
     }
 
     /// The tags of the library matching `query`. With `after`, only those modified
     /// strictly after it (Unix milliseconds); page with `limit` and `offset`.
     pub async fn get_tags(&self, query: &TagQuery) -> Result<Vec<Tag>> {
-        self.get_list("/tags", query).await
+        self.client.run(calls::get_tags(self.id(), query)?).await
     }
 
     /// Adds a tag to the library and returns it as created. The server chooses its
     /// `id`; `parent` puts it under another tag.
     pub async fn create_tag(&self, tag: &TagForAdd) -> Result<Tag> {
-        let request = with_json(Request::post(self.path("/tags")), tag)?;
-        self.client.get_json_with(request).await
+        self.client.run(calls::create_tag(self.id(), tag)?).await
     }
 
     /// Changes a tag and returns it. Only the set fields change: `name` renames it,
@@ -612,48 +531,51 @@ impl LibraryApi {
     /// `add_alts`, `remove_alts`, `add_otherids` and `remove_otherids` change its
     /// alternative names and external ids. Needs the admin role on the library.
     pub async fn update_tag(&self, tag_id: &str, update: &TagForUpdate) -> Result<Tag> {
-        let request = Request::patch(self.item_path("tags", tag_id, ""));
-        self.client.get_json_with(with_json(request, update)?).await
+        self.client
+            .run(calls::update_tag(self.id(), tag_id, update)?)
+            .await
     }
 
     /// Merges the tag `tag_id` into the tag `into` and removes it. Returns the tag
     /// kept.
     pub async fn merge_tag(&self, tag_id: &str, into: &str) -> Result<Tag> {
-        let request = Request::patch(self.item_path("tags", tag_id, "/merge"))
-            .json(serde_json::json!({ "into": into }));
-        self.client.get_json_with(request).await
+        self.client
+            .run(calls::merge_tag(self.id(), tag_id, into))
+            .await
     }
 
     /// Removes a tag and returns it as it was.
     pub async fn remove_tag(&self, tag_id: &str) -> Result<Tag> {
-        let request = Request::delete(self.item_path("tags", tag_id, ""));
-        self.client.get_json_with(request).await
+        self.client.run(calls::remove_tag(self.id(), tag_id)).await
     }
 
     /// The people of the library matching `query`, like [`Self::get_tags`].
     pub async fn get_people(&self, query: &PeopleQuery) -> Result<Vec<Person>> {
-        self.get_list("/people", query).await
+        self.client.run(calls::get_people(self.id(), query)?).await
     }
 
     /// One person, `None` when the library has no person with this id.
     pub async fn get_person(&self, person_id: &str) -> Result<Option<Person>> {
-        let request = Request::get(self.item_path("people", person_id, ""));
-        self.client.get_json_with(request).await
+        self.client
+            .run(calls::get_person(self.id(), person_id))
+            .await
     }
 
     /// Adds a person to the library and returns them as created. The server chooses
     /// their `id`.
     pub async fn create_person(&self, person: &PersonForAdd) -> Result<Person> {
-        let request = with_json(Request::post(self.path("/people")), person)?;
-        self.client.get_json_with(request).await
+        self.client
+            .run(calls::create_person(self.id(), person)?)
+            .await
     }
 
     /// Changes a person and returns them. Only the set fields change; `add_alts`,
     /// `remove_alts`, `add_socials`, `add_otherids`... change their alternative names,
     /// links and external ids.
     pub async fn update_person(&self, person_id: &str, update: &PersonForUpdate) -> Result<Person> {
-        let request = Request::patch(self.item_path("people", person_id, ""));
-        self.client.get_json_with(with_json(request, update)?).await
+        self.client
+            .run(calls::update_person(self.id(), person_id, update)?)
+            .await
     }
 
     /// The portrait of a person, as the bytes of an image file. The server has no
@@ -663,58 +585,53 @@ impl LibraryApi {
         person_id: &str,
         options: &ImageRequestOptions,
     ) -> Result<Vec<u8>> {
-        self.get_image(self.item_path("people", person_id, "/image"), options)
+        self.client
+            .run(calls::get_person_image(self.id(), person_id, options)?)
             .await
     }
 
     /// Removes a person and returns them as they were. Needs the admin role on the
     /// library.
     pub async fn remove_person(&self, person_id: &str) -> Result<Person> {
-        let request = Request::delete(self.item_path("people", person_id, ""));
-        self.client.get_json_with(request).await
+        self.client
+            .run(calls::remove_person(self.id(), person_id))
+            .await
     }
 
     /// Merges the person `source` into the person `target`, who gets their faces;
     /// `source` is then removed. Returns the number of faces moved. Needs the admin
     /// role on the library.
     pub async fn merge_people(&self, source: &str, target: &str) -> Result<u64> {
-        #[derive(serde::Deserialize)]
-        struct Merged {
-            faces_transferred: u64,
-        }
-        let request = Request::post(self.path("/people/merge")).json(serde_json::json!({
-            "sourcePersonId": source,
-            "targetPersonId": target,
-        }));
-        let merged: Merged = self.client.get_json_with(request).await?;
-        Ok(merged.faces_transferred)
-    }
-
-    /// The people of a title (`kind`: `movies`, `series` or `books`), with their roles.
-    async fn get_title_people(&self, kind: &str, id: &str) -> Result<Vec<PersonWithRoles>> {
-        let request = Request::get(self.item_path(kind, id, "/people"));
-        self.client.get_json_with(request).await
+        self.client
+            .run(calls::merge_people(self.id(), source, target))
+            .await
     }
 
     /// The people of a movie (cast and crew), with their roles in it.
     pub async fn get_movie_people(&self, movie_id: &str) -> Result<Vec<PersonWithRoles>> {
-        self.get_title_people("movies", movie_id).await
+        self.client
+            .run(calls::get_movie_people(self.id(), movie_id))
+            .await
     }
 
     /// The people of a series (cast and crew), with their roles in it.
     pub async fn get_serie_people(&self, serie_id: &str) -> Result<Vec<PersonWithRoles>> {
-        self.get_title_people("series", serie_id).await
+        self.client
+            .run(calls::get_serie_people(self.id(), serie_id))
+            .await
     }
 
     /// The people of a book (authors...), with their roles in it.
     pub async fn get_book_people(&self, book_id: &str) -> Result<Vec<PersonWithRoles>> {
-        self.get_title_people("books", book_id).await
+        self.client
+            .run(calls::get_book_people(self.id(), book_id))
+            .await
     }
 
     /// The series of the library matching `query`, with their relations, like
     /// [`Self::get_tags`].
     pub async fn get_series(&self, query: &SerieQuery) -> Result<Vec<ItemWithRelations<Serie>>> {
-        self.get_list("/series", query).await
+        self.client.run(calls::get_series(self.id(), query)?).await
     }
 
     /// Adds a series to the library, with its relations (tags, people), and returns it
@@ -724,8 +641,9 @@ impl LibraryApi {
         &self,
         serie: &ItemWithRelations<Serie>,
     ) -> Result<ItemWithRelations<Serie>> {
-        let request = with_json(Request::post(self.path("/series")), serie)?;
-        self.client.get_json_with(request).await
+        self.client
+            .run(calls::create_serie(self.id(), serie)?)
+            .await
     }
 
     /// Changes a series and returns it, with its relations. Only the set fields
@@ -735,8 +653,9 @@ impl LibraryApi {
         serie_id: &str,
         update: &SerieForUpdate,
     ) -> Result<ItemWithRelations<Serie>> {
-        let request = Request::patch(self.item_path("series", serie_id, ""));
-        self.client.get_json_with(with_json(request, update)?).await
+        self.client
+            .run(calls::update_serie(self.id(), serie_id, update)?)
+            .await
     }
 
     /// An image of a series, as the bytes of an image file: its poster, or the
@@ -747,7 +666,8 @@ impl LibraryApi {
         serie_id: &str,
         options: &ImageRequestOptions,
     ) -> Result<Vec<u8>> {
-        self.get_image(self.item_path("series", serie_id, "/image"), options)
+        self.client
+            .run(calls::get_serie_image(self.id(), serie_id, options)?)
             .await
     }
 
@@ -761,14 +681,16 @@ impl LibraryApi {
         number: u32,
         options: &ImageRequestOptions,
     ) -> Result<Vec<u8>> {
-        let path = self.episode_path(serie_id, season, number, "/image");
-        self.get_image(path, options).await
+        let call = calls::get_episode_image(self.id(), serie_id, season, number, options)?;
+        self.client.run(call).await
     }
 
     /// Removes a series and returns it as it was. With `delete_medias`, its medias are
     /// removed too, with their files (a virtual file's source stays).
     pub async fn remove_serie(&self, serie_id: &str, delete_medias: bool) -> Result<Serie> {
-        self.remove_title("series", serie_id, delete_medias).await
+        self.client
+            .run(calls::remove_serie(self.id(), serie_id, delete_medias))
+            .await
     }
 
     /// Marks an episode watched by the user at `date` (Unix milliseconds), or not
@@ -780,8 +702,8 @@ impl LibraryApi {
         number: u32,
         date: i64,
     ) -> Result<()> {
-        let path = self.episode_path(serie_id, season, number, "/watched");
-        self.post_watched(path, date).await
+        let call = calls::set_episode_watched(self.id(), serie_id, season, number, date)?;
+        self.client.run(call).await
     }
 
     /// Saves how far the user is in an episode. The server stores `progress` as given.
@@ -792,8 +714,8 @@ impl LibraryApi {
         number: u32,
         progress: u64,
     ) -> Result<()> {
-        let path = self.episode_path(serie_id, season, number, "/progress");
-        self.post_progress(path, progress).await
+        let call = calls::set_episode_progress(self.id(), serie_id, season, number, progress)?;
+        self.client.run(call).await
     }
 
     /// Adds a file found by a source search to an episode: the server downloads
@@ -805,14 +727,14 @@ impl LibraryApi {
         number: u32,
         request: &RsRequest,
     ) -> Result<Media> {
-        let path = self.episode_path(serie_id, season, number, "/search");
-        self.post_searched_media(path, request).await
+        let call = calls::add_searched_episode_media(self.id(), serie_id, season, number, request)?;
+        self.client.run(call).await
     }
 
     /// The movies of the library matching `query`, with their relations, like
     /// [`Self::get_tags`].
     pub async fn get_movies(&self, query: &MovieQuery) -> Result<Vec<ItemWithRelations<Movie>>> {
-        self.get_list("/movies", query).await
+        self.client.run(calls::get_movies(self.id(), query)?).await
     }
 
     /// Adds a movie to the library, with its relations (tags, people), and returns it
@@ -822,8 +744,9 @@ impl LibraryApi {
         &self,
         movie: &ItemWithRelations<Movie>,
     ) -> Result<ItemWithRelations<Movie>> {
-        let request = with_json(Request::post(self.path("/movies")), movie)?;
-        self.client.get_json_with(request).await
+        self.client
+            .run(calls::create_movie(self.id(), movie)?)
+            .await
     }
 
     /// Changes a movie and returns it, with its relations. Only the set fields change.
@@ -832,8 +755,9 @@ impl LibraryApi {
         movie_id: &str,
         update: &MovieForUpdate,
     ) -> Result<ItemWithRelations<Movie>> {
-        let request = Request::patch(self.item_path("movies", movie_id, ""));
-        self.client.get_json_with(with_json(request, update)?).await
+        self.client
+            .run(calls::update_movie(self.id(), movie_id, update)?)
+            .await
     }
 
     /// An image of a movie, as the bytes of an image file: its poster, or the
@@ -844,27 +768,32 @@ impl LibraryApi {
         movie_id: &str,
         options: &ImageRequestOptions,
     ) -> Result<Vec<u8>> {
-        self.get_image(self.item_path("movies", movie_id, "/image"), options)
+        self.client
+            .run(calls::get_movie_image(self.id(), movie_id, options)?)
             .await
     }
 
     /// Removes a movie and returns it as it was. With `delete_medias`, its medias are
     /// removed too, with their files (a virtual file's source stays).
     pub async fn remove_movie(&self, movie_id: &str, delete_medias: bool) -> Result<Movie> {
-        self.remove_title("movies", movie_id, delete_medias).await
+        self.client
+            .run(calls::remove_movie(self.id(), movie_id, delete_medias))
+            .await
     }
 
     /// Marks a movie watched by the user at `date` (Unix milliseconds), or not watched
     /// with a `date` of 0.
     pub async fn set_movie_watched(&self, movie_id: &str, date: i64) -> Result<()> {
-        let path = self.item_path("movies", movie_id, "/watched");
-        self.post_watched(path, date).await
+        self.client
+            .run(calls::set_movie_watched(self.id(), movie_id, date)?)
+            .await
     }
 
     /// Saves how far the user is in a movie. The server stores `progress` as given.
     pub async fn set_movie_progress(&self, movie_id: &str, progress: u64) -> Result<()> {
-        let path = self.item_path("movies", movie_id, "/progress");
-        self.post_progress(path, progress).await
+        self.client
+            .run(calls::set_movie_progress(self.id(), movie_id, progress)?)
+            .await
     }
 
     /// Adds a file found by a source search to a movie: the server downloads
@@ -874,27 +803,33 @@ impl LibraryApi {
         movie_id: &str,
         request: &RsRequest,
     ) -> Result<Media> {
-        let path = self.item_path("movies", movie_id, "/search");
-        self.post_searched_media(path, request).await
+        self.client
+            .run(calls::add_searched_movie_media(
+                self.id(),
+                movie_id,
+                request,
+            )?)
+            .await
     }
 
     /// The episodes of the library matching `query` (of all series without
     /// `serie_ref`), like [`Self::get_tags`]. An episode's id is
     /// [`Episode::id`]: series, season and number.
     pub async fn get_episodes(&self, query: &EpisodeQuery) -> Result<Vec<Episode>> {
-        self.get_list("/series/episodes", query).await
+        self.client
+            .run(calls::get_episodes(self.id(), query)?)
+            .await
     }
 
     /// The books of the library matching `query`, with their relations, like
     /// [`Self::get_tags`].
     pub async fn get_books(&self, query: &BookQuery) -> Result<Vec<ItemWithRelations<Book>>> {
-        self.get_list("/books", query).await
+        self.client.run(calls::get_books(self.id(), query)?).await
     }
 
     /// One book, with its relations.
     pub async fn get_book(&self, book_id: &str) -> Result<ItemWithRelations<Book>> {
-        let request = Request::get(self.item_path("books", book_id, ""));
-        self.client.get_json_with(request).await
+        self.client.run(calls::get_book(self.id(), book_id)).await
     }
 
     /// Adds a book to the library, with its relations, and returns it as created. The
@@ -908,16 +843,8 @@ impl LibraryApi {
         upsert_people: bool,
         upsert_serie: bool,
     ) -> Result<ItemWithRelations<Book>> {
-        let mut request = with_json(Request::post(self.path("/books")), book)?;
-        let options = [
-            ("upsertTags", upsert_tags),
-            ("upsertPeople", upsert_people),
-            ("upsertSerie", upsert_serie),
-        ];
-        for (name, _) in options.iter().filter(|(_, set)| *set) {
-            request = request.query(*name, "true");
-        }
-        self.client.get_json_with(request).await
+        let call = calls::create_book(self.id(), book, upsert_tags, upsert_people, upsert_serie)?;
+        self.client.run(call).await
     }
 
     /// Changes a book and returns it, with its relations. Only the set fields change.
@@ -926,8 +853,9 @@ impl LibraryApi {
         book_id: &str,
         update: &BookForUpdate,
     ) -> Result<ItemWithRelations<Book>> {
-        let request = Request::patch(self.item_path("books", book_id, ""));
-        self.client.get_json_with(with_json(request, update)?).await
+        self.client
+            .run(calls::update_book(self.id(), book_id, update)?)
+            .await
     }
 
     /// An image of a book, as the bytes of an image file: its poster, or the
@@ -938,36 +866,41 @@ impl LibraryApi {
         book_id: &str,
         options: &ImageRequestOptions,
     ) -> Result<Vec<u8>> {
-        self.get_image(self.item_path("books", book_id, "/image"), options)
+        self.client
+            .run(calls::get_book_image(self.id(), book_id, options)?)
             .await
     }
 
     /// Removes a book and returns it as it was. With `delete_medias`, its medias are
     /// removed too, with their files (a virtual file's source stays).
     pub async fn remove_book(&self, book_id: &str, delete_medias: bool) -> Result<Book> {
-        self.remove_title("books", book_id, delete_medias).await
+        self.client
+            .run(calls::remove_book(self.id(), book_id, delete_medias))
+            .await
     }
 
     /// Marks a book read by the user at `date` (Unix milliseconds), or not read with a
     /// `date` of 0.
     pub async fn set_book_watched(&self, book_id: &str, date: i64) -> Result<()> {
-        let path = self.item_path("books", book_id, "/watched");
-        self.post_watched(path, date).await
+        self.client
+            .run(calls::set_book_watched(self.id(), book_id, date)?)
+            .await
     }
 
     /// Sets the poster of a book to `image`, the bytes of an image file (JPEG, PNG,
     /// WebP...): the server converts it.
     pub async fn update_book_poster(&self, book_id: &str, image: &[u8]) -> Result<()> {
-        let mut request = Request::post(self.item_path("books", book_id, "/image"));
-        request.body = Some(multipart_file(image));
-        self.client.request(request).await?;
-        Ok(())
+        self.client
+            .run(calls::update_book_poster(self.id(), book_id, image))
+            .await
     }
 
     /// The channels of the library matching `query`, with their tags and their
     /// variants (one per quality). Page with `limit` and `offset`.
     pub async fn get_channels(&self, query: &ChannelQuery) -> Result<Vec<Channel>> {
-        self.get_list("/channels", query).await
+        self.client
+            .run(calls::get_channels(self.id(), query)?)
+            .await
     }
 
     /// The logo of a channel, as the bytes of an image file. The server has no other
@@ -977,7 +910,8 @@ impl LibraryApi {
         channel_id: &str,
         options: &ImageRequestOptions,
     ) -> Result<Vec<u8>> {
-        self.get_image(self.item_path("channels", channel_id, "/image"), options)
+        self.client
+            .run(calls::get_channel_image(self.id(), channel_id, options)?)
             .await
     }
 
@@ -996,18 +930,20 @@ impl LibraryApi {
 
     /// Adds a tag to a channel.
     pub async fn add_tag_to_channel(&self, channel_id: &str, tag_id: &str) -> Result<()> {
-        let request = Request::post(self.item_path("channels", channel_id, "/tags"))
-            .json(serde_json::json!({ "tagId": tag_id }));
-        self.client.request(request).await?;
-        Ok(())
+        self.client
+            .run(calls::add_tag_to_channel(self.id(), channel_id, tag_id))
+            .await
     }
 
     /// Removes a tag from a channel.
     pub async fn remove_tag_from_channel(&self, channel_id: &str, tag_id: &str) -> Result<()> {
-        let rest = format!("/tags/{}", path_segment(tag_id));
-        let request = Request::delete(self.item_path("channels", channel_id, &rest));
-        self.client.request(request).await?;
-        Ok(())
+        self.client
+            .run(calls::remove_tag_from_channel(
+                self.id(),
+                channel_id,
+                tag_id,
+            ))
+            .await
     }
 
     /// The URL of a channel's stream and a token to open it, for a player. `quality`
@@ -1050,9 +986,9 @@ impl LibraryApi {
     /// Stops the HLS conversion of a channel, started by reading
     /// [`Self::channel_hls_url`].
     pub async fn stop_channel_hls(&self, channel_id: &str) -> Result<()> {
-        let request = Request::delete(self.item_path("channels", channel_id, "/hls"));
-        self.client.request(request).await?;
-        Ok(())
+        self.client
+            .run(calls::stop_channel_hls(self.id(), channel_id))
+            .await
     }
 
     /// Searches the library's metadata sources (plugins) for movies: by `lookup.name`,
@@ -1187,27 +1123,24 @@ impl LibraryApi {
     /// turned into a direct one, a status that says what to do next
     /// ([`RsRequest::status`])...
     pub async fn process_request(&self, request: &RsRequest) -> Result<RsRequest> {
-        let path = self.path("/plugins/requests/process");
         self.client
-            .get_json_with(with_json(Request::post(path), request)?)
+            .run(calls::process_request(self.id(), request)?)
             .await
     }
 
     /// Runs a request through the library's plugins and returns what it gives, whole:
     /// an image behind a protected link, for example.
     pub async fn process_request_bytes(&self, request: &RsRequest) -> Result<Vec<u8>> {
-        let path = self.path("/plugins/requests/process/stream");
-        let mut http = with_json(Request::post(path), request)?;
-        http.timeout = Some(MEDIA_TIMEOUT);
-        Ok(self.client.request(http).await?.body)
+        self.client
+            .run(calls::process_request_bytes(self.id(), request)?)
+            .await
     }
 
     /// Asks the library's plugins for a link to `request` that does not expire, to
     /// keep it. Returns the request with that link and `permanent` set.
     pub async fn check_request_permanent(&self, request: &RsRequest) -> Result<RsRequest> {
-        let path = self.path("/plugins/requests/permanent");
         self.client
-            .get_json_with(with_json(Request::post(path), request)?)
+            .run(calls::check_request_permanent(self.id(), request)?)
             .await
     }
 
@@ -1219,9 +1152,9 @@ impl LibraryApi {
         request: &RsRequest,
         media_ref: Option<&str>,
     ) -> Result<RsRequestProcessing> {
-        let body = serde_json::json!({ "request": request, "mediaRef": media_ref });
-        let http = Request::post(self.path("/plugins/requests/add")).json(body);
-        self.client.get_json_with(http).await
+        self.client
+            .run(calls::add_request(self.id(), request, media_ref))
+            .await
     }
 
     /// A URL that streams what the request URL `url` gives, through the server and
@@ -1229,7 +1162,7 @@ impl LibraryApi {
     /// player. Needs an HTTP transport.
     pub async fn request_share_url(&self, url: &str) -> Result<String> {
         let token = Request::get(self.path("/plugins/requests/url/sharetoken")).query("url", url);
-        let token = self.get_share_token(token).await?;
+        let token = self.client.run(calls::share_token(token)).await?;
         let query = [
             ("sharetoken".to_owned(), token),
             ("url".to_owned(), url.to_owned()),
@@ -1241,7 +1174,7 @@ impl LibraryApi {
     /// What was deleted from the library: with `after`, strictly after it (Unix
     /// milliseconds). Page with `limit` and `offset`.
     pub async fn get_deleted(&self, query: &DeletedQuery) -> Result<Vec<RsDeleted>> {
-        self.get_list("/deleted", query).await
+        self.client.run(calls::get_deleted(self.id(), query)?).await
     }
 
     /// Sets the passphrase of an encrypted library. It is checked on the thumbnail of
@@ -1273,6 +1206,647 @@ impl LibraryApi {
     /// Forgets the passphrase.
     pub fn clear_passphrase(&self) {
         *self.lock_key() = None;
+    }
+}
+
+/// The calls of [`LibraryApi`] as [`Call`](crate::Call)s, for a host that sends
+/// requests itself (see [`crate::call`]). Each takes the library id first and is the
+/// request of the [`LibraryApi`] method of the same name; their requests carry no token.
+///
+/// Files come as the server sends them: in an encrypted library, decrypt a thumbnail
+/// ([`calls::get_thumb_raw`]) or a file ([`calls::get_media_file`] without `raw`) with
+/// [`decrypt_media_data`] and the key of the passphrase
+/// ([`crate::crypto::derive_key`]).
+pub mod calls {
+    use serde_json::Value;
+
+    use super::{
+        DOWNLOAD_TIMEOUT, MEDIA_TIMEOUT, MediaItem, MediaPage, episode_path, image_params,
+        item_path, library_path, media_file_params, media_path, multipart_file, next_page_key,
+        path_segment, query_params, with_json,
+    };
+    use crate::call::Call;
+    use crate::error::{Error, Result};
+    use crate::transport::Request;
+    use crate::types::ItemWithRelations;
+    use crate::types::book::{Book, BookForUpdate, BookQuery};
+    use crate::types::channel::{Channel, ChannelQuery};
+    use crate::types::deleted::{DeletedQuery, RsDeleted};
+    use crate::types::episode::{Episode, EpisodeQuery};
+    use crate::types::image::ImageRequestOptions;
+    use crate::types::media::{Media, MediaFileQuery, MediaForUpdate, MediaQuery};
+    use crate::types::media_progress::RsMediaProgress;
+    use crate::types::movie::{Movie, MovieForUpdate, MovieQuery};
+    use crate::types::person::{
+        PeopleQuery, Person, PersonForAdd, PersonForUpdate, PersonWithRoles,
+    };
+    use crate::types::request_processing::RsRequestProcessing;
+    use crate::types::serie::{Serie, SerieForUpdate, SerieQuery};
+    use crate::types::tag::{Tag, TagForAdd, TagForUpdate, TagQuery};
+    use crate::types::view_progress::ViewProgressLigh;
+    use crate::types::watched::WatchedLight;
+    use rs_plugin_common_interfaces::request::{RsGroupDownload, RsRequest};
+
+    /// `GET <path>` of the library with the fields of `query` as parameters, read as
+    /// JSON.
+    fn list<T: serde::de::DeserializeOwned + 'static>(
+        library: &str,
+        path: &str,
+        query: &impl serde::Serialize,
+    ) -> Result<Call<T>> {
+        let mut request = Request::get(library_path(library, path));
+        request.query = query_params(query)?;
+        Ok(Call::json(request))
+    }
+
+    /// `GET path` of medias with `query` as JSON in `filter`.
+    fn media_filter(library: &str, path: &str, query: &MediaQuery) -> Result<Request> {
+        let filter = serde_json::to_string(query)
+            .map_err(|e| Error::transport(format!("invalid media query: {e}")))?;
+        Ok(Request::get(library_path(library, path)).query("filter", filter))
+    }
+
+    /// `POST path` with `date` as a watched date. The server answers with no body.
+    fn post_watched(path: String, date: i64) -> Result<Call<()>> {
+        Ok(Call::empty(with_json(
+            Request::post(path),
+            &WatchedLight { date },
+        )?))
+    }
+
+    /// `POST path` with `progress` as a view progress. The server answers with no body.
+    fn post_progress(path: String, progress: u64) -> Result<Call<()>> {
+        Ok(Call::empty(with_json(
+            Request::post(path),
+            &ViewProgressLigh { progress },
+        )?))
+    }
+
+    /// `POST path` with a request found by a source search: the server downloads it
+    /// and answers with the media created.
+    fn post_searched_media(path: String, request: &RsRequest) -> Result<Call<Media>> {
+        let mut http = with_json(Request::post(path), request)?;
+        http.timeout = Some(DOWNLOAD_TIMEOUT);
+        Ok(Call::json(http))
+    }
+
+    /// `DELETE` of a title (`kind`: `series`, `movies` or `books`), the answer read as
+    /// the title removed.
+    fn remove_title<T: serde::de::DeserializeOwned + 'static>(
+        library: &str,
+        kind: &str,
+        id: &str,
+        delete_medias: bool,
+    ) -> Call<T> {
+        let request = Request::delete(item_path(library, kind, id, ""))
+            .query("deleteMedias", delete_medias.to_string());
+        Call::json(request)
+    }
+
+    /// `GET path` with `options` as its query: the bytes of an image.
+    fn image(path: String, options: &ImageRequestOptions) -> Result<Call<Vec<u8>>> {
+        let mut request = Request::get(path);
+        request.query = image_params(options)?;
+        Ok(Call::bytes(request))
+    }
+
+    /// `request`, its answer read as text: a share token.
+    pub(crate) fn share_token(request: Request) -> Call<String> {
+        let path = request.path.clone();
+        Call::new(request, move |result| {
+            String::from_utf8(result?.body)
+                .map_err(|e| Error::malformed(format!("share token: {e}"), Some(&path)))
+        })
+    }
+
+    /// [`super::LibraryApi::get_medias`].
+    pub fn get_medias(library: &str, query: &MediaQuery) -> Result<Call<Vec<MediaItem>>> {
+        Ok(Call::json(media_filter(library, "/medias", query)?))
+    }
+
+    /// [`super::LibraryApi::get_medias_page`].
+    pub fn get_medias_page(library: &str, query: &MediaQuery) -> Result<Call<MediaPage>> {
+        let limit = query.limit;
+        let sort = query.sort.clone();
+        Ok(get_medias(library, query)?.map(move |medias| {
+            let full = limit.is_some_and(|limit| medias.len() >= limit && limit > 0);
+            let next_page_key = if full {
+                medias
+                    .last()
+                    .and_then(|last| next_page_key(&sort, &last.item))
+            } else {
+                None
+            };
+            Ok(MediaPage {
+                medias,
+                next_page_key,
+            })
+        }))
+    }
+
+    /// [`super::LibraryApi::get_thumb_raw`]: encrypted in an encrypted library.
+    pub fn get_thumb_raw(library: &str, media_id: &str) -> Call<Vec<u8>> {
+        let path = format!("{}/image", media_path(library, media_id));
+        Call::bytes(Request::get(path).query("size", "thumb"))
+    }
+
+    /// The file of a media as the server sends it: [`super::LibraryApi::get_media`]
+    /// without the decryption.
+    pub fn get_media_file(library: &str, media_id: &str, query: &MediaFileQuery) -> Call<Vec<u8>> {
+        let mut request = Request::get(media_path(library, media_id));
+        request.query = media_file_params(query);
+        request.timeout = Some(MEDIA_TIMEOUT);
+        Call::bytes(request)
+    }
+
+    /// [`super::LibraryApi::get_media_metadata`].
+    pub fn get_media_metadata(library: &str, media_id: &str) -> Call<Option<MediaItem>> {
+        let path = format!("{}/metadata", media_path(library, media_id));
+        Call::json(Request::get(path))
+    }
+
+    /// [`super::LibraryApi::get_media_by_hash`].
+    pub fn get_media_by_hash(library: &str, hash: &str) -> Call<Option<MediaItem>> {
+        #[derive(serde::Deserialize)]
+        struct Exist {
+            media: Option<MediaItem>,
+        }
+        let request = Request::get(library_path(library, "/medias/exist")).query("hash", hash);
+        Call::json(request).map(|exist: Exist| Ok(exist.media))
+    }
+
+    /// [`super::LibraryApi::update_media`].
+    pub fn update_media(
+        library: &str,
+        media_id: &str,
+        update: &MediaForUpdate,
+    ) -> Result<Call<Media>> {
+        let request = Request::patch(media_path(library, media_id));
+        Ok(Call::json(with_json(request, update)?))
+    }
+
+    /// [`super::LibraryApi::set_media_progress`].
+    pub fn set_media_progress(
+        library: &str,
+        media_id: &str,
+        progress: u64,
+    ) -> Call<RsMediaProgress> {
+        let request = Request::patch(format!("{}/progress", media_path(library, media_id)))
+            .json(serde_json::json!({ "progress": progress }));
+        Call::json(request)
+    }
+
+    /// [`super::LibraryApi::remove_medias`].
+    pub fn remove_medias(library: &str, media_ids: &[String]) -> Call<Vec<Media>> {
+        let request = Request::delete(library_path(library, "/medias"))
+            .json(serde_json::json!({ "ids": media_ids }));
+        Call::json(request)
+    }
+
+    /// [`super::LibraryApi::download_medias`].
+    pub fn download_medias(library: &str, download: &RsGroupDownload) -> Result<Call<Vec<Media>>> {
+        let path = library_path(library, "/medias/download");
+        let mut request = with_json(Request::post(path.clone()), download)?;
+        request.timeout = Some(DOWNLOAD_TIMEOUT);
+        Ok(Call::json(request).map(move |answer: Value| {
+            if answer.get("needFileSelection").is_some() {
+                return Err(Error::malformed(
+                    "the server needs a file selection: set selected_file on the request",
+                    Some(&path),
+                ));
+            }
+            serde_json::from_value(answer)
+                .map_err(|e| Error::malformed(format!("unexpected answer: {e}"), Some(&path)))
+        }))
+    }
+
+    /// [`super::LibraryApi::download_medias_in_background`].
+    pub fn download_medias_in_background(
+        library: &str,
+        download: &RsGroupDownload,
+    ) -> Result<Call<()>> {
+        let request =
+            Request::post(library_path(library, "/medias/download")).query("spawn", "true");
+        Ok(Call::empty(with_json(request, download)?))
+    }
+
+    /// [`super::LibraryApi::count_medias`].
+    pub fn count_medias(library: &str, query: &MediaQuery) -> Result<Call<u64>> {
+        #[derive(serde::Deserialize)]
+        struct Count {
+            count: u64,
+        }
+        let request = media_filter(library, "/medias/count", query)?;
+        Ok(Call::json(request).map(|count: Count| Ok(count.count)))
+    }
+
+    /// [`super::LibraryApi::get_tags`].
+    pub fn get_tags(library: &str, query: &TagQuery) -> Result<Call<Vec<Tag>>> {
+        list(library, "/tags", query)
+    }
+
+    /// [`super::LibraryApi::create_tag`].
+    pub fn create_tag(library: &str, tag: &TagForAdd) -> Result<Call<Tag>> {
+        Ok(Call::json(with_json(
+            Request::post(library_path(library, "/tags")),
+            tag,
+        )?))
+    }
+
+    /// [`super::LibraryApi::update_tag`].
+    pub fn update_tag(library: &str, tag_id: &str, update: &TagForUpdate) -> Result<Call<Tag>> {
+        let request = Request::patch(item_path(library, "tags", tag_id, ""));
+        Ok(Call::json(with_json(request, update)?))
+    }
+
+    /// [`super::LibraryApi::merge_tag`].
+    pub fn merge_tag(library: &str, tag_id: &str, into: &str) -> Call<Tag> {
+        let request = Request::patch(item_path(library, "tags", tag_id, "/merge"))
+            .json(serde_json::json!({ "into": into }));
+        Call::json(request)
+    }
+
+    /// [`super::LibraryApi::remove_tag`].
+    pub fn remove_tag(library: &str, tag_id: &str) -> Call<Tag> {
+        Call::json(Request::delete(item_path(library, "tags", tag_id, "")))
+    }
+
+    /// [`super::LibraryApi::get_people`].
+    pub fn get_people(library: &str, query: &PeopleQuery) -> Result<Call<Vec<Person>>> {
+        list(library, "/people", query)
+    }
+
+    /// [`super::LibraryApi::get_person`].
+    pub fn get_person(library: &str, person_id: &str) -> Call<Option<Person>> {
+        Call::json(Request::get(item_path(library, "people", person_id, "")))
+    }
+
+    /// [`super::LibraryApi::create_person`].
+    pub fn create_person(library: &str, person: &PersonForAdd) -> Result<Call<Person>> {
+        Ok(Call::json(with_json(
+            Request::post(library_path(library, "/people")),
+            person,
+        )?))
+    }
+
+    /// [`super::LibraryApi::update_person`].
+    pub fn update_person(
+        library: &str,
+        person_id: &str,
+        update: &PersonForUpdate,
+    ) -> Result<Call<Person>> {
+        let request = Request::patch(item_path(library, "people", person_id, ""));
+        Ok(Call::json(with_json(request, update)?))
+    }
+
+    /// [`super::LibraryApi::get_person_image`].
+    pub fn get_person_image(
+        library: &str,
+        person_id: &str,
+        options: &ImageRequestOptions,
+    ) -> Result<Call<Vec<u8>>> {
+        image(item_path(library, "people", person_id, "/image"), options)
+    }
+
+    /// [`super::LibraryApi::remove_person`].
+    pub fn remove_person(library: &str, person_id: &str) -> Call<Person> {
+        Call::json(Request::delete(item_path(library, "people", person_id, "")))
+    }
+
+    /// [`super::LibraryApi::merge_people`].
+    pub fn merge_people(library: &str, source: &str, target: &str) -> Call<u64> {
+        #[derive(serde::Deserialize)]
+        struct Merged {
+            faces_transferred: u64,
+        }
+        let request = Request::post(library_path(library, "/people/merge"))
+            .json(serde_json::json!({ "sourcePersonId": source, "targetPersonId": target }));
+        Call::json(request).map(|merged: Merged| Ok(merged.faces_transferred))
+    }
+
+    /// [`super::LibraryApi::get_movie_people`].
+    pub fn get_movie_people(library: &str, movie_id: &str) -> Call<Vec<PersonWithRoles>> {
+        Call::json(Request::get(item_path(
+            library, "movies", movie_id, "/people",
+        )))
+    }
+
+    /// [`super::LibraryApi::get_serie_people`].
+    pub fn get_serie_people(library: &str, serie_id: &str) -> Call<Vec<PersonWithRoles>> {
+        Call::json(Request::get(item_path(
+            library, "series", serie_id, "/people",
+        )))
+    }
+
+    /// [`super::LibraryApi::get_book_people`].
+    pub fn get_book_people(library: &str, book_id: &str) -> Call<Vec<PersonWithRoles>> {
+        Call::json(Request::get(item_path(
+            library, "books", book_id, "/people",
+        )))
+    }
+
+    /// [`super::LibraryApi::get_series`].
+    pub fn get_series(
+        library: &str,
+        query: &SerieQuery,
+    ) -> Result<Call<Vec<ItemWithRelations<Serie>>>> {
+        list(library, "/series", query)
+    }
+
+    /// [`super::LibraryApi::create_serie`].
+    pub fn create_serie(
+        library: &str,
+        serie: &ItemWithRelations<Serie>,
+    ) -> Result<Call<ItemWithRelations<Serie>>> {
+        Ok(Call::json(with_json(
+            Request::post(library_path(library, "/series")),
+            serie,
+        )?))
+    }
+
+    /// [`super::LibraryApi::update_serie`].
+    pub fn update_serie(
+        library: &str,
+        serie_id: &str,
+        update: &SerieForUpdate,
+    ) -> Result<Call<ItemWithRelations<Serie>>> {
+        let request = Request::patch(item_path(library, "series", serie_id, ""));
+        Ok(Call::json(with_json(request, update)?))
+    }
+
+    /// [`super::LibraryApi::get_serie_image`].
+    pub fn get_serie_image(
+        library: &str,
+        serie_id: &str,
+        options: &ImageRequestOptions,
+    ) -> Result<Call<Vec<u8>>> {
+        image(item_path(library, "series", serie_id, "/image"), options)
+    }
+
+    /// [`super::LibraryApi::get_episode_image`].
+    pub fn get_episode_image(
+        library: &str,
+        serie_id: &str,
+        season: u32,
+        number: u32,
+        options: &ImageRequestOptions,
+    ) -> Result<Call<Vec<u8>>> {
+        let path = episode_path(library, serie_id, season, number, "/image");
+        image(path, options)
+    }
+
+    /// [`super::LibraryApi::remove_serie`].
+    pub fn remove_serie(library: &str, serie_id: &str, delete_medias: bool) -> Call<Serie> {
+        remove_title(library, "series", serie_id, delete_medias)
+    }
+
+    /// [`super::LibraryApi::set_episode_watched`].
+    pub fn set_episode_watched(
+        library: &str,
+        serie_id: &str,
+        season: u32,
+        number: u32,
+        date: i64,
+    ) -> Result<Call<()>> {
+        let path = episode_path(library, serie_id, season, number, "/watched");
+        post_watched(path, date)
+    }
+
+    /// [`super::LibraryApi::set_episode_progress`].
+    pub fn set_episode_progress(
+        library: &str,
+        serie_id: &str,
+        season: u32,
+        number: u32,
+        progress: u64,
+    ) -> Result<Call<()>> {
+        let path = episode_path(library, serie_id, season, number, "/progress");
+        post_progress(path, progress)
+    }
+
+    /// [`super::LibraryApi::add_searched_episode_media`].
+    pub fn add_searched_episode_media(
+        library: &str,
+        serie_id: &str,
+        season: u32,
+        number: u32,
+        request: &RsRequest,
+    ) -> Result<Call<Media>> {
+        let path = episode_path(library, serie_id, season, number, "/search");
+        post_searched_media(path, request)
+    }
+
+    /// [`super::LibraryApi::get_movies`].
+    pub fn get_movies(
+        library: &str,
+        query: &MovieQuery,
+    ) -> Result<Call<Vec<ItemWithRelations<Movie>>>> {
+        list(library, "/movies", query)
+    }
+
+    /// [`super::LibraryApi::create_movie`].
+    pub fn create_movie(
+        library: &str,
+        movie: &ItemWithRelations<Movie>,
+    ) -> Result<Call<ItemWithRelations<Movie>>> {
+        Ok(Call::json(with_json(
+            Request::post(library_path(library, "/movies")),
+            movie,
+        )?))
+    }
+
+    /// [`super::LibraryApi::update_movie`].
+    pub fn update_movie(
+        library: &str,
+        movie_id: &str,
+        update: &MovieForUpdate,
+    ) -> Result<Call<ItemWithRelations<Movie>>> {
+        let request = Request::patch(item_path(library, "movies", movie_id, ""));
+        Ok(Call::json(with_json(request, update)?))
+    }
+
+    /// [`super::LibraryApi::get_movie_image`].
+    pub fn get_movie_image(
+        library: &str,
+        movie_id: &str,
+        options: &ImageRequestOptions,
+    ) -> Result<Call<Vec<u8>>> {
+        image(item_path(library, "movies", movie_id, "/image"), options)
+    }
+
+    /// [`super::LibraryApi::remove_movie`].
+    pub fn remove_movie(library: &str, movie_id: &str, delete_medias: bool) -> Call<Movie> {
+        remove_title(library, "movies", movie_id, delete_medias)
+    }
+
+    /// [`super::LibraryApi::set_movie_watched`].
+    pub fn set_movie_watched(library: &str, movie_id: &str, date: i64) -> Result<Call<()>> {
+        post_watched(item_path(library, "movies", movie_id, "/watched"), date)
+    }
+
+    /// [`super::LibraryApi::set_movie_progress`].
+    pub fn set_movie_progress(library: &str, movie_id: &str, progress: u64) -> Result<Call<()>> {
+        post_progress(
+            item_path(library, "movies", movie_id, "/progress"),
+            progress,
+        )
+    }
+
+    /// [`super::LibraryApi::add_searched_movie_media`].
+    pub fn add_searched_movie_media(
+        library: &str,
+        movie_id: &str,
+        request: &RsRequest,
+    ) -> Result<Call<Media>> {
+        post_searched_media(item_path(library, "movies", movie_id, "/search"), request)
+    }
+
+    /// [`super::LibraryApi::get_episodes`].
+    pub fn get_episodes(library: &str, query: &EpisodeQuery) -> Result<Call<Vec<Episode>>> {
+        list(library, "/series/episodes", query)
+    }
+
+    /// [`super::LibraryApi::get_books`].
+    pub fn get_books(
+        library: &str,
+        query: &BookQuery,
+    ) -> Result<Call<Vec<ItemWithRelations<Book>>>> {
+        list(library, "/books", query)
+    }
+
+    /// [`super::LibraryApi::get_book`].
+    pub fn get_book(library: &str, book_id: &str) -> Call<ItemWithRelations<Book>> {
+        Call::json(Request::get(item_path(library, "books", book_id, "")))
+    }
+
+    /// [`super::LibraryApi::create_book`].
+    pub fn create_book(
+        library: &str,
+        book: &ItemWithRelations<Book>,
+        upsert_tags: bool,
+        upsert_people: bool,
+        upsert_serie: bool,
+    ) -> Result<Call<ItemWithRelations<Book>>> {
+        let mut request = with_json(Request::post(library_path(library, "/books")), book)?;
+        let options = [
+            ("upsertTags", upsert_tags),
+            ("upsertPeople", upsert_people),
+            ("upsertSerie", upsert_serie),
+        ];
+        for (name, _) in options.iter().filter(|(_, set)| *set) {
+            request = request.query(*name, "true");
+        }
+        Ok(Call::json(request))
+    }
+
+    /// [`super::LibraryApi::update_book`].
+    pub fn update_book(
+        library: &str,
+        book_id: &str,
+        update: &BookForUpdate,
+    ) -> Result<Call<ItemWithRelations<Book>>> {
+        let request = Request::patch(item_path(library, "books", book_id, ""));
+        Ok(Call::json(with_json(request, update)?))
+    }
+
+    /// [`super::LibraryApi::get_book_image`].
+    pub fn get_book_image(
+        library: &str,
+        book_id: &str,
+        options: &ImageRequestOptions,
+    ) -> Result<Call<Vec<u8>>> {
+        image(item_path(library, "books", book_id, "/image"), options)
+    }
+
+    /// [`super::LibraryApi::remove_book`].
+    pub fn remove_book(library: &str, book_id: &str, delete_medias: bool) -> Call<Book> {
+        remove_title(library, "books", book_id, delete_medias)
+    }
+
+    /// [`super::LibraryApi::set_book_watched`].
+    pub fn set_book_watched(library: &str, book_id: &str, date: i64) -> Result<Call<()>> {
+        post_watched(item_path(library, "books", book_id, "/watched"), date)
+    }
+
+    /// [`super::LibraryApi::update_book_poster`].
+    pub fn update_book_poster(library: &str, book_id: &str, image: &[u8]) -> Call<()> {
+        let mut request = Request::post(item_path(library, "books", book_id, "/image"));
+        request.body = Some(multipart_file(image));
+        Call::empty(request)
+    }
+
+    /// [`super::LibraryApi::get_channels`].
+    pub fn get_channels(library: &str, query: &ChannelQuery) -> Result<Call<Vec<Channel>>> {
+        list(library, "/channels", query)
+    }
+
+    /// [`super::LibraryApi::get_channel_image`].
+    pub fn get_channel_image(
+        library: &str,
+        channel_id: &str,
+        options: &ImageRequestOptions,
+    ) -> Result<Call<Vec<u8>>> {
+        image(
+            item_path(library, "channels", channel_id, "/image"),
+            options,
+        )
+    }
+
+    /// [`super::LibraryApi::add_tag_to_channel`].
+    pub fn add_tag_to_channel(library: &str, channel_id: &str, tag_id: &str) -> Call<()> {
+        let request = Request::post(item_path(library, "channels", channel_id, "/tags"))
+            .json(serde_json::json!({ "tagId": tag_id }));
+        Call::empty(request)
+    }
+
+    /// [`super::LibraryApi::remove_tag_from_channel`].
+    pub fn remove_tag_from_channel(library: &str, channel_id: &str, tag_id: &str) -> Call<()> {
+        let rest = format!("/tags/{}", path_segment(tag_id));
+        Call::empty(Request::delete(item_path(
+            library, "channels", channel_id, &rest,
+        )))
+    }
+
+    /// [`super::LibraryApi::stop_channel_hls`].
+    pub fn stop_channel_hls(library: &str, channel_id: &str) -> Call<()> {
+        Call::empty(Request::delete(item_path(
+            library, "channels", channel_id, "/hls",
+        )))
+    }
+
+    /// [`super::LibraryApi::process_request`].
+    pub fn process_request(library: &str, request: &RsRequest) -> Result<Call<RsRequest>> {
+        let path = library_path(library, "/plugins/requests/process");
+        Ok(Call::json(with_json(Request::post(path), request)?))
+    }
+
+    /// [`super::LibraryApi::process_request_bytes`].
+    pub fn process_request_bytes(library: &str, request: &RsRequest) -> Result<Call<Vec<u8>>> {
+        let path = library_path(library, "/plugins/requests/process/stream");
+        let mut http = with_json(Request::post(path), request)?;
+        http.timeout = Some(MEDIA_TIMEOUT);
+        Ok(Call::bytes(http))
+    }
+
+    /// [`super::LibraryApi::check_request_permanent`].
+    pub fn check_request_permanent(library: &str, request: &RsRequest) -> Result<Call<RsRequest>> {
+        let path = library_path(library, "/plugins/requests/permanent");
+        Ok(Call::json(with_json(Request::post(path), request)?))
+    }
+
+    /// [`super::LibraryApi::add_request`].
+    pub fn add_request(
+        library: &str,
+        request: &RsRequest,
+        media_ref: Option<&str>,
+    ) -> Call<RsRequestProcessing> {
+        let body = serde_json::json!({ "request": request, "mediaRef": media_ref });
+        Call::json(Request::post(library_path(library, "/plugins/requests/add")).json(body))
+    }
+
+    /// [`super::LibraryApi::get_deleted`].
+    pub fn get_deleted(library: &str, query: &DeletedQuery) -> Result<Call<Vec<RsDeleted>>> {
+        list(library, "/deleted", query)
     }
 }
 
@@ -2834,5 +3408,114 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(api.get_thumb(&media).await.unwrap(), b"jpeg");
+    }
+
+    fn answer(status: u16, body: &[u8]) -> crate::transport::Response {
+        crate::transport::Response {
+            status,
+            headers: Vec::new(),
+            body: body.to_vec(),
+        }
+    }
+
+    #[test]
+    fn calls_build_requests_and_read_answers_without_a_transport() {
+        // A list.
+        let query = TagQuery {
+            after: Some(41),
+            limit: Some(10),
+            ..Default::default()
+        };
+        let call = calls::get_tags("lib 1", &query).unwrap();
+        assert_sent(
+            &call.request,
+            Method::Get,
+            "/libraries/lib%201/tags",
+            &[("after", "41"), ("limit", "10")],
+            None,
+        );
+        assert!(
+            call.request.headers.is_empty(),
+            "no token in a built request"
+        );
+        let body = serde_json::json!([tag_json("t1", "sea")]).to_string();
+        let tags = call.parse(answer(200, body.as_bytes())).unwrap();
+        assert_eq!(tags[0].name, "sea");
+
+        // An update with a JSON body.
+        let update = TagForUpdate {
+            name: Some("beach".into()),
+            ..Default::default()
+        };
+        let call = calls::update_tag("lib 1", "t 1", &update).unwrap();
+        assert_eq!(call.request.method, Method::Patch);
+        assert_eq!(call.request.path, "/libraries/lib%201/tags/t%201");
+        let Some(Body::Json(sent)) = &call.request.body else {
+            panic!("no JSON body");
+        };
+        assert_eq!(sent["name"], "beach");
+        let body = tag_json("t 1", "beach").to_string();
+        assert_eq!(
+            call.parse(answer(200, body.as_bytes())).unwrap().name,
+            "beach"
+        );
+
+        // Bytes.
+        let call = calls::get_thumb_raw("lib 1", "m 1");
+        assert_sent(
+            &call.request,
+            Method::Get,
+            "/libraries/lib%201/medias/m%201/image",
+            &[("size", "thumb")],
+            None,
+        );
+        assert_eq!(call.parse(answer(200, b"jpeg")).unwrap(), b"jpeg");
+        assert_eq!(
+            call.parse(answer(404, b"")).unwrap_err().kind(),
+            crate::ErrorKind::NotFound
+        );
+
+        // An optional answer.
+        let call = calls::get_media_by_hash("lib 1", "abc");
+        assert_sent(
+            &call.request,
+            Method::Get,
+            "/libraries/lib%201/medias/exist",
+            &[("hash", "abc")],
+            None,
+        );
+        assert!(call.parse(answer(200, b"{}")).unwrap().is_none());
+        let body = serde_json::json!({ "media": media_json("m1", 5) }).to_string();
+        let found = call.parse(answer(200, body.as_bytes())).unwrap();
+        assert_eq!(found.unwrap().item.id, "m1");
+        let call = calls::get_person("lib 1", "p1");
+        assert!(call.parse(answer(200, b"null")).unwrap().is_none());
+
+        // A page, read with the query's limit and sort.
+        let query = MediaQuery {
+            limit: Some(1),
+            ..Default::default()
+        };
+        let call = calls::get_medias_page("lib 1", &query).unwrap();
+        let body = serde_json::json!([media_json("m1", 5)]).to_string();
+        let page = call.parse(answer(200, body.as_bytes())).unwrap();
+        assert_eq!(page.next_page_key.as_deref(), Some("5|m1"));
+    }
+
+    #[test]
+    fn a_host_adds_the_token_and_sends_again_after_a_refusal() {
+        let call = calls::get_person("lib 1", "p1");
+        let first = call.request.clone().bearer("old");
+        assert!(
+            first
+                .headers
+                .contains(&("Authorization".into(), "Bearer old".into()))
+        );
+        let refused = call.parse(answer(401, b"")).unwrap_err();
+        assert_eq!(refused.kind(), crate::ErrorKind::Unauthorized);
+        // The same call reads the answer to the request sent again with a new token.
+        let body = person_json("p1", "Ann").to_string();
+        let person = call.parse(answer(200, body.as_bytes())).unwrap();
+        assert_eq!(person.unwrap().name, "Ann");
     }
 }
