@@ -26,8 +26,9 @@ mod server;
 mod session;
 pub mod text;
 
+pub use crate::mirror::{ItemIds, SyncKind};
 pub use server::{
-    BIG_SYNC, BURST, Change, FIRST_WAIT, LibraryView, Listener, Reach, ServerCopy, grid_query,
-    media_file_url, sort_libraries, thumb_url,
+    BIG_SYNC, BURST, Change, FIRST_WAIT, Ids, LibraryView, Listener, MAX_IDS, Reach, ServerCopy,
+    grid_query, media_file_url, sort_libraries, thumb_url,
 };
 pub use session::{EXPIRED, Phase, Session, SessionKind, SessionView, SignedIn, TokenStore};

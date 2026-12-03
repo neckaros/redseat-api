@@ -13,7 +13,7 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 use serde::Serialize;
 
-use super::store::{Changes, MirrorStore, SyncKind, SyncState, ThumbRecord};
+use super::store::{Changes, ItemIds, MirrorStore, SyncKind, SyncState, ThumbRecord, Written};
 use crate::client::now_ms;
 use crate::error::{Error, Result};
 use crate::library::MediaItem;
@@ -252,15 +252,29 @@ struct Row<'a> {
     extra: Vec<(&'static str, SqlValue)>,
 }
 
+/// What [`upsert`] did with an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Upsert {
+    Added,
+    Updated,
+    /// The stored one is newer: it only got the stamp.
+    Kept,
+}
+
 /// Writes an item unless the stored one is newer; the stored one then only gets the
-/// stamp. Returns whether the item was written.
+/// stamp.
 fn upsert(
     tx: &Transaction<'_>,
     table: &str,
     library: &str,
     generation: i64,
     row: Row<'_>,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<Upsert> {
+    let stored = tx
+        .prepare_cached(&format!(
+            "SELECT 1 FROM {table} WHERE library = ?1 AND id = ?2"
+        ))?
+        .exists(params![library, row.id])?;
     let mut columns = vec!["library", "id", "name", "modified", "gen", "data"];
     columns.extend(row.extra.iter().map(|(name, _)| *name));
     let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("?{i}")).collect();
@@ -291,8 +305,23 @@ fn upsert(
             "UPDATE {table} SET gen = ?1 WHERE library = ?2 AND id = ?3"
         ))?
         .execute(params![generation, library, row.id])?;
+        return Ok(Upsert::Kept);
     }
-    Ok(written)
+    Ok(if stored {
+        Upsert::Updated
+    } else {
+        Upsert::Added
+    })
+}
+
+/// Notes what an upsert of `id` did in `written`.
+fn note(written: &mut Written, kind: SyncKind, id: &str, upsert: Upsert) {
+    let set = match upsert {
+        Upsert::Added => &mut written.entry(kind).or_default().added,
+        Upsert::Updated => &mut written.entry(kind).or_default().updated,
+        Upsert::Kept => return,
+    };
+    set.insert(id.to_owned());
 }
 
 fn int(value: Option<i64>) -> SqlValue {
@@ -328,7 +357,7 @@ fn write_media(
     library: &str,
     generation: i64,
     media: &MediaItem,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Upsert> {
     let item = &media.item;
     let written = upsert(
         tx,
@@ -353,12 +382,12 @@ fn write_media(
             ],
         },
     )?;
-    if !written {
-        return Ok(());
+    if written == Upsert::Kept {
+        return Ok(written);
     }
     delete_media_links(tx, library, &item.id)?;
     let Some(relations) = &media.relations else {
-        return Ok(());
+        return Ok(written);
     };
     for tag in relations.tags.iter().flatten() {
         tx.prepare_cached(
@@ -394,7 +423,7 @@ fn write_media(
         tx.prepare_cached("INSERT INTO media_books (library, media, book) VALUES (?1, ?2, ?3)")?
             .execute(params![library, item.id, book])?;
     }
-    Ok(())
+    Ok(written)
 }
 
 /// An item with relations whose new version has none (a live event) keeps the stored
@@ -431,9 +460,9 @@ fn remove(
     kind: SyncKind,
     id: &str,
     date: Option<i64>,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     let Some(table) = table(kind) else {
-        return Ok(());
+        return Ok(false);
     };
     let removed = tx
         .prepare_cached(&format!(
@@ -443,7 +472,7 @@ fn remove(
     if removed > 0 && kind == SyncKind::Medias {
         delete_media_links(tx, library, id)?;
     }
-    Ok(())
+    Ok(removed > 0)
 }
 
 fn apply_changes(
@@ -451,9 +480,10 @@ fn apply_changes(
     library: &str,
     generation: i64,
     changes: Changes,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Written> {
+    let mut written = Written::new();
     for tag in &changes.tags {
-        upsert(
+        let done = upsert(
             tx,
             "tags",
             library,
@@ -469,9 +499,10 @@ fn apply_changes(
                 )],
             },
         )?;
+        note(&mut written, SyncKind::Tags, &tag.id, done);
     }
     for person in &changes.people {
-        upsert(
+        let done = upsert(
             tx,
             "people",
             library,
@@ -484,11 +515,12 @@ fn apply_changes(
                 extra: Vec::new(),
             },
         )?;
+        note(&mut written, SyncKind::People, &person.id, done);
     }
     for mut serie in changes.series {
         let id = serie.item.id.clone();
         keep_relations(tx, "series", library, &id, &mut serie)?;
-        upsert(
+        let done = upsert(
             tx,
             "series",
             library,
@@ -501,11 +533,12 @@ fn apply_changes(
                 extra: Vec::new(),
             },
         )?;
+        note(&mut written, SyncKind::Series, &id, done);
     }
     for mut movie in changes.movies {
         let id = movie.item.id.clone();
         keep_relations(tx, "movies", library, &id, &mut movie)?;
-        upsert(
+        let done = upsert(
             tx,
             "movies",
             library,
@@ -518,10 +551,11 @@ fn apply_changes(
                 extra: Vec::new(),
             },
         )?;
+        note(&mut written, SyncKind::Movies, &id, done);
     }
     for episode in &changes.episodes {
         let id = episode.id();
-        upsert(
+        let done = upsert(
             tx,
             "episodes",
             library,
@@ -538,11 +572,12 @@ fn apply_changes(
                 ],
             },
         )?;
+        note(&mut written, SyncKind::Episodes, &id, done);
     }
     for mut book in changes.books {
         let id = book.item.id.clone();
         keep_relations(tx, "books", library, &id, &mut book)?;
-        upsert(
+        let done = upsert(
             tx,
             "books",
             library,
@@ -555,14 +590,22 @@ fn apply_changes(
                 extra: Vec::new(),
             },
         )?;
+        note(&mut written, SyncKind::Books, &id, done);
     }
     for media in &changes.medias {
-        write_media(tx, library, generation, media)?;
+        let done = write_media(tx, library, generation, media)?;
+        note(&mut written, SyncKind::Medias, &media.item.id, done);
     }
     for removal in &changes.removed {
-        remove(tx, library, removal.kind, &removal.id, removal.date)?;
+        if remove(tx, library, removal.kind, &removal.id, removal.date)? {
+            written.entry(removal.kind).or_default().merge(ItemIds {
+                removed: [removal.id.clone()].into(),
+                ..ItemIds::default()
+            });
+        }
     }
-    Ok(())
+    written.retain(|_, ids| !ids.is_empty());
+    Ok(written)
 }
 
 fn remove_library_data(tx: &Transaction<'_>, library: &str) -> rusqlite::Result<()> {
@@ -883,11 +926,11 @@ impl MirrorStore for SqliteStore {
         .await
     }
 
-    async fn apply(&self, library: &str, generation: i64, changes: Changes) -> Result<()> {
+    async fn apply(&self, library: &str, generation: i64, changes: Changes) -> Result<Written> {
         let library = library.to_owned();
         self.write(move |tx| {
             if !library_stored(tx, &library)? {
-                return Ok(());
+                return Ok(Written::new());
             }
             apply_changes(tx, &library, generation, changes)
         })
@@ -907,10 +950,13 @@ impl MirrorStore for SqliteStore {
                 let rows = statement.query_map(params![library, generation], |row| row.get(0))?;
                 rows.collect::<rusqlite::Result<_>>()?
             };
-            for id in &ids {
-                remove(tx, &library, kind, id, None)?;
+            let mut removed = Vec::with_capacity(ids.len());
+            for id in ids {
+                if remove(tx, &library, kind, &id, None)? {
+                    removed.push(id);
+                }
             }
-            Ok(ids)
+            Ok(removed)
         })
         .await
     }

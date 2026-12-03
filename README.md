@@ -102,7 +102,7 @@ let mirror = Mirror::open(options).await?;      // reads work now, offline too
 mirror.connect(server);                          // ServerApi: sync every library, live events
 mirror.set_priority(Some(&library_id));          // the library on screen syncs first
 
-let mut events = mirror.subscribe();             // Changed { library, kinds }, Sync { .. }, ...
+let mut events = mirror.subscribe();             // Changed { library, changes }, Sync { .. }, ...
 let count = mirror.count_medias(&library_id, &MediaQuery::default()).await?;
 let medias = mirror.medias_at(&library_id, &MediaQuery::default(), 0, 100).await?;
 let thumb = mirror.thumb(&library_id, &medias[0].item).await?; // disk cache, fetched once
@@ -134,7 +134,7 @@ match copy.reach() { Reach::Offline { retry: true, .. } => { /* Retry: connect a
 ```
 
 - `ServerCopy`: a server through its mirror. The connection runs in the background (`reach`: connecting, connected, offline with or without a Retry). `library` gives a `LibraryView`: while the library syncs its count and revision hold still, so the grid does not jump; a new revision (sync ended, count changed) means reading the medias again; a first sync or one of more than 500 medias shows its progress instead (`copying`). Also `names` (people and tags for the details), `base` and `locate` (where files are downloaded, the token apart; `locate(.., fresh: true)` gets a new token after a refusal), `sync_summary` (a status bar's words).
-- `Change`: `Server` (library list, connection, address), `Library(id)` (its items, count or sync), `All` (changes were missed). Told on the runtime's threads, grouped over 250 ms.
+- `Change`: `Server` (library list, connection, address), `Library { library, items }` (its count or sync, and the ids of each kind that changed), `All` (changes were missed). Told on the runtime's threads, grouped over 250 ms. `items` maps each kind to `Ids::Listed` (the net added, updated and removed ids over the burst) or `Ids::Many` (more than `MAX_IDS`, 1000: read them all again); it is empty when only the sync moved on. A grid can patch its cells from them (`ServerCopy::media` reads one): an updated media keeps its place unless its date changed, an added or removed one moves those after it. `change.touches(SyncKind::Medias)` tells whether medias may have changed.
 - `Session`: who is signed in as the screens show it (`view`), with `TokenStore` for the token between runs. The app runs the cloud calls and hands their results to `settle` and `sign_out`.
 - `details` (a media's details as rows) and `text` (durations, sizes, initials, the sync's progress, cloud errors).
 - Builds on every target, `wasm32-unknown-unknown` included without `wasm-bindgen`: `ServerCopy::with_mirror` takes the app's own mirror and runtime.

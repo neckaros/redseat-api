@@ -728,9 +728,11 @@ async fn applies_live_events_then_catches_up_after_a_reconnection() {
     .await;
     assert!(mirror.media(lib(), "m1").await.unwrap().is_none());
     loop {
-        if let MirrorEvent::Changed { library, kinds } = events.recv().await.unwrap() {
+        if let MirrorEvent::Changed { library, changes } = events.recv().await.unwrap() {
             assert_eq!(library, "lib");
-            assert!(kinds.contains(&SyncKind::Medias));
+            let medias = &changes[&SyncKind::Medias];
+            assert_eq!(medias.added, ["live".to_owned()].into());
+            assert_eq!(medias.removed, ["m1".to_owned()].into());
             break;
         }
     }

@@ -48,7 +48,9 @@ pub use runtime::TokioRuntime;
 pub use runtime::{BoxFuture, Runtime};
 #[cfg(not(target_arch = "wasm32"))]
 pub use sqlite::{SCHEMA_VERSION, SqliteStore};
-pub use store::{Changes, MirrorStore, Removal, SyncKind, SyncState, ThumbRecord};
+pub use store::{
+    Changes, ItemIds, MirrorStore, Removal, SyncKind, SyncState, ThumbRecord, Written,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use thumbs::ThumbDir;
 pub use thumbs::ThumbStore;
@@ -169,10 +171,11 @@ pub struct SyncProgress {
 pub enum MirrorEvent {
     /// The library list changed.
     Libraries,
-    /// Items of a library changed: a sync page, a live event or a deletion.
+    /// Items of a library changed: a sync page, a live event or a deletion. `changes`
+    /// holds the ids of each kind changed, never empty.
     Changed {
         library: String,
-        kinds: Vec<SyncKind>,
+        changes: Written,
     },
     /// A library's sync state changed.
     Sync {

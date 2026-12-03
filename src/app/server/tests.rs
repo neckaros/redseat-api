@@ -74,7 +74,9 @@ async fn a_first_sync_shows_its_progress_then_the_medias() {
 
     until("the changes told", async || {
         let changes = changes.lock().unwrap();
-        changes.contains(&Change::Server) && changes.contains(&Change::Library("photos".into()))
+        changes.contains(&Change::Server)
+            && (changes.iter())
+                .any(|c| c.library() == Some("photos") && c.touches(SyncKind::Medias))
     })
     .await;
 }
@@ -125,6 +127,80 @@ async fn a_sync_over_between_two_reads_brings_a_new_revision() {
     let after = copy.library("photos").await.unwrap();
     assert_eq!(after.count, before.count);
     assert!(after.revision > before.revision);
+}
+
+#[tokio::test]
+async fn a_live_change_names_its_items() {
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, changes) = open(&dir).await;
+    connect(&copy, &fake);
+    synced(&copy, "photos").await;
+    until("the event stream", async || fake.has_event_stream()).await;
+    // The first sync's own change, told at the end of its burst.
+    until_told(&changes, "photos").await;
+    changes.lock().unwrap().clear();
+
+    fake.send_event(
+        "medias",
+        "medias",
+        json!({"library": "photos", "medias": [
+            {"action": "updated", "media": media("m2", 500, json!({}))},
+            {"action": "added", "media": media("m4", 500, json!({}))},
+            {"action": "deleted", "media": media("m1", 500, json!({}))}
+        ]}),
+    );
+    let told = until_told(&changes, "photos").await;
+    let expected = ItemIds {
+        added: ["m4".to_owned()].into(),
+        updated: ["m2".to_owned()].into(),
+        removed: ["m1".to_owned()].into(),
+    };
+    assert_eq!(
+        told,
+        BTreeMap::from([(SyncKind::Medias, Ids::Listed(expected))])
+    );
+    let m2 = copy.media("photos", "m2").await.unwrap().unwrap();
+    assert_eq!(m2.item.created, Some(500));
+}
+
+/// The items of the first [`Change::Library`] of `library` told.
+async fn until_told(changes: &Mutex<Vec<Change>>, library: &str) -> BTreeMap<SyncKind, Ids> {
+    let mut told = None;
+    until("the change told", async || {
+        told = (changes.lock().unwrap().iter()).find_map(|change| match change {
+            Change::Library { library: l, items } if l == library && !items.is_empty() => {
+                Some(items.clone())
+            }
+            _ => None,
+        });
+        told.is_some()
+    })
+    .await;
+    told.unwrap()
+}
+
+#[test]
+fn ids_merge_into_their_net_change() {
+    let ids = |added: &[&str], updated: &[&str], removed: &[&str]| ItemIds {
+        added: added.iter().map(|s| s.to_string()).collect(),
+        updated: updated.iter().map(|s| s.to_string()).collect(),
+        removed: removed.iter().map(|s| s.to_string()).collect(),
+    };
+    let mut burst = ids(&["new", "gone"], &["edited"], &["back"]);
+    burst.merge(ids(&["back"], &["new", "edited"], &["gone", "edited"]));
+    // Added then removed is nothing; removed then added again is updated; updated
+    // then removed is removed.
+    assert_eq!(burst, ids(&["new"], &["back"], &["edited"]));
+
+    let mut listed = Ids::Listed(ItemIds::default());
+    let many: Vec<String> = (0..=MAX_IDS).map(|i| i.to_string()).collect();
+    listed.merge(ids(
+        &[],
+        &many.iter().map(String::as_str).collect::<Vec<_>>(),
+        &[],
+    ));
+    assert_eq!(listed, Ids::Many);
 }
 
 #[tokio::test]

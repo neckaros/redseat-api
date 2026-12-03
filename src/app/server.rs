@@ -1,7 +1,7 @@
 //! A server through its local copy, as the screens show it: [`ServerCopy`].
 
 use std::borrow::Borrow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -17,7 +17,7 @@ use crate::error::{Error, Result};
 use crate::library::MediaItem;
 use crate::mirror::runtime::timeout;
 use crate::mirror::{
-    BoxFuture, ConnectionState, LibrarySyncState, Mirror, MirrorEvent, Runtime, SyncKind,
+    BoxFuture, ConnectionState, ItemIds, LibrarySyncState, Mirror, MirrorEvent, Runtime, SyncKind,
 };
 use crate::server::ServerApi;
 use crate::types::library::{LibraryType, ServerLibraryForRead};
@@ -36,16 +36,69 @@ pub const BIG_SYNC: u64 = 500;
 /// How long reading the server's address and token may take.
 const BASE_WAIT: Duration = Duration::from_secs(10);
 
+/// Past this many ids of one kind in a burst, a change gives [`Ids::Many`] instead.
+pub const MAX_IDS: usize = 1000;
+
+/// The items of one kind a [`Change::Library`] touched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ids {
+    /// These items were added, updated or removed (the net change over the burst).
+    Listed(ItemIds),
+    /// More than [`MAX_IDS`] (a sync of many items): read them all again.
+    Many,
+}
+
+impl Ids {
+    fn merge(&mut self, later: ItemIds) {
+        if let Ids::Listed(ids) = self {
+            ids.merge(later);
+            if ids.len() > MAX_IDS {
+                *self = Ids::Many;
+            }
+        }
+    }
+}
+
 /// What changed in a [`ServerCopy`]: read it again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     /// The server: its library list, its connection ([`ServerCopy::reach`]) or its
     /// address and token ([`ServerCopy::base`]).
     Server,
-    /// A library: its items, its count or its sync ([`ServerCopy::library`]).
-    Library(String),
+    /// A library: its count or its sync ([`ServerCopy::library`]), and the items of
+    /// each kind that changed (`items`; empty when only its sync moved on).
+    ///
+    /// A grid can patch its cells from the ids: an updated media keeps its place
+    /// unless its date changed; an added or removed one moves those after it. While the
+    /// library syncs its grid holds still instead ([`LibraryView`]), and the sync's end
+    /// brings a new revision. Removals count under their own kind, never
+    /// [`SyncKind::Deleted`].
+    Library {
+        library: String,
+        items: BTreeMap<SyncKind, Ids>,
+    },
     /// Changes were missed: everything may have changed.
     All,
+}
+
+impl Change {
+    /// The library a [`Change::Library`] is about.
+    pub fn library(&self) -> Option<&str> {
+        match self {
+            Change::Library { library, .. } => Some(library),
+            _ => None,
+        }
+    }
+
+    /// Whether items of `kind` may have changed: listed in a [`Change::Library`], or
+    /// [`Change::All`].
+    pub fn touches(&self, kind: SyncKind) -> bool {
+        match self {
+            Change::Library { items, .. } => items.contains_key(&kind),
+            Change::All => true,
+            Change::Server => false,
+        }
+    }
 }
 
 /// Told each [`Change`], at the end of its burst ([`BURST`]), on the runtime's
@@ -77,7 +130,8 @@ pub enum Reach {
 /// would make it jump): `count` and `revision` stay those shown. `revision` is new at
 /// the first read, when a sync ended and when the count changed: the grid then reads
 /// its medias again. Another change that leaves the count ([`Change::Library`] while
-/// not syncing) changes medias in place: the grid reads the ones it shows again.
+/// not syncing) changes medias in place: the grid reads the ones it shows again, or only
+/// those its ids name.
 #[derive(Debug, Clone)]
 pub struct LibraryView {
     pub library: ServerLibraryForRead,
@@ -574,6 +628,11 @@ impl ServerCopy {
         self.mirror.count_medias(library, &grid_query()).await
     }
 
+    /// One media of a library, from the copy: a cell an updated id names.
+    pub async fn media(&self, library: &str, id: &str) -> Result<Option<MediaItem>> {
+        self.mirror.media(library, id).await
+    }
+
     /// `limit` medias of a library from position `offset`, in the grid's order
     /// ([`grid_query`]), from the copy.
     pub async fn medias(
@@ -679,7 +738,8 @@ async fn follow(
     held: Arc<Mutex<HashMap<String, Held>>>,
     names: Arc<Mutex<NamesCache>>,
 ) {
-    let (mut server, mut all, mut libraries) = (false, false, BTreeSet::<String>::new());
+    let (mut server, mut all) = (false, false);
+    let mut libraries = BTreeMap::<String, BTreeMap<SyncKind, Ids>>::new();
     let mut timer: Option<BoxFuture<()>> = None;
     loop {
         let event = match timer.take() {
@@ -695,8 +755,8 @@ async fn follow(
                         if server {
                             listener(&Change::Server);
                         }
-                        for library in &libraries {
-                            listener(&Change::Library(library.clone()));
+                        for (library, items) in std::mem::take(&mut libraries) {
+                            listener(&Change::Library { library, items });
                         }
                     }
                     (server, all) = (false, false);
@@ -707,9 +767,17 @@ async fn follow(
             None => received.recv().await,
         };
         match event {
-            Ok(MirrorEvent::Changed { library, .. }) => {
-                lock(&names).forget(Some(&library));
-                libraries.insert(library);
+            Ok(MirrorEvent::Changed { library, changes }) => {
+                if changes.contains_key(&SyncKind::People) || changes.contains_key(&SyncKind::Tags)
+                {
+                    lock(&names).forget(Some(&library));
+                }
+                let items = libraries.entry(library).or_default();
+                for (kind, ids) in changes {
+                    (items.entry(kind))
+                        .or_insert_with(|| Ids::Listed(ItemIds::default()))
+                        .merge(ids);
+                }
             }
             Ok(MirrorEvent::Sync { library, state }) => {
                 if matches!(
@@ -719,7 +787,7 @@ async fn follow(
                 {
                     shown.syncing = true;
                 }
-                libraries.insert(library);
+                libraries.entry(library).or_default();
             }
             Ok(MirrorEvent::Libraries | MirrorEvent::Connection(_)) => server = true,
             Err(broadcast::error::RecvError::Lagged(_)) => {
