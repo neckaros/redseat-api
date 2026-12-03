@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use futures_util::future::{Either, select};
+use futures_util::future::{AbortHandle, Either, abortable, select};
 use tokio::sync::{Notify, broadcast};
 
 use super::details::Names;
@@ -209,6 +209,8 @@ pub struct ServerCopy {
     /// Bumped by each connect and disconnect: an older connection does not land.
     attempt: AtomicU64,
     api: Mutex<Option<ServerApi>>,
+    /// Stops the connection under way: on a new one, a disconnect or the drop.
+    connecting: Mutex<Option<AbortHandle>>,
     base: Mutex<Option<AuthorizedUrl>>,
     /// Woken by every mirror event and connection: what [`Self::ready`] waits on.
     woken: Arc<Notify>,
@@ -224,6 +226,14 @@ impl std::fmt::Debug for ServerCopy {
         f.debug_struct("ServerCopy")
             .field("link", &*lock(&self.link))
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for ServerCopy {
+    fn drop(&mut self) {
+        if let Some(connecting) = lock(&self.connecting).take() {
+            connecting.abort();
+        }
     }
 }
 
@@ -271,6 +281,7 @@ impl ServerCopy {
             link: Mutex::new(Link::Idle),
             attempt: AtomicU64::new(0),
             api: Mutex::default(),
+            connecting: Mutex::default(),
             base: Mutex::default(),
             woken,
             revision: Mutex::new(0),
@@ -317,10 +328,21 @@ impl ServerCopy {
     ) {
         let attempt = self.attempt.fetch_add(1, Ordering::SeqCst) + 1;
         *lock(&self.link) = Link::Connecting;
-        let copy = Arc::clone(self);
+        let (connecting, handle) = abortable(connecting);
+        if let Some(previous) = lock(&self.connecting).replace(handle) {
+            previous.abort();
+        }
+        // Not kept alive by its connection: a dropped copy stops it.
+        let copy = Arc::downgrade(self);
+        let listener = Arc::clone(&self.listener);
         self.runtime.spawn(Box::pin(async move {
-            (copy.listener)(&Change::Server);
-            let result = connecting.await;
+            listener(&Change::Server);
+            let Ok(result) = connecting.await else {
+                return;
+            };
+            let Some(copy) = copy.upgrade() else {
+                return;
+            };
             if copy.attempt.load(Ordering::SeqCst) != attempt {
                 return;
             }
@@ -338,12 +360,21 @@ impl ServerCopy {
         }));
     }
 
-    /// Stops following the server; the copy stays and answers offline.
+    /// Stops following the server, or connecting to it; the copy stays and answers
+    /// offline. Told as a [`Change::Server`].
     pub fn disconnect(&self) {
         self.attempt.fetch_add(1, Ordering::SeqCst);
+        if let Some(connecting) = lock(&self.connecting).take() {
+            connecting.abort();
+        }
         *lock(&self.link) = Link::Idle;
         lock(&self.api).take();
         self.mirror.disconnect();
+        self.woken.notify_waiters();
+        // From the runtime, as every change: never inside the app's own call.
+        let listener = Arc::clone(&self.listener);
+        self.runtime
+            .spawn(Box::pin(async move { listener(&Change::Server) }));
     }
 
     /// The server's connection, once made.

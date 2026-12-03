@@ -160,6 +160,53 @@ async fn a_failed_connection_waits_for_a_retry() {
     assert!(copy.api().is_none());
 }
 
+/// A connection that never ends; `dropped` closes when it is dropped.
+fn stalled() -> (
+    impl Future<Output = Result<ServerApi>> + Send + 'static,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let (kept, dropped) = tokio::sync::oneshot::channel::<()>();
+    let connecting = async move {
+        let _kept = kept;
+        std::future::pending::<Result<ServerApi>>().await
+    };
+    (connecting, dropped)
+}
+
+#[tokio::test]
+async fn a_disconnect_while_connecting_is_told() {
+    let dir = TempDir::new();
+    let (copy, changes) = open(&dir).await;
+    let (connecting, dropped) = stalled();
+    copy.connect(connecting);
+    until("the connection started", async || {
+        !changes.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(copy.reach(), Reach::Connecting);
+    changes.lock().unwrap().clear();
+
+    copy.disconnect();
+    assert_eq!(copy.reach(), Reach::Disconnected);
+    until("the disconnect was told", async || {
+        changes.lock().unwrap().contains(&Change::Server)
+    })
+    .await;
+    // The connection under way stopped.
+    assert!(dropped.await.is_err());
+}
+
+#[tokio::test]
+async fn a_dropped_copy_stops_its_connection() {
+    let dir = TempDir::new();
+    let (copy, _) = open(&dir).await;
+    let (connecting, dropped) = stalled();
+    copy.connect(connecting);
+    drop(copy);
+    let stopped = tokio::time::timeout(Duration::from_secs(5), dropped).await;
+    assert!(matches!(stopped, Ok(Err(_))), "the connection still runs");
+}
+
 #[tokio::test]
 async fn files_are_located_on_the_base_url_without_a_connection() {
     let dir = TempDir::new();
