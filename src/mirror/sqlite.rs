@@ -109,9 +109,10 @@ fn table(kind: SyncKind) -> Option<&'static str> {
 
 /// Brings a database to [`SCHEMA_VERSION`].
 fn migrate(conn: &mut Connection) -> Result<()> {
-    let version: usize = conn
+    let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(storage)?;
+    let version = usize::try_from(version).map_err(storage)?;
     if version > SCHEMA_VERSION {
         return Err(storage(format!(
             "schema version {version} is newer than this app's {SCHEMA_VERSION}"
@@ -121,7 +122,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         let mut run = || -> rusqlite::Result<()> {
             let tx = conn.transaction()?;
             tx.execute_batch(sql)?;
-            tx.pragma_update(None, "user_version", index + 1)?;
+            tx.pragma_update(None, "user_version", (index + 1) as i64)?;
             tx.commit()
         };
         run().map_err(storage)?;

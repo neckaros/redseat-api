@@ -36,7 +36,7 @@ Used by `C:\Devs\redseat_gpui` (desktop app) and meant to be embedded in other a
 
 Media files: `media_url` gives a URL and the server token (`AuthorizedUrl`) for players that stream with HTTP range requests; it needs a transport with `Transport::http_base_url`. In an encrypted (`crypt`) library the server sends the file after its header and thumb: fetch it whole with `get_media`, which decrypts it, or read it by ranges with `open_encrypted_media` (servers with range support for encrypted files, redseat_rust #75).
 
-Features: `http` and `desktop-auth` are default; `js` gives, on wasm32, the browser's clock (`web-time`) and random numbers (`redseat-crypto/wasm_js`), both through `wasm-bindgen`, and `http` implies it (no effect on native, where the clock is `std`); `open-browser` adds `google::open_browser`; `mirror` adds the local copy (on native targets with rusqlite `bundled`, the 0.31 that `rs-plugin-common-interfaces`' own `rusqlite` feature uses, so one SQLite is linked). Library code never unwraps (`deny(clippy::unwrap_used...)`).
+Features: `http` and `desktop-auth` are default; `js` gives, on wasm32, the browser's clock (`web-time`) and random numbers (`redseat-crypto/wasm_js`), both through `wasm-bindgen`, and `http` implies it (no effect on native, where the clock is `std`); `open-browser` adds `google::open_browser`; `mirror` adds the local copy (on native targets with rusqlite `bundled`, the version Expo's Exact host links, 0.41, since a build links one SQLite: change it when Exact's changes). Library code never unwraps (`deny(clippy::unwrap_used...)`).
 
 ## Calls
 
