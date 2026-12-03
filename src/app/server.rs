@@ -356,12 +356,16 @@ impl ServerCopy {
         self: &Arc<Self>,
         connecting: BoxFuture<std::result::Result<ServerApi, String>>,
     ) {
-        let attempt = self.attempt.fetch_add(1, Ordering::SeqCst) + 1;
-        *lock(&self.link) = Link::Connecting;
         let (connecting, handle) = abortable(connecting);
-        if let Some(previous) = lock(&self.connecting).replace(handle) {
-            previous.abort();
-        }
+        let attempt = {
+            // The link's lock orders connections and disconnects: see `disconnect`.
+            let mut link = lock(&self.link);
+            *link = Link::Connecting;
+            if let Some(previous) = lock(&self.connecting).replace(handle) {
+                previous.abort();
+            }
+            self.attempt.fetch_add(1, Ordering::SeqCst) + 1
+        };
         // Not kept alive by its connection: a dropped copy stops it.
         let copy = Arc::downgrade(self);
         let listener = Arc::clone(&self.listener);
@@ -373,17 +377,28 @@ impl ServerCopy {
             let Some(copy) = copy.upgrade() else {
                 return;
             };
-            if copy.attempt.load(Ordering::SeqCst) != attempt {
-                return;
-            }
-            match result {
-                Ok(api) => {
-                    copy.mirror.connect(api.clone());
-                    *lock(&copy.api) = Some((attempt, api));
-                    *lock(&copy.link) = Link::Connected;
-                    copy.refresh_base().await;
+            let connected = {
+                // Checked and installed under the link's lock: a disconnect or a new
+                // connection lands before or after, never in between.
+                let mut link = lock(&copy.link);
+                if copy.attempt.load(Ordering::SeqCst) != attempt {
+                    return;
                 }
-                Err(reason) => *lock(&copy.link) = Link::Failed(reason),
+                match result {
+                    Ok(api) => {
+                        copy.mirror.connect(api.clone());
+                        *lock(&copy.api) = Some((attempt, api));
+                        *link = Link::Connected;
+                        true
+                    }
+                    Err(reason) => {
+                        *link = Link::Failed(reason);
+                        false
+                    }
+                }
+            };
+            if connected {
+                copy.refresh_base().await;
             }
             copy.woken.notify_waiters();
             (copy.listener)(&Change::Server);
@@ -393,13 +408,16 @@ impl ServerCopy {
     /// Stops following the server, or connecting to it; the copy stays and answers
     /// offline. Told as a [`Change::Server`].
     pub fn disconnect(&self) {
-        self.attempt.fetch_add(1, Ordering::SeqCst);
-        if let Some(connecting) = lock(&self.connecting).take() {
-            connecting.abort();
+        {
+            let mut link = lock(&self.link);
+            self.attempt.fetch_add(1, Ordering::SeqCst);
+            if let Some(connecting) = lock(&self.connecting).take() {
+                connecting.abort();
+            }
+            *link = Link::Idle;
+            lock(&self.api).take();
+            self.mirror.disconnect();
         }
-        *lock(&self.link) = Link::Idle;
-        lock(&self.api).take();
-        self.mirror.disconnect();
         self.woken.notify_waiters();
         // From the runtime, as every change: never inside the app's own call.
         let listener = Arc::clone(&self.listener);
