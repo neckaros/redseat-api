@@ -1,6 +1,6 @@
 [package]
 name = "redseat-api"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2024"
 rust-version = "1.90"
 description = "Rust client for Redseat media servers"

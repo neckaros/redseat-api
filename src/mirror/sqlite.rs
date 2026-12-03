@@ -79,6 +79,22 @@ const MIGRATIONS: &[&str] = &[
         version TEXT NOT NULL, accessed INTEGER NOT NULL, PRIMARY KEY (library, media));
     CREATE INDEX thumbs_accessed ON thumbs(accessed);
     ",
+    // 2: one index per media sort holding its whole order (`media_order`), the id
+    // tie-break included, then `type` for the type filter. A page deep in a library then
+    // skips index entries, reads the table for its own rows only, and sorts nothing.
+    // The rating sort orders `added` DESC in both orders: one index per order.
+    "
+    DROP INDEX medias_modified;
+    DROP INDEX medias_added;
+    DROP INDEX medias_created;
+    CREATE INDEX medias_modified ON medias(library, modified, id, type);
+    CREATE INDEX medias_added ON medias(library, added, id, type);
+    CREATE INDEX medias_created ON medias(library, created, id, type);
+    CREATE INDEX medias_name ON medias(library, name COLLATE NOCASE, id, type);
+    CREATE INDEX medias_size ON medias(library, size, id, type);
+    CREATE INDEX medias_rating_desc ON medias(library, rating, added, id, type);
+    CREATE INDEX medias_rating_asc ON medias(library, rating, added DESC, id, type);
+    ",
 ];
 
 const MEDIA_LINK_TABLES: [&str; 5] = [
@@ -737,6 +753,34 @@ fn media_order(query: &MediaQuery) -> String {
     }
 }
 
+/// The SQL and parameters of a page of medias: `query.limit` medias from `offset`.
+fn medias_sql(library: &str, query: &MediaQuery, offset: usize) -> (String, Vec<SqlValue>) {
+    let (filter, mut values) = media_where(library, query, true);
+    let limit = query
+        .limit
+        .and_then(|l| i64::try_from(l).ok())
+        .unwrap_or(-1);
+    values.push(SqlValue::Integer(limit));
+    values.push(SqlValue::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
+    let sql = format!(
+        "SELECT m.data FROM medias m {filter} {} LIMIT ? OFFSET ?",
+        media_order(query)
+    );
+    (sql, values)
+}
+
+fn read_medias(
+    conn: &Connection,
+    library: &str,
+    query: &MediaQuery,
+    offset: usize,
+) -> rusqlite::Result<Vec<MediaItem>> {
+    let (sql, values) = medias_sql(library, query, offset);
+    let mut statement = conn.prepare_cached(&sql)?;
+    let rows = statement.query_map(params_from_iter(values), |row| row.get::<_, String>(0))?;
+    rows.map(|data| from_json(&data?)).collect()
+}
+
 fn thumb_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThumbRecord> {
     Ok(ThumbRecord {
         library: row.get(0)?,
@@ -878,24 +922,8 @@ impl MirrorStore for SqliteStore {
         offset: usize,
     ) -> Result<Vec<MediaItem>> {
         let library = library.to_owned();
-        self.read(move |conn| {
-            let (filter, mut values) = media_where(&library, &query, true);
-            let limit = query
-                .limit
-                .and_then(|l| i64::try_from(l).ok())
-                .unwrap_or(-1);
-            values.push(SqlValue::Integer(limit));
-            values.push(SqlValue::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
-            let sql = format!(
-                "SELECT m.data FROM medias m {filter} {} LIMIT ? OFFSET ?",
-                media_order(&query)
-            );
-            let mut statement = conn.prepare_cached(&sql)?;
-            let rows =
-                statement.query_map(params_from_iter(values), |row| row.get::<_, String>(0))?;
-            rows.map(|data| from_json(&data?)).collect()
-        })
-        .await
+        self.read(move |conn| read_medias(conn, &library, &query, offset))
+            .await
     }
 
     async fn count_medias(&self, library: &str, query: MediaQuery) -> Result<u64> {
@@ -1055,5 +1083,399 @@ impl MirrorStore for SqliteStore {
             Ok(over)
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cmp::Ordering;
+    use std::time::{Duration, Instant};
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::types::media::FileType;
+
+    const LIB: &str = "f2b3c4d5-6e7f-4a8b-9c0d-1e2f3a4b5c6d";
+    const SORTS: [RsSort; 6] = [
+        RsSort::Modified,
+        RsSort::Added,
+        RsSort::Created,
+        RsSort::Rating,
+        RsSort::Name,
+        RsSort::Size,
+    ];
+    const ORDERS: [SqlOrder; 2] = [SqlOrder::ASC, SqlOrder::DESC];
+
+    struct TestMedia {
+        id: String,
+        kind: &'static str,
+        name: String,
+        created: Option<i64>,
+        added: Option<i64>,
+        modified: i64,
+        rating: Option<f32>,
+        size: Option<i64>,
+    }
+
+    /// Small pseudo-random numbers (xorshift), the same on every run.
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn next(&mut self, below: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % below
+        }
+
+        fn id(&mut self) -> String {
+            format!("{:016x}{:016x}", self.next(u64::MAX), self.next(u64::MAX))
+        }
+    }
+
+    /// Medias with few distinct values per sorted column, NULLs and names equal but for
+    /// their case: many ties for the id to break.
+    fn tied_medias(count: usize) -> Vec<TestMedia> {
+        let mut numbers = Numbers(0x9e37_79b9_7f4a_7c15);
+        let names = ["a.jpg", "A.jpg", "b.jpg", "B.JPG", "c.jpg"];
+        (0..count)
+            .map(|i| {
+                let pick = |n: &mut Numbers, values: u64| n.next(values) as i64;
+                TestMedia {
+                    id: numbers.id(),
+                    kind: if i % 3 == 0 { "video" } else { "photo" },
+                    name: names[pick(&mut numbers, 5) as usize].to_owned(),
+                    created: Some(pick(&mut numbers, 6)).filter(|v| *v > 0),
+                    added: Some(pick(&mut numbers, 4)).filter(|v| *v > 0),
+                    modified: pick(&mut numbers, 4),
+                    rating: [None, Some(1.0), Some(2.5), Some(5.0)][pick(&mut numbers, 4) as usize],
+                    size: Some(pick(&mut numbers, 3) * 10).filter(|v| *v > 0),
+                }
+            })
+            .collect()
+    }
+
+    fn insert(conn: &Connection, medias: &[TestMedia], description: usize) {
+        let mut statement = conn
+            .prepare(
+                "INSERT INTO medias (library, id, type, name, created, added, modified, rating, \
+                 size, gen, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10)",
+            )
+            .unwrap();
+        for m in medias {
+            let data = json!({"id": m.id, "name": m.name, "type": m.kind,
+                "mimetype": "image/jpeg", "created": m.created, "added": m.added,
+                "modified": m.modified, "rating": m.rating, "size": m.size,
+                "width": 4032, "height": 3024, "thumbsize": 18000,
+                "description": "x".repeat(description)});
+            statement
+                .execute(params![
+                    LIB,
+                    m.id,
+                    m.kind,
+                    m.name,
+                    m.created,
+                    m.added,
+                    m.modified,
+                    m.rating.map(f64::from),
+                    m.size,
+                    data.to_string()
+                ])
+                .unwrap();
+        }
+    }
+
+    /// A database at schema `version`.
+    fn database(version: usize) -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        schema(&mut conn, version);
+        conn
+    }
+
+    fn schema(conn: &mut Connection, version: usize) {
+        let tx = conn.transaction().unwrap();
+        for sql in &MIGRATIONS[..version] {
+            tx.execute_batch(sql).unwrap();
+        }
+        tx.pragma_update(None, "user_version", version as i64)
+            .unwrap();
+        tx.commit().unwrap();
+    }
+
+    fn query(sort: &RsSort, order: &SqlOrder, types: &[FileType]) -> MediaQuery {
+        MediaQuery {
+            sort: sort.clone(),
+            order: order.clone(),
+            types: types.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    fn ids(medias: &[MediaItem]) -> Vec<String> {
+        medias.iter().map(|m| m.item.id.clone()).collect()
+    }
+
+    /// NULL first, as SQLite.
+    fn nulls_first<T: PartialOrd>(a: &Option<T>, b: &Option<T>) -> Ordering {
+        match (a, b) {
+            (Some(a), Some(b)) => a.partial_cmp(b).unwrap(),
+            (a, b) => a.is_some().cmp(&b.is_some()),
+        }
+    }
+
+    /// The ids in the order of `media_order`, written out.
+    fn expected(medias: &[TestMedia], query: &MediaQuery) -> Vec<String> {
+        let desc = query.order == SqlOrder::DESC;
+        let directed = |o: Ordering| if desc { o.reverse() } else { o };
+        let mut sorted: Vec<&TestMedia> = medias
+            .iter()
+            .filter(|m| {
+                query.types.is_empty() || query.types.iter().any(|t| t.to_string() == m.kind)
+            })
+            .collect();
+        sorted.sort_by(|a, b| {
+            let value = match query.sort {
+                RsSort::Modified => a.modified.cmp(&b.modified),
+                RsSort::Added => nulls_first(&a.added, &b.added),
+                RsSort::Created => nulls_first(&a.created, &b.created),
+                RsSort::Size => nulls_first(&a.size, &b.size),
+                RsSort::Rating => nulls_first(&a.rating, &b.rating),
+                RsSort::Name => a
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase()),
+            };
+            let mut ordering = directed(value);
+            if query.sort == RsSort::Rating {
+                // Newest added first, in both orders.
+                ordering = ordering.then(nulls_first(&a.added, &b.added).reverse());
+            }
+            ordering.then(directed(a.id.cmp(&b.id)))
+        });
+        sorted.into_iter().map(|m| m.id.clone()).collect()
+    }
+
+    /// The plan of a page query, one line per step.
+    fn plan(conn: &Connection, query: &MediaQuery, offset: usize) -> Vec<String> {
+        let (sql, values) = medias_sql(LIB, query, offset);
+        let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        statement
+            .query_map(params_from_iter(values), |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn all_queries() -> Vec<MediaQuery> {
+        let mut queries = Vec::new();
+        for sort in &SORTS {
+            for order in &ORDERS {
+                queries.push(query(sort, order, &[]));
+                queries.push(query(sort, order, &[FileType::Video]));
+                queries.push(query(sort, order, &[FileType::Photo, FileType::Video]));
+            }
+        }
+        queries
+    }
+
+    /// Every query in full, then in pages of 7 by offset.
+    fn read_all(conn: &Connection, query: &MediaQuery) -> (Vec<String>, Vec<String>) {
+        let full = ids(&read_medias(conn, LIB, query, 0).unwrap());
+        let mut paged = Vec::new();
+        let page = MediaQuery {
+            limit: Some(7),
+            ..query.clone()
+        };
+        loop {
+            let medias = read_medias(conn, LIB, &page, paged.len()).unwrap();
+            if medias.is_empty() {
+                break;
+            }
+            paged.extend(ids(&medias));
+        }
+        (full, paged)
+    }
+
+    #[test]
+    fn pages_keep_their_order_and_break_ties_by_id() {
+        let conn = database(SCHEMA_VERSION);
+        let medias = tied_medias(300);
+        insert(&conn, &medias, 10);
+        for query in all_queries() {
+            let expected = expected(&medias, &query);
+            let (full, paged) = read_all(&conn, &query);
+            let what = format!("{:?} {:?} {:?}", query.sort, query.order, query.types);
+            assert_eq!(full, expected, "{what}");
+            assert_eq!(paged, expected, "{what} by pages");
+        }
+    }
+
+    #[test]
+    fn every_sort_reads_its_index_without_sorting() {
+        let conn = database(SCHEMA_VERSION);
+        insert(&conn, &tied_medias(50), 10);
+        for query in all_queries() {
+            let plan = plan(&conn, &query, 12_000);
+            let what = format!(
+                "{:?} {:?} {:?}: {plan:?}",
+                query.sort, query.order, query.types
+            );
+            assert!(
+                plan.iter().all(|step| !step.contains("TEMP B-TREE")),
+                "{what}"
+            );
+            assert!(
+                plan.iter().any(|step| step.contains("USING INDEX medias_")),
+                "{what}"
+            );
+        }
+        // The grid's query: newest created first, by offset.
+        let default = query(&RsSort::Created, &SqlOrder::DESC, &[]);
+        assert_eq!(
+            plan(&conn, &default, 24_000),
+            ["SEARCH m USING INDEX medias_created (library=?)"]
+        );
+    }
+
+    #[test]
+    fn migrates_a_database_of_the_previous_version() {
+        let mut conn = database(1);
+        let medias = tied_medias(200);
+        insert(&conn, &medias, 10);
+        let queries = all_queries();
+        let before: Vec<_> = queries.iter().map(|q| read_all(&conn, q)).collect();
+        // The old indexes miss the tie-break: SQLite sorts.
+        let default = query(&RsSort::Created, &SqlOrder::DESC, &[]);
+        assert!(
+            plan(&conn, &default, 0)
+                .iter()
+                .any(|s| s.contains("TEMP B-TREE"))
+        );
+
+        migrate(&mut conn).unwrap();
+
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version as usize, SCHEMA_VERSION);
+        for (query, before) in queries.iter().zip(before) {
+            let after = read_all(&conn, query);
+            assert_eq!(after, before, "{:?} {:?}", query.sort, query.order);
+            assert_eq!(after.0, expected(&medias, query));
+        }
+        assert!(
+            plan(&conn, &default, 0)
+                .iter()
+                .all(|s| !s.contains("TEMP B-TREE"))
+        );
+    }
+
+    /// Pages of 360 in a library of 70,000 medias (~1 KB of JSON each), before and after
+    /// the sort indexes, in a temporary file. Run with
+    /// `cargo test --release --all-features media_pages_timings -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timings, takes a minute"]
+    fn media_pages_timings() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("redseat-api-media-pages-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut conn = Connection::open(dir.0.join("mirror.db")).unwrap();
+        configure(&conn).unwrap();
+        schema(&mut conn, 1);
+
+        let mut numbers = Numbers(0x2545_f491_4f6c_dd1d);
+        let start = 1_500_000_000_000;
+        let medias: Vec<TestMedia> = (0..70_000)
+            .map(|i| {
+                // One photo a second or so over ~3 years, a few bursts with the same second.
+                let created = start + (numbers.next(100_000_000) as i64) * 1000;
+                TestMedia {
+                    id: numbers.id(),
+                    kind: if i % 3 == 0 { "video" } else { "photo" },
+                    name: format!("IMG_{:05}.JPG", numbers.next(100_000)),
+                    created: Some(created),
+                    added: Some(created + 3_600_000),
+                    modified: created + 7_200_000,
+                    rating: [None, None, Some(3.0), Some(5.0)][numbers.next(4) as usize],
+                    size: Some(numbers.next(20_000_000) as i64),
+                }
+            })
+            .collect();
+        let tx = conn.transaction().unwrap();
+        insert(&tx, &medias, 750);
+        tx.commit().unwrap();
+        let data: i64 = conn
+            .query_row(
+                "SELECT CAST(AVG(LENGTH(data)) AS INTEGER) FROM medias",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        println!("70000 medias, {data} bytes of JSON each on average");
+
+        let cases = [
+            query(&RsSort::Created, &SqlOrder::DESC, &[]),
+            query(&RsSort::Created, &SqlOrder::ASC, &[]),
+            query(&RsSort::Created, &SqlOrder::DESC, &[FileType::Video]),
+            query(&RsSort::Modified, &SqlOrder::DESC, &[]),
+            query(&RsSort::Name, &SqlOrder::ASC, &[]),
+            query(&RsSort::Rating, &SqlOrder::DESC, &[]),
+            query(&RsSort::Rating, &SqlOrder::ASC, &[]),
+            query(&RsSort::Size, &SqlOrder::DESC, &[]),
+        ];
+        let time = |conn: &Connection| -> Vec<String> {
+            cases
+                .iter()
+                .map(|q| {
+                    let total = medias
+                        .iter()
+                        .filter(|m| q.types.is_empty() || m.kind == "video")
+                        .count();
+                    let page = MediaQuery {
+                        limit: Some(360),
+                        ..q.clone()
+                    };
+                    let timings: Vec<String> = [0, total / 2, total - 360]
+                        .into_iter()
+                        .map(|offset| {
+                            let mut best = Duration::MAX;
+                            for _ in 0..3 {
+                                let begin = Instant::now();
+                                let read = read_medias(conn, LIB, &page, offset).unwrap();
+                                best = best.min(begin.elapsed());
+                                assert_eq!(read.len(), 360);
+                            }
+                            format!("{offset:>6}: {:>7.1} ms", best.as_secs_f64() * 1000.0)
+                        })
+                        .collect();
+                    format!(
+                        "{:<34} {}",
+                        format!("{:?} {:?} {:?}", q.sort, q.order, q.types),
+                        timings.join("  ")
+                    )
+                })
+                .collect()
+        };
+
+        println!("\nBefore (schema 1)");
+        let before = time(&conn);
+        before.iter().for_each(|line| println!("{line}"));
+
+        let begin = Instant::now();
+        migrate(&mut conn).unwrap();
+        println!(
+            "\nMigration to schema {SCHEMA_VERSION}: {:.1} s",
+            begin.elapsed().as_secs_f64()
+        );
+        println!("\nAfter (schema {SCHEMA_VERSION})");
+        time(&conn).iter().for_each(|line| println!("{line}"));
     }
 }
