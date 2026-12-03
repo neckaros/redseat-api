@@ -213,7 +213,9 @@ pub struct ServerCopy {
     /// Woken by every mirror event and connection: what [`Self::ready`] waits on.
     woken: Arc<Notify>,
     revision: Mutex<u64>,
-    held: Mutex<HashMap<String, Held>>,
+    /// Shared with the event follower, which marks a library whose sync started: a
+    /// sync over between two reads still brings a new revision.
+    held: Arc<Mutex<HashMap<String, Held>>>,
     names: Arc<Mutex<HashMap<String, Arc<Names>>>>,
 }
 
@@ -253,11 +255,13 @@ impl ServerCopy {
     ) -> Arc<ServerCopy> {
         let woken = Arc::new(Notify::new());
         let names = Arc::new(Mutex::new(HashMap::new()));
+        let held = Arc::new(Mutex::new(HashMap::new()));
         runtime.spawn(Box::pin(follow(
             mirror.subscribe(),
             Arc::clone(&runtime),
             Arc::clone(&listener),
             Arc::clone(&woken),
+            Arc::clone(&held),
             Arc::clone(&names),
         )));
         Arc::new(ServerCopy {
@@ -270,7 +274,7 @@ impl ServerCopy {
             base: Mutex::default(),
             woken,
             revision: Mutex::new(0),
-            held: Mutex::default(),
+            held,
             names,
         })
     }
@@ -548,7 +552,7 @@ impl ServerCopy {
 
     /// Where a media's file is read with `query`: its URL (no token) and token. The
     /// server's own when connected (`LibraryApi::media_url`), else the base URL's with
-    /// the same path and query. `fresh` reads the token again first (after a refusal).
+    /// the same path and query. `fresh` gets a new token first (the server refused the last one).
     /// `None` while the server cannot be reached.
     pub async fn locate(
         &self,
@@ -557,6 +561,11 @@ impl ServerCopy {
         query: &MediaFileQuery,
         fresh: bool,
     ) -> Option<AuthorizedUrl> {
+        if fresh && let Some(api) = self.api() {
+            let renew = api.client().renew_token();
+            // Without a new token, the current one is given: the caller tries again later.
+            let _ = timeout(self.runtime.as_ref(), BASE_WAIT, renew).await;
+        }
         if let Some(api) = self.mirror.library_api(library)
             && let Ok(url) = api.media_url(media, query).await
         {
@@ -580,6 +589,7 @@ async fn follow(
     runtime: Arc<dyn Runtime>,
     listener: Listener,
     woken: Arc<Notify>,
+    held: Arc<Mutex<HashMap<String, Held>>>,
     names: Arc<Mutex<HashMap<String, Arc<Names>>>>,
 ) {
     let (mut server, mut all, mut libraries) = (false, false, BTreeSet::<String>::new());
@@ -614,7 +624,14 @@ async fn follow(
                 lock(&names).remove(&library);
                 libraries.insert(library);
             }
-            Ok(MirrorEvent::Sync { library, .. }) => {
+            Ok(MirrorEvent::Sync { library, state }) => {
+                if matches!(
+                    state,
+                    LibrarySyncState::Queued | LibrarySyncState::Syncing(_)
+                ) && let Some(shown) = lock(&held).get_mut(&library)
+                {
+                    shown.syncing = true;
+                }
                 libraries.insert(library);
             }
             Ok(MirrorEvent::Libraries | MirrorEvent::Connection(_)) => server = true,

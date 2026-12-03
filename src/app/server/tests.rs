@@ -105,6 +105,29 @@ async fn a_library_holds_still_while_it_syncs_again() {
 }
 
 #[tokio::test]
+async fn a_sync_over_between_two_reads_brings_a_new_revision() {
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, _) = open(&dir).await;
+    connect(&copy, &fake);
+    let before = synced(&copy, "photos").await;
+
+    // Same count, another order: m1 becomes the newest.
+    fake.edit("photos", |library| {
+        library.medias[0] = media("m1", 400, json!({}));
+    });
+    copy.mirror().sync_library("photos");
+    until("the copy has the edit", async || {
+        copy.medias("photos", 0, 1).await.unwrap()[0].item.id == "m1"
+    })
+    .await;
+    until("the sync ended", async || !copy.syncing("photos")).await;
+    let after = copy.library("photos").await.unwrap();
+    assert_eq!(after.count, before.count);
+    assert!(after.revision > before.revision);
+}
+
+#[tokio::test]
 async fn a_failed_connection_waits_for_a_retry() {
     let dir = TempDir::new();
     let fake = FakeServer::new(vec![sample_library("photos")]);
