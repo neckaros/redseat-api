@@ -1,0 +1,637 @@
+//! A server through its local copy, as the screens show it: [`ServerCopy`].
+
+use std::borrow::Borrow;
+use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use futures_util::future::{Either, select};
+use tokio::sync::{Notify, broadcast};
+
+use super::details::Names;
+use super::text;
+use crate::client::AuthorizedUrl;
+use crate::error::{Error, Result};
+use crate::library::MediaItem;
+use crate::mirror::runtime::timeout;
+use crate::mirror::{
+    BoxFuture, ConnectionState, LibrarySyncState, Mirror, MirrorEvent, Runtime, SyncKind,
+};
+use crate::server::ServerApi;
+use crate::types::library::{LibraryType, ServerLibraryForRead};
+use crate::types::media::{MediaFileQuery, MediaQuery, RsSort, SqlOrder};
+
+/// Changes arriving within this of the first are announced together (a sync's pages):
+/// a screen reads a library again at most about four times a second.
+pub const BURST: Duration = Duration::from_millis(250);
+
+/// How long [`ServerCopy::ready`] waits for a server never connected before.
+pub const FIRST_WAIT: Duration = Duration::from_secs(10);
+
+/// Medias past which a sync shows its progress instead of the grid.
+pub const BIG_SYNC: u64 = 500;
+
+/// How long reading the server's address and token may take.
+const BASE_WAIT: Duration = Duration::from_secs(10);
+
+/// What changed in a [`ServerCopy`]: read it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// The server: its library list, its connection ([`ServerCopy::reach`]) or its
+    /// address and token ([`ServerCopy::base`]).
+    Server,
+    /// A library: its items, its count or its sync ([`ServerCopy::library`]).
+    Library(String),
+    /// Changes were missed: everything may have changed.
+    All,
+}
+
+/// Told each [`Change`], at the end of its burst ([`BURST`]), on the runtime's
+/// threads: a UI hands it to its own thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub type Listener = Arc<dyn Fn(&Change) + Send + Sync>;
+/// Told each [`Change`], at the end of its burst ([`BURST`]).
+#[cfg(target_arch = "wasm32")]
+pub type Listener = Arc<dyn Fn(&Change)>;
+
+/// How the copy reaches its server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reach {
+    /// [`ServerCopy::connect`] was not called, or [`ServerCopy::disconnect`] was.
+    Disconnected,
+    /// Getting the server's address and token, or its events.
+    Connecting,
+    /// Following the server's events: the copy is kept in sync.
+    Connected,
+    /// The server cannot be reached. With `retry`, the connection could not be made
+    /// and [`ServerCopy::connect`] must be called again (a Retry button); without, the
+    /// event stream broke and the copy reconnects by itself.
+    Offline { reason: String, retry: bool },
+}
+
+/// A library as its grid shows it.
+///
+/// While it syncs, the grid does not follow the copy (thousands of medias at a time
+/// would make it jump): `count` and `revision` stay those shown. `revision` is new at
+/// the first read, when a sync ended and when the count changed: the grid then reads
+/// its medias again. Another change that leaves the count ([`Change::Library`] while
+/// not syncing) changes medias in place: the grid reads the ones it shows again.
+#[derive(Debug, Clone)]
+pub struct LibraryView {
+    pub library: ServerLibraryForRead,
+    pub count: u64,
+    pub revision: u64,
+    /// Queued or syncing.
+    pub syncing: bool,
+    /// A first sync, or one bringing more than [`BIG_SYNC`] medias: its progress shows
+    /// instead of the grid.
+    pub copying: bool,
+    /// What the sync is doing ([`text::sync_progress`]), while `copying`; else "".
+    pub sync_detail: String,
+    /// The sync's progress in percent, while `copying` and when the server gave a total.
+    pub sync_percent: Option<f64>,
+}
+
+/// The order of the grid: newest first.
+pub fn grid_query() -> MediaQuery {
+    MediaQuery {
+        sort: RsSort::Created,
+        order: SqlOrder::DESC,
+        ..Default::default()
+    }
+}
+
+/// Library types in the sidebar's order.
+const TYPE_ORDER: [LibraryType; 6] = [
+    LibraryType::Photos,
+    LibraryType::Movies,
+    LibraryType::Shows,
+    LibraryType::Books,
+    LibraryType::Iptv,
+    LibraryType::Other,
+];
+
+/// Sorts libraries in the sidebar's order: by type, then by name.
+pub fn sort_libraries<L: Borrow<ServerLibraryForRead>>(libraries: &mut [L]) {
+    let rank = |kind: &LibraryType| TYPE_ORDER.iter().position(|k| k == kind);
+    libraries.sort_by_cached_key(|l| {
+        let l = l.borrow();
+        (rank(&l.kind), l.name.to_lowercase())
+    });
+}
+
+/// `text` as a URL path segment: what is not unreserved is %-escaped.
+fn escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// A media's thumbnail on the server at `base` (no trailing slash), as
+/// `LibraryApi::get_thumb_raw` asks for it, with its version: with `v` the media's
+/// current `thumbv` (0 when it has none), the server lets it be cached for a year. The
+/// token goes in the request's `Authorization` header, not here.
+pub fn thumb_url(base: &str, library: &str, media: &str, version: u64) -> String {
+    format!(
+        "{base}/libraries/{}/medias/{}/image?size=thumb&v={version}",
+        escaped(library),
+        escaped(media),
+    )
+}
+
+/// A media's file on the server at `base` (no trailing slash), as
+/// `LibraryApi::media_url` gives it. The token goes in the request's `Authorization`
+/// header, not here.
+pub fn media_file_url(base: &str, library: &str, media: &str, query: &MediaFileQuery) -> String {
+    let mut params: Vec<String> = (query.unsupported_mime.iter())
+        .map(|mime| format!("unsupportedMime={}", escaped(mime)))
+        .collect();
+    if let Some(page) = query.page {
+        params.push(format!("page={page}"));
+    }
+    if query.raw {
+        params.push("raw=true".to_owned());
+    }
+    let query = if params.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", params.join("&"))
+    };
+    format!(
+        "{base}/libraries/{}/medias/{}{query}",
+        escaped(library),
+        escaped(media)
+    )
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Where the connection stands, before the mirror's own.
+#[derive(Debug, Clone)]
+enum Link {
+    Idle,
+    Connecting,
+    Connected,
+    Failed(String),
+}
+
+/// What a library's grid shows: its revision and count, whether it was syncing, and
+/// whether the sync under way is big enough to show its progress instead.
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    revision: u64,
+    count: u64,
+    syncing: bool,
+    big: bool,
+}
+
+/// A server through its local copy ([`Mirror`]): reads answer at once from the copy,
+/// offline too, while a connection in the background keeps it in sync. What changes is
+/// told to the [`Listener`] given at the start, grouped over [`BURST`].
+///
+/// Dropping the last `Arc` stops its background work; the copy stays on disk.
+pub struct ServerCopy {
+    mirror: Mirror,
+    runtime: Arc<dyn Runtime>,
+    listener: Listener,
+    link: Mutex<Link>,
+    /// Bumped by each connect and disconnect: an older connection does not land.
+    attempt: AtomicU64,
+    api: Mutex<Option<ServerApi>>,
+    base: Mutex<Option<AuthorizedUrl>>,
+    /// Woken by every mirror event and connection: what [`Self::ready`] waits on.
+    woken: Arc<Notify>,
+    revision: Mutex<u64>,
+    held: Mutex<HashMap<String, Held>>,
+    names: Arc<Mutex<HashMap<String, Arc<Names>>>>,
+}
+
+impl std::fmt::Debug for ServerCopy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerCopy")
+            .field("link", &*lock(&self.link))
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServerCopy {
+    /// Opens the copy at `options.path` on the tokio runtime this is called in (native
+    /// targets). Its reads answer at once; [`Self::connect`] keeps it in sync.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn open(
+        options: crate::mirror::MirrorOptions,
+        listener: Listener,
+    ) -> Result<Arc<ServerCopy>> {
+        if let Some(folder) = options.path.parent() {
+            tokio::fs::create_dir_all(folder)
+                .await
+                .map_err(|error| Error::Storage {
+                    message: format!("cannot create the copy's folder: {error}"),
+                })?;
+        }
+        let runtime = Arc::new(tokio::runtime::Handle::current());
+        let mirror = Mirror::open(options).await?;
+        Ok(ServerCopy::with_mirror(mirror, runtime, listener))
+    }
+
+    /// A copy on a mirror the app opened, its background work on `runtime`.
+    pub fn with_mirror(
+        mirror: Mirror,
+        runtime: Arc<dyn Runtime>,
+        listener: Listener,
+    ) -> Arc<ServerCopy> {
+        let woken = Arc::new(Notify::new());
+        let names = Arc::new(Mutex::new(HashMap::new()));
+        runtime.spawn(Box::pin(follow(
+            mirror.subscribe(),
+            Arc::clone(&runtime),
+            Arc::clone(&listener),
+            Arc::clone(&woken),
+            Arc::clone(&names),
+        )));
+        Arc::new(ServerCopy {
+            mirror,
+            runtime,
+            listener,
+            link: Mutex::new(Link::Idle),
+            attempt: AtomicU64::new(0),
+            api: Mutex::default(),
+            base: Mutex::default(),
+            woken,
+            revision: Mutex::new(0),
+            held: Mutex::default(),
+            names,
+        })
+    }
+
+    /// The copy itself, for what this does not cover (passphrases, thumbnails, hidden
+    /// libraries...).
+    pub fn mirror(&self) -> &Mirror {
+        &self.mirror
+    }
+
+    /// Connects the copy with the server `connecting` gives, in the background: every
+    /// library then syncs, the open one first, and the server's live events apply.
+    /// Calling it again (Retry) replaces the connection.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn connect<E: std::fmt::Display + 'static>(
+        self: &Arc<Self>,
+        connecting: impl Future<Output = std::result::Result<ServerApi, E>> + Send + 'static,
+    ) {
+        self.start_connect(Box::pin(async move {
+            connecting.await.map_err(|error| error.to_string())
+        }));
+    }
+
+    /// Connects the copy with the server `connecting` gives, in the background: every
+    /// library then syncs, the open one first, and the server's live events apply.
+    /// Calling it again (Retry) replaces the connection.
+    #[cfg(target_arch = "wasm32")]
+    pub fn connect<E: std::fmt::Display + 'static>(
+        self: &Arc<Self>,
+        connecting: impl Future<Output = std::result::Result<ServerApi, E>> + 'static,
+    ) {
+        self.start_connect(Box::pin(async move {
+            connecting.await.map_err(|error| error.to_string())
+        }));
+    }
+
+    fn start_connect(
+        self: &Arc<Self>,
+        connecting: BoxFuture<std::result::Result<ServerApi, String>>,
+    ) {
+        let attempt = self.attempt.fetch_add(1, Ordering::SeqCst) + 1;
+        *lock(&self.link) = Link::Connecting;
+        let copy = Arc::clone(self);
+        self.runtime.spawn(Box::pin(async move {
+            (copy.listener)(&Change::Server);
+            let result = connecting.await;
+            if copy.attempt.load(Ordering::SeqCst) != attempt {
+                return;
+            }
+            match result {
+                Ok(api) => {
+                    copy.mirror.connect(api.clone());
+                    *lock(&copy.api) = Some(api);
+                    *lock(&copy.link) = Link::Connected;
+                    copy.refresh_base().await;
+                }
+                Err(reason) => *lock(&copy.link) = Link::Failed(reason),
+            }
+            copy.woken.notify_waiters();
+            (copy.listener)(&Change::Server);
+        }));
+    }
+
+    /// Stops following the server; the copy stays and answers offline.
+    pub fn disconnect(&self) {
+        self.attempt.fetch_add(1, Ordering::SeqCst);
+        *lock(&self.link) = Link::Idle;
+        lock(&self.api).take();
+        self.mirror.disconnect();
+    }
+
+    /// The server's connection, once made.
+    pub fn api(&self) -> Option<ServerApi> {
+        lock(&self.api).clone()
+    }
+
+    /// How the copy reaches its server.
+    pub fn reach(&self) -> Reach {
+        match &*lock(&self.link) {
+            Link::Idle => Reach::Disconnected,
+            Link::Connecting => Reach::Connecting,
+            Link::Failed(reason) => Reach::Offline {
+                reason: reason.clone(),
+                retry: true,
+            },
+            Link::Connected => match self.mirror.status().connection {
+                ConnectionState::Connected => Reach::Connected,
+                ConnectionState::Offline(reason) => Reach::Offline {
+                    reason,
+                    retry: false,
+                },
+                ConnectionState::Connecting | ConnectionState::Disconnected => Reach::Connecting,
+            },
+        }
+    }
+
+    /// Whether a wait for the server would wait for nothing: not connecting, or it
+    /// cannot be reached now.
+    fn unreachable(&self) -> bool {
+        matches!(self.reach(), Reach::Disconnected | Reach::Offline { .. })
+    }
+
+    /// For a server never connected before: waits until its libraries are known (with
+    /// `library`, until that one is), the server cannot be reached, or [`FIRST_WAIT`]
+    /// passed. At once when the copy has them already.
+    pub async fn ready(&self, library: Option<&str>) {
+        let known = async || match library {
+            Some(library) => matches!(self.mirror.library(library).await, Ok(Some(_))),
+            None => {
+                !self.mirror.libraries().await.unwrap_or_default().is_empty()
+                    || self.mirror.status().connection == ConnectionState::Connected
+            }
+        };
+        let wait = async {
+            loop {
+                let woken = self.woken.notified();
+                if known().await || self.unreachable() {
+                    return;
+                }
+                woken.await;
+            }
+        };
+        timeout(self.runtime.as_ref(), FIRST_WAIT, wait).await;
+    }
+
+    /// The libraries in the sidebar's order ([`sort_libraries`]), hidden ones included
+    /// (`hidden` set): an app shows those only once revealed.
+    pub async fn libraries(&self) -> Result<Vec<ServerLibraryForRead>> {
+        let mut libraries = self.mirror.libraries().await?;
+        sort_libraries(&mut libraries);
+        Ok(libraries)
+    }
+
+    /// Whether a library syncs (queued or under way).
+    pub fn syncing(&self, library: &str) -> bool {
+        matches!(
+            self.mirror.status().libraries.get(library),
+            Some(LibrarySyncState::Queued | LibrarySyncState::Syncing(_))
+        )
+    }
+
+    /// What the sync of the library on screen, or of the others, is doing, for a
+    /// status bar ([`text::sync_summary`]).
+    pub fn sync_summary(&self, library: Option<&str>) -> Option<String> {
+        text::sync_summary(&self.mirror.status(), library)
+    }
+
+    /// A library as its grid shows it (see [`LibraryView`]). The library syncs first
+    /// from now on. A server never connected before is waited for ([`Self::ready`]).
+    pub async fn library(&self, library: &str) -> Result<LibraryView> {
+        // Only when it changes: setting it queues the library's sync again.
+        if self.mirror.priority().as_deref() != Some(library) {
+            self.mirror.set_priority(Some(library));
+        }
+        self.ready(Some(library)).await;
+        let found = self
+            .mirror
+            .library(library)
+            .await?
+            .ok_or_else(|| Error::NotFound {
+                message: format!("No library {library} on this server."),
+                path: None,
+            })?;
+        let state = self.mirror.status().libraries.get(library).cloned();
+        let syncing = matches!(
+            state,
+            Some(LibrarySyncState::Queued | LibrarySyncState::Syncing(_))
+        );
+        let held = lock(&self.held).get(library).copied();
+        let shown = match held {
+            Some(held) if syncing => held,
+            _ => {
+                let count = self.count(library).await?;
+                let revision = match held {
+                    // Nothing a `Change::Library` does not bring.
+                    Some(held) if !held.syncing && held.count == count => held.revision,
+                    _ => {
+                        let mut revision = lock(&self.revision);
+                        *revision += 1;
+                        *revision
+                    }
+                };
+                Held {
+                    revision,
+                    count,
+                    syncing: false,
+                    big: false,
+                }
+            }
+        };
+        let big = syncing
+            && (shown.big
+                || shown.count == 0
+                || matches!(&state, Some(LibrarySyncState::Syncing(p))
+                    if p.full || (p.kind == SyncKind::Medias && p.total.unwrap_or(0) > BIG_SYNC)));
+        lock(&self.held).insert(
+            library.into(),
+            Held {
+                big,
+                syncing,
+                ..shown
+            },
+        );
+        let (detail, percent) = text::sync_progress(state.as_ref());
+        Ok(LibraryView {
+            library: found,
+            count: shown.count,
+            revision: shown.revision,
+            syncing,
+            copying: big,
+            sync_detail: if big { detail } else { String::new() },
+            sync_percent: percent.filter(|_| big),
+        })
+    }
+
+    /// How many medias a library has, from the copy.
+    pub async fn count(&self, library: &str) -> Result<u64> {
+        self.mirror.count_medias(library, &grid_query()).await
+    }
+
+    /// `limit` medias of a library from position `offset`, in the grid's order
+    /// ([`grid_query`]), from the copy.
+    pub async fn medias(
+        &self,
+        library: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<MediaItem>> {
+        self.mirror
+            .medias_at(library, &grid_query(), offset, limit)
+            .await
+    }
+
+    /// The names of a library's people and tags, from the copy, kept until the library
+    /// changes (none when they cannot be read: the details then leave them out).
+    pub async fn names(&self, library: &str) -> Arc<Names> {
+        if let Some(names) = lock(&self.names).get(library) {
+            return Arc::clone(names);
+        }
+        let (people, tags) = (
+            self.mirror.people(library).await.unwrap_or_default(),
+            self.mirror.tags(library).await.unwrap_or_default(),
+        );
+        let names = Arc::new(Names::new(people, tags));
+        lock(&self.names).insert(library.to_owned(), Arc::clone(&names));
+        names
+    }
+
+    /// The server's base URL (no trailing slash) and a token, once connected: where
+    /// files are downloaded from (thumbnails, full-size photos, videos), the token in an
+    /// `Authorization` header.
+    pub fn base(&self) -> Option<AuthorizedUrl> {
+        lock(&self.base).clone()
+    }
+
+    /// Sets the base URL and token (a fake server's).
+    pub fn set_base(&self, base: AuthorizedUrl) {
+        *lock(&self.base) = Some(base);
+    }
+
+    /// Reads the base URL and token again: the client renews the token as it nears its
+    /// end. Without a connection, or past 10 seconds, nothing changes.
+    pub async fn refresh_base(&self) {
+        let Some(api) = self.api() else {
+            return;
+        };
+        let read = timeout(
+            self.runtime.as_ref(),
+            BASE_WAIT,
+            api.client().authorized_url("", &[]),
+        );
+        if let Some(Ok(mut base)) = read.await {
+            base.url = base.url.trim_end_matches('/').to_owned();
+            *lock(&self.base) = Some(base);
+        }
+    }
+
+    /// Where a media's file is read with `query`: its URL (no token) and token. The
+    /// server's own when connected (`LibraryApi::media_url`), else the base URL's with
+    /// the same path and query. `fresh` reads the token again first (after a refusal).
+    /// `None` while the server cannot be reached.
+    pub async fn locate(
+        &self,
+        library: &str,
+        media: &str,
+        query: &MediaFileQuery,
+        fresh: bool,
+    ) -> Option<AuthorizedUrl> {
+        if let Some(api) = self.mirror.library_api(library)
+            && let Ok(url) = api.media_url(media, query).await
+        {
+            return Some(url);
+        }
+        if fresh {
+            self.refresh_base().await;
+        }
+        let base = self.base()?;
+        Some(AuthorizedUrl {
+            url: media_file_url(&base.url, library, media, query),
+            ..base
+        })
+    }
+}
+
+/// Follows the mirror's events until it goes (its sender closes): each wakes the
+/// waiters at once; what changed is told at the end of its burst.
+async fn follow(
+    mut received: broadcast::Receiver<MirrorEvent>,
+    runtime: Arc<dyn Runtime>,
+    listener: Listener,
+    woken: Arc<Notify>,
+    names: Arc<Mutex<HashMap<String, Arc<Names>>>>,
+) {
+    let (mut server, mut all, mut libraries) = (false, false, BTreeSet::<String>::new());
+    let mut timer: Option<BoxFuture<()>> = None;
+    loop {
+        let event = match timer.take() {
+            Some(running) => match select(Box::pin(received.recv()), running).await {
+                Either::Left((event, running)) => {
+                    timer = Some(running);
+                    event
+                }
+                Either::Right(((), _)) => {
+                    if all {
+                        listener(&Change::All);
+                    } else {
+                        if server {
+                            listener(&Change::Server);
+                        }
+                        for library in &libraries {
+                            listener(&Change::Library(library.clone()));
+                        }
+                    }
+                    (server, all) = (false, false);
+                    libraries.clear();
+                    continue;
+                }
+            },
+            None => received.recv().await,
+        };
+        match event {
+            Ok(MirrorEvent::Changed { library, .. }) => {
+                lock(&names).remove(&library);
+                libraries.insert(library);
+            }
+            Ok(MirrorEvent::Sync { library, .. }) => {
+                libraries.insert(library);
+            }
+            Ok(MirrorEvent::Libraries | MirrorEvent::Connection(_)) => server = true,
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                lock(&names).clear();
+                all = true;
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
+        }
+        if timer.is_none() {
+            timer = Some(runtime.sleep(BURST));
+        }
+        woken.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod tests;

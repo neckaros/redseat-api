@@ -25,7 +25,7 @@
 //! - Live events are applied as they come; when the event stream reconnects, every
 //!   library catches up.
 
-mod runtime;
+pub(crate) mod runtime;
 #[cfg(not(target_arch = "wasm32"))]
 mod sqlite;
 mod store;
@@ -33,7 +33,7 @@ mod sync;
 mod thumbs;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};

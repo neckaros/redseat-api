@@ -1,6 +1,6 @@
 [package]
 name = "redseat-api"
-version = "0.7.2"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.90"
 description = "Rust client for Redseat media servers"
@@ -23,6 +23,10 @@ open-browser = ["desktop-auth", "dep:webbrowser"]
 # comes with SQLite, thumbnail files and tokio; on wasm the app gives its own storage and
 # runtime (`Mirror::with_parts`).
 mirror = ["dep:rusqlite", "dep:tokio"]
+# The state apps show, shared by every Redseat app: the session, a server through its
+# local copy (connection, libraries, a library's count and sync, its medias in the
+# grid's order) and what the screens say about them. Builds on `mirror`.
+app = ["mirror"]
 
 [dependencies]
 # Shared with the server, so client and server compile against the same types and crypto.

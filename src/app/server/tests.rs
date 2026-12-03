@@ -1,0 +1,212 @@
+//! A server copy against the mirror's fake server.
+
+use serde_json::json;
+
+use super::*;
+use crate::mirror::MirrorOptions;
+use crate::mirror::tests::{FakeServer, TempDir, media, sample_library, server_api, until};
+
+/// A listener that records the changes it is told.
+fn recorder() -> (Listener, Arc<Mutex<Vec<Change>>>) {
+    let changes = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&changes);
+    let listener: Listener = Arc::new(move |change: &Change| {
+        kept.lock().unwrap().push(change.clone());
+    });
+    (listener, changes)
+}
+
+async fn open(dir: &TempDir) -> (Arc<ServerCopy>, Arc<Mutex<Vec<Change>>>) {
+    let (listener, changes) = recorder();
+    let path = dir.0.join("server").join("mirror.db");
+    let copy = ServerCopy::open(MirrorOptions::new(path), listener)
+        .await
+        .unwrap();
+    (copy, changes)
+}
+
+fn connect(copy: &Arc<ServerCopy>, fake: &Arc<FakeServer>) {
+    let fake = Arc::clone(fake);
+    copy.connect(async move { Ok::<_, Error>(server_api(fake)) });
+}
+
+/// The library's view once its sync ended.
+async fn synced(copy: &ServerCopy, library: &str) -> LibraryView {
+    until("the library synced", async || {
+        !copy.library(library).await.unwrap().syncing
+    })
+    .await;
+    copy.library(library).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_first_sync_shows_its_progress_then_the_medias() {
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, changes) = open(&dir).await;
+    assert_eq!(copy.reach(), Reach::Disconnected);
+
+    // The library's requests wait: its first sync stays under way.
+    *fake.gated.lock().unwrap() = Some("photos".into());
+    let gate = fake.gate.lock().await;
+    connect(&copy, &fake);
+    let first = copy.library("photos").await.unwrap();
+    assert!(first.syncing && first.copying, "{first:?}");
+    assert_eq!((first.count, first.sync_detail.is_empty()), (0, false));
+    assert_eq!(copy.mirror().priority().as_deref(), Some("photos"));
+
+    drop(gate);
+    let done = synced(&copy, "photos").await;
+    assert_eq!(done.count, 3);
+    assert!(!done.copying && done.sync_detail.is_empty() && done.sync_percent.is_none());
+    assert!(done.revision > first.revision, "the grid reads its medias");
+    assert_eq!(copy.reach(), Reach::Connected);
+
+    // Read again, nothing changed: the same revision.
+    assert_eq!(
+        copy.library("photos").await.unwrap().revision,
+        done.revision
+    );
+    let ids: Vec<String> = (copy.medias("photos", 0, 10).await.unwrap().into_iter())
+        .map(|m| m.item.id)
+        .collect();
+    assert_eq!(ids, ["m3", "m2", "m1"], "newest first");
+
+    until("the changes told", async || {
+        let changes = changes.lock().unwrap();
+        changes.contains(&Change::Server) && changes.contains(&Change::Library("photos".into()))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_library_holds_still_while_it_syncs_again() {
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, _) = open(&dir).await;
+    connect(&copy, &fake);
+    let before = synced(&copy, "photos").await;
+
+    *fake.gated.lock().unwrap() = Some("photos".into());
+    let gate = fake.gate.lock().await;
+    fake.edit("photos", |library| {
+        library.medias.push(media("m4", 400, json!({})));
+    });
+    copy.mirror().sync_library("photos");
+    until("the sync started", async || copy.syncing("photos")).await;
+    let held = copy.library("photos").await.unwrap();
+    assert!(held.syncing && !held.copying, "a small sync shows the grid");
+    assert_eq!((held.count, held.revision), (before.count, before.revision));
+
+    drop(gate);
+    let after = synced(&copy, "photos").await;
+    assert_eq!(after.count, 4);
+    assert!(after.revision > before.revision);
+}
+
+#[tokio::test]
+async fn a_failed_connection_waits_for_a_retry() {
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, _) = open(&dir).await;
+    copy.connect(async { Err::<ServerApi, _>("The server does not answer.") });
+    until("offline", async || {
+        matches!(copy.reach(), Reach::Offline { .. })
+    })
+    .await;
+    assert_eq!(
+        copy.reach(),
+        Reach::Offline {
+            reason: "The server does not answer.".into(),
+            retry: true
+        }
+    );
+    // Nothing to wait for: an empty copy answers at once.
+    let started = std::time::Instant::now();
+    copy.ready(None).await;
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(copy.libraries().await.unwrap().is_empty());
+
+    connect(&copy, &fake);
+    until("connected", async || copy.reach() == Reach::Connected).await;
+    copy.ready(None).await;
+    assert_eq!(copy.libraries().await.unwrap().len(), 1);
+
+    copy.disconnect();
+    assert_eq!(copy.reach(), Reach::Disconnected);
+    assert!(copy.api().is_none());
+}
+
+#[tokio::test]
+async fn files_are_located_on_the_base_url_without_a_connection() {
+    let dir = TempDir::new();
+    let (copy, _) = open(&dir).await;
+    assert!(
+        copy.locate("l", "m", &Default::default(), false)
+            .await
+            .is_none()
+    );
+    copy.set_base(AuthorizedUrl {
+        url: "http://s".into(),
+        token: "t".into(),
+        expires: 0,
+    });
+    let query = MediaFileQuery {
+        unsupported_mime: vec!["all".into()],
+        ..Default::default()
+    };
+    let located = copy.locate("l", "m", &query, false).await.unwrap();
+    assert_eq!(
+        (located.url.as_str(), located.token.as_str()),
+        ("http://s/libraries/l/medias/m?unsupportedMime=all", "t")
+    );
+}
+
+#[tokio::test]
+async fn names_are_read_once_until_the_library_changes() {
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, _) = open(&dir).await;
+    connect(&copy, &fake);
+    synced(&copy, "photos").await;
+    let names = copy.names("photos").await;
+    assert!(Arc::ptr_eq(&names, &copy.names("photos").await));
+    let medias = copy.medias("photos", 0, 10).await.unwrap();
+    let m1 = medias.iter().find(|m| m.item.id == "m1").unwrap();
+    let rows = super::super::details::details(m1, &names);
+    assert!(
+        rows.iter()
+            .any(|d| d.label == "People" && d.value == "Alice")
+    );
+}
+
+#[test]
+fn libraries_sort_by_type_then_name() {
+    let library = |id: &str, name: &str, kind: &str| -> ServerLibraryForRead {
+        serde_json::from_value(json!({"id": id, "name": name, "type": kind})).unwrap()
+    };
+    let mut libraries = vec![
+        library("1", "Films", "movies"),
+        library("2", "travel", "photos"),
+        library("3", "Family", "photos"),
+    ];
+    sort_libraries(&mut libraries);
+    let ids: Vec<&str> = libraries.iter().map(|l| l.id.as_str()).collect();
+    assert_eq!(ids, ["3", "2", "1"]);
+    // References sort the same way.
+    let mut refs: Vec<&ServerLibraryForRead> = libraries.iter().rev().collect();
+    sort_libraries(&mut refs);
+    assert_eq!(refs[0].id, "3");
+}
+
+#[test]
+fn file_urls_escape_their_ids_and_carry_no_token() {
+    assert_eq!(
+        thumb_url("https://s.example:443", "lib 1", "m/2", 3),
+        "https://s.example:443/libraries/lib%201/medias/m%2F2/image?size=thumb&v=3"
+    );
+    assert_eq!(
+        media_file_url("http://s", "l", "m", &Default::default()),
+        "http://s/libraries/l/medias/m"
+    );
+}

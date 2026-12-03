@@ -46,6 +46,27 @@ impl Runtime for TokioRuntime {
     }
 }
 
+/// [`Runtime`] on a given tokio runtime: its tasks start from any thread, in its
+/// context or not.
+#[cfg(not(target_arch = "wasm32"))]
+impl Runtime for tokio::runtime::Handle {
+    fn spawn(&self, future: BoxFuture<()>) {
+        tokio::runtime::Handle::spawn(self, future);
+    }
+
+    /// The timer runs on the runtime, so the future can be awaited on any executor.
+    fn sleep(&self, duration: Duration) -> BoxFuture<()> {
+        let (done, ended) = tokio::sync::oneshot::channel();
+        tokio::runtime::Handle::spawn(self, async move {
+            tokio::time::sleep(duration).await;
+            let _ = done.send(());
+        });
+        Box::pin(async move {
+            let _ = ended.await;
+        })
+    }
+}
+
 /// A background task of the mirror. Dropping it leaves the task running.
 pub(super) struct Task {
     abort: AbortHandle,
@@ -78,7 +99,7 @@ pub(super) fn spawn(runtime: &dyn Runtime, future: BoxFuture<()>) -> Task {
 }
 
 /// The output of `future`, or `None` when it takes longer than `duration`.
-pub(super) async fn timeout<T>(
+pub(crate) async fn timeout<T>(
     runtime: &dyn Runtime,
     duration: Duration,
     future: impl Future<Output = T>,

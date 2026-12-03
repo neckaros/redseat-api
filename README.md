@@ -116,6 +116,29 @@ mirror.disconnect();                             // sign-out: stop syncing, keep
 - Hidden libraries (a per-user preference on the server) are kept with `hidden` set; `set_library_hidden` hides or shows one again, on the server then in the local copy.
 - `Mirror::open` is for native targets: SQLite, thumbnail files and tokio. `Mirror::with_parts` takes the app's own `MirrorStore` (items), `ThumbStore` (thumbnail bytes) and `Runtime` (background tasks and timers), for another runtime or for `wasm32-unknown-unknown`. This crate has no web implementation of them yet.
 
+## App state (feature `app`)
+
+The state every Redseat app shows, so each app (GPUI on desktop, Exact, native mobile apps through bindings) only draws it. Apps read it, and read it again when a `Change` says it changed.
+
+```rust
+use redseat_api::app::{Change, Listener, Reach, ServerCopy};
+
+let listener: Listener = Arc::new(|change: &Change| { /* hand it to the UI thread */ });
+let copy = ServerCopy::open(MirrorOptions::new(path), listener).await?; // on tokio
+copy.connect(async move { RedseatClient::connect_http(&server, cloud, token, Default::default()).await.map(ServerApi::new) });
+
+let libraries = copy.libraries().await?;        // sidebar order: by type, then name
+let view = copy.library(&library_id).await?;     // count, revision, sync progress
+let medias = copy.medias(&library_id, 0, 200).await?; // grid order: newest first
+match copy.reach() { Reach::Offline { retry: true, .. } => { /* Retry: connect again */ } _ => {} }
+```
+
+- `ServerCopy`: a server through its mirror. The connection runs in the background (`reach`: connecting, connected, offline with or without a Retry). `library` gives a `LibraryView`: while the library syncs its count and revision hold still, so the grid does not jump; a new revision (sync ended, count changed) means reading the medias again; a first sync or one of more than 500 medias shows its progress instead (`copying`). Also `names` (people and tags for the details), `base` and `locate` (where files are downloaded, the token apart), `sync_summary` (a status bar's words).
+- `Change`: `Server` (library list, connection, address), `Library(id)` (its items, count or sync), `All` (changes were missed). Told on the runtime's threads, grouped over 250 ms.
+- `Session`: who is signed in as the screens show it (`view`), with `TokenStore` for the token between runs. The app runs the cloud calls and hands their results to `settle` and `sign_out`.
+- `details` (a media's details as rows) and `text` (durations, sizes, initials, the sync's progress, cloud errors).
+- Builds on every target, `wasm32-unknown-unknown` included without `wasm-bindgen`: `ServerCopy::with_mirror` takes the app's own mirror and runtime.
+
 Desktop apps can get the Google ID token with `google::GoogleSignIn` (browser sign-in with a loopback redirect and PKCE). See `examples/sign_in.rs`.
 
 - Data types are the server's own, from [`rs-plugin-common-interfaces`](https://crates.io/crates/rs-plugin-common-interfaces) (`redseat_api::types`).

@@ -17,9 +17,9 @@ use crate::types::media::{FileType, RsSort, SqlOrder};
 use crate::types::{book::Book, episode::Episode, movie::Movie, person::Person, serie::Serie};
 
 #[derive(Default, Clone)]
-struct FakeLibrary {
-    info: Value,
-    medias: Vec<Value>,
+pub(crate) struct FakeLibrary {
+    pub(crate) info: Value,
+    pub(crate) medias: Vec<Value>,
     tags: Vec<Value>,
     people: Vec<Value>,
     series: Vec<Value>,
@@ -40,10 +40,10 @@ struct FakeState {
 /// A server with libraries in memory. Requests of the `gate` library wait while the
 /// gate is held.
 #[derive(Default)]
-struct FakeServer {
+pub(crate) struct FakeServer {
     state: Mutex<FakeState>,
-    gate: tokio::sync::Mutex<()>,
-    gated: Mutex<Option<String>>,
+    pub(crate) gate: tokio::sync::Mutex<()>,
+    pub(crate) gated: Mutex<Option<String>>,
     /// The next requests of a library that fail (library, how many).
     failing: Mutex<Option<(String, usize)>>,
     /// `subscribe` never answers.
@@ -135,7 +135,7 @@ fn json_response(value: Value) -> Response {
 }
 
 impl FakeServer {
-    fn new(libraries: Vec<FakeLibrary>) -> Arc<Self> {
+    pub(crate) fn new(libraries: Vec<FakeLibrary>) -> Arc<Self> {
         Arc::new(FakeServer {
             state: Mutex::new(FakeState {
                 libraries,
@@ -145,7 +145,7 @@ impl FakeServer {
         })
     }
 
-    fn edit(&self, library: &str, f: impl FnOnce(&mut FakeLibrary)) {
+    pub(crate) fn edit(&self, library: &str, f: impl FnOnce(&mut FakeLibrary)) {
         let mut state = self.state.lock().unwrap();
         let library = state
             .libraries
@@ -164,7 +164,7 @@ impl FakeServer {
     }
 
     /// Sends a live event, wrapped like the server does.
-    fn send_event(&self, name: &str, wrapper: &str, payload: Value) {
+    pub(crate) fn send_event(&self, name: &str, wrapper: &str, payload: Value) {
         let state = self.state.lock().unwrap();
         let sender = state.events.as_ref().expect("no event stream");
         sender
@@ -176,7 +176,7 @@ impl FakeServer {
             .unwrap();
     }
 
-    fn has_event_stream(&self) -> bool {
+    pub(crate) fn has_event_stream(&self) -> bool {
         self.state.lock().unwrap().events.is_some()
     }
 
@@ -313,7 +313,7 @@ impl Transport for FakeServer {
     }
 }
 
-fn server_api(fake: Arc<FakeServer>) -> ServerApi {
+pub(crate) fn server_api(fake: Arc<FakeServer>) -> ServerApi {
     let client = RedseatClient::new(ClientOptions::new(fake));
     client.set_token(ServerToken {
         token: "t".into(),
@@ -322,12 +322,12 @@ fn server_api(fake: Arc<FakeServer>) -> ServerApi {
     ServerApi::new(client)
 }
 
-fn library_info(id: &str, crypt: bool) -> Value {
+pub(crate) fn library_info(id: &str, crypt: bool) -> Value {
     json!({"id": id, "name": format!("Library {id}"), "type": "photos", "crypt": crypt,
         "roles": ["admin"], "passwordProtected": false})
 }
 
-fn media(id: &str, modified: i64, relations: Value) -> Value {
+pub(crate) fn media(id: &str, modified: i64, relations: Value) -> Value {
     json!({"id": id, "name": format!("{id}.jpg"), "type": "photo", "mimetype": "image/jpeg",
         "added": modified, "created": modified, "modified": modified, "thumbsize": 10,
         "relations": relations})
@@ -357,7 +357,7 @@ fn with_relations(mut item: Value, relations: Value) -> Value {
 }
 
 /// A library with a bit of everything.
-fn sample_library(id: &str) -> FakeLibrary {
+pub(crate) fn sample_library(id: &str) -> FakeLibrary {
     FakeLibrary {
         info: library_info(id, false),
         medias: vec![
@@ -419,10 +419,10 @@ struct Setup {
 }
 
 /// A folder removed at the end of the test.
-struct TempDir(PathBuf);
+pub(crate) struct TempDir(pub(crate) PathBuf);
 
 impl TempDir {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -456,7 +456,7 @@ async fn setup(libraries: Vec<FakeLibrary>, options: impl FnOnce(&mut MirrorOpti
 }
 
 /// Waits until `check` holds, for at most 10 seconds.
-async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
+pub(crate) async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while !check().await {
         assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");

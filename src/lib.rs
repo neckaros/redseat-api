@@ -58,6 +58,8 @@ pub use rs_plugin_common_interfaces;
 /// Encryption of encrypted libraries, byte-compatible with the server.
 pub use redseat_crypto as crypto;
 
+#[cfg(feature = "app")]
+pub mod app;
 pub mod call;
 pub mod client;
 pub mod cloud;
