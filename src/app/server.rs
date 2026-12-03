@@ -237,7 +237,8 @@ pub struct ServerCopy {
     link: Mutex<Link>,
     /// Bumped by each connect and disconnect: an older connection does not land.
     attempt: AtomicU64,
-    api: Mutex<Option<ServerApi>>,
+    /// The connection, with the attempt that made it.
+    api: Mutex<Option<(u64, ServerApi)>>,
     /// Stops the connection under way: on a new one, a disconnect or the drop.
     connecting: Mutex<Option<AbortHandle>>,
     base: Mutex<Option<AuthorizedUrl>>,
@@ -378,7 +379,7 @@ impl ServerCopy {
             match result {
                 Ok(api) => {
                     copy.mirror.connect(api.clone());
-                    *lock(&copy.api) = Some(api);
+                    *lock(&copy.api) = Some((attempt, api));
                     *lock(&copy.link) = Link::Connected;
                     copy.refresh_base().await;
                 }
@@ -408,7 +409,7 @@ impl ServerCopy {
 
     /// The server's connection, once made.
     pub fn api(&self) -> Option<ServerApi> {
-        lock(&self.api).clone()
+        lock(&self.api).clone().map(|(_, api)| api)
     }
 
     /// How the copy reaches its server.
@@ -600,15 +601,19 @@ impl ServerCopy {
     /// Reads the base URL and token again: the client renews the token as it nears its
     /// end. Without a connection, or past 10 seconds, nothing changes.
     pub async fn refresh_base(&self) {
-        let Some(api) = self.api() else {
+        let Some((attempt, api)) = lock(&self.api).clone() else {
             return;
         };
+        // A read of a connection replaced since (a new one, a disconnect) is dropped: it
+        // would bring back the old server's address and token.
         let read = timeout(
             self.runtime.as_ref(),
             BASE_WAIT,
             api.client().authorized_url("", &[]),
         );
-        if let Some(Ok(mut base)) = read.await {
+        if let Some(Ok(mut base)) = read.await
+            && self.attempt.load(Ordering::SeqCst) == attempt
+        {
             base.url = base.url.trim_end_matches('/').to_owned();
             *lock(&self.base) = Some(base);
         }
