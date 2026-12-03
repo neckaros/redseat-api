@@ -505,18 +505,16 @@ impl ServerCopy {
     }
 
     /// The names of a library's people and tags, from the copy, kept until the library
-    /// changes (none when they cannot be read: the details then leave them out).
-    pub async fn names(&self, library: &str) -> Arc<Names> {
+    /// changes. A failure is not kept: the next call reads them again.
+    pub async fn names(&self, library: &str) -> Result<Arc<Names>> {
         if let Some(names) = lock(&self.names).get(library) {
-            return Arc::clone(names);
+            return Ok(Arc::clone(names));
         }
-        let (people, tags) = (
-            self.mirror.people(library).await.unwrap_or_default(),
-            self.mirror.tags(library).await.unwrap_or_default(),
-        );
+        let people = self.mirror.people(library).await?;
+        let tags = self.mirror.tags(library).await?;
         let names = Arc::new(Names::new(people, tags));
         lock(&self.names).insert(library.to_owned(), Arc::clone(&names));
-        names
+        Ok(names)
     }
 
     /// The server's base URL (no trailing slash) and a token, once connected: where

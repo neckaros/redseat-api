@@ -169,8 +169,8 @@ async fn names_are_read_once_until_the_library_changes() {
     let (copy, _) = open(&dir).await;
     connect(&copy, &fake);
     synced(&copy, "photos").await;
-    let names = copy.names("photos").await;
-    assert!(Arc::ptr_eq(&names, &copy.names("photos").await));
+    let names = copy.names("photos").await.unwrap();
+    assert!(Arc::ptr_eq(&names, &copy.names("photos").await.unwrap()));
     let medias = copy.medias("photos", 0, 10).await.unwrap();
     let m1 = medias.iter().find(|m| m.item.id == "m1").unwrap();
     let rows = super::super::details::details(m1, &names);
