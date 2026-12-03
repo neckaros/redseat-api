@@ -196,6 +196,35 @@ struct Held {
     big: bool,
 }
 
+/// The names read per library, until it changes. `generation` counts the changes, so a
+/// read that a change overtook is not kept.
+#[derive(Default)]
+struct NamesCache {
+    generation: u64,
+    libraries: HashMap<String, Arc<Names>>,
+}
+
+impl NamesCache {
+    /// Forgets a library's names, or every library's.
+    fn forget(&mut self, library: Option<&str>) {
+        self.generation += 1;
+        match library {
+            Some(library) => {
+                self.libraries.remove(library);
+            }
+            None => self.libraries.clear(),
+        }
+    }
+
+    /// Keeps names read from `generation` on, unless a change came since: they may be
+    /// stale.
+    fn keep(&mut self, library: &str, generation: u64, names: &Arc<Names>) {
+        if self.generation == generation {
+            self.libraries.insert(library.to_owned(), Arc::clone(names));
+        }
+    }
+}
+
 /// A server through its local copy ([`Mirror`]): reads answer at once from the copy,
 /// offline too, while a connection in the background keeps it in sync. What changes is
 /// told to the [`Listener`] given at the start, grouped over [`BURST`].
@@ -218,7 +247,7 @@ pub struct ServerCopy {
     /// Shared with the event follower, which marks a library whose sync started: a
     /// sync over between two reads still brings a new revision.
     held: Arc<Mutex<HashMap<String, Held>>>,
-    names: Arc<Mutex<HashMap<String, Arc<Names>>>>,
+    names: Arc<Mutex<NamesCache>>,
 }
 
 impl std::fmt::Debug for ServerCopy {
@@ -264,7 +293,7 @@ impl ServerCopy {
         listener: Listener,
     ) -> Arc<ServerCopy> {
         let woken = Arc::new(Notify::new());
-        let names = Arc::new(Mutex::new(HashMap::new()));
+        let names = Arc::new(Mutex::new(NamesCache::default()));
         let held = Arc::new(Mutex::new(HashMap::new()));
         runtime.spawn(Box::pin(follow(
             mirror.subscribe(),
@@ -542,13 +571,17 @@ impl ServerCopy {
     /// The names of a library's people and tags, from the copy, kept until the library
     /// changes. A failure is not kept: the next call reads them again.
     pub async fn names(&self, library: &str) -> Result<Arc<Names>> {
-        if let Some(names) = lock(&self.names).get(library) {
-            return Ok(Arc::clone(names));
-        }
+        let generation = {
+            let cache = lock(&self.names);
+            if let Some(names) = cache.libraries.get(library) {
+                return Ok(Arc::clone(names));
+            }
+            cache.generation
+        };
         let people = self.mirror.people(library).await?;
         let tags = self.mirror.tags(library).await?;
         let names = Arc::new(Names::new(people, tags));
-        lock(&self.names).insert(library.to_owned(), Arc::clone(&names));
+        lock(&self.names).keep(library, generation, &names);
         Ok(names)
     }
 
@@ -621,7 +654,7 @@ async fn follow(
     listener: Listener,
     woken: Arc<Notify>,
     held: Arc<Mutex<HashMap<String, Held>>>,
-    names: Arc<Mutex<HashMap<String, Arc<Names>>>>,
+    names: Arc<Mutex<NamesCache>>,
 ) {
     let (mut server, mut all, mut libraries) = (false, false, BTreeSet::<String>::new());
     let mut timer: Option<BoxFuture<()>> = None;
@@ -652,7 +685,7 @@ async fn follow(
         };
         match event {
             Ok(MirrorEvent::Changed { library, .. }) => {
-                lock(&names).remove(&library);
+                lock(&names).forget(Some(&library));
                 libraries.insert(library);
             }
             Ok(MirrorEvent::Sync { library, state }) => {
@@ -667,7 +700,7 @@ async fn follow(
             }
             Ok(MirrorEvent::Libraries | MirrorEvent::Connection(_)) => server = true,
             Err(broadcast::error::RecvError::Lagged(_)) => {
-                lock(&names).clear();
+                lock(&names).forget(None);
                 all = true;
             }
             Err(broadcast::error::RecvError::Closed) => break,

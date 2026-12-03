@@ -251,6 +251,19 @@ async fn names_are_read_once_until_the_library_changes() {
 }
 
 #[test]
+fn names_read_before_a_change_are_not_kept() {
+    let mut cache = NamesCache::default();
+    let names = Arc::new(Names::default());
+    let generation = cache.generation;
+    // A person renamed while the names were read.
+    cache.forget(Some("photos"));
+    cache.keep("photos", generation, &names);
+    assert!(cache.libraries.is_empty());
+    cache.keep("photos", cache.generation, &names);
+    assert!(cache.libraries.contains_key("photos"));
+}
+
+#[test]
 fn libraries_sort_by_type_then_name() {
     let library = |id: &str, name: &str, kind: &str| -> ServerLibraryForRead {
         serde_json::from_value(json!({"id": id, "name": name, "type": kind})).unwrap()
