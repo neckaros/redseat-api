@@ -160,6 +160,13 @@ async fn a_live_change_names_its_items() {
         told,
         BTreeMap::from([(SyncKind::Medias, Ids::Listed(expected))])
     );
+    let change = Change::Library {
+        library: "photos".into(),
+        items: told,
+    };
+    assert!(change.ids(SyncKind::Medias).is_some() && change.ids(SyncKind::People).is_none());
+    assert_eq!(Change::All.ids(SyncKind::People), Some(Ids::Many));
+    assert_eq!(Change::Server.ids(SyncKind::Medias), None);
     let m2 = copy.media("photos", "m2").await.unwrap().unwrap();
     assert_eq!(m2.item.created, Some(500));
 }

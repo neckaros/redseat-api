@@ -90,6 +90,16 @@ impl Change {
         }
     }
 
+    /// The items of `kind` that changed, for a view showing that kind: `None` when
+    /// none did, [`Ids::Many`] after [`Change::All`].
+    pub fn ids(&self, kind: SyncKind) -> Option<Ids> {
+        match self {
+            Change::Library { items, .. } => items.get(&kind).cloned(),
+            Change::All => Some(Ids::Many),
+            Change::Server => None,
+        }
+    }
+
     /// Whether items of `kind` may have changed: listed in a [`Change::Library`], or
     /// [`Change::All`].
     pub fn touches(&self, kind: SyncKind) -> bool {
