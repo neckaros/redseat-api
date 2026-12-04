@@ -67,6 +67,7 @@ use crate::server::ServerApi;
 use crate::types::ItemWithRelations;
 use crate::types::book::Book;
 use crate::types::episode::Episode;
+use crate::types::image::{ImageRequestOptions, ImageSize};
 use crate::types::library::ServerLibraryForRead;
 use crate::types::media::{Media, MediaQuery};
 use crate::types::movie::Movie;
@@ -727,9 +728,74 @@ impl Mirror {
         }
     }
 
+    /// A small image of a person (their portrait) or a series (its poster), for a list
+    /// or a picker: from the disk cache, or fetched and cached with the thumbnails
+    /// (their size limit counts it; offline it is read from there). `None` when it has
+    /// none.
+    ///
+    /// The cache follows the item's `posterv`. At 0 the server may still make one on
+    /// the first request (a person's best face, an external source) and then raises
+    /// `posterv`: so it is asked once, and a "not found" is cached too (an empty
+    /// entry), never asked again until a new image raises `posterv`.
+    pub async fn item_image(&self, library: &str, item: ItemImage<'_>) -> Result<Option<Vec<u8>>> {
+        let options = ImageRequestOptions {
+            size: Some(ImageSize::Thumb),
+            ..Default::default()
+        };
+        let read = self
+            .inner
+            .cached_image(
+                library,
+                &item.key(),
+                item.version().to_string(),
+                |api| async move {
+                    let image = match item {
+                        ItemImage::Person(person) => {
+                            api.get_person_image(&person.id, &options).await
+                        }
+                        ItemImage::Serie(serie) => api.get_serie_image(&serie.id, &options).await,
+                    };
+                    match image {
+                        // Cached as none: empty bytes.
+                        Err(Error::NotFound { .. }) => Ok(Vec::new()),
+                        image => image,
+                    }
+                },
+            )
+            .await?;
+        Ok((!read.is_empty()).then_some(read))
+    }
+
     /// The total size of the thumbnail cache, in bytes.
     pub async fn thumbs_size(&self) -> Result<u64> {
         self.inner.store.thumbs_size().await
+    }
+}
+
+/// An item with a small image of its own, for [`Mirror::item_image`].
+#[derive(Clone, Copy, Debug)]
+pub enum ItemImage<'a> {
+    /// A person's portrait.
+    Person(&'a Person),
+    /// A series' poster.
+    Serie(&'a Serie),
+}
+
+impl ItemImage<'_> {
+    /// The version of its image: raised by the server with each new one.
+    fn version(&self) -> u64 {
+        match self {
+            ItemImage::Person(person) => u64::from(person.posterv),
+            ItemImage::Serie(serie) => serie.posterv,
+        }
+    }
+
+    /// Its key in the thumbnail cache, apart from the medias' ids (which hold no dot).
+    fn key(&self) -> String {
+        match self {
+            ItemImage::Person(person) => format!("person.{}", person.id),
+            ItemImage::Serie(serie) => format!("serie.{}", serie.id),
+        }
     }
 }
 

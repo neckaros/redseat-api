@@ -662,20 +662,40 @@ impl Inner {
         library: &str,
         media: &Media,
     ) -> Result<Vec<u8>> {
-        let version = thumb_version(media);
-        if let Some(record) = self.store.thumb(library, &media.id).await?
+        let id = &media.id;
+        self.cached_image(library, id, thumb_version(media), |api| async move {
+            api.get_thumb_raw(id).await
+        })
+        .await
+    }
+
+    /// An image cached with the thumbnails under `key` (a media's id, or a key of
+    /// [`super::ItemImage`]): from the disk when its record has `version`, or else
+    /// fetched with `fetch` and cached, within the cache's size limit.
+    pub(super) async fn cached_image<F, Fut>(
+        self: &Arc<Self>,
+        library: &str,
+        key: &str,
+        version: String,
+        fetch: F,
+    ) -> Result<Vec<u8>>
+    where
+        F: FnOnce(LibraryApi) -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<u8>>>,
+    {
+        if let Some(record) = self.store.thumb(library, key).await?
             && record.version == version
-            && let Some(data) = self.thumbs.read(library, &media.id).await
+            && let Some(data) = self.thumbs.read(library, key).await
         {
             return Ok(data);
         }
         let api = self.api(library).ok_or_else(super::not_connected)?;
-        let data = api.get_thumb_raw(&media.id).await?;
+        let data = fetch(api).await?;
         // A thumbnail that cannot be cached (its file is locked, the disk is full...)
         // is still shown; its record keeps describing what is on disk, and the next
         // read downloads it again.
         if self
-            .publish_thumb(library, &media.id, version, &data)
+            .publish_thumb(library, key, version, &data)
             .await
             .is_ok()
         {
