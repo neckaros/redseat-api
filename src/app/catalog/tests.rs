@@ -182,7 +182,8 @@ fn the_movies_home_has_its_shelves_and_features_titles_with_a_backdrop() {
     // Unwatched and recent in turn; c has no backdrop.
     let featured: Vec<&str> = home.featured.iter().map(|f| f.title.id()).collect();
     assert_eq!(featured, ["a", "b"]);
-    assert_eq!(home.featured[0].meta, "Drama, Rare · IMDb 8.1");
+    assert_eq!(home.featured[0].meta, "Drama, Rare");
+    assert_eq!(home.featured[0].imdb.as_deref(), Some("8.1"));
     assert_eq!(home.featured[0].play.as_ref().unwrap().label, "Play");
 }
 
@@ -371,7 +372,8 @@ fn a_movie_page_resumes_or_starts_over() {
     film.imdb_votes = Some(12_345);
     let page = movie_page(plain(film.clone()), &[], Vec::new(), NOW);
     assert!(page.play.is_none(), "no file, nothing to play");
-    assert_eq!(page.meta, "2019 · IMDb 7.8 · 2h 5m");
+    assert_eq!(page.meta, "2019 · 2h 5m");
+    assert_eq!(page.imdb.as_deref(), Some("7.8"));
     assert_eq!(page.left.as_deref(), Some("2h left"));
     assert!(
         page.facts

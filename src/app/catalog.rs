@@ -223,8 +223,10 @@ pub struct Shelf {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Featured {
     pub title: Title,
-    /// "2019 · Drama, Crime · IMDb 7.8 · 2h 5m" (or "3 seasons").
+    /// "2019 · Drama, Crime · 2h 5m" (or "3 seasons").
     pub meta: String,
+    /// Its IMDb rating, "7.8", for a chip beside the meta line.
+    pub imdb: Option<String>,
     /// Its progress when the user started it.
     pub progress: Option<f32>,
     pub play: Option<Play>,
@@ -519,6 +521,7 @@ impl Catalog {
                 let movie = movie(entry)?;
                 Some(Featured {
                     meta: self.meta(entry),
+                    imdb: imdb(entry.title.imdb_rating()),
                     progress: movie_progress(&movie),
                     play: Some(movie_play(&movie)),
                     title: entry.title.clone(),
@@ -573,6 +576,7 @@ impl Catalog {
             .take(FEATURED_LIMIT)
             .map(|entry| Featured {
                 meta: self.meta(entry),
+                imdb: imdb(entry.title.imdb_rating()),
                 progress: None,
                 play: self.show_play(entry),
                 title: entry.title.clone(),
@@ -685,18 +689,13 @@ impl Catalog {
             .collect()
     }
 
-    /// "2019 · Drama, Crime · IMDb 7.8 · 2h 5m", or "… · 3 seasons" for a show.
+    /// "2019 · Drama, Crime · 2h 5m", or "… · 3 seasons" for a show.
     fn meta(&self, entry: &Entry) -> String {
         let length = match &entry.title {
             Title::Movie(movie) => movie.duration.map(|m| text::runtime(u64::from(m))),
             Title::Show(_) => seasons_label(&entry.episodes),
         };
-        meta_line(
-            entry.title.year(),
-            &self.genre_names(entry),
-            entry.title.imdb_rating(),
-            length,
-        )
+        meta_line(entry.title.year(), &self.genre_names(entry), length)
     }
 }
 
@@ -704,8 +703,10 @@ impl Catalog {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MoviePage {
     pub movie: Movie,
-    /// "2019 · Drama, Crime · IMDb 7.8 · 2h 5m".
+    /// "2019 · Drama, Crime · 2h 5m".
     pub meta: String,
+    /// Its IMDb rating, "7.8", for a chip beside the meta line.
+    pub imdb: Option<String>,
     pub genres: Vec<String>,
     pub watched: bool,
     pub progress: Option<f32>,
@@ -725,8 +726,10 @@ pub struct MoviePage {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ShowPage {
     pub serie: Serie,
-    /// "2008 · Drama · IMDb 9.5 · 5 seasons".
+    /// "2008 · Drama · 5 seasons".
     pub meta: String,
+    /// Its IMDb rating, "9.5", for a chip beside the meta line.
+    pub imdb: Option<String>,
     pub genres: Vec<String>,
     /// Its seasons in order, specials last.
     pub seasons: Vec<Season>,
@@ -853,6 +856,7 @@ pub fn movie_page(
     );
     MoviePage {
         meta,
+        imdb: imdb(movie.imdb_rating.filter(|r| *r > 0.)),
         genres,
         watched: is_watched(movie.watched),
         progress,
@@ -941,6 +945,7 @@ pub fn show_page(
     fact("Trakt", rating(serie.trakt_rating, serie.trakt_votes));
     ShowPage {
         meta: catalog.meta(entry),
+        imdb: imdb(serie.imdb_rating.filter(|r| *r > 0.)),
         genres: catalog.genre_names_all(entry),
         play: catalog.show_play(entry),
         current_season,
@@ -1111,13 +1116,8 @@ fn seasons_label(episodes: &[Episode]) -> Option<String> {
     }
 }
 
-/// "2019 · Drama, Crime · IMDb 7.8 · 2h 5m", what is known of it.
-fn meta_line(
-    year: Option<u16>,
-    genres: &[String],
-    imdb: Option<f32>,
-    length: Option<String>,
-) -> String {
+/// "2019 · Drama, Crime · 2h 5m", what is known of it.
+fn meta_line(year: Option<u16>, genres: &[String], length: Option<String>) -> String {
     let mut parts = Vec::new();
     if let Some(year) = year {
         parts.push(year.to_string());
@@ -1125,11 +1125,13 @@ fn meta_line(
     if !genres.is_empty() {
         parts.push(genres.join(", "));
     }
-    if let Some(imdb) = imdb {
-        parts.push(format!("IMDb {imdb:.1}"));
-    }
     parts.extend(length);
     parts.join(" · ")
+}
+
+/// "7.8".
+fn imdb(rating: Option<f32>) -> Option<String> {
+    rating.map(|rating| format!("{rating:.1}"))
 }
 
 /// "7.8 (12,345 votes)".
