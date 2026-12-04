@@ -262,5 +262,6 @@ pub trait MirrorStore: crate::transport::MaybeSend {
     /// The total size of the cached thumbnails.
     async fn thumbs_size(&self) -> Result<u64>;
     /// The least recently used thumbnails to remove so the total fits in `limit`.
+    /// Never an empty entry (an item without an image): it frees nothing.
     async fn thumbs_over(&self, limit: u64) -> Result<Vec<ThumbRecord>>;
 }

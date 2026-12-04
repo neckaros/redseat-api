@@ -17,8 +17,8 @@ use crate::error::{Error, Result};
 use crate::library::MediaItem;
 use crate::mirror::runtime::{Task, spawn, timeout};
 use crate::mirror::{
-    BoxFuture, ConnectionState, ItemIds, LibrarySyncState, Mirror, MirrorEvent, Related, Runtime,
-    SyncKind,
+    BoxFuture, ConnectionState, ItemIds, ItemImage, LibrarySyncState, Mirror, MirrorEvent, Related,
+    Runtime, SyncKind,
 };
 use crate::server::ServerApi;
 use crate::types::ItemWithRelations;
@@ -755,6 +755,13 @@ impl ServerCopy {
     /// One person of a library, from the copy.
     pub async fn person(&self, library: &str, id: &str) -> Result<Option<Person>> {
         self.shared.mirror.person(library, id).await
+    }
+
+    /// A small image of a person or a series (portrait, poster) for a list or a
+    /// picker, cached with the thumbnails: see [`Mirror::item_image`]. `None` when it
+    /// has none.
+    pub async fn item_image(&self, library: &str, item: ItemImage<'_>) -> Result<Option<Vec<u8>>> {
+        self.shared.mirror.item_image(library, item).await
     }
 
     /// The tags of a library, by name, from the copy.

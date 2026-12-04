@@ -255,10 +255,16 @@ impl FakeServer {
                 };
                 json!({"count": medias(&library.medias, &query).len()})
             }
-            ["medias", id, "image"] => {
+            [kind @ ("medias" | "people" | "series"), id, "image"] => {
+                // A portrait or a poster is in `thumbs` as `person.<id>` or `serie.<id>`.
+                let key = match *kind {
+                    "people" => format!("person.{id}"),
+                    "series" => format!("serie.{id}"),
+                    _ => (*id).to_owned(),
+                };
                 let data = library
                     .thumbs
-                    .get(*id)
+                    .get(&key)
                     .cloned()
                     .ok_or_else(|| crate::Error::from_status(404, Some(&request.path), b""))?;
                 return Ok(Response {
@@ -1489,6 +1495,115 @@ async fn evicts_the_least_recently_used_thumbnails() {
     changed.thumbv = Some(2);
     mirror.thumb(lib(), &changed).await.unwrap();
     assert_eq!(thumb_requests(), 5);
+}
+
+#[tokio::test]
+async fn caches_portraits_and_posters_and_asks_once_for_a_missing_one() {
+    let mut library = sample_library("lib");
+    library.thumbs.insert("person.alice".into(), vec![7u8; 5]);
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let image_requests = || {
+        (setup.fake.requests().iter())
+            .filter(|r| r.path.ends_with("/image"))
+            .count()
+    };
+
+    // posterv 0: the server may still make one (a face): asked once, then cached.
+    let alice = mirror.person(lib(), "alice").await.unwrap().unwrap();
+    assert_eq!(alice.posterv, 0);
+    let portrait = ItemImage::Person(&alice);
+    assert_eq!(
+        mirror.item_image(lib(), portrait).await.unwrap(),
+        Some(vec![7u8; 5])
+    );
+    assert_eq!(
+        mirror.item_image(lib(), portrait).await.unwrap(),
+        Some(vec![7u8; 5])
+    );
+    assert_eq!(image_requests(), 1);
+
+    // None on the server: asked once, never again for that version.
+    let show = mirror.serie(lib(), "show").await.unwrap().unwrap().item;
+    assert_eq!(
+        mirror
+            .item_image(lib(), ItemImage::Serie(&show))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        mirror
+            .item_image(lib(), ItemImage::Serie(&show))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(image_requests(), 2);
+
+    // A new image raises posterv: asked again.
+    let mut posted = show.clone();
+    posted.posterv = 1;
+    assert_eq!(
+        mirror
+            .item_image(lib(), ItemImage::Serie(&posted))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(image_requests(), 3);
+
+    // Offline, the cached one is still read.
+    mirror.disconnect();
+    assert_eq!(
+        mirror.item_image(lib(), portrait).await.unwrap(),
+        Some(vec![7u8; 5])
+    );
+}
+
+#[tokio::test]
+async fn eviction_skips_the_empty_entries_of_items_without_an_image() {
+    // One byte over the limit once the third thumbnail is cached.
+    let setup = setup(vec![sample_library("lib")], |o| o.thumbs_limit = 29).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let image_requests = || {
+        (setup.fake.requests().iter())
+            .filter(|r| r.path.ends_with("/image"))
+            .count()
+    };
+
+    // The least recently used: an empty entry, a series without a poster.
+    let show = mirror.serie(lib(), "show").await.unwrap().unwrap().item;
+    assert_eq!(
+        mirror
+            .item_image(lib(), ItemImage::Serie(&show))
+            .await
+            .unwrap(),
+        None
+    );
+    for id in ["m1", "m2", "m3"] {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let media = mirror.media(lib(), id).await.unwrap().unwrap().item;
+        mirror.thumb(lib(), &media).await.unwrap();
+    }
+    // It freed nothing: m1 went instead, and the cache fits.
+    assert_eq!(mirror.thumbs_size().await.unwrap(), 20);
+    let thumbs = setup.path.parent().unwrap().join("thumbs").join("lib");
+    assert!(!thumbs.join("m1").exists());
+    // And it still answers without asking.
+    let asked = image_requests();
+    assert_eq!(
+        mirror
+            .item_image(lib(), ItemImage::Serie(&show))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(image_requests(), asked);
 }
 
 #[tokio::test]
