@@ -17,11 +17,19 @@ use crate::error::{Error, Result};
 use crate::library::MediaItem;
 use crate::mirror::runtime::{Task, spawn, timeout};
 use crate::mirror::{
-    BoxFuture, ConnectionState, ItemIds, LibrarySyncState, Mirror, MirrorEvent, Runtime, SyncKind,
+    BoxFuture, ConnectionState, ItemIds, LibrarySyncState, Mirror, MirrorEvent, Related, Runtime,
+    SyncKind,
 };
 use crate::server::ServerApi;
+use crate::types::ItemWithRelations;
+use crate::types::book::Book;
+use crate::types::episode::Episode;
 use crate::types::library::{LibraryType, ServerLibraryForRead};
 use crate::types::media::{MediaFileQuery, MediaQuery, RsSort, SqlOrder};
+use crate::types::movie::Movie;
+use crate::types::person::Person;
+use crate::types::serie::Serie;
+use crate::types::tag::Tag;
 
 /// Changes arriving within this of the first are announced together (a sync's pages):
 /// a screen reads a library again at most about four times a second.
@@ -657,7 +665,7 @@ impl ServerCopy {
         let shown = match held {
             Some(held) if syncing => held,
             _ => {
-                let count = self.count(library).await?;
+                let count = self.count(library, &grid_query()).await?;
                 let revision = match held {
                     // Nothing a `Change::Library` does not bring.
                     Some(held) if !held.syncing && held.count == count => held.revision,
@@ -708,12 +716,9 @@ impl ServerCopy {
         })
     }
 
-    /// How many medias a library has, from the copy.
-    pub async fn count(&self, library: &str) -> Result<u64> {
-        self.shared
-            .mirror
-            .count_medias(library, &grid_query())
-            .await
+    /// How many medias of a library match `query`, from the copy.
+    pub async fn count(&self, library: &str, query: &MediaQuery) -> Result<u64> {
+        self.shared.mirror.count_medias(library, query).await
     }
 
     /// One media of a library, from the copy: a cell an updated id names.
@@ -721,18 +726,86 @@ impl ServerCopy {
         self.shared.mirror.media(library, id).await
     }
 
-    /// `limit` medias of a library from position `offset`, in the grid's order
-    /// ([`grid_query`]), from the copy.
+    /// `limit` medias of a library matching `query` from position `offset`, in its
+    /// order, from the copy. The grid's query is [`grid_query`].
     pub async fn medias(
         &self,
         library: &str,
+        query: &MediaQuery,
         offset: usize,
         limit: usize,
     ) -> Result<Vec<MediaItem>> {
         self.shared
             .mirror
-            .medias_at(library, &grid_query(), offset, limit)
+            .medias_at(library, query, offset, limit)
             .await
+    }
+
+    /// What a media is linked to (people, tags, series and episode, movies, books),
+    /// from the copy: what a zoomed media shows.
+    pub async fn related(&self, library: &str, media: &MediaItem) -> Result<Related> {
+        self.shared.mirror.related(library, media).await
+    }
+
+    /// The people of a library, by name, from the copy.
+    pub async fn people(&self, library: &str) -> Result<Vec<Person>> {
+        self.shared.mirror.people(library).await
+    }
+
+    /// One person of a library, from the copy.
+    pub async fn person(&self, library: &str, id: &str) -> Result<Option<Person>> {
+        self.shared.mirror.person(library, id).await
+    }
+
+    /// The tags of a library, by name, from the copy.
+    pub async fn tags(&self, library: &str) -> Result<Vec<Tag>> {
+        self.shared.mirror.tags(library).await
+    }
+
+    /// One tag of a library, from the copy.
+    pub async fn tag(&self, library: &str, id: &str) -> Result<Option<Tag>> {
+        self.shared.mirror.tag(library, id).await
+    }
+
+    /// The series of a library, by name, from the copy.
+    pub async fn series(&self, library: &str) -> Result<Vec<ItemWithRelations<Serie>>> {
+        self.shared.mirror.series(library).await
+    }
+
+    /// One series of a library, from the copy.
+    pub async fn serie(&self, library: &str, id: &str) -> Result<Option<ItemWithRelations<Serie>>> {
+        self.shared.mirror.serie(library, id).await
+    }
+
+    /// The episodes of a library (of one series when `serie` is given), by series,
+    /// season and number, from the copy.
+    pub async fn episodes(&self, library: &str, serie: Option<&str>) -> Result<Vec<Episode>> {
+        self.shared.mirror.episodes(library, serie).await
+    }
+
+    /// One episode of a library, by its id ([`Episode::id`]), from the copy.
+    pub async fn episode(&self, library: &str, id: &str) -> Result<Option<Episode>> {
+        self.shared.mirror.episode(library, id).await
+    }
+
+    /// The movies of a library, by name, from the copy.
+    pub async fn movies(&self, library: &str) -> Result<Vec<ItemWithRelations<Movie>>> {
+        self.shared.mirror.movies(library).await
+    }
+
+    /// One movie of a library, from the copy.
+    pub async fn movie(&self, library: &str, id: &str) -> Result<Option<ItemWithRelations<Movie>>> {
+        self.shared.mirror.movie(library, id).await
+    }
+
+    /// The books of a library, by name, from the copy.
+    pub async fn books(&self, library: &str) -> Result<Vec<ItemWithRelations<Book>>> {
+        self.shared.mirror.books(library).await
+    }
+
+    /// One book of a library, from the copy.
+    pub async fn book(&self, library: &str, id: &str) -> Result<Option<ItemWithRelations<Book>>> {
+        self.shared.mirror.book(library, id).await
     }
 
     /// The names of a library's people and tags, from the copy, kept until the library

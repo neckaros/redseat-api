@@ -6,6 +6,7 @@
 //! does. Media relations (tags, people, series, movies, books) also go in link tables
 //! for the filters. The schema version is SQLite's `user_version`.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -994,6 +995,44 @@ impl MirrorStore for SqliteStore {
                 .query_row(params![library, id], |row| row.get(0))
                 .optional()?;
             data.map(|data| from_json(&data)).transpose()
+        })
+        .await
+    }
+
+    async fn items_by_id(
+        &self,
+        library: &str,
+        kind: SyncKind,
+        ids: Vec<String>,
+    ) -> Result<Vec<serde_json::Value>> {
+        let Some(table) = table(kind) else {
+            return Ok(Vec::new());
+        };
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let library = library.to_owned();
+        self.read(move |conn| {
+            let mut found = HashMap::with_capacity(ids.len());
+            // Well under SQLite's limit on bound values.
+            for chunk in ids.chunks(500) {
+                let marks = vec!["?"; chunk.len()].join(",");
+                let sql =
+                    format!("SELECT id, data FROM {table} WHERE library = ? AND id IN ({marks})");
+                let values = std::iter::once(&library).chain(chunk);
+                let mut statement = conn.prepare(&sql)?;
+                let rows = statement.query_map(params_from_iter(values), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (id, data) = row?;
+                    found.insert(id, data);
+                }
+            }
+            ids.iter()
+                .filter_map(|id| found.remove(id))
+                .map(|data| from_json(&data))
+                .collect()
         })
         .await
     }

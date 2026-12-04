@@ -27,7 +27,7 @@ pub mod text;
 mod tokens;
 
 #[cfg(feature = "mirror")]
-pub use crate::mirror::{ItemIds, SyncKind};
+pub use crate::mirror::{ItemIds, Related, RelatedEpisode, SyncKind};
 #[cfg(feature = "mirror")]
 pub use server::{
     BIG_SYNC, BURST, Change, FIRST_WAIT, Ids, LibraryView, MAX_IDS, OnChange, Reach, ServerCopy,

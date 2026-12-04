@@ -244,6 +244,14 @@ pub trait MirrorStore: crate::transport::MaybeSend {
         kind: SyncKind,
         serie: Option<String>,
     ) -> Result<Vec<serde_json::Value>>;
+    /// The items of a kind (medias included) whose ids are in `ids`, as JSON of their
+    /// shared type, in the order of `ids`. An id the copy does not have is left out.
+    async fn items_by_id(
+        &self,
+        library: &str,
+        kind: SyncKind,
+        ids: Vec<String>,
+    ) -> Result<Vec<serde_json::Value>>;
     /// The number of items of a kind.
     async fn count(&self, library: &str, kind: SyncKind) -> Result<u64>;
 

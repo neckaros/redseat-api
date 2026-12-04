@@ -124,7 +124,7 @@ mirror.disconnect();                             // sign-out: stop syncing, keep
 The state every Redseat app shows, so each app (GPUI on desktop, Exact, native mobile apps through bindings) only draws it. Apps read it, and read it again when a `Change` says it changed. `app` alone is `details`, `text` and `TokenStore`, with no other dependency; `ServerCopy` comes with `mirror` (and `ServerCopy::open` with `sqlite`).
 
 ```rust
-use redseat_api::app::{Change, Reach, ServerCopy};
+use redseat_api::app::{Change, Reach, ServerCopy, grid_query};
 
 let copy = ServerCopy::open(MirrorOptions::new(path), |change: &Change| {
     /* hand it to the UI thread */
@@ -134,11 +134,11 @@ copy.connect(async move { RedseatClient::connect_http(&server, cloud, token, Def
 let libraries = copy.libraries().await?;        // sidebar order: by type, then name
 copy.focus(Some(&library_id));                   // the library on screen syncs first
 let view = copy.library(&library_id).await?;     // count, revision, sync progress
-let medias = copy.medias(&library_id, 0, 200).await?; // grid order: newest first
+let medias = copy.medias(&library_id, &grid_query(), 0, 200).await?; // newest first
 match copy.reach() { Reach::Offline { retry: true, .. } => { /* Retry: connect again */ } _ => {} }
 ```
 
-- `ServerCopy`: a server through its mirror. The connection runs in the background (`reach`: connecting, connected, offline with or without a Retry). `focus` says which library the person looks at (it syncs first); reads never change it, so several screens can show several libraries. `library` gives a `LibraryView`: while the library syncs its count and revision hold still, so the grid does not jump; a new revision (sync ended, count changed, events missed) means reading the medias again; a first copy or a sync of more than 500 medias shows its progress instead (`copying`). `renew_base` gets a new token after a download's 401. Also `names` (people and tags for the details), `base` and `locate` (where files are downloaded, the token apart; `locate(.., fresh: true)` gets a new token after a refusal), `sync_summary` (a status bar's words).
+- `ServerCopy`: a server through its mirror. The connection runs in the background (`reach`: connecting, connected, offline with or without a Retry). `focus` says which library the person looks at (it syncs first); reads never change it, so several screens can show several libraries. `library` gives a `LibraryView`: while the library syncs its count and revision hold still, so the grid does not jump; a new revision (sync ended, count changed, events missed) means reading the medias again; a first copy or a sync of more than 500 medias shows its progress instead (`copying`). `renew_base` gets a new token after a download's 401. Reads, all from the copy: `medias` and `count` with a `MediaQuery` (`grid_query()` is the grid's: newest first), `media`, the lists (`people`, `tags`, `series`, `episodes`, `movies`, `books`), one item by id (`person`, `tag`, `serie`, `episode`, `movie`, `book`), and `related(library, media)`: a zoomed media's people, tags, series with the episode, movies and books in one call. Also `names` (people and tags for the details), `base` and `locate` (where files are downloaded, the token apart; `locate(.., fresh: true)` gets a new token after a refusal), `sync_summary` (a status bar's words).
 - `Change`: `Server` (library list, connection, address), `Library { library, items }` (its count or sync, and the ids of each kind that changed), `All` (changes were missed). Told on the runtime's threads, grouped over 250 ms. `items` maps each kind to `Ids::Listed` (the net added, updated and removed ids over the burst) or `Ids::Many` (more than `MAX_IDS`, 1000: read them all again); it is empty when only the sync moved on. A grid can patch its cells from them (`ServerCopy::media` reads one): an updated media keeps its place unless its date changed, an added or removed one moves those after it. Each view picks the kinds it shows: `change.ids(SyncKind::People)` gives the people that changed (`None` when none did, `Ids::Many` after `All`), `change.touches(kind)` whether any may have.
 - `TokenStore`: the cloud session token between runs (the OS credential store). A session controller that runs restore, sign-in and sign-out is planned (#20).
 - `details` (a media's details as rows) and `text` (durations, sizes, initials, the sync's progress, cloud errors).

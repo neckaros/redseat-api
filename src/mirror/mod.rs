@@ -11,7 +11,9 @@
 //!   the server's live events. [`Mirror::disconnect`] stops it.
 //! - [`Mirror::set_priority`]: the library the user has open syncs first.
 //! - Reads: [`Mirror::medias`], [`Mirror::medias_at`], [`Mirror::count_medias`],
-//!   [`Mirror::media`], [`Mirror::tags`]... and [`Mirror::thumb`], from the disk cache.
+//!   [`Mirror::media`], [`Mirror::tags`]..., one item by id ([`Mirror::person`]...),
+//!   what a media is linked to ([`Mirror::related`]), and [`Mirror::thumb`], from the
+//!   disk cache.
 //! - [`Mirror::subscribe`]: what changed, and the sync progress.
 //!
 //! How the sync works:
@@ -25,6 +27,7 @@
 //! - Live events are applied as they come; when the event stream reconnects, every
 //!   library catches up.
 
+mod reads;
 pub(crate) mod runtime;
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 mod sqlite;
@@ -43,6 +46,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use tokio::sync::{Notify, broadcast};
 
+pub use reads::{Related, RelatedEpisode};
 #[cfg(not(target_arch = "wasm32"))]
 pub use runtime::TokioRuntime;
 pub use runtime::{BoxFuture, Runtime};

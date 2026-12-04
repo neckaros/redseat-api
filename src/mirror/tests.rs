@@ -535,6 +535,77 @@ fn media_requests(fake: &FakeServer, library: &str) -> Vec<MediaQuery> {
 }
 
 #[tokio::test]
+async fn items_read_by_id_and_a_media_names_what_it_is_linked_to() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    assert_eq!(
+        mirror.person(lib(), "alice").await.unwrap().unwrap().name,
+        "Alice"
+    );
+    let cats = mirror.tag(lib(), "cats").await.unwrap().unwrap();
+    assert_eq!(cats.parent.as_deref(), Some("animals"));
+    assert_eq!(
+        mirror
+            .serie(lib(), "show")
+            .await
+            .unwrap()
+            .unwrap()
+            .item
+            .name,
+        "Show"
+    );
+    assert_eq!(
+        mirror
+            .movie(lib(), "film")
+            .await
+            .unwrap()
+            .unwrap()
+            .item
+            .name,
+        "Film"
+    );
+    let episode = mirror.episode(lib(), "showx1x2").await.unwrap().unwrap();
+    assert_eq!(episode.name.as_deref(), Some("Two"));
+    assert_eq!(
+        mirror.book(lib(), "book").await.unwrap().unwrap().item.name,
+        "Book"
+    );
+    assert!(mirror.person(lib(), "bob").await.unwrap().is_none());
+    // A library the item is not in.
+    assert!(mirror.tag("other", "cats").await.unwrap().is_none());
+
+    // In the order asked, the missing left out.
+    let tags: Vec<Tag> = mirror
+        .items_by_id(
+            lib(),
+            SyncKind::Tags,
+            vec!["cats".into(), "nope".into(), "animals".into()],
+        )
+        .await
+        .unwrap();
+    let names: Vec<_> = tags.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(names, ["cats", "animals"]);
+
+    let m1 = mirror.media(lib(), "m1").await.unwrap().unwrap();
+    let related = mirror.related(lib(), &m1).await.unwrap();
+    assert_eq!(related.people[0].name, "Alice");
+    assert_eq!(related.tags[0].id, "animals");
+    assert!(related.series.is_empty() && related.movies.is_empty());
+
+    let m3 = mirror.media(lib(), "m3").await.unwrap().unwrap();
+    let related = mirror.related(lib(), &m3).await.unwrap();
+    assert_eq!(related.movies[0].item.name, "Film");
+    let show = &related.series[0];
+    assert_eq!(show.serie.item.name, "Show");
+    assert_eq!((show.at.season, show.at.episode), (Some(1), Some(2)));
+    assert_eq!(show.episode.as_ref().unwrap().name.as_deref(), Some("Two"));
+    assert!(related.people.is_empty());
+}
+
+#[tokio::test]
 async fn the_first_sync_mirrors_everything_and_reads_offline() {
     let setup = setup(vec![sample_library("lib")], |_| {}).await;
     let mirror = &setup.mirror;

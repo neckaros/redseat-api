@@ -73,9 +73,13 @@ async fn a_first_sync_shows_its_progress_then_the_medias() {
         copy.library("photos").await.unwrap().revision,
         done.revision
     );
-    let ids: Vec<String> = (copy.medias("photos", 0, 10).await.unwrap().into_iter())
-        .map(|m| m.item.id)
-        .collect();
+    let ids: Vec<String> = (copy
+        .medias("photos", &grid_query(), 0, 10)
+        .await
+        .unwrap()
+        .into_iter())
+    .map(|m| m.item.id)
+    .collect();
     assert_eq!(ids, ["m3", "m2", "m1"], "newest first");
 
     until("the changes told", async || {
@@ -126,7 +130,10 @@ async fn a_sync_over_between_two_reads_brings_a_new_revision() {
     });
     copy.mirror().sync_library("photos");
     until("the copy has the edit", async || {
-        copy.medias("photos", 0, 1).await.unwrap()[0].item.id == "m1"
+        copy.medias("photos", &grid_query(), 0, 1).await.unwrap()[0]
+            .item
+            .id
+            == "m1"
     })
     .await;
     until("the sync ended", async || !copy.syncing("photos")).await;
@@ -394,7 +401,7 @@ async fn names_are_read_once_until_the_library_changes() {
     synced(&copy, "photos").await;
     let names = copy.names("photos").await.unwrap();
     assert!(Arc::ptr_eq(&names, &copy.names("photos").await.unwrap()));
-    let medias = copy.medias("photos", 0, 10).await.unwrap();
+    let medias = copy.medias("photos", &grid_query(), 0, 10).await.unwrap();
     let m1 = medias.iter().find(|m| m.item.id == "m1").unwrap();
     let rows = super::super::details::details(m1, &names);
     assert!(
