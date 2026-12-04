@@ -417,10 +417,24 @@ fn names_read_before_a_change_are_not_kept() {
     let generation = cache.generation;
     // A person renamed while the names were read.
     cache.forget(Some("photos"));
-    cache.keep("photos", generation, &names);
+    cache.keep("photos", generation, false, &names);
     assert!(cache.libraries.is_empty());
-    cache.keep("photos", cache.generation, &names);
-    assert!(cache.libraries.contains_key("photos"));
+    cache.keep("photos", cache.generation, false, &names);
+    assert!(cache.get("photos", false).is_some());
+}
+
+#[test]
+fn names_read_while_locked_are_read_again_once_unlocked() {
+    let mut cache = NamesCache::default();
+    let encrypted = Arc::new(Names::default());
+    cache.keep("vault", cache.generation, false, &encrypted);
+    assert!(cache.get("vault", false).is_some());
+    // The passphrase is set: the names kept are still encrypted.
+    assert!(cache.get("vault", true).is_none());
+    let decrypted = Arc::new(Names::default());
+    cache.keep("vault", cache.generation, true, &decrypted);
+    let kept = cache.get("vault", true).unwrap();
+    assert!(Arc::ptr_eq(&kept, &decrypted));
 }
 
 #[test]
