@@ -536,6 +536,16 @@ async fn a_shows_library_reads_as_a_catalog_and_its_pages() {
         .unwrap();
     m3["type"] = json!("video");
     m3["mimetype"] = json!("video/mp4");
+    // More images linked to it than a page of files, all sorting before its video.
+    for i in 0..101 {
+        let mut image = media(
+            &format!("a{i:03}"),
+            100,
+            json!({"series": [{"id": "show", "season": 1, "episode": 2}]}),
+        );
+        image["name"] = json!(format!("a{i:03}.jpg"));
+        library.medias.push(image);
+    }
     let fake = FakeServer::new(vec![library, sample_library("photos")]);
     let (copy, _) = open(&dir).await;
     connect(&copy, &fake);

@@ -1237,8 +1237,20 @@ impl ServerCopy {
                 number,
             } => query.series = vec![format!("{serie}|{season}|{number}")],
         }
-        let medias = self.medias(library, &query, 0, MAX_FILES).await?;
-        Ok(medias.into_iter().filter(is_video).collect())
+        // Page by page: other files linked to it (subtitles, images) may sort first.
+        let mut files = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = self.medias(library, &query, offset, MAX_FILES).await?;
+            let read = page.len();
+            files.extend(page.into_iter().filter(is_video));
+            if read < MAX_FILES || files.len() >= MAX_FILES {
+                break;
+            }
+            offset += read;
+        }
+        files.truncate(MAX_FILES);
+        Ok(files)
     }
 
     /// Marks a movie or an episode watched now, or not watched: on the server, then in
