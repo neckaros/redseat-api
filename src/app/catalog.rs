@@ -1,0 +1,1329 @@
+//! Movies and TV shows libraries as their screens show them, like the Redseat TV app:
+//! a home (featured titles, then shelves: continue watching or up next, recently
+//! added, unwatched, top rated, genres), every title in a chosen order, a movie's or a
+//! show's page, and what Play plays.
+//!
+//! [`Catalog`] holds a library's titles read from the copy ([`ServerCopy::catalog`]);
+//! [`Catalog::home`] and [`Catalog::titles`] build what the screens draw without
+//! reading again. [`ServerCopy::movie_page`] and [`ServerCopy::show_page`] read one
+//! title's page; [`ServerCopy::files`] the files Play can play; [`ServerCopy::set_watched`]
+//! and [`ServerCopy::save_progress`] change what the user watched. Read them again
+//! when a [`super::Change`] of the library comes.
+//!
+//! Units are the server's: a movie's or an episode's `duration` in minutes, `progress`
+//! in milliseconds, dates in Unix milliseconds.
+
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+
+use crate::library::MediaItem;
+use crate::mirror::FileLinks;
+use crate::types::ItemWithRelations;
+use crate::types::episode::Episode;
+use crate::types::media::FileType;
+use crate::types::movie::Movie;
+use crate::types::serie::{Serie, SerieStatus};
+use crate::types::tag::Tag;
+
+use super::ServerCopy;
+use super::text;
+use crate::client::now_ms;
+use crate::error::Result;
+use crate::types::library::LibraryType;
+use crate::types::media::{MediaQuery, RsSort, SqlOrder};
+
+/// Titles a shelf shows at most.
+pub const SHELF_LIMIT: usize = 20;
+/// Titles the home features at most.
+pub const FEATURED_LIMIT: usize = 6;
+/// A movie stopped longer ago than this leaves Continue watching (10 days).
+pub const RESUME_WINDOW: i64 = 10 * DAY;
+/// Genres the home shows a shelf for, at most.
+pub const GENRE_SHELVES: usize = 4;
+/// A genre needs this many titles for a shelf of its own.
+const GENRE_MIN: usize = 3;
+/// Past this share of its runtime, a resume position is the end: the title starts
+/// over.
+const NEARLY_DONE: f32 = 0.95;
+/// Played this far (a fraction of the length), a movie or an episode counts as
+/// watched: what is left is the credits.
+pub const WATCHED_AT: f64 = 0.9;
+
+const DAY: i64 = 24 * 3600 * 1000;
+const MINUTE: u64 = 60 * 1000;
+
+/// What a library holds: movies or TV shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CatalogKind {
+    Movies,
+    Shows,
+}
+
+/// A movie or a show.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Title {
+    Movie(Movie),
+    Show(Serie),
+}
+
+impl Title {
+    pub fn id(&self) -> &str {
+        match self {
+            Title::Movie(movie) => &movie.id,
+            Title::Show(serie) => &serie.id,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Title::Movie(movie) => &movie.name,
+            Title::Show(serie) => &serie.name,
+        }
+    }
+
+    pub fn year(&self) -> Option<u16> {
+        match self {
+            Title::Movie(movie) => movie.year,
+            Title::Show(serie) => serie.year,
+        }
+    }
+
+    pub fn overview(&self) -> Option<&str> {
+        match self {
+            Title::Movie(movie) => movie.overview.as_deref(),
+            Title::Show(serie) => serie.overview.as_deref(),
+        }
+        .filter(|overview| !overview.trim().is_empty())
+    }
+
+    pub fn imdb_rating(&self) -> Option<f32> {
+        match self {
+            Title::Movie(movie) => movie.imdb_rating,
+            Title::Show(serie) => serie.imdb_rating,
+        }
+        .filter(|rating| *rating > 0.)
+    }
+
+    /// When it joined the library.
+    pub fn added(&self) -> u64 {
+        match self {
+            Title::Movie(movie) => movie.added,
+            Title::Show(serie) => serie.added,
+        }
+    }
+
+    /// Whether it has a wide image (a background or a card): what a featured title or
+    /// a page's backdrop needs.
+    pub fn has_backdrop(&self) -> bool {
+        let (background, card) = match self {
+            Title::Movie(movie) => (movie.backgroundv, movie.cardv),
+            Title::Show(serie) => (serie.backgroundv, serie.cardv),
+        };
+        background > 0 || card > 0
+    }
+
+    /// What it is, over its name on a featured title or a page: "Movie" or "TV Show".
+    pub fn eyebrow(&self) -> &'static str {
+        match self {
+            Title::Movie(_) => "Movie",
+            Title::Show(_) => "TV Show",
+        }
+    }
+}
+
+/// What Play plays: a movie, or an episode of a show.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Playable {
+    Movie(String),
+    Episode {
+        serie: String,
+        season: u32,
+        number: u32,
+    },
+}
+
+impl Playable {
+    pub fn episode(episode: &Episode) -> Playable {
+        Playable::Episode {
+            serie: episode.serie.clone(),
+            season: episode.season,
+            number: episode.number,
+        }
+    }
+}
+
+/// A Play button: what it plays, where it starts and what it says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Play {
+    pub target: Playable,
+    /// Where playback starts, in milliseconds: the resume position, or 0.
+    pub start: u64,
+    /// "Play", "Resume", "Play S2, E5", "Resume S2, E5".
+    pub label: String,
+}
+
+impl Play {
+    /// Whether it starts where the user stopped.
+    pub fn resumes(&self) -> bool {
+        self.start > 0
+    }
+}
+
+/// How a shelf draws its titles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShelfStyle {
+    /// Wide cards (16:9) with a subtitle and a progress bar: what to watch now.
+    Landscape,
+    /// Posters (2:3) with the name and the year.
+    Poster,
+}
+
+/// Which shelf it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShelfKind {
+    ContinueWatching,
+    UpNext,
+    RecentlyAdded,
+    Unwatched,
+    TopRated,
+    /// The titles of a tag (its id).
+    Genre(String),
+}
+
+/// A title on a shelf, in a grid or featured.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tile {
+    pub title: Title,
+    /// The episode a landscape card is about (Up next).
+    pub episode: Option<Episode>,
+    /// Under the name: the year on a poster; "12 min left", "S2, E5 · Next episode"
+    /// on a landscape card.
+    pub subtitle: String,
+    /// How far the user is, from 0 to 1, when they started it.
+    pub progress: Option<f32>,
+    /// A watched movie (a show is never marked as a whole).
+    pub watched: bool,
+    /// A file can be played.
+    pub available: bool,
+    /// What a click plays at once on a landscape card; other tiles open the title's
+    /// page.
+    pub play: Option<Play>,
+}
+
+/// A row of titles under a heading.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shelf {
+    pub kind: ShelfKind,
+    pub heading: String,
+    pub style: ShelfStyle,
+    pub tiles: Vec<Tile>,
+}
+
+/// A title the home's billboard shows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Featured {
+    pub title: Title,
+    /// "2019 · Drama, Crime · IMDb 7.8 · 2h 5m" (or "3 seasons").
+    pub meta: String,
+    /// Its progress when the user started it.
+    pub progress: Option<f32>,
+    pub play: Option<Play>,
+}
+
+/// A library's home.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Home {
+    pub featured: Vec<Featured>,
+    pub shelves: Vec<Shelf>,
+}
+
+/// The order of every title.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TitleSort {
+    #[default]
+    Name,
+    Added,
+    Released,
+    Rating,
+}
+
+impl TitleSort {
+    pub const ALL: [TitleSort; 4] = [
+        TitleSort::Name,
+        TitleSort::Added,
+        TitleSort::Released,
+        TitleSort::Rating,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TitleSort::Name => "Title",
+            TitleSort::Added => "Recently Added",
+            TitleSort::Released => "Release Date",
+            TitleSort::Rating => "IMDb Rating",
+        }
+    }
+}
+
+/// Which titles show, by what the user watched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WatchedFilter {
+    #[default]
+    All,
+    Unwatched,
+    Watched,
+}
+
+impl WatchedFilter {
+    pub const ALL: [WatchedFilter; 3] = [
+        WatchedFilter::All,
+        WatchedFilter::Unwatched,
+        WatchedFilter::Watched,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WatchedFilter::All => "All",
+            WatchedFilter::Unwatched => "Unwatched",
+            WatchedFilter::Watched => "Watched",
+        }
+    }
+}
+
+/// A title of a catalog, with what its screens need.
+#[derive(Debug, Clone)]
+struct Entry {
+    title: Title,
+    /// Its tags' ids: its genres.
+    genres: Vec<String>,
+    /// A file can be played: a movie with a media, a show with an episode's.
+    available: bool,
+    /// A show's episodes in order, specials (season 0) last.
+    episodes: Vec<Episode>,
+}
+
+/// A movies or shows library's titles, read from the copy ([`ServerCopy::catalog`]).
+#[derive(Debug, Clone)]
+pub struct Catalog {
+    kind: CatalogKind,
+    entries: Vec<Entry>,
+    /// Tag names by id.
+    genres: HashMap<String, String>,
+    links: FileLinks,
+    /// When it was read, in Unix milliseconds: what aired and what is recent.
+    now: i64,
+}
+
+impl Catalog {
+    /// A catalog of movies (with their tags' names and what has a file), read at `now`.
+    pub fn movies(
+        movies: Vec<ItemWithRelations<Movie>>,
+        tags: &[Tag],
+        links: FileLinks,
+        now: i64,
+    ) -> Catalog {
+        let entries = movies
+            .into_iter()
+            .map(|movie| Entry {
+                genres: tag_ids(movie.relations.as_ref()),
+                available: links.movies.contains(&movie.item.id),
+                title: Title::Movie(movie.item),
+                episodes: Vec::new(),
+            })
+            .collect();
+        Catalog::new(CatalogKind::Movies, entries, tags, links, now)
+    }
+
+    /// A catalog of shows with their episodes (of every show, in any order).
+    pub fn shows(
+        series: Vec<ItemWithRelations<Serie>>,
+        episodes: Vec<Episode>,
+        tags: &[Tag],
+        links: FileLinks,
+        now: i64,
+    ) -> Catalog {
+        let mut by_serie: HashMap<String, Vec<Episode>> = HashMap::new();
+        for episode in episodes {
+            by_serie
+                .entry(episode.serie.clone())
+                .or_default()
+                .push(episode);
+        }
+        let entries = series
+            .into_iter()
+            .map(|serie| {
+                let episodes = by_serie.remove(&serie.item.id).unwrap_or_default();
+                show_entry(serie, episodes, &links)
+            })
+            .collect();
+        Catalog::new(CatalogKind::Shows, entries, tags, links, now)
+    }
+
+    fn new(
+        kind: CatalogKind,
+        entries: Vec<Entry>,
+        tags: &[Tag],
+        links: FileLinks,
+        now: i64,
+    ) -> Catalog {
+        let genres = (tags.iter())
+            .map(|tag| (tag.id.clone(), tag.name.clone()))
+            .collect();
+        Catalog {
+            kind,
+            entries,
+            genres,
+            links,
+            now,
+        }
+    }
+
+    pub fn kind(&self) -> CatalogKind {
+        self.kind
+    }
+
+    /// How many titles it has.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The home: featured titles, then the shelves that have titles.
+    pub fn home(&self) -> Home {
+        match self.kind {
+            CatalogKind::Movies => self.movies_home(),
+            CatalogKind::Shows => self.shows_home(),
+        }
+    }
+
+    /// Every title matching `filter`, in `order`, as poster tiles.
+    pub fn titles(&self, order: TitleSort, filter: WatchedFilter) -> Vec<Tile> {
+        let mut entries: Vec<&Entry> = (self.entries.iter())
+            .filter(|entry| match filter {
+                WatchedFilter::All => true,
+                WatchedFilter::Unwatched => !self.finished(entry),
+                WatchedFilter::Watched => self.finished(entry),
+            })
+            .collect();
+        let name = |entry: &&Entry| entry.title.name().to_lowercase();
+        match order {
+            TitleSort::Name => entries.sort_by_cached_key(name),
+            TitleSort::Added => entries.sort_by_key(|e| Reverse(e.title.added())),
+            TitleSort::Released => entries.sort_by_cached_key(|e| {
+                let airdate = match &e.title {
+                    Title::Movie(movie) => movie.airdate,
+                    Title::Show(_) => None,
+                };
+                // Without a year last, then the latest first.
+                (
+                    e.title.year().is_none(),
+                    Reverse(e.title.year()),
+                    Reverse(airdate),
+                    name(e),
+                )
+            }),
+            TitleSort::Rating => entries.sort_by_cached_key(|e| {
+                let rating = e.title.imdb_rating().map(|r| (r * 100.) as i64);
+                (rating.is_none(), Reverse(rating), name(e))
+            }),
+        }
+        entries.into_iter().map(|e| self.poster(e)).collect()
+    }
+
+    /// Whether the user watched it all: a movie marked watched, a show whose aired
+    /// episodes are all watched.
+    fn finished(&self, entry: &Entry) -> bool {
+        match &entry.title {
+            Title::Movie(movie) => is_watched(movie.watched),
+            Title::Show(_) => {
+                let mut aired = (entry.episodes.iter())
+                    .filter(|e| e.season > 0 && aired(e, self.now))
+                    .peekable();
+                aired.peek().is_some() && aired.all(|e| is_watched(e.watched))
+            }
+        }
+    }
+
+    fn poster(&self, entry: &Entry) -> Tile {
+        let (watched, progress) = match &entry.title {
+            Title::Movie(movie) => (is_watched(movie.watched), movie_progress(movie)),
+            Title::Show(_) => (false, None),
+        };
+        Tile {
+            title: entry.title.clone(),
+            episode: None,
+            subtitle: (entry.title.year())
+                .map(|year| year.to_string())
+                .unwrap_or_default(),
+            progress,
+            watched,
+            available: entry.available,
+            play: None,
+        }
+    }
+
+    fn movies_home(&self) -> Home {
+        let movie = |entry: &Entry| match &entry.title {
+            Title::Movie(movie) => Some(movie.clone()),
+            Title::Show(_) => None,
+        };
+        // Continue watching: started, not watched nor done, stopped lately.
+        let mut resumed: Vec<(&Entry, Movie)> = (self.entries.iter())
+            .filter_map(|entry| Some((entry, movie(entry)?)))
+            .filter(|(entry, movie)| {
+                entry.available
+                    && movie_progress(movie).is_some()
+                    && movie
+                        .progress_modified
+                        .is_none_or(|at| at as i64 >= self.now - RESUME_WINDOW)
+            })
+            .collect();
+        resumed
+            .sort_by_key(|(_, movie)| Reverse(movie.progress_modified.unwrap_or(movie.modified)));
+        let continuing = (resumed.into_iter())
+            .take(SHELF_LIMIT)
+            .map(|(entry, movie)| Tile {
+                subtitle: movie_left(&movie),
+                progress: movie_progress(&movie),
+                watched: false,
+                available: true,
+                play: Some(movie_play(&movie)),
+                episode: None,
+                title: entry.title.clone(),
+            })
+            .collect();
+
+        let recent = self.by_added(|_| true);
+        let unwatched = self.by_added(|entry| !self.finished(entry));
+        let mut shelves = vec![
+            self.shelf(
+                ShelfKind::ContinueWatching,
+                ShelfStyle::Landscape,
+                continuing,
+            ),
+            self.posters(ShelfKind::RecentlyAdded, &recent),
+            self.posters(ShelfKind::Unwatched, &unwatched),
+            self.posters(ShelfKind::TopRated, &self.top_rated()),
+        ];
+        shelves.extend(self.genre_shelves());
+        shelves.retain(|shelf| !shelf.tiles.is_empty());
+
+        // Featured: unwatched and recent ones in turn, with a backdrop and a file.
+        let featured = interleave(&unwatched, &recent)
+            .filter(|entry| entry.available && entry.title.has_backdrop())
+            .take(FEATURED_LIMIT)
+            .filter_map(|entry| {
+                let movie = movie(entry)?;
+                Some(Featured {
+                    meta: self.meta(entry),
+                    progress: movie_progress(&movie),
+                    play: Some(movie_play(&movie)),
+                    title: entry.title.clone(),
+                })
+            })
+            .collect();
+        Home { featured, shelves }
+    }
+
+    fn shows_home(&self) -> Home {
+        // Up next: the next episode of every show the user started, the latest first.
+        let mut next: Vec<(i64, Tile)> = (self.entries.iter())
+            .filter_map(|entry| {
+                let regular: Vec<&Episode> =
+                    (entry.episodes.iter()).filter(|e| e.season > 0).collect();
+                let started =
+                    (regular.iter()).any(|e| is_watched(e.watched) || e.progress.unwrap_or(0) > 0);
+                if !started {
+                    return None;
+                }
+                let episode = next_episode(&regular)?;
+                if !aired(episode, self.now) || !self.has_file(episode) {
+                    return None;
+                }
+                let last_watched = (regular.iter())
+                    .filter_map(|e| e.watched.filter(|w| *w > 0))
+                    .max()
+                    .unwrap_or(0);
+                let recency = last_watched
+                    .max(episode.progress_modified.unwrap_or(0) as i64)
+                    .max(episode.airdate.unwrap_or(0));
+                Some((recency, self.episode_tile(entry, episode)))
+            })
+            .collect();
+        next.sort_by_key(|(recency, _)| Reverse(*recency));
+        let up_next = (next.into_iter())
+            .take(SHELF_LIMIT)
+            .map(|(_, tile)| tile)
+            .collect();
+
+        let recent = self.by_added(|_| true);
+        let mut shelves = vec![
+            self.shelf(ShelfKind::UpNext, ShelfStyle::Landscape, up_next),
+            self.posters(ShelfKind::RecentlyAdded, &recent),
+            self.posters(ShelfKind::TopRated, &self.top_rated()),
+        ];
+        shelves.extend(self.genre_shelves());
+        shelves.retain(|shelf| !shelf.tiles.is_empty());
+
+        let featured = (recent.iter().copied())
+            .filter(|entry| entry.available && entry.title.has_backdrop())
+            .take(FEATURED_LIMIT)
+            .map(|entry| Featured {
+                meta: self.meta(entry),
+                progress: None,
+                play: self.show_play(entry),
+                title: entry.title.clone(),
+            })
+            .collect();
+        Home { featured, shelves }
+    }
+
+    /// A landscape card of a show's next episode.
+    fn episode_tile(&self, entry: &Entry, episode: &Episode) -> Tile {
+        let progress = episode_progress(episode);
+        let state = match episode_left(episode) {
+            Some(left) => left,
+            None if progress.is_some() => "Resume".to_owned(),
+            None => "Next episode".to_owned(),
+        };
+        Tile {
+            title: entry.title.clone(),
+            subtitle: format!("{} · {state}", episode_label(episode)),
+            progress,
+            watched: false,
+            available: true,
+            play: Some(episode_play(episode)),
+            episode: Some(episode.clone()),
+        }
+    }
+
+    /// What a show's Play plays: its next episode, when it has a file.
+    fn show_play(&self, entry: &Entry) -> Option<Play> {
+        let regular: Vec<&Episode> = (entry.episodes.iter()).filter(|e| e.season > 0).collect();
+        next_episode(&regular)
+            .filter(|episode| self.has_file(episode))
+            .map(episode_play)
+    }
+
+    fn has_file(&self, episode: &Episode) -> bool {
+        (self.links).has_episode(&episode.serie, episode.season, episode.number)
+    }
+
+    /// The titles `keep` keeps, the last added first.
+    fn by_added(&self, keep: impl Fn(&Entry) -> bool) -> Vec<&Entry> {
+        let mut entries: Vec<&Entry> = self.entries.iter().filter(|e| keep(e)).collect();
+        entries.sort_by_key(|e| Reverse(e.title.added()));
+        entries
+    }
+
+    /// The titles with an IMDb rating, the best first.
+    fn top_rated(&self) -> Vec<&Entry> {
+        let mut entries: Vec<&Entry> = (self.entries.iter())
+            .filter(|e| e.title.imdb_rating().is_some())
+            .collect();
+        entries.sort_by_key(|e| Reverse((e.title.imdb_rating().unwrap_or(0.) * 100.) as i64));
+        entries
+    }
+
+    /// A shelf for each of the genres with the most titles.
+    fn genre_shelves(&self) -> Vec<Shelf> {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for entry in &self.entries {
+            for genre in &entry.genres {
+                *counts.entry(genre).or_default() += 1;
+            }
+        }
+        let mut genres: Vec<(&str, usize)> = (counts.into_iter())
+            .filter(|(id, count)| *count >= GENRE_MIN && self.genres.contains_key(*id))
+            .collect();
+        genres.sort_by_key(|(id, count)| (Reverse(*count), self.genres[*id].to_lowercase()));
+        (genres.into_iter())
+            .take(GENRE_SHELVES)
+            .map(|(id, _)| {
+                let titles = self.by_added(|entry| entry.genres.iter().any(|g| g == id));
+                let mut shelf = self.posters(ShelfKind::Genre(id.to_owned()), &titles);
+                shelf.heading = self.genres[id].clone();
+                shelf
+            })
+            .collect()
+    }
+
+    fn posters(&self, kind: ShelfKind, entries: &[&Entry]) -> Shelf {
+        let tiles = (entries.iter())
+            .take(SHELF_LIMIT)
+            .map(|entry| self.poster(entry))
+            .collect();
+        self.shelf(kind, ShelfStyle::Poster, tiles)
+    }
+
+    fn shelf(&self, kind: ShelfKind, style: ShelfStyle, tiles: Vec<Tile>) -> Shelf {
+        let heading = match (&kind, self.kind) {
+            (ShelfKind::ContinueWatching, _) => "Continue Watching",
+            (ShelfKind::UpNext, _) => "Up Next",
+            (ShelfKind::RecentlyAdded, CatalogKind::Movies) => "Recently Added",
+            (ShelfKind::RecentlyAdded, CatalogKind::Shows) => "Recently Added Shows",
+            (ShelfKind::Unwatched, _) => "Unwatched",
+            (ShelfKind::TopRated, _) => "Top Rated",
+            (ShelfKind::Genre(_), _) => "",
+        };
+        Shelf {
+            kind,
+            heading: heading.to_owned(),
+            style,
+            tiles,
+        }
+    }
+
+    /// The genres' names of an entry, the first two.
+    fn genre_names(&self, entry: &Entry) -> Vec<String> {
+        (entry.genres.iter())
+            .filter_map(|id| self.genres.get(id).cloned())
+            .take(2)
+            .collect()
+    }
+
+    /// "2019 · Drama, Crime · IMDb 7.8 · 2h 5m", or "… · 3 seasons" for a show.
+    fn meta(&self, entry: &Entry) -> String {
+        let length = match &entry.title {
+            Title::Movie(movie) => movie.duration.map(|m| text::runtime(u64::from(m))),
+            Title::Show(_) => seasons_label(&entry.episodes),
+        };
+        meta_line(
+            entry.title.year(),
+            &self.genre_names(entry),
+            entry.title.imdb_rating(),
+            length,
+        )
+    }
+}
+
+/// A movie's page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoviePage {
+    pub movie: Movie,
+    /// "2019 · Drama, Crime · IMDb 7.8 · 2h 5m".
+    pub meta: String,
+    pub genres: Vec<String>,
+    pub watched: bool,
+    pub progress: Option<f32>,
+    /// "1h 12m left" while started.
+    pub left: Option<String>,
+    /// Play or Resume, with a file.
+    pub play: Option<Play>,
+    /// Plays from the start, while it resumes.
+    pub start_over: Option<Play>,
+    /// Its video files: the first one plays.
+    pub files: Vec<FileRow>,
+    /// Label and value rows: released, original title, country...
+    pub facts: Vec<(String, String)>,
+}
+
+/// A show's page.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ShowPage {
+    pub serie: Serie,
+    /// "2008 · Drama · IMDb 9.5 · 5 seasons".
+    pub meta: String,
+    pub genres: Vec<String>,
+    /// Its seasons in order, specials last.
+    pub seasons: Vec<Season>,
+    /// The season to open on: the next episode's, else the first regular one.
+    pub current_season: Option<u32>,
+    /// Plays the next episode, with a file.
+    pub play: Option<Play>,
+    pub facts: Vec<(String, String)>,
+}
+
+/// A season of a show's page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Season {
+    pub number: u32,
+    /// "Season 2", or "Specials".
+    pub name: String,
+    pub episodes: Vec<EpisodeRow>,
+}
+
+/// An episode on a show's page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EpisodeRow {
+    pub episode: Episode,
+    /// "1. Pilot", or "1. Episode 1" without a name.
+    pub name: String,
+    /// "Mar 3, 2021 · 45m · 12m left".
+    pub details: String,
+    pub watched: bool,
+    pub progress: Option<f32>,
+    /// It has not aired yet.
+    pub upcoming: bool,
+    /// A file can be played.
+    pub available: bool,
+    /// The next episode to watch.
+    pub next: bool,
+    pub play: Option<Play>,
+}
+
+/// A video file of a movie or an episode.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileRow {
+    pub media: MediaItem,
+    /// Its name.
+    pub name: String,
+    /// "2160p · 14.2 GB · 2:01:13".
+    pub details: String,
+}
+
+impl FileRow {
+    pub fn new(media: MediaItem) -> FileRow {
+        let item = &media.item;
+        let mut parts = Vec::new();
+        if let Some(height) = item.height.filter(|h| *h > 0) {
+            parts.push(format!("{height}p"));
+        }
+        if let Some(size) = item.size.filter(|s| *s > 0) {
+            parts.push(text::bytes(size));
+        }
+        if let Some(duration) = item.duration.filter(|d| *d > 0) {
+            parts.push(text::duration(duration as u64));
+        }
+        FileRow {
+            name: item.name.clone(),
+            details: parts.join(" · "),
+            media,
+        }
+    }
+}
+
+/// Whether a media can be played as a video.
+pub fn is_video(media: &MediaItem) -> bool {
+    media.item.kind == FileType::Video || media.item.mimetype.starts_with("video/")
+}
+
+/// A movie's page from its copy, its tags and its video files, at `now`.
+pub fn movie_page(
+    movie: ItemWithRelations<Movie>,
+    tags: &[Tag],
+    files: Vec<MediaItem>,
+    now: i64,
+) -> MoviePage {
+    let catalog = Catalog::movies(vec![movie.clone()], tags, FileLinks::default(), now);
+    let genres = (catalog.entries.first())
+        .map(|entry| catalog.genre_names_all(entry))
+        .unwrap_or_default();
+    let meta = (catalog.entries.first())
+        .map(|entry| catalog.meta(entry))
+        .unwrap_or_default();
+    let movie = movie.item;
+    let files: Vec<FileRow> = files
+        .into_iter()
+        .filter(is_video)
+        .map(FileRow::new)
+        .collect();
+    let progress = movie_progress(&movie);
+    let play = (!files.is_empty()).then(|| movie_play(&movie));
+    let start_over = play.as_ref().filter(|p| p.resumes()).map(|p| Play {
+        start: 0,
+        label: "Start Over".to_owned(),
+        ..p.clone()
+    });
+    let mut facts = Vec::new();
+    let mut fact = |label: &str, value: Option<String>| {
+        if let Some(value) = value.filter(|v| !v.is_empty()) {
+            facts.push((label.to_owned(), value));
+        }
+    };
+    fact("Released", movie.airdate.map(text::day));
+    fact("Digital release", movie.digitalairdate.map(text::day));
+    fact(
+        "Runtime",
+        movie.duration.map(|m| text::runtime(u64::from(m))),
+    );
+    fact(
+        "Original title",
+        movie.original.clone().filter(|o| *o != movie.name),
+    );
+    fact("Country", movie.country.clone());
+    fact("Language", movie.lang.clone());
+    fact("IMDb", rating(movie.imdb_rating, movie.imdb_votes));
+    fact(
+        "Trakt",
+        rating(movie.trakt_rating, movie.trakt_votes.map(u64::from)),
+    );
+    MoviePage {
+        meta,
+        genres,
+        watched: is_watched(movie.watched),
+        progress,
+        left: progress.and(minutes_left(movie.progress, movie.duration.map(u64::from))),
+        play,
+        start_over,
+        files,
+        facts,
+        movie,
+    }
+}
+
+/// A show's page from its copy, its episodes (any order), its tags and what has a
+/// file, at `now`.
+pub fn show_page(
+    serie: ItemWithRelations<Serie>,
+    episodes: Vec<Episode>,
+    tags: &[Tag],
+    links: FileLinks,
+    now: i64,
+) -> ShowPage {
+    let entry = show_entry(serie, episodes, &links);
+    let catalog = Catalog::new(CatalogKind::Shows, Vec::new(), tags, links, now);
+    let entry = &entry;
+    let Title::Show(serie) = &entry.title else {
+        return Default::default();
+    };
+    let regular: Vec<&Episode> = (entry.episodes.iter()).filter(|e| e.season > 0).collect();
+    let next = next_episode(&regular).map(Episode::id);
+    let mut seasons: Vec<Season> = Vec::new();
+    for episode in &entry.episodes {
+        let available = catalog.has_file(episode);
+        let progress = episode_progress(episode);
+        let upcoming = !aired(episode, now);
+        let mut details = Vec::new();
+        if let Some(airdate) = episode.airdate {
+            details.push(text::day(airdate));
+        }
+        if let Some(duration) = episode.duration.filter(|d| *d > 0) {
+            details.push(text::runtime(duration));
+        }
+        if let Some(left) = progress.and(episode_left(episode)) {
+            details.push(left);
+        }
+        let name = (episode.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| format!("Episode {}", episode.number));
+        let row = EpisodeRow {
+            name: format!("{}. {name}", episode.number),
+            details: details.join(" · "),
+            watched: is_watched(episode.watched),
+            progress,
+            upcoming,
+            available,
+            next: next.as_deref() == Some(&episode.id()),
+            play: available.then(|| episode_play(episode)),
+            episode: episode.clone(),
+        };
+        match seasons.last_mut() {
+            Some(season) if season.number == episode.season => season.episodes.push(row),
+            _ => seasons.push(Season {
+                number: episode.season,
+                name: season_name(episode.season),
+                episodes: vec![row],
+            }),
+        }
+    }
+    let current_season = (next.as_ref())
+        .and_then(|id| regular.iter().find(|e| &e.id() == id))
+        .map(|e| e.season)
+        .or_else(|| seasons.iter().map(|s| s.number).find(|n| *n > 0))
+        .or_else(|| seasons.first().map(|s| s.number));
+    let mut facts = Vec::new();
+    let mut fact = |label: &str, value: Option<String>| {
+        if let Some(value) = value.filter(|v| !v.is_empty()) {
+            facts.push((label.to_owned(), value));
+        }
+    };
+    fact("Status", serie.status.as_ref().and_then(status_label));
+    fact(
+        "Original title",
+        serie.original.clone().filter(|o| *o != serie.name),
+    );
+    fact("Language", serie.lang.clone());
+    fact("IMDb", rating(serie.imdb_rating, serie.imdb_votes));
+    fact("Trakt", rating(serie.trakt_rating, serie.trakt_votes));
+    ShowPage {
+        meta: catalog.meta(entry),
+        genres: catalog.genre_names_all(entry),
+        play: catalog.show_play(entry),
+        current_season,
+        seasons,
+        facts,
+        serie: serie.clone(),
+    }
+}
+
+/// A show with its episodes in order, specials last, and whether one has a file.
+fn show_entry(
+    serie: ItemWithRelations<Serie>,
+    mut episodes: Vec<Episode>,
+    links: &FileLinks,
+) -> Entry {
+    episodes.sort_by_key(episode_order);
+    let available = (episodes.iter()).any(|e| links.has_episode(&e.serie, e.season, e.number));
+    Entry {
+        genres: tag_ids(serie.relations.as_ref()),
+        available,
+        title: Title::Show(serie.item),
+        episodes,
+    }
+}
+
+impl Catalog {
+    /// Every genre's name of an entry.
+    fn genre_names_all(&self, entry: &Entry) -> Vec<String> {
+        (entry.genres.iter())
+            .filter_map(|id| self.genres.get(id).cloned())
+            .collect()
+    }
+}
+
+/// Episodes in order: by season and number, specials (season 0) last.
+fn episode_order(episode: &Episode) -> (bool, u32, u32) {
+    (episode.season == 0, episode.season, episode.number)
+}
+
+/// The episode to watch next among a show's regular episodes (in order): the one
+/// started and not finished, else the first not watched after the last watched, else
+/// the first. `None` once every one after the last watched is watched.
+pub fn next_episode<'a>(regular: &[&'a Episode]) -> Option<&'a Episode> {
+    if let Some(started) =
+        (regular.iter()).find(|e| !is_watched(e.watched) && e.progress.unwrap_or(0) > 0)
+    {
+        return Some(started);
+    }
+    let last = (regular.iter().enumerate())
+        .filter(|(_, e)| is_watched(e.watched))
+        .max_by_key(|(_, e)| e.watched);
+    match last {
+        Some((at, _)) => (regular[at + 1..].iter())
+            .find(|e| !is_watched(e.watched))
+            .copied(),
+        None => regular.first().copied(),
+    }
+}
+
+fn tag_ids(relations: Option<&crate::types::Relations>) -> Vec<String> {
+    (relations
+        .and_then(|r| r.tags.as_ref())
+        .into_iter()
+        .flatten())
+    .map(|tag| tag.id.clone())
+    .collect()
+}
+
+/// A `watched` date means watched; the server and older copies say 0 for not.
+fn is_watched(watched: Option<i64>) -> bool {
+    watched.is_some_and(|date| date > 0)
+}
+
+fn aired(episode: &Episode, now: i64) -> bool {
+    episode.airdate.is_none_or(|airdate| airdate <= now)
+}
+
+/// How far into something of `duration` minutes `progress` milliseconds are, from 0
+/// to 1: `None` when not started, or nearly done.
+fn ratio(progress: Option<u64>, duration: Option<u64>) -> Option<f32> {
+    let progress = progress.filter(|p| *p > 0)?;
+    let ratio = match duration.filter(|d| *d > 0) {
+        Some(duration) => (progress as f32 / (duration * MINUTE) as f32).min(1.),
+        // Started, length unknown: a sliver.
+        None => 0.02,
+    };
+    (ratio < NEARLY_DONE).then_some(ratio)
+}
+
+fn movie_progress(movie: &Movie) -> Option<f32> {
+    if is_watched(movie.watched) {
+        return None;
+    }
+    ratio(movie.progress, movie.duration.map(u64::from))
+}
+
+fn episode_progress(episode: &Episode) -> Option<f32> {
+    if is_watched(episode.watched) {
+        return None;
+    }
+    ratio(episode.progress, episode.duration)
+}
+
+/// "1h 12m left", when the length is known.
+fn minutes_left(progress: Option<u64>, duration: Option<u64>) -> Option<String> {
+    let total = duration.filter(|d| *d > 0)? * MINUTE;
+    let left = total.saturating_sub(progress.unwrap_or(0)).div_ceil(MINUTE);
+    Some(format!("{} left", text::runtime(left.max(1))))
+}
+
+fn movie_left(movie: &Movie) -> String {
+    minutes_left(movie.progress, movie.duration.map(u64::from)).unwrap_or_else(|| "Resume".into())
+}
+
+fn episode_left(episode: &Episode) -> Option<String> {
+    episode_progress(episode)?;
+    minutes_left(episode.progress, episode.duration)
+}
+
+fn movie_play(movie: &Movie) -> Play {
+    let start = match movie_progress(movie) {
+        Some(_) => movie.progress.unwrap_or(0),
+        None => 0,
+    };
+    Play {
+        target: Playable::Movie(movie.id.clone()),
+        start,
+        label: if start > 0 { "Resume" } else { "Play" }.to_owned(),
+    }
+}
+
+fn episode_play(episode: &Episode) -> Play {
+    let start = match episode_progress(episode) {
+        Some(_) => episode.progress.unwrap_or(0),
+        None => 0,
+    };
+    let verb = if start > 0 { "Resume" } else { "Play" };
+    Play {
+        target: Playable::episode(episode),
+        start,
+        label: format!("{verb} {}", episode_label(episode)),
+    }
+}
+
+/// "S2, E5".
+pub fn episode_label(episode: &Episode) -> String {
+    format!("S{}, E{}", episode.season, episode.number)
+}
+
+/// "Season 2", or "Specials" for season 0.
+pub fn season_name(season: u32) -> String {
+    match season {
+        0 => "Specials".to_owned(),
+        n => format!("Season {n}"),
+    }
+}
+
+/// "3 seasons" for a show's regular seasons.
+fn seasons_label(episodes: &[Episode]) -> Option<String> {
+    let seasons: HashSet<u32> = (episodes.iter())
+        .map(|e| e.season)
+        .filter(|s| *s > 0)
+        .collect();
+    match seasons.len() {
+        0 => None,
+        1 => Some("1 season".to_owned()),
+        n => Some(format!("{n} seasons")),
+    }
+}
+
+/// "2019 · Drama, Crime · IMDb 7.8 · 2h 5m", what is known of it.
+fn meta_line(
+    year: Option<u16>,
+    genres: &[String],
+    imdb: Option<f32>,
+    length: Option<String>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(year) = year {
+        parts.push(year.to_string());
+    }
+    if !genres.is_empty() {
+        parts.push(genres.join(", "));
+    }
+    if let Some(imdb) = imdb {
+        parts.push(format!("IMDb {imdb:.1}"));
+    }
+    parts.extend(length);
+    parts.join(" · ")
+}
+
+/// "7.8 (12,345 votes)".
+fn rating(rating: Option<f32>, votes: Option<u64>) -> Option<String> {
+    let rating = rating.filter(|r| *r > 0.)?;
+    Some(match votes.filter(|v| *v > 0) {
+        Some(votes) => format!("{rating:.1} ({} votes)", text::thousands(votes)),
+        None => format!("{rating:.1}"),
+    })
+}
+
+fn status_label(status: &SerieStatus) -> Option<String> {
+    Some(
+        match status {
+            SerieStatus::Returning => "Returning series",
+            SerieStatus::InProduction => "In production",
+            SerieStatus::PostProduction => "Post-production",
+            SerieStatus::Planned => "Planned",
+            SerieStatus::Rumored => "Rumored",
+            SerieStatus::Ended => "Ended",
+            SerieStatus::Released => "Released",
+            SerieStatus::Canceled => "Canceled",
+            SerieStatus::Pilot => "Pilot",
+            SerieStatus::Other(other) => return Some(other.clone()),
+            SerieStatus::Unknown => return None,
+        }
+        .to_owned(),
+    )
+}
+
+/// The entries of `first` and `second` in turn, each once.
+fn interleave<'a>(first: &[&'a Entry], second: &[&'a Entry]) -> impl Iterator<Item = &'a Entry> {
+    let mut seen = HashSet::new();
+    let longest = first.len().max(second.len());
+    (0..longest)
+        .flat_map(move |i| [first.get(i).copied(), second.get(i).copied()])
+        .flatten()
+        .filter(move |entry| seen.insert(entry.title.id().to_owned()))
+}
+
+/// Files of a movie or an episode read at most: its versions.
+const MAX_FILES: usize = 100;
+
+impl ServerCopy {
+    /// A movies or shows library's titles, from the copy: what its home and its
+    /// grid show. `None` for another kind of library.
+    pub async fn catalog(&self, library: &str) -> Result<Option<Catalog>> {
+        let kind = match self.mirror().library(library).await?.map(|l| l.kind) {
+            Some(LibraryType::Movies) => CatalogKind::Movies,
+            Some(LibraryType::Shows) => CatalogKind::Shows,
+            _ => return Ok(None),
+        };
+        let tags = self.tags(library).await?;
+        let links = self.mirror().file_links(library).await?;
+        let now = now_ms();
+        Ok(Some(match kind {
+            CatalogKind::Movies => Catalog::movies(self.movies(library).await?, &tags, links, now),
+            CatalogKind::Shows => {
+                let series = self.series(library).await?;
+                let episodes = self.episodes(library, None).await?;
+                Catalog::shows(series, episodes, &tags, links, now)
+            }
+        }))
+    }
+
+    /// A movie's page, from the copy. `None` when the copy does not have it.
+    pub async fn movie_page(&self, library: &str, movie: &str) -> Result<Option<MoviePage>> {
+        let Some(found) = self.movie(library, movie).await? else {
+            return Ok(None);
+        };
+        let tags = self.tags(library).await?;
+        let files = self
+            .files(library, &Playable::Movie(movie.to_owned()))
+            .await?;
+        Ok(Some(movie_page(found, &tags, files, now_ms())))
+    }
+
+    /// A show's page, from the copy. `None` when the copy does not have it.
+    pub async fn show_page(&self, library: &str, serie: &str) -> Result<Option<ShowPage>> {
+        let Some(found) = self.serie(library, serie).await? else {
+            return Ok(None);
+        };
+        let tags = self.tags(library).await?;
+        let episodes = self.episodes(library, Some(serie)).await?;
+        let links = self.mirror().file_links(library).await?;
+        Ok(Some(show_page(found, episodes, &tags, links, now_ms())))
+    }
+
+    /// The video files of a movie or an episode, by name, from the copy: the first
+    /// one is what Play plays, the others are its versions. An episode's include a
+    /// file of several episodes.
+    pub async fn files(&self, library: &str, target: &Playable) -> Result<Vec<MediaItem>> {
+        let mut query = MediaQuery {
+            sort: RsSort::Name,
+            order: SqlOrder::ASC,
+            ..Default::default()
+        };
+        match target {
+            Playable::Movie(movie) => query.movie = Some(movie.clone()),
+            Playable::Episode {
+                serie,
+                season,
+                number,
+            } => query.series = vec![format!("{serie}|{season}|{number}")],
+        }
+        let medias = self.medias(library, &query, 0, MAX_FILES).await?;
+        Ok(medias.into_iter().filter(is_video).collect())
+    }
+
+    /// Marks a movie or an episode watched now, or not watched: on the server, then in
+    /// the copy, which tells it as a change of the library. Needs the server.
+    pub async fn set_watched(&self, library: &str, target: &Playable, watched: bool) -> Result<()> {
+        match target {
+            Playable::Movie(movie) => {
+                (self.mirror())
+                    .set_movie_watched(library, movie, watched)
+                    .await
+            }
+            Playable::Episode { .. } => {
+                let episode = self.target_episode(library, target).await?;
+                (self.mirror())
+                    .set_episode_watched(library, &episode, watched)
+                    .await
+            }
+        }
+    }
+
+    /// Saves where the user stopped in a movie or an episode, in milliseconds: on the
+    /// server, then in the copy. Needs the server.
+    pub async fn save_progress(
+        &self,
+        library: &str,
+        target: &Playable,
+        progress: u64,
+    ) -> Result<()> {
+        match target {
+            Playable::Movie(movie) => {
+                (self.mirror())
+                    .set_movie_progress(library, movie, progress)
+                    .await
+            }
+            Playable::Episode { .. } => {
+                let episode = self.target_episode(library, target).await?;
+                (self.mirror())
+                    .set_episode_progress(library, &episode, progress)
+                    .await
+            }
+        }
+    }
+
+    /// Records where playback of a movie or an episode is, in milliseconds of a
+    /// `duration`: watched once past [`WATCHED_AT`], else the resume position. Needs
+    /// the server.
+    pub async fn record_playback(
+        &self,
+        library: &str,
+        target: &Playable,
+        position: u64,
+        duration: u64,
+    ) -> Result<()> {
+        if duration > 0 && position as f64 >= duration as f64 * WATCHED_AT {
+            self.set_watched(library, target, true).await
+        } else {
+            self.save_progress(library, target, position).await
+        }
+    }
+
+    /// Reads what the user watched in a movies or shows library again from the server
+    /// (see [`Mirror::refresh_viewing`](crate::Mirror::refresh_viewing)): call it when
+    /// its screen opens, and when the server is reached again. Needs the server.
+    pub async fn refresh_viewing(&self, library: &str) -> Result<()> {
+        self.mirror().refresh_viewing(library).await
+    }
+
+    /// The episode `target` names, from the copy, or its series, season and number
+    /// alone when the copy does not have it.
+    async fn target_episode(&self, library: &str, target: &Playable) -> Result<Episode> {
+        let Playable::Episode {
+            serie,
+            season,
+            number,
+        } = target
+        else {
+            return Ok(Episode::default());
+        };
+        let wanted = Episode {
+            serie: serie.clone(),
+            season: *season,
+            number: *number,
+            ..Default::default()
+        };
+        Ok(self.episode(library, &wanted.id()).await?.unwrap_or(wanted))
+    }
+}
+
+#[cfg(test)]
+mod tests;

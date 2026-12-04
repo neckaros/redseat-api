@@ -1,0 +1,396 @@
+//! The catalog's rules, on items built here.
+
+use std::collections::{HashMap, HashSet};
+
+use super::{
+    Catalog, Playable, ShelfKind, ShelfStyle, TitleSort, WatchedFilter, movie_page, next_episode,
+    show_page,
+};
+use crate::mirror::{EpisodeSpan, FileLinks};
+use crate::types::episode::Episode;
+use crate::types::media::MediaItemReference;
+use crate::types::movie::Movie;
+use crate::types::serie::Serie;
+use crate::types::tag::Tag;
+use crate::types::{ItemWithRelations, Relations};
+
+const NOW: i64 = 1_800_000_000_000;
+const DAY: i64 = 24 * 3600 * 1000;
+
+fn movie(id: &str, added: u64) -> Movie {
+    Movie {
+        id: id.into(),
+        name: format!("Movie {id}"),
+        added,
+        modified: added,
+        ..Default::default()
+    }
+}
+
+fn with_tags<T>(item: T, tags: &[&str]) -> ItemWithRelations<T> {
+    ItemWithRelations {
+        item,
+        relations: Some(Relations {
+            tags: Some(
+                (tags.iter())
+                    .map(|id| MediaItemReference {
+                        id: (*id).into(),
+                        conf: None,
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        }),
+    }
+}
+
+fn plain<T>(item: T) -> ItemWithRelations<T> {
+    ItemWithRelations {
+        item,
+        relations: None,
+    }
+}
+
+fn tag(id: &str, name: &str) -> Tag {
+    serde_json::from_value(serde_json::json!({"id": id, "name": name, "modified": 0, "added": 0, "generated": false, "path": format!("/{name}")}))
+        .unwrap()
+}
+
+fn episode(serie: &str, season: u32, number: u32) -> Episode {
+    Episode {
+        serie: serie.into(),
+        season,
+        number,
+        airdate: Some(NOW - 100 * DAY),
+        duration: Some(50),
+        ..Default::default()
+    }
+}
+
+fn links(movies: &[&str], episodes: &[(&str, u32, u32, u32)]) -> FileLinks {
+    let mut by_serie: HashMap<String, Vec<EpisodeSpan>> = HashMap::new();
+    for (serie, season, first, last) in episodes {
+        by_serie
+            .entry((*serie).into())
+            .or_default()
+            .push(EpisodeSpan {
+                season: *season,
+                first: *first,
+                last: *last,
+            });
+    }
+    FileLinks {
+        movies: movies
+            .iter()
+            .map(|m| (*m).to_owned())
+            .collect::<HashSet<_>>(),
+        episodes: by_serie,
+    }
+}
+
+fn shelf_ids(home: &super::Home, kind: ShelfKind) -> Vec<String> {
+    (home.shelves.iter())
+        .find(|shelf| shelf.kind == kind)
+        .map(|shelf| {
+            shelf
+                .tiles
+                .iter()
+                .map(|t| t.title.id().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn continue_watching_keeps_movies_started_lately_and_not_done() {
+    let mut started = movie("started", 1);
+    started.duration = Some(100);
+    started.progress = Some(30 * 60_000);
+    started.progress_modified = Some((NOW - DAY) as u64);
+    let mut stale = started.clone();
+    stale.id = "stale".into();
+    stale.progress_modified = Some((NOW - 20 * DAY) as u64);
+    let mut watched = started.clone();
+    watched.id = "watched".into();
+    watched.watched = Some(NOW - DAY);
+    let mut done = started.clone();
+    done.id = "done".into();
+    done.progress = Some(99 * 60_000);
+    let mut later = started.clone();
+    later.id = "later".into();
+    later.progress_modified = Some(NOW as u64);
+    let mut no_file = started.clone();
+    no_file.id = "no-file".into();
+    let movies = [started, stale, watched, done, later, no_file];
+    let catalog = Catalog::movies(
+        movies.into_iter().map(plain).collect(),
+        &[],
+        links(&["started", "stale", "watched", "done", "later"], &[]),
+        NOW,
+    );
+    let home = catalog.home();
+    assert_eq!(
+        shelf_ids(&home, ShelfKind::ContinueWatching),
+        ["later", "started"]
+    );
+    let shelf = &home.shelves[0];
+    assert_eq!(shelf.style, ShelfStyle::Landscape);
+    let tile = &shelf.tiles[1];
+    assert_eq!(tile.subtitle, "1h 10m left");
+    assert_eq!(tile.progress, Some(0.3));
+    let play = tile.play.as_ref().unwrap();
+    assert_eq!((play.label.as_str(), play.start), ("Resume", 30 * 60_000));
+}
+
+#[test]
+fn the_movies_home_has_its_shelves_and_features_titles_with_a_backdrop() {
+    let mut a = movie("a", 3);
+    a.backgroundv = 1;
+    a.imdb_rating = Some(8.1);
+    let mut b = movie("b", 2);
+    b.watched = Some(NOW - DAY);
+    b.cardv = 2;
+    b.imdb_rating = Some(9.0);
+    let c = movie("c", 1);
+    let tags = [tag("drama", "Drama"), tag("rare", "Rare")];
+    let catalog = Catalog::movies(
+        vec![
+            with_tags(a, &["drama", "rare"]),
+            with_tags(b, &["drama"]),
+            with_tags(c, &["drama"]),
+        ],
+        &tags,
+        links(&["a", "b", "c"], &[]),
+        NOW,
+    );
+    let home = catalog.home();
+    let kinds: Vec<&ShelfKind> = home.shelves.iter().map(|s| &s.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            &ShelfKind::RecentlyAdded,
+            &ShelfKind::Unwatched,
+            &ShelfKind::TopRated,
+            &ShelfKind::Genre("drama".into()),
+        ],
+        "no empty shelf, a genre needs three titles"
+    );
+    assert_eq!(shelf_ids(&home, ShelfKind::Unwatched), ["a", "c"]);
+    assert_eq!(shelf_ids(&home, ShelfKind::TopRated), ["b", "a"]);
+    let genre = home.shelves.last().unwrap();
+    assert_eq!(genre.heading, "Drama");
+    // Unwatched and recent in turn; c has no backdrop.
+    let featured: Vec<&str> = home.featured.iter().map(|f| f.title.id()).collect();
+    assert_eq!(featured, ["a", "b"]);
+    assert_eq!(home.featured[0].meta, "Drama, Rare · IMDb 8.1");
+    assert_eq!(home.featured[0].play.as_ref().unwrap().label, "Play");
+}
+
+#[test]
+fn every_title_in_its_order_and_by_what_was_watched() {
+    let mut old = movie("old", 1);
+    old.name = "Zulu".into();
+    old.year = Some(1990);
+    let mut new = movie("new", 2);
+    new.name = "alpha".into();
+    new.year = Some(2020);
+    new.watched = Some(NOW);
+    let undated = movie("undated", 3);
+    let catalog = Catalog::movies(
+        vec![plain(old), plain(new), plain(undated)],
+        &[],
+        FileLinks::default(),
+        NOW,
+    );
+    let ids = |sort, filter| -> Vec<String> {
+        (catalog.titles(sort, filter).into_iter())
+            .map(|t| t.title.id().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        ids(TitleSort::Name, WatchedFilter::All),
+        ["new", "undated", "old"]
+    );
+    assert_eq!(
+        ids(TitleSort::Released, WatchedFilter::All),
+        ["new", "old", "undated"]
+    );
+    assert_eq!(
+        ids(TitleSort::Added, WatchedFilter::Unwatched),
+        ["undated", "old"]
+    );
+    assert_eq!(ids(TitleSort::Name, WatchedFilter::Watched), ["new"]);
+    let tile = &catalog.titles(TitleSort::Name, WatchedFilter::All)[0];
+    assert!(tile.watched && !tile.available);
+    assert_eq!(tile.subtitle, "2020");
+}
+
+#[test]
+fn the_next_episode_follows_the_last_watched_or_the_one_started() {
+    let watched = |mut e: Episode, at: i64| {
+        e.watched = Some(at);
+        e
+    };
+    let e = |s, n| episode("show", s, n);
+    let pick = |episodes: &[Episode]| {
+        let refs: Vec<&Episode> = episodes.iter().collect();
+        next_episode(&refs).map(|e| (e.season, e.number))
+    };
+    // Nothing watched: the first.
+    assert_eq!(pick(&[e(1, 1), e(1, 2)]), Some((1, 1)));
+    // After the last watched, even with an earlier one left.
+    assert_eq!(
+        pick(&[e(1, 1), watched(e(1, 2), 5), e(1, 3), e(2, 1)]),
+        Some((1, 3))
+    );
+    // The last watched is the latest date, not the latest episode.
+    assert_eq!(
+        pick(&[watched(e(1, 1), 9), watched(e(1, 2), 5), e(1, 3)]),
+        Some((1, 3))
+    );
+    // One started wins.
+    let mut started = e(2, 1);
+    started.progress = Some(60_000);
+    assert_eq!(pick(&[watched(e(1, 1), 5), e(1, 2), started]), Some((2, 1)));
+    // Finished: none.
+    assert_eq!(pick(&[watched(e(1, 1), 5), watched(e(1, 2), 6)]), None);
+}
+
+#[test]
+fn up_next_shows_the_next_aired_episode_with_a_file_of_shows_started() {
+    let serie = |id: &str| Serie {
+        id: id.into(),
+        name: format!("Show {id}"),
+        ..Default::default()
+    };
+    let mut watched = episode("started", 1, 1);
+    watched.watched = Some(NOW - 3 * DAY);
+    let mut resumed = episode("resumed", 1, 2);
+    resumed.progress = Some(20 * 60_000);
+    resumed.progress_modified = Some((NOW - DAY) as u64);
+    let mut unaired = episode("waiting", 1, 2);
+    unaired.airdate = Some(NOW + DAY);
+    let mut waited = episode("waiting", 1, 1);
+    waited.watched = Some(NOW);
+    let episodes = vec![
+        watched,
+        episode("started", 1, 2),
+        episode("resumed", 1, 1),
+        resumed,
+        waited,
+        unaired,
+        episode("untouched", 1, 1),
+    ];
+    let catalog = Catalog::shows(
+        ["started", "resumed", "waiting", "untouched"]
+            .into_iter()
+            .map(|id| plain(serie(id)))
+            .collect(),
+        episodes,
+        &[],
+        links(
+            &[],
+            &[
+                ("started", 1, 1, 2),
+                ("resumed", 1, 2, 2),
+                ("waiting", 1, 1, 2),
+                ("untouched", 1, 1, 1),
+            ],
+        ),
+        NOW,
+    );
+    let home = catalog.home();
+    assert_eq!(shelf_ids(&home, ShelfKind::UpNext), ["resumed", "started"]);
+    let tiles = &home.shelves[0].tiles;
+    assert_eq!(tiles[0].subtitle, "S1, E2 · 30m left");
+    assert_eq!(tiles[1].subtitle, "S1, E2 · Next episode");
+    let play = tiles[0].play.as_ref().unwrap();
+    assert_eq!(play.label, "Resume S1, E2");
+    assert_eq!(
+        play.target,
+        Playable::Episode {
+            serie: "resumed".into(),
+            season: 1,
+            number: 2
+        }
+    );
+}
+
+#[test]
+fn a_show_page_groups_its_seasons_specials_last() {
+    let serie = Serie {
+        id: "show".into(),
+        name: "Show".into(),
+        year: Some(2008),
+        ..Default::default()
+    };
+    let mut first = episode("show", 1, 1);
+    first.name = Some("Pilot".into());
+    first.watched = Some(NOW - DAY);
+    let mut upcoming = episode("show", 2, 2);
+    upcoming.airdate = Some(NOW + DAY);
+    let episodes = vec![
+        upcoming,
+        episode("show", 0, 1),
+        episode("show", 2, 1),
+        first,
+        episode("show", 1, 2),
+    ];
+    let page = show_page(
+        plain(serie),
+        episodes,
+        &[],
+        links(&[], &[("show", 1, 1, 2)]),
+        NOW,
+    );
+    let seasons: Vec<(&str, usize)> = (page.seasons.iter())
+        .map(|s| (s.name.as_str(), s.episodes.len()))
+        .collect();
+    assert_eq!(seasons, [("Season 1", 2), ("Season 2", 2), ("Specials", 1)]);
+    assert_eq!(page.meta, "2008 · 2 seasons");
+    assert_eq!(page.current_season, Some(1));
+    assert_eq!(page.play.as_ref().unwrap().label, "Play S1, E2");
+    let season = &page.seasons[0];
+    assert_eq!(season.episodes[0].name, "1. Pilot");
+    assert!(season.episodes[0].watched && !season.episodes[0].next);
+    assert!(season.episodes[1].next && season.episodes[1].available);
+    let later = &page.seasons[1].episodes;
+    assert!(!later[0].available && later[0].play.is_none());
+    assert!(later[1].upcoming);
+    assert_eq!(later[1].name, "2. Episode 2");
+}
+
+#[test]
+fn a_movie_page_resumes_or_starts_over() {
+    let mut film = movie("film", 1);
+    film.duration = Some(125);
+    film.year = Some(2019);
+    film.progress = Some(5 * 60_000);
+    film.original = Some("Le Film".into());
+    film.imdb_rating = Some(7.84);
+    film.imdb_votes = Some(12_345);
+    let page = movie_page(plain(film.clone()), &[], Vec::new(), NOW);
+    assert!(page.play.is_none(), "no file, nothing to play");
+    assert_eq!(page.meta, "2019 · IMDb 7.8 · 2h 5m");
+    assert_eq!(page.left.as_deref(), Some("2h left"));
+    assert!(
+        page.facts
+            .contains(&("IMDb".to_owned(), "7.8 (12,345 votes)".to_owned()))
+    );
+    assert!(
+        page.facts
+            .contains(&("Original title".to_owned(), "Le Film".to_owned()))
+    );
+
+    let file: crate::library::MediaItem = serde_json::from_value(serde_json::json!({
+        "id": "m1", "name": "film.mkv", "type": "video", "mimetype": "video/x-matroska",
+        "size": 2_147_483_648u64, "height": 2160, "duration": 7500
+    }))
+    .unwrap();
+    let page = movie_page(plain(film), &[], vec![file], NOW);
+    let play = page.play.unwrap();
+    assert_eq!((play.label.as_str(), play.start), ("Resume", 5 * 60_000));
+    let over = page.start_over.unwrap();
+    assert_eq!((over.label.as_str(), over.start), ("Start Over", 0));
+    assert_eq!(page.files[0].details, "2160p · 2.0 GB · 2:05:00");
+}

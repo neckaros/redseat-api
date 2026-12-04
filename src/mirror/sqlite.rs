@@ -14,7 +14,10 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 use serde::Serialize;
 
-use super::store::{Changes, ItemIds, MirrorStore, SyncKind, SyncState, ThumbRecord, Written};
+use super::store::{
+    Changes, EpisodeSpan, FileLinks, ItemIds, MirrorStore, SyncKind, SyncState, ThumbRecord,
+    Written,
+};
 use crate::client::now_ms;
 use crate::error::{Error, Result};
 use crate::library::MediaItem;
@@ -1088,6 +1091,44 @@ impl MirrorStore for SqliteStore {
                 |row| row.get(0),
             )?;
             Ok(count.max(0) as u64)
+        })
+        .await
+    }
+
+    async fn file_links(&self, library: &str) -> Result<FileLinks> {
+        let library = library.to_owned();
+        self.read(move |conn| {
+            let mut links = FileLinks::default();
+            let mut movies = conn.prepare_cached(
+                "SELECT DISTINCT movie FROM media_movies WHERE library = ?1",
+            )?;
+            for movie in movies.query_map([&library], |row| row.get::<_, String>(0))? {
+                links.movies.insert(movie?);
+            }
+            // A media linked to a series without an episode is no episode's file.
+            let mut episodes = conn.prepare_cached(
+                "SELECT serie, season, episode, episode_to FROM media_series                  WHERE library = ?1 AND season IS NOT NULL AND episode IS NOT NULL",
+            )?;
+            let rows = episodes.query_map([&library], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (serie, season, first, last) = row?;
+                let number = |n: i64| u32::try_from(n).unwrap_or(0);
+                let first = number(first);
+                let span = EpisodeSpan {
+                    season: number(season),
+                    first,
+                    last: last.map(number).unwrap_or(first).max(first),
+                };
+                links.episodes.entry(serie).or_default().push(span);
+            }
+            Ok(links)
         })
         .await
     }

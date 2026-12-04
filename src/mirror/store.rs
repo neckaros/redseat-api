@@ -1,7 +1,7 @@
 //! What the mirror stores, behind [`MirrorStore`]: SQLite (`SqliteStore`, feature `sqlite`) on
 //! native targets; another backend (IndexedDB) can implement the same trait.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -103,6 +103,22 @@ pub struct Removal {
 }
 
 impl Changes {
+    /// One movie to write.
+    pub fn movie(movie: ItemWithRelations<Movie>) -> Changes {
+        Changes {
+            movies: vec![movie],
+            ..Default::default()
+        }
+    }
+
+    /// One episode to write.
+    pub fn episode(episode: Episode) -> Changes {
+        Changes {
+            episodes: vec![episode],
+            ..Default::default()
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.medias.is_empty()
             && self.tags.is_empty()
@@ -196,6 +212,31 @@ pub struct ThumbRecord {
     pub version: String,
 }
 
+/// What a library's medias are the files of: which movies and episodes can be played.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileLinks {
+    /// The movies with at least one media.
+    pub movies: HashSet<String>,
+    /// For each series, the episodes of its medias: one span per media and season.
+    pub episodes: HashMap<String, Vec<EpisodeSpan>>,
+}
+
+/// The episodes of one media: `first` to `last` of `season` (one episode when equal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EpisodeSpan {
+    pub season: u32,
+    pub first: u32,
+    pub last: u32,
+}
+
+impl FileLinks {
+    /// Whether a media is the file of this episode, alone or with others.
+    pub fn has_episode(&self, serie: &str, season: u32, number: u32) -> bool {
+        (self.episodes.get(serie).into_iter().flatten())
+            .any(|span| span.season == season && (span.first..=span.last).contains(&number))
+    }
+}
+
 /// Storage of a mirror: one server's libraries. Every call is one transaction.
 ///
 /// Items are kept as the shared types, so new server fields need no change here.
@@ -254,6 +295,8 @@ pub trait MirrorStore: crate::transport::MaybeSend {
     ) -> Result<Vec<serde_json::Value>>;
     /// The number of items of a kind.
     async fn count(&self, library: &str, kind: SyncKind) -> Result<u64>;
+    /// What the medias of a library are the files of (their movies and episodes).
+    async fn file_links(&self, library: &str) -> Result<FileLinks>;
 
     /// A cached thumbnail, marked as just used.
     async fn thumb(&self, library: &str, media: &str) -> Result<Option<ThumbRecord>>;

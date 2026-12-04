@@ -522,3 +522,48 @@ async fn a_new_token_is_told_as_a_server_change() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_shows_library_reads_as_a_catalog_and_its_pages() {
+    use crate::app::catalog::{CatalogKind, Playable, TitleSort, WatchedFilter};
+
+    let dir = TempDir::new();
+    let mut library = sample_library("shows");
+    library.info["type"] = json!("shows");
+    let fake = FakeServer::new(vec![library, sample_library("photos")]);
+    let (copy, _) = open(&dir).await;
+    connect(&copy, &fake);
+    synced(&copy, "shows").await;
+    synced(&copy, "photos").await;
+
+    assert!(copy.catalog("photos").await.unwrap().is_none());
+    let catalog = copy.catalog("shows").await.unwrap().unwrap();
+    assert_eq!((catalog.kind(), catalog.len()), (CatalogKind::Shows, 1));
+    let titles = catalog.titles(TitleSort::Name, WatchedFilter::All);
+    assert!(titles[0].available, "its episode has a file");
+
+    let page = copy.show_page("shows", "show").await.unwrap().unwrap();
+    assert_eq!(page.seasons.len(), 1);
+    assert_eq!(page.play.as_ref().unwrap().label, "Play S1, E2");
+    assert!(copy.show_page("shows", "nothing").await.unwrap().is_none());
+    // Its file is a photo: nothing a player plays.
+    let episode = Playable::Episode {
+        serie: "show".into(),
+        season: 1,
+        number: 2,
+    };
+    assert!(copy.files("shows", &episode).await.unwrap().is_empty());
+
+    // Stopped early: it resumes there. Near the end: watched.
+    (copy.record_playback("shows", &episode, 30_000, 1_000_000))
+        .await
+        .unwrap();
+    let page = copy.show_page("shows", "show").await.unwrap().unwrap();
+    assert_eq!(page.play.as_ref().unwrap().start, 30_000);
+    (copy.record_playback("shows", &episode, 950_000, 1_000_000))
+        .await
+        .unwrap();
+    let page = copy.show_page("shows", "show").await.unwrap().unwrap();
+    assert!(page.seasons[0].episodes[0].watched);
+    assert!(page.play.is_none(), "nothing left to watch");
+}

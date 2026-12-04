@@ -22,6 +22,8 @@
 //! on the tokio runtime it is called in, and [`ServerCopy::with_mirror`] takes the
 //! app's [`Runtime`](crate::mirror::Runtime), as the mirror does.
 
+#[cfg(feature = "mirror")]
+pub mod catalog;
 pub mod details;
 pub mod filter;
 #[cfg(feature = "mirror")]

@@ -15,6 +15,43 @@ pub fn duration(seconds: u64) -> String {
     }
 }
 
+/// A movie's or an episode's length from its minutes: "2h 5m", "45m", "2h".
+pub fn runtime(minutes: u64) -> String {
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h {m}m"),
+    }
+}
+
+/// A day from Unix milliseconds, in UTC: "Mar 3, 2021". Release and air dates are
+/// days, kept at midnight UTC.
+pub fn day(millis: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    match time::OffsetDateTime::from_unix_timestamp(millis.div_euclid(1000)) {
+        Ok(date) => {
+            let month = MONTHS.get(usize::from(u8::from(date.month())) - 1);
+            format!("{} {}, {}", month.unwrap_or(&""), date.day(), date.year())
+        }
+        Err(_) => String::new(),
+    }
+}
+
+/// A count with thousands separators: "12,345".
+pub fn thousands(count: u64) -> String {
+    let digits = count.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
 /// Bytes in KB, MB, GB or TB (1024-based, as Windows shows them).
 pub fn bytes(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
