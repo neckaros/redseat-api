@@ -275,6 +275,11 @@ impl FakeServer {
 
 #[async_trait::async_trait]
 impl Transport for FakeServer {
+    /// Files and thumbnails have URLs, as over HTTP.
+    fn http_base_url(&self) -> Option<String> {
+        Some("http://fake.test".into())
+    }
+
     async fn request(&self, request: Request) -> crate::Result<Response> {
         {
             let mut failing = self.failing.lock().unwrap();

@@ -453,3 +453,58 @@ fn file_urls_escape_their_ids_and_carry_no_token() {
         "http://s/libraries/l/medias/m"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_work_from_a_thread_outside_tokio() {
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, _) = open(&dir).await;
+    connect(&copy, &fake);
+    synced(&copy, "photos").await;
+
+    // An app's UI thread: no tokio runtime there.
+    let reader = copy.clone();
+    let thread = std::thread::spawn(move || {
+        crate::mirror::runtime::tests::block_on(async move {
+            let view = reader.library("photos").await.unwrap();
+            let medias = reader.medias("photos", &grid_query(), 0, 10).await.unwrap();
+            let m1 = medias.iter().find(|m| m.item.id == "m1").unwrap();
+            let related = reader.related("photos", m1).await.unwrap();
+            let thumb = reader.mirror().thumb("photos", &m1.item).await.unwrap();
+            (view.count, medias.len(), related.people.len(), thumb.len())
+        })
+    });
+    let read = tokio::task::spawn_blocking(move || thread.join().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(read, (3, 3, 1, 10));
+}
+
+#[tokio::test]
+async fn a_new_token_is_told_as_a_server_change() {
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, changes) = open(&dir).await;
+    connect(&copy, &fake);
+    synced(&copy, "photos").await;
+    let first = copy.base().unwrap();
+
+    // Read again, the same: nothing told.
+    tokio::time::sleep(BURST * 2).await;
+    changes.lock().unwrap().clear();
+    copy.refresh_base().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!changes.lock().unwrap().contains(&Change::Server));
+
+    copy.api().unwrap().client().set_token(crate::ServerToken {
+        token: "renewed".into(),
+        expires: i64::MAX,
+    });
+    copy.refresh_base().await;
+    assert_eq!(copy.base().unwrap().token, "renewed");
+    assert_ne!(copy.base().unwrap(), first);
+    until("the change told", async || {
+        changes.lock().unwrap().contains(&Change::Server)
+    })
+    .await;
+}

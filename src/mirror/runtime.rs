@@ -75,6 +75,21 @@ impl Runtime for tokio::runtime::Handle {
     }
 }
 
+/// Runs blocking `work` on the blocking threads of `runtime`, or of the caller's tokio
+/// runtime when `runtime` is `None`; on the caller's thread outside both. A store
+/// keeps the runtime it was made in, so it can be awaited from any executor.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn blocking<T: Send + 'static>(
+    runtime: Option<&tokio::runtime::Handle>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::result::Result<T, tokio::task::JoinError> {
+    let runtime = (runtime.cloned()).or_else(|| tokio::runtime::Handle::try_current().ok());
+    match runtime {
+        Some(runtime) => runtime.spawn_blocking(work).await,
+        None => Ok(work()),
+    }
+}
+
 /// A background task of the mirror. Dropping it leaves the task running.
 pub(crate) struct Task {
     abort: AbortHandle,
@@ -120,7 +135,7 @@ pub(crate) async fn timeout<T>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[tokio::test]
@@ -149,7 +164,7 @@ mod tests {
     }
 
     /// Runs `future` on this thread, outside any tokio runtime.
-    fn block_on<T>(future: impl Future<Output = T>) -> T {
+    pub(crate) fn block_on<T>(future: impl Future<Output = T>) -> T {
         struct Unpark(std::thread::Thread);
         impl std::task::Wake for Unpark {
             fn wake(self: Arc<Self>) {

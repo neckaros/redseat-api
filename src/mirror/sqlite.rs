@@ -156,11 +156,14 @@ fn configure(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// [`MirrorStore`] on a SQLite file. Writes go through one connection and reads
-/// through another, so reads are not held up by a sync (WAL mode).
+/// through another, so reads are not held up by a sync (WAL mode). Their blocking work
+/// runs on the tokio runtime the store was opened in, so it can be awaited from any
+/// executor.
 #[derive(Clone)]
 pub struct SqliteStore {
     writer: Arc<Mutex<Connection>>,
     reader: Arc<Mutex<Connection>>,
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -185,6 +188,7 @@ impl SqliteStore {
         Ok(SqliteStore {
             writer: Arc::new(Mutex::new(writer)),
             reader: Arc::new(Mutex::new(reader)),
+            runtime: tokio::runtime::Handle::try_current().ok(),
         })
     }
 
@@ -196,15 +200,18 @@ impl SqliteStore {
         Ok(SqliteStore {
             writer: conn.clone(),
             reader: conn,
+            runtime: tokio::runtime::Handle::try_current().ok(),
         })
     }
 
+    /// Runs `f` on `conn` on the blocking threads of the store's runtime.
     async fn run<T: Send + 'static>(
+        &self,
         conn: &Arc<Mutex<Connection>>,
         f: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T> {
         let conn = conn.clone();
-        tokio::task::spawn_blocking(move || {
+        super::runtime::blocking(self.runtime.as_ref(), move || {
             let mut conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
             f(&mut conn)
         })
@@ -217,7 +224,7 @@ impl SqliteStore {
         &self,
         f: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T> {
-        Self::run(&self.writer, move |conn| {
+        self.run(&self.writer, move |conn| {
             let tx = conn.transaction()?;
             let value = f(&tx)?;
             tx.commit()?;
@@ -230,7 +237,7 @@ impl SqliteStore {
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T> {
-        Self::run(&self.reader, move |conn| f(conn)).await
+        self.run(&self.reader, move |conn| f(conn)).await
     }
 }
 

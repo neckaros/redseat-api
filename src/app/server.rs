@@ -838,7 +838,8 @@ impl ServerCopy {
     }
 
     /// Reads the base URL and token again: the client renews the token as it nears its
-    /// end. Without a connection, or past 10 seconds, nothing changes.
+    /// end. Without a connection, or past 10 seconds, nothing changes. A new base is
+    /// told as a [`Change::Server`].
     pub async fn refresh_base(&self) {
         let Some((attempt, api)) = lock(&self.shared.api).clone() else {
             return;
@@ -854,7 +855,14 @@ impl ServerCopy {
             && self.shared.attempt.load(Ordering::SeqCst) == attempt
         {
             base.url = base.url.trim_end_matches('/').to_owned();
-            *lock(&self.shared.base) = Some(base);
+            let changed = lock(&self.shared.base).replace(base.clone()) != Some(base);
+            if changed {
+                // Screens that keep the base read it again.
+                let listener = Arc::clone(&self.shared.listener);
+                self.shared
+                    .runtime
+                    .spawn(Box::pin(async move { listener(&Change::Server) }));
+            }
         }
     }
 
