@@ -75,11 +75,14 @@ impl Thumbs {
     }
 }
 
-/// [`ThumbStore`] in a folder: one file per thumbnail, `<dir>/<library>/<media>`.
+/// [`ThumbStore`] in a folder: one file per thumbnail, `<dir>/<library>/<media>`. Its
+/// file work runs on the tokio runtime it was made in, so it can be awaited from any
+/// executor.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 pub struct ThumbDir {
     dir: PathBuf,
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 /// A file name for an id: the id itself when it is plain, else its hex form.
@@ -102,7 +105,18 @@ fn file_name(id: &str) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 impl ThumbDir {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        ThumbDir { dir: dir.into() }
+        ThumbDir {
+            dir: dir.into(),
+            runtime: tokio::runtime::Handle::try_current().ok(),
+        }
+    }
+
+    /// Runs file work on the blocking threads of the folder's runtime.
+    async fn blocking<T: Send + Default + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        (super::runtime::blocking(self.runtime.as_ref(), work).await).unwrap_or_default()
     }
 
     fn library_dir(&self, library: &str) -> PathBuf {
@@ -118,7 +132,8 @@ impl ThumbDir {
 #[async_trait::async_trait]
 impl ThumbStore for ThumbDir {
     async fn read(&self, library: &str, media: &str) -> Option<Vec<u8>> {
-        tokio::fs::read(self.path(library, media)).await.ok()
+        let path = self.path(library, media);
+        self.blocking(move || std::fs::read(path).ok()).await
     }
 
     /// Writes the file whole: to a temporary file of its own, then renamed over the
@@ -126,35 +141,49 @@ impl ThumbStore for ThumbDir {
     /// that are not there.
     async fn write(&self, library: &str, media: &str, data: &[u8]) -> Result<()> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let storage = |e: std::io::Error| Error::storage(format!("thumbnail cache: {e}"));
         let path = self.path(library, media);
-        tokio::fs::create_dir_all(self.library_dir(library))
-            .await
-            .map_err(storage)?;
-        let mut temporary = path.clone().into_os_string();
-        temporary.push(format!(
-            ".{}-{}.part",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        if let Err(error) = tokio::fs::write(&temporary, data).await {
-            let _ = tokio::fs::remove_file(&temporary).await;
-            return Err(storage(error));
+        let folder = self.library_dir(library);
+        let data = data.to_vec();
+        let written = self.blocking(move || -> Option<std::io::Result<()>> {
+            let write = || {
+                std::fs::create_dir_all(folder)?;
+                let mut temporary = path.clone().into_os_string();
+                temporary.push(format!(
+                    ".{}-{}.part",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                let replaced = std::fs::write(&temporary, &data)
+                    .and_then(|()| std::fs::rename(&temporary, &path));
+                if replaced.is_err() {
+                    let _ = std::fs::remove_file(&temporary);
+                }
+                replaced
+            };
+            Some(write())
+        });
+        match written.await {
+            Some(Ok(())) => Ok(()),
+            Some(Err(e)) => Err(Error::storage(format!("thumbnail cache: {e}"))),
+            None => Err(Error::storage("thumbnail cache: the write was stopped")),
         }
-        if let Err(error) = tokio::fs::rename(&temporary, &path).await {
-            let _ = tokio::fs::remove_file(&temporary).await;
-            return Err(storage(error));
-        }
-        Ok(())
     }
 
     async fn remove(&self, library: &str, media: &str) {
         // Already gone is fine.
-        let _ = tokio::fs::remove_file(self.path(library, media)).await;
+        let path = self.path(library, media);
+        self.blocking(move || {
+            let _ = std::fs::remove_file(path);
+        })
+        .await;
     }
 
     async fn remove_library(&self, library: &str) {
-        let _ = tokio::fs::remove_dir_all(self.library_dir(library)).await;
+        let folder = self.library_dir(library);
+        self.blocking(move || {
+            let _ = std::fs::remove_dir_all(folder);
+        })
+        .await;
     }
 }
 

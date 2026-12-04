@@ -46,15 +46,59 @@ impl Runtime for TokioRuntime {
     }
 }
 
+/// [`Runtime`] on a given tokio runtime: its tasks start from any thread, in its
+/// context or not.
+#[cfg(not(target_arch = "wasm32"))]
+impl Runtime for tokio::runtime::Handle {
+    fn spawn(&self, future: BoxFuture<()>) {
+        tokio::runtime::Handle::spawn(self, future);
+    }
+
+    /// The timer runs on the runtime, so the future can be awaited on any executor.
+    /// Dropped early (a timeout that did not fire), it stops the timer.
+    fn sleep(&self, duration: Duration) -> BoxFuture<()> {
+        /// Stops the timer's task when the sleep is dropped.
+        struct Timer(tokio::task::JoinHandle<()>);
+        impl Drop for Timer {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        // Built inside the task: a sleep made on the caller's thread would need a tokio
+        // runtime there, and would belong to it.
+        let mut timer = Timer(tokio::runtime::Handle::spawn(self, async move {
+            tokio::time::sleep(duration).await
+        }));
+        Box::pin(async move {
+            let _ = (&mut timer.0).await;
+        })
+    }
+}
+
+/// Runs blocking `work` on the blocking threads of `runtime`, or of the caller's tokio
+/// runtime when `runtime` is `None`; on the caller's thread outside both. A store
+/// keeps the runtime it was made in, so it can be awaited from any executor.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn blocking<T: Send + 'static>(
+    runtime: Option<&tokio::runtime::Handle>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::result::Result<T, tokio::task::JoinError> {
+    let runtime = (runtime.cloned()).or_else(|| tokio::runtime::Handle::try_current().ok());
+    match runtime {
+        Some(runtime) => runtime.spawn_blocking(work).await,
+        None => Ok(work()),
+    }
+}
+
 /// A background task of the mirror. Dropping it leaves the task running.
-pub(super) struct Task {
+pub(crate) struct Task {
     abort: AbortHandle,
     finished: Arc<AtomicBool>,
 }
 
 impl Task {
     /// Stops the task at its next wait.
-    pub(super) fn abort(&self) {
+    pub(crate) fn abort(&self) {
         self.abort.abort();
     }
 
@@ -65,7 +109,7 @@ impl Task {
 }
 
 /// Runs `future` in the background as a task that can be stopped.
-pub(super) fn spawn(runtime: &dyn Runtime, future: BoxFuture<()>) -> Task {
+pub(crate) fn spawn(runtime: &dyn Runtime, future: BoxFuture<()>) -> Task {
     let (abort, registration) = AbortHandle::new_pair();
     let finished = Arc::new(AtomicBool::new(false));
     let ended = finished.clone();
@@ -78,7 +122,7 @@ pub(super) fn spawn(runtime: &dyn Runtime, future: BoxFuture<()>) -> Task {
 }
 
 /// The output of `future`, or `None` when it takes longer than `duration`.
-pub(super) async fn timeout<T>(
+pub(crate) async fn timeout<T>(
     runtime: &dyn Runtime,
     duration: Duration,
     future: impl Future<Output = T>,
@@ -91,7 +135,7 @@ pub(super) async fn timeout<T>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[tokio::test]
@@ -117,6 +161,41 @@ mod tests {
         let task = spawn(&TokioRuntime, Box::pin(async {}));
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(task.is_finished());
+    }
+
+    /// Runs `future` on this thread, outside any tokio runtime.
+    pub(crate) fn block_on<T>(future: impl Future<Output = T>) -> T {
+        struct Unpark(std::thread::Thread);
+        impl std::task::Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Arc::new(Unpark(std::thread::current())).into();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+        loop {
+            if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+                return output;
+            }
+            std::thread::park();
+        }
+    }
+
+    #[test]
+    fn a_handle_times_out_from_a_thread_outside_tokio() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let handle = runtime.handle().clone();
+        let slow = std::thread::spawn(move || {
+            block_on(timeout(
+                &handle,
+                Duration::from_millis(10),
+                std::future::pending::<()>(),
+            ))
+        })
+        .join()
+        .unwrap();
+        assert_eq!(slow, None);
     }
 
     #[tokio::test]

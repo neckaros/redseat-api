@@ -1,7 +1,7 @@
-//! What the mirror stores, behind [`MirrorStore`]: SQLite ([`super::SqliteStore`]) on
+//! What the mirror stores, behind [`MirrorStore`]: SQLite (`SqliteStore`, feature `sqlite`) on
 //! native targets; another backend (IndexedDB) can implement the same trait.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -136,6 +136,54 @@ impl Changes {
     }
 }
 
+/// The ids of one kind that a write changed: added, updated (written again: another
+/// field, a newer version, or the same one synced again) and removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemIds {
+    pub added: BTreeSet<String>,
+    pub updated: BTreeSet<String>,
+    pub removed: BTreeSet<String>,
+}
+
+impl ItemIds {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.updated.is_empty() && self.removed.is_empty()
+    }
+
+    /// How many ids, all three sets together.
+    pub fn len(&self) -> usize {
+        self.added.len() + self.updated.len() + self.removed.len()
+    }
+
+    /// Adds what a `later` write changed: the net change of both, each id in one set
+    /// at most. Added then removed is nothing; removed then added again is updated.
+    pub fn merge(&mut self, later: ItemIds) {
+        for id in later.added {
+            if self.removed.remove(&id) || self.updated.contains(&id) {
+                self.updated.insert(id);
+            } else {
+                self.added.insert(id);
+            }
+        }
+        for id in later.updated {
+            if !self.added.contains(&id) {
+                self.removed.remove(&id);
+                self.updated.insert(id);
+            }
+        }
+        for id in later.removed {
+            if !self.added.remove(&id) {
+                self.updated.remove(&id);
+                self.removed.insert(id);
+            }
+        }
+    }
+}
+
+/// What a write changed, by kind: only the kinds it changed. Removals count under their
+/// own kind, never under [`SyncKind::Deleted`].
+pub type Written = BTreeMap<SyncKind, ItemIds>;
+
 /// A thumbnail in the disk cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThumbRecord {
@@ -172,7 +220,8 @@ pub trait MirrorStore: crate::transport::MaybeSend {
 
     /// Writes items, stamped with `generation`. An item older (by `modified`) than the
     /// stored one only gets the stamp: a live event may have brought a newer version.
-    async fn apply(&self, library: &str, generation: i64, changes: Changes) -> Result<()>;
+    /// Returns the ids written and removed (not the ones only stamped).
+    async fn apply(&self, library: &str, generation: i64, changes: Changes) -> Result<Written>;
     /// Removes the items of `kind` stamped before `generation`, after a full sync of
     /// that kind. Returns their ids.
     async fn sweep(&self, library: &str, kind: SyncKind, generation: i64) -> Result<Vec<String>>;
@@ -194,6 +243,14 @@ pub trait MirrorStore: crate::transport::MaybeSend {
         library: &str,
         kind: SyncKind,
         serie: Option<String>,
+    ) -> Result<Vec<serde_json::Value>>;
+    /// The items of a kind (medias included) whose ids are in `ids`, as JSON of their
+    /// shared type, in the order of `ids`. An id the copy does not have is left out.
+    async fn items_by_id(
+        &self,
+        library: &str,
+        kind: SyncKind,
+        ids: Vec<String>,
     ) -> Result<Vec<serde_json::Value>>;
     /// The number of items of a kind.
     async fn count(&self, library: &str, kind: SyncKind) -> Result<u64>;

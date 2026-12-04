@@ -17,9 +17,9 @@ use crate::types::media::{FileType, RsSort, SqlOrder};
 use crate::types::{book::Book, episode::Episode, movie::Movie, person::Person, serie::Serie};
 
 #[derive(Default, Clone)]
-struct FakeLibrary {
-    info: Value,
-    medias: Vec<Value>,
+pub(crate) struct FakeLibrary {
+    pub(crate) info: Value,
+    pub(crate) medias: Vec<Value>,
     tags: Vec<Value>,
     people: Vec<Value>,
     series: Vec<Value>,
@@ -40,10 +40,10 @@ struct FakeState {
 /// A server with libraries in memory. Requests of the `gate` library wait while the
 /// gate is held.
 #[derive(Default)]
-struct FakeServer {
+pub(crate) struct FakeServer {
     state: Mutex<FakeState>,
-    gate: tokio::sync::Mutex<()>,
-    gated: Mutex<Option<String>>,
+    pub(crate) gate: tokio::sync::Mutex<()>,
+    pub(crate) gated: Mutex<Option<String>>,
     /// The next requests of a library that fail (library, how many).
     failing: Mutex<Option<(String, usize)>>,
     /// `subscribe` never answers.
@@ -135,7 +135,7 @@ fn json_response(value: Value) -> Response {
 }
 
 impl FakeServer {
-    fn new(libraries: Vec<FakeLibrary>) -> Arc<Self> {
+    pub(crate) fn new(libraries: Vec<FakeLibrary>) -> Arc<Self> {
         Arc::new(FakeServer {
             state: Mutex::new(FakeState {
                 libraries,
@@ -145,7 +145,7 @@ impl FakeServer {
         })
     }
 
-    fn edit(&self, library: &str, f: impl FnOnce(&mut FakeLibrary)) {
+    pub(crate) fn edit(&self, library: &str, f: impl FnOnce(&mut FakeLibrary)) {
         let mut state = self.state.lock().unwrap();
         let library = state
             .libraries
@@ -164,7 +164,7 @@ impl FakeServer {
     }
 
     /// Sends a live event, wrapped like the server does.
-    fn send_event(&self, name: &str, wrapper: &str, payload: Value) {
+    pub(crate) fn send_event(&self, name: &str, wrapper: &str, payload: Value) {
         let state = self.state.lock().unwrap();
         let sender = state.events.as_ref().expect("no event stream");
         sender
@@ -176,7 +176,7 @@ impl FakeServer {
             .unwrap();
     }
 
-    fn has_event_stream(&self) -> bool {
+    pub(crate) fn has_event_stream(&self) -> bool {
         self.state.lock().unwrap().events.is_some()
     }
 
@@ -275,6 +275,11 @@ impl FakeServer {
 
 #[async_trait::async_trait]
 impl Transport for FakeServer {
+    /// Files and thumbnails have URLs, as over HTTP.
+    fn http_base_url(&self) -> Option<String> {
+        Some("http://fake.test".into())
+    }
+
     async fn request(&self, request: Request) -> crate::Result<Response> {
         {
             let mut failing = self.failing.lock().unwrap();
@@ -313,7 +318,7 @@ impl Transport for FakeServer {
     }
 }
 
-fn server_api(fake: Arc<FakeServer>) -> ServerApi {
+pub(crate) fn server_api(fake: Arc<FakeServer>) -> ServerApi {
     let client = RedseatClient::new(ClientOptions::new(fake));
     client.set_token(ServerToken {
         token: "t".into(),
@@ -322,12 +327,12 @@ fn server_api(fake: Arc<FakeServer>) -> ServerApi {
     ServerApi::new(client)
 }
 
-fn library_info(id: &str, crypt: bool) -> Value {
+pub(crate) fn library_info(id: &str, crypt: bool) -> Value {
     json!({"id": id, "name": format!("Library {id}"), "type": "photos", "crypt": crypt,
         "roles": ["admin"], "passwordProtected": false})
 }
 
-fn media(id: &str, modified: i64, relations: Value) -> Value {
+pub(crate) fn media(id: &str, modified: i64, relations: Value) -> Value {
     json!({"id": id, "name": format!("{id}.jpg"), "type": "photo", "mimetype": "image/jpeg",
         "added": modified, "created": modified, "modified": modified, "thumbsize": 10,
         "relations": relations})
@@ -357,7 +362,7 @@ fn with_relations(mut item: Value, relations: Value) -> Value {
 }
 
 /// A library with a bit of everything.
-fn sample_library(id: &str) -> FakeLibrary {
+pub(crate) fn sample_library(id: &str) -> FakeLibrary {
     FakeLibrary {
         info: library_info(id, false),
         medias: vec![
@@ -419,10 +424,10 @@ struct Setup {
 }
 
 /// A folder removed at the end of the test.
-struct TempDir(PathBuf);
+pub(crate) struct TempDir(pub(crate) PathBuf);
 
 impl TempDir {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -456,7 +461,7 @@ async fn setup(libraries: Vec<FakeLibrary>, options: impl FnOnce(&mut MirrorOpti
 }
 
 /// Waits until `check` holds, for at most 10 seconds.
-async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
+pub(crate) async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while !check().await {
         assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
@@ -532,6 +537,77 @@ fn media_requests(fake: &FakeServer, library: &str) -> Vec<MediaQuery> {
         .filter(|r| r.path == format!("/libraries/{library}/medias"))
         .map(|r| serde_json::from_str(param(r, "filter").unwrap()).unwrap())
         .collect()
+}
+
+#[tokio::test]
+async fn items_read_by_id_and_a_media_names_what_it_is_linked_to() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    assert_eq!(
+        mirror.person(lib(), "alice").await.unwrap().unwrap().name,
+        "Alice"
+    );
+    let cats = mirror.tag(lib(), "cats").await.unwrap().unwrap();
+    assert_eq!(cats.parent.as_deref(), Some("animals"));
+    assert_eq!(
+        mirror
+            .serie(lib(), "show")
+            .await
+            .unwrap()
+            .unwrap()
+            .item
+            .name,
+        "Show"
+    );
+    assert_eq!(
+        mirror
+            .movie(lib(), "film")
+            .await
+            .unwrap()
+            .unwrap()
+            .item
+            .name,
+        "Film"
+    );
+    let episode = mirror.episode(lib(), "showx1x2").await.unwrap().unwrap();
+    assert_eq!(episode.name.as_deref(), Some("Two"));
+    assert_eq!(
+        mirror.book(lib(), "book").await.unwrap().unwrap().item.name,
+        "Book"
+    );
+    assert!(mirror.person(lib(), "bob").await.unwrap().is_none());
+    // A library the item is not in.
+    assert!(mirror.tag("other", "cats").await.unwrap().is_none());
+
+    // In the order asked, the missing left out.
+    let tags: Vec<Tag> = mirror
+        .items_by_id(
+            lib(),
+            SyncKind::Tags,
+            vec!["cats".into(), "nope".into(), "animals".into()],
+        )
+        .await
+        .unwrap();
+    let names: Vec<_> = tags.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(names, ["cats", "animals"]);
+
+    let m1 = mirror.media(lib(), "m1").await.unwrap().unwrap();
+    let related = mirror.related(lib(), &m1).await.unwrap();
+    assert_eq!(related.people[0].name, "Alice");
+    assert_eq!(related.tags[0].id, "animals");
+    assert!(related.series.is_empty() && related.movies.is_empty());
+
+    let m3 = mirror.media(lib(), "m3").await.unwrap().unwrap();
+    let related = mirror.related(lib(), &m3).await.unwrap();
+    assert_eq!(related.movies[0].item.name, "Film");
+    let show = &related.series[0];
+    assert_eq!(show.serie.item.name, "Show");
+    assert_eq!((show.at.season, show.at.episode), (Some(1), Some(2)));
+    assert_eq!(show.episode.as_ref().unwrap().name.as_deref(), Some("Two"));
+    assert!(related.people.is_empty());
 }
 
 #[tokio::test]
@@ -728,9 +804,11 @@ async fn applies_live_events_then_catches_up_after_a_reconnection() {
     .await;
     assert!(mirror.media(lib(), "m1").await.unwrap().is_none());
     loop {
-        if let MirrorEvent::Changed { library, kinds } = events.recv().await.unwrap() {
+        if let MirrorEvent::Changed { library, changes } = events.recv().await.unwrap() {
             assert_eq!(library, "lib");
-            assert!(kinds.contains(&SyncKind::Medias));
+            let medias = &changes[&SyncKind::Medias];
+            assert_eq!(medias.added, ["live".to_owned()].into());
+            assert_eq!(medias.removed, ["m1".to_owned()].into());
             break;
         }
     }

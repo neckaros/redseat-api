@@ -6,6 +6,7 @@
 //! does. Media relations (tags, people, series, movies, books) also go in link tables
 //! for the filters. The schema version is SQLite's `user_version`.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -13,7 +14,7 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 use serde::Serialize;
 
-use super::store::{Changes, MirrorStore, SyncKind, SyncState, ThumbRecord};
+use super::store::{Changes, ItemIds, MirrorStore, SyncKind, SyncState, ThumbRecord, Written};
 use crate::client::now_ms;
 use crate::error::{Error, Result};
 use crate::library::MediaItem;
@@ -155,11 +156,14 @@ fn configure(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// [`MirrorStore`] on a SQLite file. Writes go through one connection and reads
-/// through another, so reads are not held up by a sync (WAL mode).
+/// through another, so reads are not held up by a sync (WAL mode). Their blocking work
+/// runs on the tokio runtime the store was opened in, so it can be awaited from any
+/// executor.
 #[derive(Clone)]
 pub struct SqliteStore {
     writer: Arc<Mutex<Connection>>,
     reader: Arc<Mutex<Connection>>,
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -184,6 +188,7 @@ impl SqliteStore {
         Ok(SqliteStore {
             writer: Arc::new(Mutex::new(writer)),
             reader: Arc::new(Mutex::new(reader)),
+            runtime: tokio::runtime::Handle::try_current().ok(),
         })
     }
 
@@ -195,15 +200,18 @@ impl SqliteStore {
         Ok(SqliteStore {
             writer: conn.clone(),
             reader: conn,
+            runtime: tokio::runtime::Handle::try_current().ok(),
         })
     }
 
+    /// Runs `f` on `conn` on the blocking threads of the store's runtime.
     async fn run<T: Send + 'static>(
+        &self,
         conn: &Arc<Mutex<Connection>>,
         f: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T> {
         let conn = conn.clone();
-        tokio::task::spawn_blocking(move || {
+        super::runtime::blocking(self.runtime.as_ref(), move || {
             let mut conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
             f(&mut conn)
         })
@@ -216,7 +224,7 @@ impl SqliteStore {
         &self,
         f: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T> {
-        Self::run(&self.writer, move |conn| {
+        self.run(&self.writer, move |conn| {
             let tx = conn.transaction()?;
             let value = f(&tx)?;
             tx.commit()?;
@@ -229,7 +237,7 @@ impl SqliteStore {
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T> {
-        Self::run(&self.reader, move |conn| f(conn)).await
+        self.run(&self.reader, move |conn| f(conn)).await
     }
 }
 
@@ -252,15 +260,30 @@ struct Row<'a> {
     extra: Vec<(&'static str, SqlValue)>,
 }
 
-/// Writes an item unless the stored one is newer; the stored one then only gets the
-/// stamp. Returns whether the item was written.
+/// What [`upsert`] did with an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Upsert {
+    Added,
+    Updated,
+    /// The stored one is newer: it only got the stamp.
+    Kept,
+}
+
+/// Writes an item unless the stored one is newer or the same (a sync's pages overlap,
+/// a repair sync reads everything again); the stored one then only gets the stamp, and
+/// is not reported as updated.
 fn upsert(
     tx: &Transaction<'_>,
     table: &str,
     library: &str,
     generation: i64,
     row: Row<'_>,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<Upsert> {
+    let stored = tx
+        .prepare_cached(&format!(
+            "SELECT 1 FROM {table} WHERE library = ?1 AND id = ?2"
+        ))?
+        .exists(params![library, row.id])?;
     let mut columns = vec!["library", "id", "name", "modified", "gen", "data"];
     columns.extend(row.extra.iter().map(|(name, _)| *name));
     let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("?{i}")).collect();
@@ -270,7 +293,8 @@ fn upsert(
         .collect();
     let sql = format!(
         "INSERT INTO {table} ({}) VALUES ({}) ON CONFLICT(library, id) DO UPDATE SET {} \
-         WHERE excluded.modified >= {table}.modified",
+         WHERE excluded.modified > {table}.modified \
+         OR (excluded.modified = {table}.modified AND excluded.data IS NOT {table}.data)",
         columns.join(", "),
         placeholders.join(", "),
         updates.join(", ")
@@ -291,8 +315,23 @@ fn upsert(
             "UPDATE {table} SET gen = ?1 WHERE library = ?2 AND id = ?3"
         ))?
         .execute(params![generation, library, row.id])?;
+        return Ok(Upsert::Kept);
     }
-    Ok(written)
+    Ok(if stored {
+        Upsert::Updated
+    } else {
+        Upsert::Added
+    })
+}
+
+/// Notes what an upsert of `id` did in `written`.
+fn note(written: &mut Written, kind: SyncKind, id: &str, upsert: Upsert) {
+    let set = match upsert {
+        Upsert::Added => &mut written.entry(kind).or_default().added,
+        Upsert::Updated => &mut written.entry(kind).or_default().updated,
+        Upsert::Kept => return,
+    };
+    set.insert(id.to_owned());
 }
 
 fn int(value: Option<i64>) -> SqlValue {
@@ -328,7 +367,7 @@ fn write_media(
     library: &str,
     generation: i64,
     media: &MediaItem,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Upsert> {
     let item = &media.item;
     let written = upsert(
         tx,
@@ -353,12 +392,12 @@ fn write_media(
             ],
         },
     )?;
-    if !written {
-        return Ok(());
+    if written == Upsert::Kept {
+        return Ok(written);
     }
     delete_media_links(tx, library, &item.id)?;
     let Some(relations) = &media.relations else {
-        return Ok(());
+        return Ok(written);
     };
     for tag in relations.tags.iter().flatten() {
         tx.prepare_cached(
@@ -394,7 +433,7 @@ fn write_media(
         tx.prepare_cached("INSERT INTO media_books (library, media, book) VALUES (?1, ?2, ?3)")?
             .execute(params![library, item.id, book])?;
     }
-    Ok(())
+    Ok(written)
 }
 
 /// An item with relations whose new version has none (a live event) keeps the stored
@@ -431,9 +470,9 @@ fn remove(
     kind: SyncKind,
     id: &str,
     date: Option<i64>,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     let Some(table) = table(kind) else {
-        return Ok(());
+        return Ok(false);
     };
     let removed = tx
         .prepare_cached(&format!(
@@ -443,7 +482,7 @@ fn remove(
     if removed > 0 && kind == SyncKind::Medias {
         delete_media_links(tx, library, id)?;
     }
-    Ok(())
+    Ok(removed > 0)
 }
 
 fn apply_changes(
@@ -451,9 +490,10 @@ fn apply_changes(
     library: &str,
     generation: i64,
     changes: Changes,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Written> {
+    let mut written = Written::new();
     for tag in &changes.tags {
-        upsert(
+        let done = upsert(
             tx,
             "tags",
             library,
@@ -469,9 +509,10 @@ fn apply_changes(
                 )],
             },
         )?;
+        note(&mut written, SyncKind::Tags, &tag.id, done);
     }
     for person in &changes.people {
-        upsert(
+        let done = upsert(
             tx,
             "people",
             library,
@@ -484,11 +525,12 @@ fn apply_changes(
                 extra: Vec::new(),
             },
         )?;
+        note(&mut written, SyncKind::People, &person.id, done);
     }
     for mut serie in changes.series {
         let id = serie.item.id.clone();
         keep_relations(tx, "series", library, &id, &mut serie)?;
-        upsert(
+        let done = upsert(
             tx,
             "series",
             library,
@@ -501,11 +543,12 @@ fn apply_changes(
                 extra: Vec::new(),
             },
         )?;
+        note(&mut written, SyncKind::Series, &id, done);
     }
     for mut movie in changes.movies {
         let id = movie.item.id.clone();
         keep_relations(tx, "movies", library, &id, &mut movie)?;
-        upsert(
+        let done = upsert(
             tx,
             "movies",
             library,
@@ -518,10 +561,11 @@ fn apply_changes(
                 extra: Vec::new(),
             },
         )?;
+        note(&mut written, SyncKind::Movies, &id, done);
     }
     for episode in &changes.episodes {
         let id = episode.id();
-        upsert(
+        let done = upsert(
             tx,
             "episodes",
             library,
@@ -538,11 +582,12 @@ fn apply_changes(
                 ],
             },
         )?;
+        note(&mut written, SyncKind::Episodes, &id, done);
     }
     for mut book in changes.books {
         let id = book.item.id.clone();
         keep_relations(tx, "books", library, &id, &mut book)?;
-        upsert(
+        let done = upsert(
             tx,
             "books",
             library,
@@ -555,14 +600,22 @@ fn apply_changes(
                 extra: Vec::new(),
             },
         )?;
+        note(&mut written, SyncKind::Books, &id, done);
     }
     for media in &changes.medias {
-        write_media(tx, library, generation, media)?;
+        let done = write_media(tx, library, generation, media)?;
+        note(&mut written, SyncKind::Medias, &media.item.id, done);
     }
     for removal in &changes.removed {
-        remove(tx, library, removal.kind, &removal.id, removal.date)?;
+        if remove(tx, library, removal.kind, &removal.id, removal.date)? {
+            written.entry(removal.kind).or_default().merge(ItemIds {
+                removed: [removal.id.clone()].into(),
+                ..ItemIds::default()
+            });
+        }
     }
-    Ok(())
+    written.retain(|_, ids| !ids.is_empty());
+    Ok(written)
 }
 
 fn remove_library_data(tx: &Transaction<'_>, library: &str) -> rusqlite::Result<()> {
@@ -883,11 +936,11 @@ impl MirrorStore for SqliteStore {
         .await
     }
 
-    async fn apply(&self, library: &str, generation: i64, changes: Changes) -> Result<()> {
+    async fn apply(&self, library: &str, generation: i64, changes: Changes) -> Result<Written> {
         let library = library.to_owned();
         self.write(move |tx| {
             if !library_stored(tx, &library)? {
-                return Ok(());
+                return Ok(Written::new());
             }
             apply_changes(tx, &library, generation, changes)
         })
@@ -907,10 +960,13 @@ impl MirrorStore for SqliteStore {
                 let rows = statement.query_map(params![library, generation], |row| row.get(0))?;
                 rows.collect::<rusqlite::Result<_>>()?
             };
-            for id in &ids {
-                remove(tx, &library, kind, id, None)?;
+            let mut removed = Vec::with_capacity(ids.len());
+            for id in ids {
+                if remove(tx, &library, kind, &id, None)? {
+                    removed.push(id);
+                }
             }
-            Ok(ids)
+            Ok(removed)
         })
         .await
     }
@@ -946,6 +1002,44 @@ impl MirrorStore for SqliteStore {
                 .query_row(params![library, id], |row| row.get(0))
                 .optional()?;
             data.map(|data| from_json(&data)).transpose()
+        })
+        .await
+    }
+
+    async fn items_by_id(
+        &self,
+        library: &str,
+        kind: SyncKind,
+        ids: Vec<String>,
+    ) -> Result<Vec<serde_json::Value>> {
+        let Some(table) = table(kind) else {
+            return Ok(Vec::new());
+        };
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let library = library.to_owned();
+        self.read(move |conn| {
+            let mut found = HashMap::with_capacity(ids.len());
+            // Well under SQLite's limit on bound values.
+            for chunk in ids.chunks(500) {
+                let marks = vec!["?"; chunk.len()].join(",");
+                let sql =
+                    format!("SELECT id, data FROM {table} WHERE library = ? AND id IN ({marks})");
+                let values = std::iter::once(&library).chain(chunk);
+                let mut statement = conn.prepare(&sql)?;
+                let rows = statement.query_map(params_from_iter(values), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (id, data) = row?;
+                    found.insert(id, data);
+                }
+            }
+            ids.iter()
+                .filter_map(|id| found.remove(id))
+                .map(|data| from_json(&data))
+                .collect()
         })
         .await
     }

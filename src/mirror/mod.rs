@@ -11,7 +11,9 @@
 //!   the server's live events. [`Mirror::disconnect`] stops it.
 //! - [`Mirror::set_priority`]: the library the user has open syncs first.
 //! - Reads: [`Mirror::medias`], [`Mirror::medias_at`], [`Mirror::count_medias`],
-//!   [`Mirror::media`], [`Mirror::tags`]... and [`Mirror::thumb`], from the disk cache.
+//!   [`Mirror::media`], [`Mirror::tags`]..., one item by id ([`Mirror::person`]...),
+//!   what a media is linked to ([`Mirror::related`]), and [`Mirror::thumb`], from the
+//!   disk cache.
 //! - [`Mirror::subscribe`]: what changed, and the sync progress.
 //!
 //! How the sync works:
@@ -25,15 +27,16 @@
 //! - Live events are applied as they come; when the event stream reconnects, every
 //!   library catches up.
 
-mod runtime;
-#[cfg(not(target_arch = "wasm32"))]
+mod reads;
+pub(crate) mod runtime;
+#[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 mod sqlite;
 mod store;
 mod sync;
 mod thumbs;
 
-#[cfg(test)]
-mod tests;
+#[cfg(all(test, feature = "sqlite"))]
+pub(crate) mod tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -43,12 +46,15 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use tokio::sync::{Notify, broadcast};
 
+pub use reads::{Related, RelatedEpisode};
 #[cfg(not(target_arch = "wasm32"))]
 pub use runtime::TokioRuntime;
 pub use runtime::{BoxFuture, Runtime};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 pub use sqlite::{SCHEMA_VERSION, SqliteStore};
-pub use store::{Changes, MirrorStore, Removal, SyncKind, SyncState, ThumbRecord};
+pub use store::{
+    Changes, ItemIds, MirrorStore, Removal, SyncKind, SyncState, ThumbRecord, Written,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use thumbs::ThumbDir;
 pub use thumbs::ThumbStore;
@@ -169,10 +175,11 @@ pub struct SyncProgress {
 pub enum MirrorEvent {
     /// The library list changed.
     Libraries,
-    /// Items of a library changed: a sync page, a live event or a deletion.
+    /// Items of a library changed: a sync page, a live event or a deletion. `changes`
+    /// holds the ids of each kind changed, never empty.
     Changed {
         library: String,
-        kinds: Vec<SyncKind>,
+        changes: Written,
     },
     /// A library's sync state changed.
     Sync {
@@ -298,7 +305,7 @@ fn not_connected() -> Error {
 impl Mirror {
     /// Opens (or creates) the mirror at `options.path`, on tokio. Its data reads at
     /// once, without a connection.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
     pub async fn open(options: MirrorOptions) -> Result<Mirror> {
         let path = options.path.clone();
         let store = tokio::task::spawn_blocking(move || SqliteStore::open(&path))
@@ -355,7 +362,7 @@ impl Mirror {
 
     /// Removes the local data of a mirror (its database and thumbnails) that is not
     /// open: what [`Self::open`] made at `path`.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
     pub async fn delete_local_data(path: &Path) -> Result<()> {
         let storage = |e: std::io::Error| Error::storage(format!("local copy: {e}"));
         for suffix in ["", "-wal", "-shm"] {
@@ -634,6 +641,13 @@ impl Mirror {
             ..query.clone()
         };
         self.inner.store.count_medias(library, query).await
+    }
+
+    /// Whether a library's medias were synced in full once: until then, its first sync
+    /// is still copying it.
+    pub async fn synced_once(&self, library: &str) -> Result<bool> {
+        let state = self.inner.store.sync_state(library).await?;
+        Ok(state.is_some_and(|s| s.watermarks.contains_key(&SyncKind::Medias)))
     }
 
     /// A media by id.

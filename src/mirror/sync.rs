@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::store::{Changes, Removal, SyncKind, SyncState, ThumbRecord};
+use super::store::{Changes, ItemIds, Removal, SyncKind, SyncState, ThumbRecord};
 use super::{Inner, LibrarySyncState, MirrorEvent, OVERLAP_MS, PAGE_SIZE, SyncProgress};
 use crate::client::now_ms;
 use crate::error::{Error, Result};
@@ -263,18 +263,18 @@ impl Inner {
         if changes.is_empty() {
             return Ok(());
         }
-        let kinds = changes.kinds();
-        let removed_medias: Vec<String> = changes
-            .removed
-            .iter()
-            .filter(|r| r.kind == SyncKind::Medias)
-            .map(|r| r.id.clone())
-            .collect();
-        self.store.apply(library, generation, changes).await?;
+        let written = self.store.apply(library, generation, changes).await?;
+        if written.is_empty() {
+            // Only stamps: the copy already had these or newer.
+            return Ok(());
+        }
+        let removed_medias = (written.get(&SyncKind::Medias))
+            .map(|ids| ids.removed.iter().cloned().collect())
+            .unwrap_or_default();
         self.forget_thumbs(library, removed_medias).await?;
         self.emit(MirrorEvent::Changed {
             library: library.to_owned(),
-            kinds,
+            changes: written,
         });
         Ok(())
     }
@@ -296,11 +296,15 @@ impl Inner {
             return Ok(());
         }
         if kind == SyncKind::Medias {
-            self.forget_thumbs(library, removed).await?;
+            self.forget_thumbs(library, removed.clone()).await?;
         }
+        let ids = ItemIds {
+            removed: removed.into_iter().collect(),
+            ..ItemIds::default()
+        };
         self.emit(MirrorEvent::Changed {
             library: library.to_owned(),
-            kinds: vec![kind],
+            changes: [(kind, ids)].into(),
         });
         Ok(())
     }

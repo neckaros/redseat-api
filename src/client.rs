@@ -270,6 +270,14 @@ impl RedseatClient {
         })
     }
 
+    /// Gets a new server token at once: the server refused the current one on a request
+    /// made outside this client (a file download with [`Self::authorized_url`]'s token).
+    /// Concurrent callers share one refresh.
+    pub async fn renew_token(&self) -> Result<ServerToken> {
+        self.refresh_token(self.current_token().map(|t| t.token))
+            .await
+    }
+
     /// The absolute URL of `path` with `query`, and a valid token to open it. Fails
     /// when the transport is not HTTP (see [`Transport::http_base_url`]).
     pub async fn authorized_url(
@@ -529,6 +537,22 @@ mod tests {
         assert_eq!(
             bearer(&fake.requests()[0]).as_deref(),
             Some("Bearer srv-t1")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_is_renewed_before_its_end() {
+        let fake = FakeTransport::new(|_| Ok(FakeTransport::json(serde_json::json!([]))));
+        let (client, source) = client(fake, 60 * 60 * 1000);
+        client.set_token(ServerToken {
+            token: "refused".into(),
+            expires: now_ms() + 60 * 60 * 1000,
+        });
+        assert_eq!(client.renew_token().await.unwrap().token, "srv-t1");
+        let token = client.valid_token().await.unwrap();
+        assert_eq!(
+            (token.token.as_str(), source.calls.load(Ordering::SeqCst)),
+            ("srv-t1", 1)
         );
     }
 
