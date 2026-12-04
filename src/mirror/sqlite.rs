@@ -1396,6 +1396,70 @@ mod tests {
         (full, paged)
     }
 
+    /// The app's filters match their bounds in the copy, both ends included.
+    #[cfg(feature = "app")]
+    #[test]
+    fn a_filters_bounds_match_both_ends() {
+        use crate::app::filter::{Bounds, DayRange, MediaFilter, Sorting, utc_day_start};
+
+        let conn = database(SCHEMA_VERSION);
+        let insert = |id: &str, created: i64, size: i64, duration: i64, rating: f64| {
+            let data = json!({"id": id, "name": id, "type": "video", "mimetype": "video/mp4",
+                "created": created, "size": size, "duration": duration, "rating": rating});
+            conn.execute(
+                "INSERT INTO medias (library, id, type, name, created, added, modified, rating, \
+                 size, gen, data) VALUES (?1, ?2, 'video', ?2, ?3, 0, 0, ?4, ?5, 1, ?6)",
+                params![LIB, id, created, rating, size, data.to_string()],
+            )
+            .unwrap();
+        };
+        let day = |d| time::Date::from_calendar_date(2024, time::Month::March, d).unwrap();
+        let (start, end) = (
+            utc_day_start(day(12)).unwrap(),
+            utc_day_start(day(15)).unwrap(),
+        );
+        const MB: i64 = 1024 * 1024;
+        // Each media is just inside or just outside one bound.
+        insert("taken-before", start - 1, MB, 60, 5.);
+        insert("taken-first", start, MB, 60, 5.);
+        insert("taken-last", end - 1, MB, 60, 5.);
+        insert("taken-after", end, MB, 60, 5.);
+        insert("size-under", start, MB - 1, 60, 5.);
+        insert("size-over", start, 3 * MB, 60, 5.);
+        insert("size-last", start, 3 * MB - 1, 60, 5.);
+        insert("short", start, MB, 59, 5.);
+        insert("long", start, MB, 121, 5.);
+        insert("longest", start, MB, 120, 5.);
+        insert("low", start, MB, 60, 3.9);
+        insert("top", start, MB, 60, 10.);
+        let filter = MediaFilter {
+            taken: DayRange {
+                from: Some(day(12)),
+                to: Some(day(14)),
+            },
+            size_mb: Bounds {
+                min: Some(1),
+                max: Some(2),
+            },
+            duration_min: Bounds {
+                min: Some(1),
+                max: Some(2),
+            },
+            rating: Some((4, 10)),
+            ..Default::default()
+        };
+        let query = filter.query(
+            Sorting::by(crate::app::filter::SortKey::Name),
+            utc_day_start,
+        );
+        let mut found = ids(&read_medias(&conn, LIB, &query, 0).unwrap());
+        found.sort();
+        assert_eq!(
+            found,
+            ["longest", "size-last", "taken-first", "taken-last", "top"]
+        );
+    }
+
     #[test]
     fn pages_keep_their_order_and_break_ties_by_id() {
         let conn = database(SCHEMA_VERSION);

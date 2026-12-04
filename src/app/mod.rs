@@ -8,6 +8,8 @@
 //!   tags, and where its files are.
 //! - [`TokenStore`]: the cloud session token between runs.
 //! - [`details`]: a media's details as label and value rows.
+//! - [`filter`]: a grid's order and filters as the user sets them, their tokens'
+//!   wording, and the query they make.
 //! - [`text`]: what the screens say: durations, sizes, the sync's progress, cloud
 //!   errors.
 //!
@@ -21,6 +23,7 @@
 //! app's [`Runtime`](crate::mirror::Runtime), as the mirror does.
 
 pub mod details;
+pub mod filter;
 #[cfg(feature = "mirror")]
 mod server;
 pub mod text;
