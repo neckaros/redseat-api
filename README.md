@@ -121,13 +121,15 @@ mirror.disconnect();                             // sign-out: stop syncing, keep
 The state every Redseat app shows, so each app (GPUI on desktop, Exact, native mobile apps through bindings) only draws it. Apps read it, and read it again when a `Change` says it changed.
 
 ```rust
-use redseat_api::app::{Change, Listener, Reach, ServerCopy};
+use redseat_api::app::{Change, Reach, ServerCopy};
 
-let listener: Listener = Arc::new(|change: &Change| { /* hand it to the UI thread */ });
-let copy = ServerCopy::open(MirrorOptions::new(path), listener).await?; // on tokio
+let copy = ServerCopy::open(MirrorOptions::new(path), |change: &Change| {
+    /* hand it to the UI thread */
+}).await?; // on tokio; `copy` is a cheap handle, clone it for each screen
 copy.connect(async move { RedseatClient::connect_http(&server, cloud, token, Default::default()).await.map(ServerApi::new) });
 
 let libraries = copy.libraries().await?;        // sidebar order: by type, then name
+copy.focus(Some(&library_id));                   // the library on screen syncs first
 let view = copy.library(&library_id).await?;     // count, revision, sync progress
 let medias = copy.medias(&library_id, 0, 200).await?; // grid order: newest first
 match copy.reach() { Reach::Offline { retry: true, .. } => { /* Retry: connect again */ } _ => {} }

@@ -7,16 +7,16 @@ use crate::mirror::MirrorOptions;
 use crate::mirror::tests::{FakeServer, TempDir, media, sample_library, server_api, until};
 
 /// A listener that records the changes it is told.
-fn recorder() -> (Listener, Arc<Mutex<Vec<Change>>>) {
+fn recorder() -> (impl OnChange, Arc<Mutex<Vec<Change>>>) {
     let changes = Arc::new(Mutex::new(Vec::new()));
     let kept = Arc::clone(&changes);
-    let listener: Listener = Arc::new(move |change: &Change| {
+    let listener = move |change: &Change| {
         kept.lock().unwrap().push(change.clone());
-    });
+    };
     (listener, changes)
 }
 
-async fn open(dir: &TempDir) -> (Arc<ServerCopy>, Arc<Mutex<Vec<Change>>>) {
+async fn open(dir: &TempDir) -> (ServerCopy, Arc<Mutex<Vec<Change>>>) {
     let (listener, changes) = recorder();
     let path = dir.0.join("server").join("mirror.db");
     let copy = ServerCopy::open(MirrorOptions::new(path), listener)
@@ -25,7 +25,7 @@ async fn open(dir: &TempDir) -> (Arc<ServerCopy>, Arc<Mutex<Vec<Change>>>) {
     (copy, changes)
 }
 
-fn connect(copy: &Arc<ServerCopy>, fake: &Arc<FakeServer>) {
+fn connect(copy: &ServerCopy, fake: &Arc<FakeServer>) {
     let fake = Arc::clone(fake);
     copy.connect(async move { Ok::<_, Error>(server_api(fake)) });
 }

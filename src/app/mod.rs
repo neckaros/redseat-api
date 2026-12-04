@@ -27,7 +27,7 @@ mod tokens;
 
 pub use crate::mirror::{ItemIds, SyncKind};
 pub use server::{
-    BIG_SYNC, BURST, Change, FIRST_WAIT, Ids, LibraryView, Listener, MAX_IDS, Reach, ServerCopy,
+    BIG_SYNC, BURST, Change, FIRST_WAIT, Ids, LibraryView, MAX_IDS, OnChange, Reach, ServerCopy,
     grid_query, media_file_url, sort_libraries, thumb_url,
 };
 pub use tokens::TokenStore;

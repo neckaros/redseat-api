@@ -114,12 +114,23 @@ impl Change {
 }
 
 /// Told each [`Change`], at the end of its burst ([`BURST`]), on the runtime's
-/// threads: a UI hands it to its own thread.
+/// threads: a UI hands it to its own thread. Any closure taking a `&Change`.
 #[cfg(not(target_arch = "wasm32"))]
-pub type Listener = Arc<dyn Fn(&Change) + Send + Sync>;
-/// Told each [`Change`], at the end of its burst ([`BURST`]).
+pub trait OnChange: Fn(&Change) + Send + Sync + 'static {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Fn(&Change) + Send + Sync + 'static> OnChange for T {}
+/// Told each [`Change`], at the end of its burst ([`BURST`]). Any closure taking a
+/// `&Change`.
 #[cfg(target_arch = "wasm32")]
-pub type Listener = Arc<dyn Fn(&Change)>;
+pub trait OnChange: Fn(&Change) + 'static {}
+#[cfg(target_arch = "wasm32")]
+impl<T: Fn(&Change) + 'static> OnChange for T {}
+
+/// The listener a copy keeps.
+#[cfg(not(target_arch = "wasm32"))]
+type Listener = Arc<dyn Fn(&Change) + Send + Sync>;
+#[cfg(target_arch = "wasm32")]
+type Listener = Arc<dyn Fn(&Change)>;
 
 /// How the copy reaches its server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,10 +316,17 @@ impl NamesCache {
 
 /// A server through its local copy ([`Mirror`]): reads answer at once from the copy,
 /// offline too, while a connection in the background keeps it in sync. What changes is
-/// told to the [`Listener`] given at the start, grouped over [`BURST`].
+/// told to the listener given at the start ([`OnChange`]), grouped over [`BURST`].
 ///
-/// Dropping the last `Arc` stops its background work; the copy stays on disk.
+/// A cheap handle: clones share one copy (every screen keeps its own). Dropping the
+/// last one stops the background work; the copy stays on disk.
+#[derive(Clone)]
 pub struct ServerCopy {
+    shared: Arc<Shared>,
+}
+
+/// What the handles of one copy share.
+struct Shared {
     /// Follows the mirror's events.
     follow: Task,
     mirror: Mirror,
@@ -334,12 +352,12 @@ pub struct ServerCopy {
 impl std::fmt::Debug for ServerCopy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServerCopy")
-            .field("link", &*lock(&self.link))
+            .field("link", &*lock(&self.shared.link))
             .finish_non_exhaustive()
     }
 }
 
-impl Drop for ServerCopy {
+impl Drop for Shared {
     fn drop(&mut self) {
         self.follow.abort();
         if let Some(connecting) = lock(&self.connecting).take() {
@@ -354,8 +372,8 @@ impl ServerCopy {
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn open(
         options: crate::mirror::MirrorOptions,
-        listener: Listener,
-    ) -> Result<Arc<ServerCopy>> {
+        listener: impl OnChange,
+    ) -> Result<ServerCopy> {
         if let Some(folder) = options.path.parent() {
             tokio::fs::create_dir_all(folder)
                 .await
@@ -372,8 +390,9 @@ impl ServerCopy {
     pub fn with_mirror(
         mirror: Mirror,
         runtime: Arc<dyn Runtime>,
-        listener: Listener,
-    ) -> Arc<ServerCopy> {
+        listener: impl OnChange,
+    ) -> ServerCopy {
+        let listener: Listener = Arc::new(listener);
         let woken = Arc::new(Notify::new());
         let names = Arc::new(Mutex::new(NamesCache::default()));
         let held = Arc::new(Mutex::new(HashMap::new()));
@@ -390,27 +409,29 @@ impl ServerCopy {
                 Arc::clone(&names),
             )),
         );
-        Arc::new(ServerCopy {
-            follow,
-            mirror,
-            runtime,
-            listener,
-            link: Mutex::new(Link::Idle),
-            attempt: AtomicU64::new(0),
-            api: Mutex::default(),
-            connecting: Mutex::default(),
-            base: Mutex::default(),
-            woken,
-            revision: Mutex::new(0),
-            held,
-            names,
-        })
+        ServerCopy {
+            shared: Arc::new(Shared {
+                follow,
+                mirror,
+                runtime,
+                listener,
+                link: Mutex::new(Link::Idle),
+                attempt: AtomicU64::new(0),
+                api: Mutex::default(),
+                connecting: Mutex::default(),
+                base: Mutex::default(),
+                woken,
+                revision: Mutex::new(0),
+                held,
+                names,
+            }),
+        }
     }
 
     /// The copy itself, for what this does not cover (passphrases, thumbnails, hidden
     /// libraries...).
     pub fn mirror(&self) -> &Mirror {
-        &self.mirror
+        &self.shared.mirror
     }
 
     /// Connects the copy with the server `connecting` gives, in the background: every
@@ -418,7 +439,7 @@ impl ServerCopy {
     /// Calling it again (Retry) replaces the connection.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn connect<E: std::fmt::Display + 'static>(
-        self: &Arc<Self>,
+        &self,
         connecting: impl Future<Output = std::result::Result<ServerApi, E>> + Send + 'static,
     ) {
         self.start_connect(Box::pin(async move {
@@ -431,7 +452,7 @@ impl ServerCopy {
     /// Calling it again (Retry) replaces the connection.
     #[cfg(target_arch = "wasm32")]
     pub fn connect<E: std::fmt::Display + 'static>(
-        self: &Arc<Self>,
+        &self,
         connecting: impl Future<Output = std::result::Result<ServerApi, E>> + 'static,
     ) {
         self.start_connect(Box::pin(async move {
@@ -439,42 +460,40 @@ impl ServerCopy {
         }));
     }
 
-    fn start_connect(
-        self: &Arc<Self>,
-        connecting: BoxFuture<std::result::Result<ServerApi, String>>,
-    ) {
+    fn start_connect(&self, connecting: BoxFuture<std::result::Result<ServerApi, String>>) {
         let (connecting, handle) = abortable(connecting);
         let attempt = {
             // The link's lock orders connections and disconnects: see `disconnect`.
-            let mut link = lock(&self.link);
+            let mut link = lock(&self.shared.link);
             *link = Link::Connecting;
-            if let Some(previous) = lock(&self.connecting).replace(handle) {
+            if let Some(previous) = lock(&self.shared.connecting).replace(handle) {
                 previous.abort();
             }
-            self.attempt.fetch_add(1, Ordering::SeqCst) + 1
+            self.shared.attempt.fetch_add(1, Ordering::SeqCst) + 1
         };
         // Not kept alive by its connection: a dropped copy stops it.
-        let copy = Arc::downgrade(self);
-        let listener = Arc::clone(&self.listener);
-        self.runtime.spawn(Box::pin(async move {
+        let copy = Arc::downgrade(&self.shared);
+        let listener = Arc::clone(&self.shared.listener);
+        self.shared.runtime.spawn(Box::pin(async move {
             listener(&Change::Server);
             let Ok(result) = connecting.await else {
                 return;
             };
-            let Some(copy) = copy.upgrade() else {
+            let Some(shared) = copy.upgrade() else {
                 return;
             };
+            let copy = ServerCopy { shared };
             let connected = {
                 // Checked and installed under the link's lock: a disconnect or a new
                 // connection lands before or after, never in between.
-                let mut link = lock(&copy.link);
-                if copy.attempt.load(Ordering::SeqCst) != attempt {
+                let mut link = lock(&copy.shared.link);
+                if copy.shared.attempt.load(Ordering::SeqCst) != attempt {
                     return;
                 }
                 match result {
                     Ok(api) => {
-                        copy.mirror.connect(api.clone());
-                        *lock(&copy.api) = Some((attempt, api));
+                        copy.shared.mirror.connect(api.clone());
+                        *lock(&copy.shared.api) = Some((attempt, api));
                         *link = Link::Connected;
                         true
                     }
@@ -482,9 +501,9 @@ impl ServerCopy {
                         // No connection is left from before: a failed one never
                         // coexists with a live one.
                         *link = Link::Failed(reason);
-                        lock(&copy.api).take();
-                        lock(&copy.base).take();
-                        copy.mirror.disconnect();
+                        lock(&copy.shared.api).take();
+                        lock(&copy.shared.base).take();
+                        copy.shared.mirror.disconnect();
                         false
                     }
                 }
@@ -492,8 +511,8 @@ impl ServerCopy {
             if connected {
                 copy.refresh_base().await;
             }
-            copy.woken.notify_waiters();
-            (copy.listener)(&Change::Server);
+            copy.shared.woken.notify_waiters();
+            (copy.shared.listener)(&Change::Server);
         }));
     }
 
@@ -501,38 +520,39 @@ impl ServerCopy {
     /// offline. Told as a [`Change::Server`].
     pub fn disconnect(&self) {
         {
-            let mut link = lock(&self.link);
-            self.attempt.fetch_add(1, Ordering::SeqCst);
-            if let Some(connecting) = lock(&self.connecting).take() {
+            let mut link = lock(&self.shared.link);
+            self.shared.attempt.fetch_add(1, Ordering::SeqCst);
+            if let Some(connecting) = lock(&self.shared.connecting).take() {
                 connecting.abort();
             }
             *link = Link::Idle;
-            lock(&self.api).take();
-            lock(&self.base).take();
-            self.mirror.disconnect();
+            lock(&self.shared.api).take();
+            lock(&self.shared.base).take();
+            self.shared.mirror.disconnect();
         }
-        self.woken.notify_waiters();
+        self.shared.woken.notify_waiters();
         // From the runtime, as every change: never inside the app's own call.
-        let listener = Arc::clone(&self.listener);
-        self.runtime
+        let listener = Arc::clone(&self.shared.listener);
+        self.shared
+            .runtime
             .spawn(Box::pin(async move { listener(&Change::Server) }));
     }
 
     /// The server's connection, once made.
     pub fn api(&self) -> Option<ServerApi> {
-        lock(&self.api).clone().map(|(_, api)| api)
+        lock(&self.shared.api).clone().map(|(_, api)| api)
     }
 
     /// How the copy reaches its server.
     pub fn reach(&self) -> Reach {
-        match &*lock(&self.link) {
+        match &*lock(&self.shared.link) {
             Link::Idle => Reach::Disconnected,
             Link::Connecting => Reach::Connecting,
             Link::Failed(reason) => Reach::Offline {
                 reason: reason.clone(),
                 retry: true,
             },
-            Link::Connected => match self.mirror.status().connection {
+            Link::Connected => match self.shared.mirror.status().connection {
                 ConnectionState::Connected => Reach::Connected,
                 ConnectionState::Offline(reason) => Reach::Offline {
                     reason,
@@ -556,30 +576,36 @@ impl ServerCopy {
         let known = async || match library {
             // Connected, the library list was read: a library not in it is gone.
             Some(library) => {
-                matches!(self.mirror.library(library).await, Ok(Some(_)))
-                    || self.mirror.status().connection == ConnectionState::Connected
+                matches!(self.shared.mirror.library(library).await, Ok(Some(_)))
+                    || self.shared.mirror.status().connection == ConnectionState::Connected
             }
             None => {
-                !self.mirror.libraries().await.unwrap_or_default().is_empty()
-                    || self.mirror.status().connection == ConnectionState::Connected
+                !self
+                    .shared
+                    .mirror
+                    .libraries()
+                    .await
+                    .unwrap_or_default()
+                    .is_empty()
+                    || self.shared.mirror.status().connection == ConnectionState::Connected
             }
         };
         let wait = async {
             loop {
-                let woken = self.woken.notified();
+                let woken = self.shared.woken.notified();
                 if known().await || self.unreachable() {
                     return;
                 }
                 woken.await;
             }
         };
-        timeout(self.runtime.as_ref(), FIRST_WAIT, wait).await;
+        timeout(self.shared.runtime.as_ref(), FIRST_WAIT, wait).await;
     }
 
     /// The libraries in the sidebar's order ([`sort_libraries`]), hidden ones included
     /// (`hidden` set): an app shows those only once revealed.
     pub async fn libraries(&self) -> Result<Vec<ServerLibraryForRead>> {
-        let mut libraries = self.mirror.libraries().await?;
+        let mut libraries = self.shared.mirror.libraries().await?;
         sort_libraries(&mut libraries);
         Ok(libraries)
     }
@@ -587,7 +613,7 @@ impl ServerCopy {
     /// Whether a library syncs (queued or under way).
     pub fn syncing(&self, library: &str) -> bool {
         matches!(
-            self.mirror.status().libraries.get(library),
+            self.shared.mirror.status().libraries.get(library),
             Some(LibrarySyncState::Queued | LibrarySyncState::Syncing(_))
         )
     }
@@ -595,15 +621,15 @@ impl ServerCopy {
     /// What the sync of the library on screen, or of the others, is doing, for a
     /// status bar ([`text::sync_summary`]).
     pub fn sync_summary(&self, library: Option<&str>) -> Option<String> {
-        text::sync_summary(&self.mirror.status(), library)
+        text::sync_summary(&self.shared.mirror.status(), library)
     }
 
     /// The library the person is looking at, which syncs first; `None` for none. Only a
     /// change counts: setting it queues the library's sync again. Reads never set it, so
     /// several screens can read several libraries.
     pub fn focus(&self, library: Option<&str>) {
-        if self.mirror.priority().as_deref() != library {
-            self.mirror.set_priority(library);
+        if self.shared.mirror.priority().as_deref() != library {
+            self.shared.mirror.set_priority(library);
         }
     }
 
@@ -613,6 +639,7 @@ impl ServerCopy {
     pub async fn library(&self, library: &str) -> Result<LibraryView> {
         self.ready(Some(library)).await;
         let found = self
+            .shared
             .mirror
             .library(library)
             .await?
@@ -620,12 +647,12 @@ impl ServerCopy {
                 message: format!("No library {library} on this server."),
                 path: None,
             })?;
-        let state = self.mirror.status().libraries.get(library).cloned();
+        let state = self.shared.mirror.status().libraries.get(library).cloned();
         let syncing = matches!(
             state,
             Some(LibrarySyncState::Queued | LibrarySyncState::Syncing(_))
         );
-        let held = lock(&self.held).get(library).copied();
+        let held = lock(&self.shared.held).get(library).copied();
         let marks = held.map_or(0, |held| held.marks);
         let shown = match held {
             Some(held) if syncing => held,
@@ -635,7 +662,7 @@ impl ServerCopy {
                     // Nothing a `Change::Library` does not bring.
                     Some(held) if !held.syncing && held.count == count => held.revision,
                     _ => {
-                        let mut revision = lock(&self.revision);
+                        let mut revision = lock(&self.shared.revision);
                         *revision += 1;
                         *revision
                     }
@@ -654,9 +681,9 @@ impl ServerCopy {
             && (shown.big
                 || matches!(&state, Some(LibrarySyncState::Syncing(p))
                     if p.kind == SyncKind::Medias && p.total.unwrap_or(0) > BIG_SYNC)
-                || !self.mirror.synced_once(library).await?);
+                || !self.shared.mirror.synced_once(library).await?);
         {
-            let mut held = lock(&self.held);
+            let mut held = lock(&self.shared.held);
             // A mark that came during the reads above is kept.
             let current = held.get(library).map_or(marks, |held| held.marks);
             held.insert(
@@ -683,12 +710,15 @@ impl ServerCopy {
 
     /// How many medias a library has, from the copy.
     pub async fn count(&self, library: &str) -> Result<u64> {
-        self.mirror.count_medias(library, &grid_query()).await
+        self.shared
+            .mirror
+            .count_medias(library, &grid_query())
+            .await
     }
 
     /// One media of a library, from the copy: a cell an updated id names.
     pub async fn media(&self, library: &str, id: &str) -> Result<Option<MediaItem>> {
-        self.mirror.media(library, id).await
+        self.shared.mirror.media(library, id).await
     }
 
     /// `limit` medias of a library from position `offset`, in the grid's order
@@ -699,7 +729,8 @@ impl ServerCopy {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<MediaItem>> {
-        self.mirror
+        self.shared
+            .mirror
             .medias_at(library, &grid_query(), offset, limit)
             .await
     }
@@ -708,16 +739,16 @@ impl ServerCopy {
     /// changes. A failure is not kept: the next call reads them again.
     pub async fn names(&self, library: &str) -> Result<Arc<Names>> {
         let generation = {
-            let cache = lock(&self.names);
+            let cache = lock(&self.shared.names);
             if let Some(names) = cache.libraries.get(library) {
                 return Ok(Arc::clone(names));
             }
             cache.generation
         };
-        let people = self.mirror.people(library).await?;
-        let tags = self.mirror.tags(library).await?;
+        let people = self.shared.mirror.people(library).await?;
+        let tags = self.shared.mirror.tags(library).await?;
         let names = Arc::new(Names::new(people, tags));
-        lock(&self.names).keep(library, generation, &names);
+        lock(&self.shared.names).keep(library, generation, &names);
         Ok(names)
     }
 
@@ -725,32 +756,32 @@ impl ServerCopy {
     /// files are downloaded from (thumbnails, full-size photos, videos), the token in an
     /// `Authorization` header.
     pub fn base(&self) -> Option<AuthorizedUrl> {
-        lock(&self.base).clone()
+        lock(&self.shared.base).clone()
     }
 
     /// Sets the base URL and token (a fake server's).
     pub fn set_base(&self, base: AuthorizedUrl) {
-        *lock(&self.base) = Some(base);
+        *lock(&self.shared.base) = Some(base);
     }
 
     /// Reads the base URL and token again: the client renews the token as it nears its
     /// end. Without a connection, or past 10 seconds, nothing changes.
     pub async fn refresh_base(&self) {
-        let Some((attempt, api)) = lock(&self.api).clone() else {
+        let Some((attempt, api)) = lock(&self.shared.api).clone() else {
             return;
         };
         // A read of a connection replaced since (a new one, a disconnect) is dropped: it
         // would bring back the old server's address and token.
         let read = timeout(
-            self.runtime.as_ref(),
+            self.shared.runtime.as_ref(),
             BASE_WAIT,
             api.client().authorized_url("", &[]),
         );
         if let Some(Ok(mut base)) = read.await
-            && self.attempt.load(Ordering::SeqCst) == attempt
+            && self.shared.attempt.load(Ordering::SeqCst) == attempt
         {
             base.url = base.url.trim_end_matches('/').to_owned();
-            *lock(&self.base) = Some(base);
+            *lock(&self.shared.base) = Some(base);
         }
     }
 
@@ -760,7 +791,7 @@ impl ServerCopy {
         if let Some(api) = self.api() {
             // Without a new token, the current one stays: the caller tries again later.
             let renew = api.client().renew_token();
-            let _ = timeout(self.runtime.as_ref(), BASE_WAIT, renew).await;
+            let _ = timeout(self.shared.runtime.as_ref(), BASE_WAIT, renew).await;
         }
         self.refresh_base().await;
     }
@@ -779,9 +810,9 @@ impl ServerCopy {
         if fresh {
             self.renew_base().await;
         }
-        if let Some(api) = self.mirror.library_api(library)
+        if let Some(api) = self.shared.mirror.library_api(library)
             && let Some(Ok(url)) = timeout(
-                self.runtime.as_ref(),
+                self.shared.runtime.as_ref(),
                 BASE_WAIT,
                 api.media_url(media, query),
             )
