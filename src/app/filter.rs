@@ -261,7 +261,9 @@ impl Bounds {
 
 /// The rating scale of medias.
 pub const MAX_RATING: u8 = 10;
-/// The tag confidence the server assumes when none is given, in percent.
+/// The minimum tag confidence when a tag is picked and none is set, in percent. The
+/// server and the copy apply none without one: `query` always gives it, so a control
+/// can start at it.
 pub const DEFAULT_TAG_CONFIDENCE: u16 = 50;
 
 const MB: u64 = 1024 * 1024;
@@ -274,7 +276,8 @@ pub struct MediaFilter {
     pub text: String,
     /// Each must match (tags include their child tags).
     pub relations: Vec<NamedRelation>,
-    /// Minimum confidence of the tags matched, in percent; `None` for the server's.
+    /// Minimum confidence of the tags matched, in percent; `None` for
+    /// [`DEFAULT_TAG_CONFIDENCE`].
     /// Applies only with a tag.
     pub tag_confidence: Option<u16>,
     /// Ratings `min..=max` out of [`MAX_RATING`]; `None` for any, unrated included.
@@ -400,7 +403,7 @@ impl MediaFilter {
             }
         }
         if self.has_tags() {
-            query.tags_confidence = self.tag_confidence;
+            query.tags_confidence = Some(self.tag_confidence.unwrap_or(DEFAULT_TAG_CONFIDENCE));
         }
         // Ratings are compared inclusively.
         if let Some((min, max)) = self.rating {
@@ -429,8 +432,8 @@ mod tests {
     use time::{Date, Month};
 
     use super::{
-        Bounds, DayRange, KindFilter, MAX_RATING, MediaFilter, NamedRelation, Relation, SortKey,
-        Sorting, Token, utc_day_start,
+        Bounds, DEFAULT_TAG_CONFIDENCE, DayRange, KindFilter, MAX_RATING, MediaFilter,
+        NamedRelation, Relation, SortKey, Sorting, Token, utc_day_start,
     };
     use crate::types::media::{FileType, RsSort, SqlOrder};
 
@@ -499,6 +502,18 @@ mod tests {
         let query = filter.query(Sorting::default(), utc_day_start);
         assert_eq!(query.tags_confidence, None);
         assert!(filter.is_empty());
+    }
+
+    #[test]
+    fn a_tag_without_a_confidence_takes_the_default() {
+        let filter = MediaFilter {
+            relations: vec![named(Relation::Tag("t1".into()), "Beach")],
+            ..Default::default()
+        };
+        let query = filter.query(Sorting::default(), utc_day_start);
+        assert_eq!(query.tags_confidence, Some(DEFAULT_TAG_CONFIDENCE));
+        // The default needs no token.
+        assert_eq!(filter.tokens().len(), 1);
     }
 
     #[test]
