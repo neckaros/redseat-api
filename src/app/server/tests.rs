@@ -530,6 +530,12 @@ async fn a_shows_library_reads_as_a_catalog_and_its_pages() {
     let dir = TempDir::new();
     let mut library = sample_library("shows");
     library.info["type"] = json!("shows");
+    // m3, linked to S1E2, as a video: a photo is no episode's file.
+    let m3 = (library.medias.iter_mut())
+        .find(|m| m["id"] == "m3")
+        .unwrap();
+    m3["type"] = json!("video");
+    m3["mimetype"] = json!("video/mp4");
     let fake = FakeServer::new(vec![library, sample_library("photos")]);
     let (copy, _) = open(&dir).await;
     connect(&copy, &fake);
@@ -546,13 +552,13 @@ async fn a_shows_library_reads_as_a_catalog_and_its_pages() {
     assert_eq!(page.seasons.len(), 1);
     assert_eq!(page.play.as_ref().unwrap().label, "Play S1, E2");
     assert!(copy.show_page("shows", "nothing").await.unwrap().is_none());
-    // Its file is a photo: nothing a player plays.
     let episode = Playable::Episode {
         serie: "show".into(),
         season: 1,
         number: 2,
     };
-    assert!(copy.files("shows", &episode).await.unwrap().is_empty());
+    let files = copy.files("shows", &episode).await.unwrap();
+    assert_eq!(files.len(), 1, "its video");
 
     // Stopped early: it resumes there. Near the end: watched.
     (copy.record_playback("shows", &episode, 30_000, 1_000_000))

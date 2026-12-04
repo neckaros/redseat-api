@@ -784,12 +784,21 @@ impl Mirror {
             // the other apps; a person without a portrait shows initials instead.
             defaulting: !matches!(item, ItemImage::Person(_)),
         };
+        let mut version = item.version(&kind);
+        if let ItemImage::Episode(episode) = &item {
+            // Without a still, the server gives the series' card or background: a new
+            // one of those is another image too.
+            if let Some(serie) = self.serie(library, &episode.serie).await? {
+                let serie = &serie.item;
+                version = format!("{version}.{}.{}", serie.cardv, serie.backgroundv);
+            }
+        }
         let read = self
             .inner
             .cached_image(
                 library,
                 &item.key(&kind, &size),
-                item.version(&kind),
+                version,
                 |api| async move {
                     let image = match item {
                         ItemImage::Person(person) => {

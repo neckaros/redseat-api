@@ -1096,19 +1096,22 @@ impl MirrorStore for SqliteStore {
     }
 
     async fn file_links(&self, library: &str) -> Result<FileLinks> {
+        /// The video medias of links `l`, as `catalog::is_video` reads a media.
+        const VIDEO_JOIN: &str = "JOIN medias m ON m.library = l.library AND m.id = l.media              AND (m.type = 'video' OR json_extract(m.data, '$.mimetype') LIKE 'video/%')";
         let library = library.to_owned();
         self.read(move |conn| {
             let mut links = FileLinks::default();
-            let mut movies = conn.prepare_cached(
-                "SELECT DISTINCT movie FROM media_movies WHERE library = ?1",
-            )?;
+            // Only a video plays: a photo or a subtitle linked to a title is no file of it.
+            let mut movies = conn.prepare_cached(&format!(
+                "SELECT DISTINCT l.movie FROM media_movies l {VIDEO_JOIN} WHERE l.library = ?1",
+            ))?;
             for movie in movies.query_map([&library], |row| row.get::<_, String>(0))? {
                 links.movies.insert(movie?);
             }
             // A media linked to a series without an episode is no episode's file.
-            let mut episodes = conn.prepare_cached(
-                "SELECT serie, season, episode, episode_to FROM media_series                  WHERE library = ?1 AND season IS NOT NULL AND episode IS NOT NULL",
-            )?;
+            let mut episodes = conn.prepare_cached(&format!(
+                "SELECT l.serie, l.season, l.episode, l.episode_to FROM media_series l                  {VIDEO_JOIN} WHERE l.library = ?1 AND l.season IS NOT NULL                  AND l.episode IS NOT NULL",
+            ))?;
             let rows = episodes.query_map([&library], |row| {
                 Ok((
                     row.get::<_, String>(0)?,

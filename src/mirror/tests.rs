@@ -1910,6 +1910,24 @@ async fn caches_each_image_of_a_movie_or_an_episode_by_kind_and_size() {
         .await
         .unwrap();
     assert_eq!(still, Some(vec![2u8; 4]));
+    // Without a still of its own it is the series' card: a new card is a new image.
+    let still = || {
+        mirror.artwork(
+            lib(),
+            ItemImage::Episode(&episode),
+            ImageType::Still,
+            Some(ImageSize::Small),
+        )
+    };
+    still().await.unwrap();
+    let before = image_requests().len();
+    setup.fake.edit("lib", |l| {
+        l.series[0]["cardv"] = json!(5);
+        l.series[0]["modified"] = json!(20);
+    });
+    sync_again(mirror, "lib").await;
+    still().await.unwrap();
+    assert_eq!(image_requests().len(), before + 1, "asked again");
     // Offline, the cache answers.
     mirror.disconnect();
     assert_eq!(backdrop().await.unwrap(), Some(vec![1u8; 4]));
@@ -1917,14 +1935,24 @@ async fn caches_each_image_of_a_movie_or_an_episode_by_kind_and_size() {
 
 #[tokio::test]
 async fn file_links_say_which_movies_and_episodes_have_a_file() {
-    let setup = setup(vec![catalog_library("shows")], |_| {}).await;
+    let mut library = catalog_library("shows");
+    // m3, a photo, is linked to the film and to S1E2: no file of theirs. m4 is a video.
+    let mut video = media(
+        "m4",
+        400,
+        json!({"series": [{"id": "show", "season": 1, "episode": 1}]}),
+    );
+    video["type"] = json!("video");
+    video["mimetype"] = json!("video/mp4");
+    library.medias.push(video);
+    let setup = setup(vec![library], |_| {}).await;
     let mirror = &setup.mirror;
     mirror.connect(server_api(setup.fake.clone()));
     synced(mirror, "lib", None).await;
     let links = mirror.file_links(lib()).await.unwrap();
-    assert_eq!(links.movies, ["film".to_owned()].into());
-    assert!(links.has_episode("show", 1, 2));
-    assert!(!links.has_episode("show", 1, 1) && !links.has_episode("other", 1, 2));
+    assert!(links.movies.is_empty(), "only a photo: {:?}", links.movies);
+    assert!(links.has_episode("show", 1, 1));
+    assert!(!links.has_episode("show", 1, 2) && !links.has_episode("other", 1, 1));
 }
 
 #[tokio::test]
