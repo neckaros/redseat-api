@@ -29,6 +29,11 @@ jobs:
         run: cargo test --all-features --locked
       - name: Clippy
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - name: Check features apart (the mirror without SQLite, the app helpers alone)
+        run: |
+          cargo check --locked --no-default-features --features mirror
+          cargo check --locked --no-default-features --features app
+          cargo check --locked --no-default-features --features app,mirror
       - name: Verify package contents
         run: cargo publish --dry-run --locked
 

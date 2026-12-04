@@ -1,4 +1,4 @@
-//! What the mirror stores, behind [`MirrorStore`]: SQLite ([`super::SqliteStore`]) on
+//! What the mirror stores, behind [`MirrorStore`]: SQLite (`SqliteStore`, feature `sqlite`) on
 //! native targets; another backend (IndexedDB) can implement the same trait.
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -21,11 +21,14 @@
 //! app's [`Runtime`](crate::mirror::Runtime), as the mirror does.
 
 pub mod details;
+#[cfg(feature = "mirror")]
 mod server;
 pub mod text;
 mod tokens;
 
+#[cfg(feature = "mirror")]
 pub use crate::mirror::{ItemIds, SyncKind};
+#[cfg(feature = "mirror")]
 pub use server::{
     BIG_SYNC, BURST, Change, FIRST_WAIT, Ids, LibraryView, MAX_IDS, OnChange, Reach, ServerCopy,
     grid_query, media_file_url, sort_libraries, thumb_url,

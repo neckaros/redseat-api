@@ -19,14 +19,18 @@ js = ["dep:web-time", "redseat-crypto/wasm_js"]
 desktop-auth = ["http", "dep:tokio", "dep:sha2", "dep:getrandom"]
 # `open_browser` helper for the desktop sign-in.
 open-browser = ["desktop-auth", "dep:webbrowser"]
-# A local copy of a server's libraries, kept in sync, read offline. On native targets it
-# comes with SQLite, thumbnail files and tokio; on wasm the app gives its own storage and
-# runtime (`Mirror::with_parts`).
-mirror = ["dep:rusqlite", "dep:tokio"]
-# The state apps show, shared by every Redseat app: the session, a server through its
-# local copy (connection, libraries, a library's count and sync, its medias in the
-# grid's order) and what the screens say about them. Builds on `mirror`.
-app = ["mirror"]
+# A local copy of a server's libraries, kept in sync, read offline: the sync engine and
+# its storage traits (`MirrorStore`, `ThumbStore`, `Runtime`). The app gives the storage
+# (`Mirror::with_parts`), or takes ours with `sqlite`. On native targets, thumbnail
+# files and tokio come with it.
+mirror = ["dep:tokio"]
+# Our storage for the mirror: SQLite (bundled), `Mirror::open` and `ServerCopy::open`.
+# Leave it out to store the copy elsewhere (the host's SQLite, IndexedDB...). Native only.
+sqlite = ["mirror", "dep:rusqlite"]
+# What every Redseat app shows: `details`, `text` and `TokenStore`, with no other
+# dependency. With `mirror`, also a server through its local copy (`ServerCopy`: the
+# connection, libraries, a library's count and sync, changes by kind).
+app = []
 
 [dependencies]
 # Shared with the server, so client and server compile against the same types and crypto.

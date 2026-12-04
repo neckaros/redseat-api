@@ -88,9 +88,12 @@ let tags = call.parse(response)?;                        // any status: 401 is E
 - Files come as the server sends them: in an encrypted library, decrypt a thumbnail (`get_thumb_raw`) or a file (`get_media_file`) with `library::decrypt_media_data`.
 - Async only: the URLs with a token (`media_url`, `channel_*_url`) and the share URLs (they need the transport's base URL), `set_passphrase` (several requests and a check), `get_thumb` and `get_media` (a call then the decryption), reading encrypted media by ranges, the event and search streams, the mirror and the Google desktop sign-in.
 
-## Mirror (feature `mirror`)
+## Mirror (features `mirror` and `sqlite`)
 
-A local SQLite copy of a server's libraries, kept in sync in the background and read at once, offline too, like the Redseat phone app does.
+A local copy of a server's libraries, kept in sync in the background and read at once, offline too, like the Redseat phone app does.
+
+- `mirror` is the sync engine and its storage traits: `MirrorStore` (the items), `ThumbStore` (thumbnail bytes) and `Runtime` (tasks and timers). An app can store the copy anywhere (the host's SQLite, IndexedDB...) with `Mirror::with_parts`.
+- `sqlite` adds ours: `SqliteStore` (bundled SQLite), `Mirror::open` and `ServerCopy::open`. Leave it out when the app links its own SQLite, so one build never carries two.
 
 ```rust
 use redseat_api::mirror::{Mirror, MirrorEvent, MirrorOptions};
@@ -118,7 +121,7 @@ mirror.disconnect();                             // sign-out: stop syncing, keep
 
 ## App state (feature `app`)
 
-The state every Redseat app shows, so each app (GPUI on desktop, Exact, native mobile apps through bindings) only draws it. Apps read it, and read it again when a `Change` says it changed.
+The state every Redseat app shows, so each app (GPUI on desktop, Exact, native mobile apps through bindings) only draws it. Apps read it, and read it again when a `Change` says it changed. `app` alone is `details`, `text` and `TokenStore`, with no other dependency; `ServerCopy` comes with `mirror` (and `ServerCopy::open` with `sqlite`).
 
 ```rust
 use redseat_api::app::{Change, Reach, ServerCopy};

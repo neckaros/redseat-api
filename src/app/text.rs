@@ -2,6 +2,7 @@
 //! and the cloud's errors.
 
 use crate::error::{Error, ErrorKind};
+#[cfg(feature = "mirror")]
 use crate::mirror::{LibrarySyncState, MirrorStatus, SyncKind};
 
 /// A video's duration as its badge shows it: `m:ss`, or `h:mm:ss` past an hour.
@@ -43,6 +44,7 @@ pub fn initials(name: &str) -> String {
 }
 
 /// What a kind of item is called in the sync's progress.
+#[cfg(feature = "mirror")]
 fn kind_name(kind: SyncKind) -> &'static str {
     match kind {
         SyncKind::Deleted => "deletions",
@@ -52,6 +54,7 @@ fn kind_name(kind: SyncKind) -> &'static str {
 
 /// What the sync of a library is doing, for a progress panel, with its progress in
 /// percent when the server gave a total.
+#[cfg(feature = "mirror")]
 pub fn sync_progress(sync: Option<&LibrarySyncState>) -> (String, Option<f64>) {
     match sync {
         Some(LibrarySyncState::Syncing(progress)) => {
@@ -75,6 +78,7 @@ pub fn sync_progress(sync: Option<&LibrarySyncState>) -> (String, Option<f64>) {
 
 /// What the sync of the library on screen, or of the others, is doing, in a few words
 /// for a status bar. `None` when nothing syncs.
+#[cfg(feature = "mirror")]
 pub fn sync_summary(status: &MirrorStatus, library: Option<&str>) -> Option<String> {
     if let Some(LibrarySyncState::Syncing(progress)) =
         library.and_then(|id| status.libraries.get(id))
@@ -109,6 +113,7 @@ pub fn cloud_error(error: &Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "mirror")]
     use crate::mirror::{ConnectionState, SyncProgress};
 
     #[test]
@@ -134,6 +139,7 @@ mod tests {
         assert_eq!(initials(""), "");
     }
 
+    #[cfg(feature = "mirror")]
     fn syncing(library: &str, fetched: u64, total: Option<u64>) -> LibrarySyncState {
         LibrarySyncState::Syncing(SyncProgress {
             library: library.into(),
@@ -144,6 +150,7 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "mirror")]
     #[test]
     fn a_sync_says_how_far_it_is() {
         assert_eq!(
@@ -157,6 +164,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "mirror")]
     #[test]
     fn summarizes_the_sync() {
         let mut status = MirrorStatus {

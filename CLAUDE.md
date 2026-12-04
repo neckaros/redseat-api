@@ -32,7 +32,7 @@ Used by `C:\Devs\redseat_gpui` (desktop app) and meant to be embedded in other a
 | `direct` | `api-http/src/direct.ts` | Server address candidates and probing |
 | `http` (feature `http`) | `api-http/src/http-transport.ts`, `client.ts` | reqwest + rustls transport, `connect` picks the address |
 | `google` (feature `desktop-auth`, native only) | none | Google sign-in in the browser: loopback redirect, PKCE |
-| `mirror` (feature `mirror`) | phone app `redseat-gallery/packages/core/src/services/sync.ts`, `sse-sync.ts`, `db/migrations.ts` | Local SQLite copy of a server's libraries: background sync with a priority library, live events, local reads, thumbnail disk cache. SQLite, files and tokio on native targets; on another runtime or on wasm, the app gives the storage and the runtime. See "Mirror" below |
+| `mirror` (features `mirror`, `sqlite`) | phone app `redseat-gallery/packages/core/src/services/sync.ts`, `sse-sync.ts`, `db/migrations.ts` | Local copy of a server's libraries: background sync with a priority library, live events, local reads, thumbnail disk cache. `mirror` is the engine and the storage traits; `sqlite` adds `SqliteStore`, `Mirror::open` and `ServerCopy::open` (native). Without `sqlite`, the app gives the storage (`Mirror::with_parts`); tests that use the fake server need `sqlite`. See "Mirror" below |
 | `app` (feature `app`) | `redseat-exact/data/src` (`grid.rs`, `session.rs`, `viewer.rs`) and `redseat_gpui` (`workspace.rs`, `photo_grid.rs`, `viewer/details.rs`) | The state every app shows: `ServerCopy` (a server through its mirror: background connection, `Reach`, sidebar order, `LibraryView` held still while syncing, grid order, names, file locations, changes grouped over 250 ms to a listener closure, `focus`; a `Clone` handle), `TokenStore`, `details` rows, `text` (what screens say). See "App state" below |
 
 Media files: `media_url` gives a URL and the server token (`AuthorizedUrl`) for players that stream with HTTP range requests; it needs a transport with `Transport::http_base_url`. In an encrypted (`crypt`) library the server sends the file after its header and thumb: fetch it whole with `get_media`, which decrypts it, or read it by ranges with `open_encrypted_media` (servers with range support for encrypted files, redseat_rust #75).
@@ -94,8 +94,10 @@ Every one-request call is written once, as a builder in a `calls` module (`serve
 ## Commands
 
 ```bash
-cargo test
+cargo test --all-features
 cargo clippy --all-targets --all-features -- -D warnings
+cargo check --no-default-features --features mirror        # the engine without SQLite
+cargo check --no-default-features --features app           # the helpers alone
 cargo fmt --check
 cargo check --target wasm32-unknown-unknown --no-default-features --features js
 cargo check --target wasm32-unknown-unknown --no-default-features --features http

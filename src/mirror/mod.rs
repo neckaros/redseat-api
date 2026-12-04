@@ -26,13 +26,13 @@
 //!   library catches up.
 
 pub(crate) mod runtime;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 mod sqlite;
 mod store;
 mod sync;
 mod thumbs;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 pub(crate) mod tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -46,7 +46,7 @@ use tokio::sync::{Notify, broadcast};
 #[cfg(not(target_arch = "wasm32"))]
 pub use runtime::TokioRuntime;
 pub use runtime::{BoxFuture, Runtime};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 pub use sqlite::{SCHEMA_VERSION, SqliteStore};
 pub use store::{
     Changes, ItemIds, MirrorStore, Removal, SyncKind, SyncState, ThumbRecord, Written,
@@ -301,7 +301,7 @@ fn not_connected() -> Error {
 impl Mirror {
     /// Opens (or creates) the mirror at `options.path`, on tokio. Its data reads at
     /// once, without a connection.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
     pub async fn open(options: MirrorOptions) -> Result<Mirror> {
         let path = options.path.clone();
         let store = tokio::task::spawn_blocking(move || SqliteStore::open(&path))
@@ -358,7 +358,7 @@ impl Mirror {
 
     /// Removes the local data of a mirror (its database and thumbnails) that is not
     /// open: what [`Self::open`] made at `path`.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
     pub async fn delete_local_data(path: &Path) -> Result<()> {
         let storage = |e: std::io::Error| Error::storage(format!("local copy: {e}"));
         for suffix in ["", "-wal", "-shm"] {

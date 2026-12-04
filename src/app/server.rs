@@ -369,7 +369,7 @@ impl Drop for Shared {
 impl ServerCopy {
     /// Opens the copy at `options.path` on the tokio runtime this is called in (native
     /// targets). Its reads answer at once; [`Self::connect`] keeps it in sync.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
     pub async fn open(
         options: crate::mirror::MirrorOptions,
         listener: impl OnChange,
@@ -909,5 +909,5 @@ async fn follow(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests;
