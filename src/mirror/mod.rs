@@ -257,6 +257,8 @@ struct State {
     connecting: bool,
     libraries: Vec<ServerLibraryForRead>,
     keys: HashMap<String, Key>,
+    /// The text keys of the same libraries: their names (see `app::reveal`).
+    text_keys: HashMap<String, Key>,
     pending: VecDeque<String>,
     running: HashSet<String>,
     /// Asked again while running: synced once more after.
@@ -536,7 +538,12 @@ impl Mirror {
         if let Some(api) = self.inner.api(library) {
             api.set_key(key);
         }
-        self.inner.lock().keys.insert(library.to_owned(), key);
+        let mut state = self.inner.lock();
+        state.keys.insert(library.to_owned(), key);
+        state.text_keys.insert(
+            library.to_owned(),
+            redseat_crypto::derive_text_key(passphrase),
+        );
         Ok(())
     }
 
@@ -711,6 +718,13 @@ impl Mirror {
     /// The books of a library, by name, with their relations.
     pub async fn books(&self, library: &str) -> Result<Vec<ItemWithRelations<Book>>> {
         self.items(library, SyncKind::Books, None).await
+    }
+
+    /// The text key of an encrypted library whose passphrase is set: what decrypts
+    /// its names (see `app::reveal`).
+    #[cfg(feature = "app")]
+    pub(crate) fn text_key(&self, library: &str) -> Option<Key> {
+        self.inner.lock().text_keys.get(library).copied()
     }
 
     /// The thumbnail of a media: from the disk cache, or fetched and cached. Decrypted
@@ -1034,6 +1048,7 @@ impl Inner {
             for id in &removed {
                 state.statuses.remove(id);
                 state.keys.remove(id);
+                state.text_keys.remove(id);
                 state.pending.retain(|l| l != id);
             }
             state.libraries = libraries;
@@ -1087,6 +1102,7 @@ impl Inner {
             state.libraries.retain(|l| l.id != library);
             state.statuses.remove(library);
             state.keys.remove(library);
+            state.text_keys.remove(library);
             state.pending.retain(|l| l != library);
             if let Some(connection) = state.connection.as_mut() {
                 connection.apis.remove(library);

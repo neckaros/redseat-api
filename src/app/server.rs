@@ -11,6 +11,7 @@ use futures_util::future::{AbortHandle, Either, abortable, select};
 use tokio::sync::{Notify, broadcast};
 
 use super::details::Names;
+use super::reveal::Reveal;
 use super::text;
 use crate::client::AuthorizedUrl;
 use crate::error::{Error, Result};
@@ -723,7 +724,8 @@ impl ServerCopy {
 
     /// One media of a library, from the copy: a cell an updated id names.
     pub async fn media(&self, library: &str, id: &str) -> Result<Option<MediaItem>> {
-        self.shared.mirror.media(library, id).await
+        let media = self.shared.mirror.media(library, id).await?;
+        Ok(self.reveal(library, media))
     }
 
     /// `limit` medias of a library matching `query` from position `offset`, in its
@@ -735,26 +737,29 @@ impl ServerCopy {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<MediaItem>> {
-        self.shared
-            .mirror
+        let medias = (self.shared.mirror)
             .medias_at(library, query, offset, limit)
-            .await
+            .await?;
+        Ok(self.reveal(library, medias))
     }
 
     /// What a media is linked to (people, tags, series and episode, movies, books),
     /// from the copy: what a zoomed media shows.
     pub async fn related(&self, library: &str, media: &MediaItem) -> Result<Related> {
-        self.shared.mirror.related(library, media).await
+        let related = self.shared.mirror.related(library, media).await?;
+        Ok(self.reveal(library, related))
     }
 
     /// The people of a library, by name, from the copy.
     pub async fn people(&self, library: &str) -> Result<Vec<Person>> {
-        self.shared.mirror.people(library).await
+        let items = self.shared.mirror.people(library).await?;
+        Ok(self.reveal(library, items))
     }
 
     /// One person of a library, from the copy.
     pub async fn person(&self, library: &str, id: &str) -> Result<Option<Person>> {
-        self.shared.mirror.person(library, id).await
+        let items = self.shared.mirror.person(library, id).await?;
+        Ok(self.reveal(library, items))
     }
 
     /// A small image of a person or a series (portrait, poster) for a list or a
@@ -766,22 +771,26 @@ impl ServerCopy {
 
     /// The tags of a library, by name, from the copy.
     pub async fn tags(&self, library: &str) -> Result<Vec<Tag>> {
-        self.shared.mirror.tags(library).await
+        let items = self.shared.mirror.tags(library).await?;
+        Ok(self.reveal(library, items))
     }
 
     /// One tag of a library, from the copy.
     pub async fn tag(&self, library: &str, id: &str) -> Result<Option<Tag>> {
-        self.shared.mirror.tag(library, id).await
+        let items = self.shared.mirror.tag(library, id).await?;
+        Ok(self.reveal(library, items))
     }
 
     /// The series of a library, by name, from the copy.
     pub async fn series(&self, library: &str) -> Result<Vec<ItemWithRelations<Serie>>> {
-        self.shared.mirror.series(library).await
+        let items = self.shared.mirror.series(library).await?;
+        Ok(self.reveal(library, items))
     }
 
     /// One series of a library, from the copy.
     pub async fn serie(&self, library: &str, id: &str) -> Result<Option<ItemWithRelations<Serie>>> {
-        self.shared.mirror.serie(library, id).await
+        let items = self.shared.mirror.serie(library, id).await?;
+        Ok(self.reveal(library, items))
     }
 
     /// The episodes of a library (of one series when `serie` is given), by series,
@@ -797,22 +806,26 @@ impl ServerCopy {
 
     /// The movies of a library, by name, from the copy.
     pub async fn movies(&self, library: &str) -> Result<Vec<ItemWithRelations<Movie>>> {
-        self.shared.mirror.movies(library).await
+        let items = self.shared.mirror.movies(library).await?;
+        Ok(self.reveal(library, items))
     }
 
     /// One movie of a library, from the copy.
     pub async fn movie(&self, library: &str, id: &str) -> Result<Option<ItemWithRelations<Movie>>> {
-        self.shared.mirror.movie(library, id).await
+        let items = self.shared.mirror.movie(library, id).await?;
+        Ok(self.reveal(library, items))
     }
 
     /// The books of a library, by name, from the copy.
     pub async fn books(&self, library: &str) -> Result<Vec<ItemWithRelations<Book>>> {
-        self.shared.mirror.books(library).await
+        let items = self.shared.mirror.books(library).await?;
+        Ok(self.reveal(library, items))
     }
 
     /// One book of a library, from the copy.
     pub async fn book(&self, library: &str, id: &str) -> Result<Option<ItemWithRelations<Book>>> {
-        self.shared.mirror.book(library, id).await
+        let items = self.shared.mirror.book(library, id).await?;
+        Ok(self.reveal(library, items))
     }
 
     /// The names of a library's people and tags, from the copy, kept until the library
@@ -825,11 +838,20 @@ impl ServerCopy {
             }
             cache.generation
         };
-        let people = self.shared.mirror.people(library).await?;
-        let tags = self.shared.mirror.tags(library).await?;
+        let people = self.people(library).await?;
+        let tags = self.tags(library).await?;
         let names = Arc::new(Names::new(people, tags));
         lock(&self.shared.names).keep(library, generation, &names);
         Ok(names)
+    }
+
+    /// `value` with the names of an encrypted library decrypted, once its passphrase is
+    /// set (see [`Reveal`]); as stored otherwise.
+    fn reveal<T: Reveal>(&self, library: &str, mut value: T) -> T {
+        if let Some(key) = self.shared.mirror.text_key(library) {
+            value.reveal(&key);
+        }
+        value
     }
 
     /// The server's base URL (no trailing slash) and a token, once connected: where

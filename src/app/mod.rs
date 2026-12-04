@@ -25,6 +25,8 @@
 pub mod details;
 pub mod filter;
 #[cfg(feature = "mirror")]
+mod reveal;
+#[cfg(feature = "mirror")]
 mod server;
 pub mod text;
 mod tokens;
