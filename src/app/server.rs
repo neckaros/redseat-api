@@ -295,11 +295,13 @@ impl Held {
 }
 
 /// The names read per library, until it changes. `generation` counts the changes, so a
-/// read that a change overtook is not kept.
+/// read that a change overtook is not kept. Each is kept with whether its library was
+/// unlocked (its text key known): names read while locked are still encrypted, and
+/// are read again once it is.
 #[derive(Default)]
 struct NamesCache {
     generation: u64,
-    libraries: HashMap<String, Arc<Names>>,
+    libraries: HashMap<String, (bool, Arc<Names>)>,
 }
 
 impl NamesCache {
@@ -314,11 +316,18 @@ impl NamesCache {
         }
     }
 
-    /// Keeps names read from `generation` on, unless a change came since: they may be
-    /// stale.
-    fn keep(&mut self, library: &str, generation: u64, names: &Arc<Names>) {
+    /// The names kept for a library, read while it was `unlocked` as it is now.
+    fn get(&self, library: &str, unlocked: bool) -> Option<Arc<Names>> {
+        (self.libraries.get(library))
+            .filter(|(kept_unlocked, _)| *kept_unlocked == unlocked)
+            .map(|(_, names)| Arc::clone(names))
+    }
+
+    /// Keeps names read from `generation` on, while the library was `unlocked`, unless
+    /// a change came since: they may be stale.
+    fn keep(&mut self, library: &str, generation: u64, unlocked: bool, names: &Arc<Names>) {
         if self.generation == generation {
-            self.libraries.insert(library.to_owned(), Arc::clone(names));
+            (self.libraries).insert(library.to_owned(), (unlocked, Arc::clone(names)));
         }
     }
 }
@@ -829,19 +838,21 @@ impl ServerCopy {
     }
 
     /// The names of a library's people and tags, from the copy, kept until the library
-    /// changes. A failure is not kept: the next call reads them again.
+    /// changes or is unlocked (its passphrase set: they come decrypted). A failure is
+    /// not kept: the next call reads them again.
     pub async fn names(&self, library: &str) -> Result<Arc<Names>> {
+        let unlocked = self.shared.mirror.text_key(library).is_some();
         let generation = {
             let cache = lock(&self.shared.names);
-            if let Some(names) = cache.libraries.get(library) {
-                return Ok(Arc::clone(names));
+            if let Some(names) = cache.get(library, unlocked) {
+                return Ok(names);
             }
             cache.generation
         };
         let people = self.people(library).await?;
         let tags = self.tags(library).await?;
         let names = Arc::new(Names::new(people, tags));
-        lock(&self.shared.names).keep(library, generation, &names);
+        lock(&self.shared.names).keep(library, generation, unlocked, &names);
         Ok(names)
     }
 
