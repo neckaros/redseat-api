@@ -784,7 +784,7 @@ impl Mirror {
             // the other apps; a person without a portrait shows initials instead.
             defaulting: !matches!(item, ItemImage::Person(_)),
         };
-        let mut version = item.version(&kind);
+        let mut version = item.version();
         if let ItemImage::Episode(episode) = &item {
             // Without a still, the server gives the series' card or background: a new
             // one of those is another image too.
@@ -855,19 +855,19 @@ pub enum ItemImage<'a> {
 
 impl ItemImage<'_> {
     /// The version of its image of `kind`: raised by the server with each new one.
-    fn version(&self, kind: &ImageType) -> String {
-        let (poster, background, card) = match self {
-            ItemImage::Person(person) => (u64::from(person.posterv), 0, 0),
-            ItemImage::Serie(serie) => (serie.posterv, serie.backgroundv, serie.cardv),
-            ItemImage::Movie(movie) => (movie.posterv, movie.backgroundv, movie.cardv),
+    /// A series' or a movie's follows all three of its images: without the one asked,
+    /// the server gives another (`defaulting`), so a new one of any may change it.
+    fn version(&self) -> String {
+        match self {
+            ItemImage::Person(person) => person.posterv.to_string(),
+            ItemImage::Serie(serie) => {
+                format!("{}.{}.{}", serie.posterv, serie.backgroundv, serie.cardv)
+            }
+            ItemImage::Movie(movie) => {
+                format!("{}.{}.{}", movie.posterv, movie.backgroundv, movie.cardv)
+            }
             // No version of its own: a change of the episode may bring a new still.
-            ItemImage::Episode(episode) => return episode.modified.to_string(),
-        };
-        match kind {
-            ImageType::Background => background.to_string(),
-            // Without a card, the server gives the background.
-            ImageType::Card => format!("{card}.{background}"),
-            _ => poster.to_string(),
+            ItemImage::Episode(episode) => episode.modified.to_string(),
         }
     }
 

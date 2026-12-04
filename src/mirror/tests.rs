@@ -1931,6 +1931,18 @@ async fn caches_each_image_of_a_movie_or_an_episode_by_kind_and_size() {
     // Offline, the cache answers.
     mirror.disconnect();
     assert_eq!(backdrop().await.unwrap(), Some(vec![1u8; 4]));
+
+    // The server gives another image for a missing one: a new poster may be the
+    // background, which is asked again.
+    mirror.connect(server_api(setup.fake.clone()));
+    let before = image_requests().len();
+    let mut with_poster = film.clone();
+    with_poster.posterv = 1;
+    let item = ItemImage::Movie(&with_poster);
+    (mirror.artwork(lib(), item, ImageType::Background, None))
+        .await
+        .unwrap();
+    assert_eq!(image_requests().len(), before + 1);
 }
 
 #[tokio::test]
@@ -1953,6 +1965,34 @@ async fn file_links_say_which_movies_and_episodes_have_a_file() {
     assert!(links.movies.is_empty(), "only a photo: {:?}", links.movies);
     assert!(links.has_episode("show", 1, 1));
     assert!(!links.has_episode("show", 1, 2) && !links.has_episode("other", 1, 1));
+}
+
+#[tokio::test]
+async fn a_write_never_lowers_a_rows_generation() {
+    let setup = setup(vec![catalog_library("movies")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let generation = || {
+        let conn = rusqlite::Connection::open(&setup.path).unwrap();
+        conn.query_row("SELECT gen FROM movies WHERE id = 'film'", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let synced_at = generation();
+    assert!(synced_at > 0);
+
+    // A refresh that read generation 0 before the sync: changed, then the same again
+    // (only stamped). A full sweep of the sync's generation would remove the film.
+    let mut film = mirror.movie(lib(), "film").await.unwrap().unwrap();
+    film.item.progress = Some(1_000);
+    for _ in 0..2 {
+        (mirror.inner.write("lib", 0, Changes::movie(film.clone())))
+            .await
+            .unwrap();
+        assert_eq!(generation(), synced_at);
+    }
 }
 
 #[tokio::test]

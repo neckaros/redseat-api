@@ -290,9 +290,12 @@ fn upsert(
     let mut columns = vec!["library", "id", "name", "modified", "gen", "data"];
     columns.extend(row.extra.iter().map(|(name, _)| *name));
     let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("?{i}")).collect();
-    let updates: Vec<String> = columns[2..]
-        .iter()
-        .map(|c| format!("{c} = excluded.{c}"))
+    // The stamp only goes up: see `MirrorStore::apply`.
+    let updates: Vec<String> = (columns[2..].iter())
+        .map(|&c| match c {
+            "gen" => format!("gen = MAX({table}.gen, excluded.gen)"),
+            c => format!("{c} = excluded.{c}"),
+        })
         .collect();
     let sql = format!(
         "INSERT INTO {table} ({}) VALUES ({}) ON CONFLICT(library, id) DO UPDATE SET {} \
@@ -315,7 +318,7 @@ fn upsert(
     let written = tx.prepare_cached(&sql)?.execute(params_from_iter(values))? > 0;
     if !written {
         tx.prepare_cached(&format!(
-            "UPDATE {table} SET gen = ?1 WHERE library = ?2 AND id = ?3"
+            "UPDATE {table} SET gen = MAX(gen, ?1) WHERE library = ?2 AND id = ?3"
         ))?
         .execute(params![generation, library, row.id])?;
         return Ok(Upsert::Kept);

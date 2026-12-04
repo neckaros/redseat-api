@@ -261,6 +261,8 @@ pub trait MirrorStore: crate::transport::MaybeSend {
 
     /// Writes items, stamped with `generation`. An item older (by `modified`) than the
     /// stored one only gets the stamp: a live event may have brought a newer version.
+    /// A stamp never goes down: a write that read an older generation (a refresh that
+    /// started before a full sync) must not leave a row for that sync to sweep.
     /// Returns the ids written and removed (not the ones only stamped).
     async fn apply(&self, library: &str, generation: i64, changes: Changes) -> Result<Written>;
     /// Removes the items of `kind` stamped before `generation`, after a full sync of
