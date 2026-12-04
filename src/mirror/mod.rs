@@ -639,6 +639,13 @@ impl Mirror {
         self.inner.store.count_medias(library, query).await
     }
 
+    /// Whether a library's medias were synced in full once: until then, its first sync
+    /// is still copying it.
+    pub async fn synced_once(&self, library: &str) -> Result<bool> {
+        let state = self.inner.store.sync_state(library).await?;
+        Ok(state.is_some_and(|s| s.watermarks.contains_key(&SyncKind::Medias)))
+    }
+
     /// A media by id.
     pub async fn media(&self, library: &str, id: &str) -> Result<Option<MediaItem>> {
         self.inner.store.media(library, id).await

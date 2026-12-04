@@ -261,8 +261,9 @@ enum Upsert {
     Kept,
 }
 
-/// Writes an item unless the stored one is newer; the stored one then only gets the
-/// stamp.
+/// Writes an item unless the stored one is newer or the same (a sync's pages overlap,
+/// a repair sync reads everything again); the stored one then only gets the stamp, and
+/// is not reported as updated.
 fn upsert(
     tx: &Transaction<'_>,
     table: &str,
@@ -284,7 +285,8 @@ fn upsert(
         .collect();
     let sql = format!(
         "INSERT INTO {table} ({}) VALUES ({}) ON CONFLICT(library, id) DO UPDATE SET {} \
-         WHERE excluded.modified >= {table}.modified",
+         WHERE excluded.modified > {table}.modified \
+         OR (excluded.modified = {table}.modified AND excluded.data IS NOT {table}.data)",
         columns.join(", "),
         placeholders.join(", "),
         updates.join(", ")

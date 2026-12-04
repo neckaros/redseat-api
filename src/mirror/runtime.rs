@@ -55,27 +55,34 @@ impl Runtime for tokio::runtime::Handle {
     }
 
     /// The timer runs on the runtime, so the future can be awaited on any executor.
+    /// Dropped early (a timeout that did not fire), it stops the timer.
     fn sleep(&self, duration: Duration) -> BoxFuture<()> {
-        let (done, ended) = tokio::sync::oneshot::channel();
-        tokio::runtime::Handle::spawn(self, async move {
-            tokio::time::sleep(duration).await;
-            let _ = done.send(());
-        });
+        /// Stops the timer's task when the sleep is dropped.
+        struct Timer(tokio::task::JoinHandle<()>);
+        impl Drop for Timer {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let mut timer = Timer(tokio::runtime::Handle::spawn(
+            self,
+            tokio::time::sleep(duration),
+        ));
         Box::pin(async move {
-            let _ = ended.await;
+            let _ = (&mut timer.0).await;
         })
     }
 }
 
 /// A background task of the mirror. Dropping it leaves the task running.
-pub(super) struct Task {
+pub(crate) struct Task {
     abort: AbortHandle,
     finished: Arc<AtomicBool>,
 }
 
 impl Task {
     /// Stops the task at its next wait.
-    pub(super) fn abort(&self) {
+    pub(crate) fn abort(&self) {
         self.abort.abort();
     }
 
@@ -86,7 +93,7 @@ impl Task {
 }
 
 /// Runs `future` in the background as a task that can be stopped.
-pub(super) fn spawn(runtime: &dyn Runtime, future: BoxFuture<()>) -> Task {
+pub(crate) fn spawn(runtime: &dyn Runtime, future: BoxFuture<()>) -> Task {
     let (abort, registration) = AbortHandle::new_pair();
     let finished = Arc::new(AtomicBool::new(false));
     let ended = finished.clone();

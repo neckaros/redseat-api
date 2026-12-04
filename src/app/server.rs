@@ -15,7 +15,7 @@ use super::text;
 use crate::client::AuthorizedUrl;
 use crate::error::{Error, Result};
 use crate::library::MediaItem;
-use crate::mirror::runtime::timeout;
+use crate::mirror::runtime::{Task, spawn, timeout};
 use crate::mirror::{
     BoxFuture, ConnectionState, ItemIds, LibrarySyncState, Mirror, MirrorEvent, Runtime, SyncKind,
 };
@@ -68,8 +68,10 @@ pub enum Change {
     /// A library: its count or its sync ([`ServerCopy::library`]), and the items of
     /// each kind that changed (`items`; empty when only its sync moved on).
     ///
-    /// A grid can patch its cells from the ids: an updated media keeps its place
-    /// unless its date changed; an added or removed one moves those after it. While the
+    /// A grid can patch its cells from the ids when every updated media is one it shows
+    /// and keeps its date. An updated media it does not show may have moved into view
+    /// (a new date), and an added or removed one moves those after it: it then reads
+    /// the medias it shows again. While the
     /// library syncs its grid holds still instead ([`LibraryView`]), and the sync's end
     /// brings a new revision. Removals count under their own kind, never
     /// [`SyncKind::Deleted`].
@@ -258,6 +260,18 @@ struct Held {
     count: u64,
     syncing: bool,
     big: bool,
+    /// Bumped by each mark of the event follower (a sync started, events were missed):
+    /// a read that a mark overtook keeps it.
+    marks: u64,
+}
+
+impl Held {
+    /// The library may have changed in a way its count does not show: the next read
+    /// brings a new revision.
+    fn mark(&mut self) {
+        self.syncing = true;
+        self.marks += 1;
+    }
 }
 
 /// The names read per library, until it changes. `generation` counts the changes, so a
@@ -295,6 +309,8 @@ impl NamesCache {
 ///
 /// Dropping the last `Arc` stops its background work; the copy stays on disk.
 pub struct ServerCopy {
+    /// Follows the mirror's events.
+    follow: Task,
     mirror: Mirror,
     runtime: Arc<dyn Runtime>,
     listener: Listener,
@@ -325,6 +341,7 @@ impl std::fmt::Debug for ServerCopy {
 
 impl Drop for ServerCopy {
     fn drop(&mut self) {
+        self.follow.abort();
         if let Some(connecting) = lock(&self.connecting).take() {
             connecting.abort();
         }
@@ -360,15 +377,21 @@ impl ServerCopy {
         let woken = Arc::new(Notify::new());
         let names = Arc::new(Mutex::new(NamesCache::default()));
         let held = Arc::new(Mutex::new(HashMap::new()));
-        runtime.spawn(Box::pin(follow(
-            mirror.subscribe(),
-            Arc::clone(&runtime),
-            Arc::clone(&listener),
-            Arc::clone(&woken),
-            Arc::clone(&held),
-            Arc::clone(&names),
-        )));
+        // Stopped with the copy: an app may keep a clone of the mirror, whose events
+        // would otherwise keep it running.
+        let follow = spawn(
+            runtime.as_ref(),
+            Box::pin(follow(
+                mirror.subscribe(),
+                Arc::clone(&runtime),
+                Arc::clone(&listener),
+                Arc::clone(&woken),
+                Arc::clone(&held),
+                Arc::clone(&names),
+            )),
+        );
         Arc::new(ServerCopy {
+            follow,
             mirror,
             runtime,
             listener,
@@ -456,7 +479,12 @@ impl ServerCopy {
                         true
                     }
                     Err(reason) => {
+                        // No connection is left from before: a failed one never
+                        // coexists with a live one.
                         *link = Link::Failed(reason);
+                        lock(&copy.api).take();
+                        lock(&copy.base).take();
+                        copy.mirror.disconnect();
                         false
                     }
                 }
@@ -480,6 +508,7 @@ impl ServerCopy {
             }
             *link = Link::Idle;
             lock(&self.api).take();
+            lock(&self.base).take();
             self.mirror.disconnect();
         }
         self.woken.notify_waiters();
@@ -525,7 +554,11 @@ impl ServerCopy {
     /// passed. At once when the copy has them already.
     pub async fn ready(&self, library: Option<&str>) {
         let known = async || match library {
-            Some(library) => matches!(self.mirror.library(library).await, Ok(Some(_))),
+            // Connected, the library list was read: a library not in it is gone.
+            Some(library) => {
+                matches!(self.mirror.library(library).await, Ok(Some(_)))
+                    || self.mirror.status().connection == ConnectionState::Connected
+            }
             None => {
                 !self.mirror.libraries().await.unwrap_or_default().is_empty()
                     || self.mirror.status().connection == ConnectionState::Connected
@@ -565,13 +598,19 @@ impl ServerCopy {
         text::sync_summary(&self.mirror.status(), library)
     }
 
-    /// A library as its grid shows it (see [`LibraryView`]). The library syncs first
-    /// from now on. A server never connected before is waited for ([`Self::ready`]).
-    pub async fn library(&self, library: &str) -> Result<LibraryView> {
-        // Only when it changes: setting it queues the library's sync again.
-        if self.mirror.priority().as_deref() != Some(library) {
-            self.mirror.set_priority(Some(library));
+    /// The library the person is looking at, which syncs first; `None` for none. Only a
+    /// change counts: setting it queues the library's sync again. Reads never set it, so
+    /// several screens can read several libraries.
+    pub fn focus(&self, library: Option<&str>) {
+        if self.mirror.priority().as_deref() != library {
+            self.mirror.set_priority(library);
         }
+    }
+
+    /// A library as its grid shows it (see [`LibraryView`]). A server never connected
+    /// before is waited for ([`Self::ready`]). It does not make the library sync first:
+    /// see [`Self::focus`].
+    pub async fn library(&self, library: &str) -> Result<LibraryView> {
         self.ready(Some(library)).await;
         let found = self
             .mirror
@@ -587,6 +626,7 @@ impl ServerCopy {
             Some(LibrarySyncState::Queued | LibrarySyncState::Syncing(_))
         );
         let held = lock(&self.held).get(library).copied();
+        let marks = held.map_or(0, |held| held.marks);
         let shown = match held {
             Some(held) if syncing => held,
             _ => {
@@ -605,22 +645,30 @@ impl ServerCopy {
                     count,
                     syncing: false,
                     big: false,
+                    marks,
                 }
             }
         };
+        // A first copy, or a sync of many medias. Not an empty library syncing again.
         let big = syncing
             && (shown.big
-                || shown.count == 0
                 || matches!(&state, Some(LibrarySyncState::Syncing(p))
-                    if p.full || (p.kind == SyncKind::Medias && p.total.unwrap_or(0) > BIG_SYNC)));
-        lock(&self.held).insert(
-            library.into(),
-            Held {
-                big,
-                syncing,
-                ..shown
-            },
-        );
+                    if p.kind == SyncKind::Medias && p.total.unwrap_or(0) > BIG_SYNC)
+                || !self.mirror.synced_once(library).await?);
+        {
+            let mut held = lock(&self.held);
+            // A mark that came during the reads above is kept.
+            let current = held.get(library).map_or(marks, |held| held.marks);
+            held.insert(
+                library.into(),
+                Held {
+                    big,
+                    syncing: syncing || current != marks,
+                    marks: current,
+                    ..shown
+                },
+            );
+        }
         let (detail, percent) = text::sync_progress(state.as_ref());
         Ok(LibraryView {
             library: found,
@@ -706,6 +754,17 @@ impl ServerCopy {
         }
     }
 
+    /// Gets a new token, then reads the base URL and token again: the server refused the
+    /// last one (a 401 on a download). Within 10 seconds, or nothing changes.
+    pub async fn renew_base(&self) {
+        if let Some(api) = self.api() {
+            // Without a new token, the current one stays: the caller tries again later.
+            let renew = api.client().renew_token();
+            let _ = timeout(self.runtime.as_ref(), BASE_WAIT, renew).await;
+        }
+        self.refresh_base().await;
+    }
+
     /// Where a media's file is read with `query`: its URL (no token) and token. The
     /// server's own when connected (`LibraryApi::media_url`), else the base URL's with
     /// the same path and query. `fresh` gets a new token first (the server refused the last one).
@@ -717,18 +776,18 @@ impl ServerCopy {
         query: &MediaFileQuery,
         fresh: bool,
     ) -> Option<AuthorizedUrl> {
-        if fresh && let Some(api) = self.api() {
-            let renew = api.client().renew_token();
-            // Without a new token, the current one is given: the caller tries again later.
-            let _ = timeout(self.runtime.as_ref(), BASE_WAIT, renew).await;
+        if fresh {
+            self.renew_base().await;
         }
         if let Some(api) = self.mirror.library_api(library)
-            && let Ok(url) = api.media_url(media, query).await
+            && let Some(Ok(url)) = timeout(
+                self.runtime.as_ref(),
+                BASE_WAIT,
+                api.media_url(media, query),
+            )
+            .await
         {
             return Some(url);
-        }
-        if fresh {
-            self.refresh_base().await;
         }
         let base = self.base()?;
         Some(AuthorizedUrl {
@@ -765,7 +824,11 @@ async fn follow(
                         if server {
                             listener(&Change::Server);
                         }
-                        for (library, items) in std::mem::take(&mut libraries) {
+                        for (library, mut items) in std::mem::take(&mut libraries) {
+                            // An item added then removed within the burst: nothing.
+                            items.retain(
+                                |_, ids| !matches!(ids, Ids::Listed(ids) if ids.is_empty()),
+                            );
                             listener(&Change::Library { library, items });
                         }
                     }
@@ -795,13 +858,15 @@ async fn follow(
                     LibrarySyncState::Queued | LibrarySyncState::Syncing(_)
                 ) && let Some(shown) = lock(&held).get_mut(&library)
                 {
-                    shown.syncing = true;
+                    shown.mark();
                 }
                 libraries.entry(library).or_default();
             }
             Ok(MirrorEvent::Libraries | MirrorEvent::Connection(_)) => server = true,
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 lock(&names).forget(None);
+                // A sync may have been missed: every library brings a new revision.
+                lock(&held).values_mut().for_each(Held::mark);
                 all = true;
             }
             Err(broadcast::error::RecvError::Closed) => break,

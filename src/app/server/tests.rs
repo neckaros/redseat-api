@@ -49,11 +49,17 @@ async fn a_first_sync_shows_its_progress_then_the_medias() {
     // The library's requests wait: its first sync stays under way.
     *fake.gated.lock().unwrap() = Some("photos".into());
     let gate = fake.gate.lock().await;
+    copy.focus(Some("photos"));
     connect(&copy, &fake);
     let first = copy.library("photos").await.unwrap();
     assert!(first.syncing && first.copying, "{first:?}");
     assert_eq!((first.count, first.sync_detail.is_empty()), (0, false));
     assert_eq!(copy.mirror().priority().as_deref(), Some("photos"));
+    // A read does not change what syncs first.
+    copy.focus(None);
+    copy.library("photos").await.unwrap();
+    assert_eq!(copy.mirror().priority(), None);
+    copy.focus(Some("photos"));
 
     drop(gate);
     let done = synced(&copy, "photos").await;
@@ -199,6 +205,10 @@ fn ids_merge_into_their_net_change() {
     // Added then removed is nothing; removed then added again is updated; updated
     // then removed is removed.
     assert_eq!(burst, ids(&["new"], &["back"], &["edited"]));
+    // Each id in one set at most.
+    let mut odd = ids(&[], &["u"], &["r"]);
+    odd.merge(ids(&["u"], &["r"], &[]));
+    assert_eq!(odd, ids(&[], &["r", "u"], &[]));
 
     let mut listed = Ids::Listed(ItemIds::default());
     let many: Vec<String> = (0..=MAX_IDS).map(|i| i.to_string()).collect();
@@ -312,6 +322,66 @@ async fn files_are_located_on_the_base_url_without_a_connection() {
     assert_eq!(
         (located.url.as_str(), located.token.as_str()),
         ("http://s/libraries/l/medias/m?unsupportedMime=all", "t")
+    );
+
+    // After a disconnect, no file is located with the old token.
+    copy.disconnect();
+    assert!(copy.base().is_none());
+    assert!(copy.locate("l", "m", &query, false).await.is_none());
+}
+
+#[tokio::test]
+async fn a_library_gone_from_the_server_is_not_waited_for() {
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, _) = open(&dir).await;
+    connect(&copy, &fake);
+    synced(&copy, "photos").await;
+    let started = std::time::Instant::now();
+    let gone = copy.library("gone").await;
+    assert!(matches!(gone, Err(Error::NotFound { .. })), "{gone:?}");
+    assert!(started.elapsed() < Duration::from_secs(2), "waited for it");
+}
+
+#[tokio::test]
+async fn an_empty_library_syncing_again_shows_its_grid() {
+    let dir = TempDir::new();
+    let mut empty = sample_library("movies");
+    empty.medias.clear();
+    let fake = FakeServer::new(vec![empty]);
+    let (copy, _) = open(&dir).await;
+    connect(&copy, &fake);
+    synced(&copy, "movies").await;
+
+    *fake.gated.lock().unwrap() = Some("movies".into());
+    let gate = fake.gate.lock().await;
+    copy.mirror().sync_library("movies");
+    until("the sync started", async || copy.syncing("movies")).await;
+    let view = copy.library("movies").await.unwrap();
+    assert!(view.syncing && !view.copying, "{view:?}");
+    drop(gate);
+}
+
+#[tokio::test]
+async fn a_sync_with_nothing_new_tells_no_items() {
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, changes) = open(&dir).await;
+    connect(&copy, &fake);
+    synced(&copy, "photos").await;
+    until_told(&changes, "photos").await;
+    tokio::time::sleep(BURST * 2).await;
+    changes.lock().unwrap().clear();
+
+    // The server sends the last items again (its pages overlap): nothing changed.
+    copy.mirror().sync_library("photos");
+    synced(&copy, "photos").await;
+    tokio::time::sleep(BURST * 2).await;
+    let told: Vec<Change> = changes.lock().unwrap().clone();
+    assert!(
+        told.iter()
+            .all(|c| !matches!(c, Change::Library { items, .. } if !items.is_empty())),
+        "{told:?}"
     );
 }
 

@@ -155,11 +155,11 @@ impl ItemIds {
         self.added.len() + self.updated.len() + self.removed.len()
     }
 
-    /// Adds what a `later` write changed: the net change of both. Added then removed
-    /// is nothing; removed then added again is updated.
+    /// Adds what a `later` write changed: the net change of both, each id in one set
+    /// at most. Added then removed is nothing; removed then added again is updated.
     pub fn merge(&mut self, later: ItemIds) {
         for id in later.added {
-            if self.removed.remove(&id) {
+            if self.removed.remove(&id) || self.updated.contains(&id) {
                 self.updated.insert(id);
             } else {
                 self.added.insert(id);
@@ -167,6 +167,7 @@ impl ItemIds {
         }
         for id in later.updated {
             if !self.added.contains(&id) {
+                self.removed.remove(&id);
                 self.updated.insert(id);
             }
         }
