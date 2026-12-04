@@ -749,7 +749,7 @@ impl Mirror {
     /// an episode (its still), for a list or a picker: [`Self::artwork`] of its
     /// [`ImageType::Poster`] at [`ImageSize::Thumb`].
     pub async fn item_image(&self, library: &str, item: ItemImage<'_>) -> Result<Option<Vec<u8>>> {
-        (self.artwork(library, item, ImageType::Poster, ImageSize::Thumb)).await
+        (self.artwork(library, item, ImageType::Poster, Some(ImageSize::Thumb))).await
     }
 
     /// An image of an item: a person's portrait, a series' or a movie's poster,
@@ -761,6 +761,10 @@ impl Mirror {
     /// read one. Without the image asked, a series or a movie gives another one of its
     /// own (`defaulting`).
     ///
+    /// `size` `None` is the original image, as large as the server stored it: the
+    /// server makes every other size 512 pixels wide (it reads `large` as `small`), too
+    /// small for a backdrop across a window.
+    ///
     /// The cache follows the item's version of that image (`posterv`, `backgroundv`,
     /// `cardv`; an episode's `modified`). At 0 the server may still make one on the
     /// first request (a person's best face, an external source) and then raises the
@@ -771,10 +775,10 @@ impl Mirror {
         library: &str,
         item: ItemImage<'_>,
         kind: ImageType,
-        size: ImageSize,
+        size: Option<ImageSize>,
     ) -> Result<Option<Vec<u8>>> {
         let options = ImageRequestOptions {
-            size: Some(size.clone()),
+            size: size.clone(),
             kind: Some(kind.clone()),
             // Another image of a series or a movie stands in for a missing one, as in
             // the other apps; a person without a portrait shows initials instead.
@@ -860,20 +864,22 @@ impl ItemImage<'_> {
 
     /// Its key in the thumbnail cache, apart from the medias' ids (which hold no dot).
     /// A poster at the thumbnail size keeps the key it always had.
-    fn key(&self, kind: &ImageType, size: &ImageSize) -> String {
+    fn key(&self, kind: &ImageType, size: &Option<ImageSize>) -> String {
         let item = match self {
             ItemImage::Person(person) => format!("person.{}", person.id),
             ItemImage::Serie(serie) => format!("serie.{}", serie.id),
             ItemImage::Movie(movie) => format!("movie.{}", movie.id),
             ItemImage::Episode(episode) => format!("episode.{}", episode.id()),
         };
-        match (self, kind, size) {
-            (ItemImage::Person(_) | ItemImage::Serie(_), ImageType::Poster, ImageSize::Thumb) => {
-                item
-            }
+        let size = match size {
+            Some(size) => size.to_string(),
+            None => "original".to_owned(),
+        };
+        match (self, kind, size.as_str()) {
+            (ItemImage::Person(_) | ItemImage::Serie(_), ImageType::Poster, "thumb") => item,
             // One image per size: an episode's still whatever the kind asked.
-            (ItemImage::Episode(_), _, size) => format!("{item}.still.{size}"),
-            (_, kind, size) => format!("{item}.{kind}.{size}"),
+            (ItemImage::Episode(_), _, _) => format!("{item}.still.{size}"),
+            (_, kind, _) => format!("{item}.{kind}.{size}"),
         }
     }
 }

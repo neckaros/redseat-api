@@ -1875,14 +1875,7 @@ async fn caches_each_image_of_a_movie_or_an_episode_by_kind_and_size() {
 
     let mut film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
     film.backgroundv = 3;
-    let backdrop = || {
-        mirror.artwork(
-            lib(),
-            ItemImage::Movie(&film),
-            ImageType::Background,
-            ImageSize::Large,
-        )
-    };
+    let backdrop = || mirror.artwork(lib(), ItemImage::Movie(&film), ImageType::Background, None);
     assert_eq!(backdrop().await.unwrap(), Some(vec![1u8; 4]));
     assert_eq!(backdrop().await.unwrap(), Some(vec![1u8; 4]));
     let asked = image_requests();
@@ -1890,7 +1883,11 @@ async fn caches_each_image_of_a_movie_or_an_episode_by_kind_and_size() {
     let query: Vec<(&str, &str)> = (asked[0].query.iter())
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    assert!(query.contains(&("type", "background")) && query.contains(&("size", "large")));
+    assert!(query.contains(&("type", "background")), "{query:?}");
+    assert!(
+        !query.iter().any(|(k, _)| *k == "size"),
+        "the original: {query:?}"
+    );
     assert!(query.contains(&("defaulting", "true")), "{query:?}");
     // Another kind is another image: this one the server does not have.
     assert_eq!(
@@ -1908,7 +1905,7 @@ async fn caches_each_image_of_a_movie_or_an_episode_by_kind_and_size() {
             lib(),
             ItemImage::Episode(&episode),
             ImageType::Still,
-            ImageSize::Small,
+            Some(ImageSize::Small),
         )
         .await
         .unwrap();
