@@ -64,10 +64,11 @@ impl Runtime for tokio::runtime::Handle {
                 self.0.abort();
             }
         }
-        let mut timer = Timer(tokio::runtime::Handle::spawn(
-            self,
-            tokio::time::sleep(duration),
-        ));
+        // Built inside the task: a sleep made on the caller's thread would need a tokio
+        // runtime there, and would belong to it.
+        let mut timer = Timer(tokio::runtime::Handle::spawn(self, async move {
+            tokio::time::sleep(duration).await
+        }));
         Box::pin(async move {
             let _ = (&mut timer.0).await;
         })
@@ -145,6 +146,41 @@ mod tests {
         let task = spawn(&TokioRuntime, Box::pin(async {}));
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(task.is_finished());
+    }
+
+    /// Runs `future` on this thread, outside any tokio runtime.
+    fn block_on<T>(future: impl Future<Output = T>) -> T {
+        struct Unpark(std::thread::Thread);
+        impl std::task::Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Arc::new(Unpark(std::thread::current())).into();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+        loop {
+            if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+                return output;
+            }
+            std::thread::park();
+        }
+    }
+
+    #[test]
+    fn a_handle_times_out_from_a_thread_outside_tokio() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let handle = runtime.handle().clone();
+        let slow = std::thread::spawn(move || {
+            block_on(timeout(
+                &handle,
+                Duration::from_millis(10),
+                std::future::pending::<()>(),
+            ))
+        })
+        .join()
+        .unwrap();
+        assert_eq!(slow, None);
     }
 
     #[tokio::test]
