@@ -1168,7 +1168,12 @@ impl MirrorStore for SqliteStore {
             let rows = statement.query_map([], thumb_record)?;
             for record in rows {
                 let record = record?;
-                excess = excess.saturating_sub(record.size.max(1));
+                // An empty entry (an item without an image, see `Mirror::item_image`)
+                // frees nothing: kept, so the server is not asked again.
+                if record.size == 0 {
+                    continue;
+                }
+                excess = excess.saturating_sub(record.size);
                 over.push(record);
                 if excess == 0 {
                     break;

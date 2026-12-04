@@ -1564,6 +1564,49 @@ async fn caches_portraits_and_posters_and_asks_once_for_a_missing_one() {
 }
 
 #[tokio::test]
+async fn eviction_skips_the_empty_entries_of_items_without_an_image() {
+    // One byte over the limit once the third thumbnail is cached.
+    let setup = setup(vec![sample_library("lib")], |o| o.thumbs_limit = 29).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let image_requests = || {
+        (setup.fake.requests().iter())
+            .filter(|r| r.path.ends_with("/image"))
+            .count()
+    };
+
+    // The least recently used: an empty entry, a series without a poster.
+    let show = mirror.serie(lib(), "show").await.unwrap().unwrap().item;
+    assert_eq!(
+        mirror
+            .item_image(lib(), ItemImage::Serie(&show))
+            .await
+            .unwrap(),
+        None
+    );
+    for id in ["m1", "m2", "m3"] {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let media = mirror.media(lib(), id).await.unwrap().unwrap().item;
+        mirror.thumb(lib(), &media).await.unwrap();
+    }
+    // It freed nothing: m1 went instead, and the cache fits.
+    assert_eq!(mirror.thumbs_size().await.unwrap(), 20);
+    let thumbs = setup.path.parent().unwrap().join("thumbs").join("lib");
+    assert!(!thumbs.join("m1").exists());
+    // And it still answers without asking.
+    let asked = image_requests();
+    assert_eq!(
+        mirror
+            .item_image(lib(), ItemImage::Serie(&show))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(image_requests(), asked);
+}
+
+#[tokio::test]
 async fn keeps_encrypted_thumbnails_encrypted_and_decrypts_them_on_read() {
     let key = redseat_crypto::derive_key("secret");
     let iv = redseat_crypto::random_iv().unwrap();
