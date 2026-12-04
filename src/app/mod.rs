@@ -6,8 +6,7 @@
 //!   its grid shows it ([`LibraryView`]: its count, held still while it syncs, and the
 //!   sync's progress), its medias in the grid's order, the names of its people and
 //!   tags, and where its files are.
-//! - [`Session`]: who is signed in, as the screens show it, and how each result of a
-//!   restore, a sign-in or a sign-out changes it.
+//! - [`TokenStore`]: the cloud session token between runs.
 //! - [`details`]: a media's details as label and value rows.
 //! - [`text`]: what the screens say: durations, sizes, the sync's progress, cloud
 //!   errors.
@@ -23,12 +22,12 @@
 
 pub mod details;
 mod server;
-mod session;
 pub mod text;
+mod tokens;
 
 pub use crate::mirror::{ItemIds, SyncKind};
 pub use server::{
     BIG_SYNC, BURST, Change, FIRST_WAIT, Ids, LibraryView, Listener, MAX_IDS, Reach, ServerCopy,
     grid_query, media_file_url, sort_libraries, thumb_url,
 };
-pub use session::{EXPIRED, Phase, Session, SessionKind, SessionView, SignedIn, TokenStore};
+pub use tokens::TokenStore;
