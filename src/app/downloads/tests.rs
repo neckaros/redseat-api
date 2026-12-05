@@ -418,3 +418,18 @@ async fn the_listener_hears_on_the_runtime_whoever_calls() {
     until("heard", async || *heard.lock().unwrap() >= 3).await;
     assert_eq!(*outside.lock().unwrap(), 0, "always on the runtime");
 }
+
+#[tokio::test]
+async fn a_download_cut_by_the_network_goes_on_by_itself() {
+    let file = bytes(2 * CHUNK as usize + 100);
+    let setup = Setup::new(file.clone()).await;
+    let downloads = setup.downloads().await;
+    let media = setup.media().await;
+    let id = OfflineId::new("photos", "m3");
+    // Its first part lost, the copy still connected.
+    (setup.fake.failing_files).store(1, std::sync::atomic::Ordering::SeqCst);
+    downloads.keep_offline("photos", &media, &film());
+    available(&downloads, &id).await;
+    let path = (setup.folder().join("files")).join(file_name("photos", &media, false));
+    assert!(std::fs::read(&path).unwrap() == file, "the file is whole");
+}

@@ -430,3 +430,38 @@ async fn picks_a_file_the_server_lists_only_once_processed() {
         .count();
     assert_eq!(processed, 2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_listener_hears_on_the_runtime_whoever_calls() {
+    use std::sync::{Arc, Mutex};
+
+    use super::Sources;
+    use crate::app::ServerCopy;
+    use crate::mirror::MirrorOptions;
+    use crate::mirror::tests::{TempDir, until};
+
+    let dir = TempDir::new();
+    let copy = ServerCopy::open(MirrorOptions::new(dir.0.join("mirror.db")), |_: &_| {})
+        .await
+        .unwrap();
+    let (heard, outside) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+    // Made and searched again from a thread of the app's, outside tokio.
+    let sources = {
+        let (heard, outside) = (Arc::clone(&heard), Arc::clone(&outside));
+        std::thread::spawn(move || {
+            let sources = Sources::new(copy, "photos", Playable::Movie("film".into()), move || {
+                *heard.lock().unwrap() += 1;
+                if tokio::runtime::Handle::try_current().is_err() {
+                    *outside.lock().unwrap() += 1;
+                }
+            });
+            sources.search_again();
+            sources
+        })
+        .join()
+        .unwrap()
+    };
+    until("heard", async || *heard.lock().unwrap() >= 2).await;
+    assert_eq!(*outside.lock().unwrap(), 0, "always on the runtime");
+    drop(sources);
+}

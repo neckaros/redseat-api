@@ -62,6 +62,13 @@ pub const CONCURRENT: usize = 2;
 pub const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 /// Saved copies listed, newest first.
 pub const COPIES_KEPT: usize = 50;
+/// After a lost network, a download tries again this late, or when the copy
+/// connects again.
+const RETRY_AFTER: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(10)
+};
 /// Partial file names tried beside one chosen file.
 const PART_ATTEMPTS: u32 = 100;
 
@@ -354,6 +361,8 @@ struct Kept {
     task: Option<AbortHandle>,
     /// The run of `task`.
     run: u64,
+    /// After a lost network: not started again before.
+    wait_until: Option<Instant>,
 }
 
 impl Kept {
@@ -515,6 +524,7 @@ impl Downloads {
                 received: Arc::new(AtomicU64::new(len)),
                 task: None,
                 run: 0,
+                wait_until: None,
             });
         }
         let next_copy = copies.iter().map(|c| c.id + 1).max().unwrap_or(0);
@@ -565,10 +575,13 @@ impl Downloads {
                 match events.recv().await {
                     Ok(MirrorEvent::Connection(_))
                     | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        match weak.upgrade() {
-                            Some(shared) => Downloads { shared }.pump(),
-                            None => return,
+                        let Some(shared) = weak.upgrade() else {
+                            return;
+                        };
+                        for kept in &mut lock(&shared.state).offline {
+                            kept.wait_until = None;
                         }
+                        Downloads { shared }.pump();
                     }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
@@ -609,6 +622,7 @@ impl Downloads {
                     received: Arc::new(AtomicU64::new(0)),
                     task: None,
                     run: 0,
+                    wait_until: None,
                 });
             }
         }
@@ -1059,7 +1073,10 @@ impl Downloads {
                 if free == 0 {
                     break;
                 }
-                if kept.record.status != Stored::Queued || kept.task.is_some() {
+                if kept.record.status != Stored::Queued
+                    || kept.task.is_some()
+                    || kept.wait_until.is_some_and(|until| until > Instant::now())
+                {
                     continue;
                 }
                 let Some(api) = self.shared.copy.mirror().library_api(&kept.record.library) else {
@@ -1120,6 +1137,7 @@ impl Downloads {
     /// removed) or another one started since.
     fn offline_ended(&self, id: &OfflineId, run: u64, result: Result<()>) {
         let connected = self.shared.copy.api().is_some();
+        let lost = matches!(result, Err(Error::Network { .. } | Error::Timeout { .. }));
         {
             let mut state = lock(&self.shared.state);
             let Some(kept) = state.offline.iter_mut().find(|k| &k.record.id() == id) else {
@@ -1133,8 +1151,23 @@ impl Downloads {
                 Ok(()) => Stored::Completed,
                 // Lost with the connection: it goes on once the server is back.
                 Err(_) if !connected => Stored::Queued,
+                // Lost with the network: it goes on a little later, or once the copy
+                // connects again.
+                Err(_) if lost => {
+                    kept.wait_until = Some(Instant::now() + RETRY_AFTER);
+                    Stored::Queued
+                }
                 Err(error) => Stored::Failed(error.to_string()),
             };
+        }
+        if lost && connected {
+            let weak = Arc::downgrade(&self.shared);
+            self.shared.runtime.spawn(async move {
+                tokio::time::sleep(RETRY_AFTER).await;
+                if let Some(shared) = weak.upgrade() {
+                    Downloads { shared }.pump();
+                }
+            });
         }
         self.save_offline();
         self.changed();

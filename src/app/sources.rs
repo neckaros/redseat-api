@@ -249,7 +249,7 @@ struct Shared {
     copy: ServerCopy,
     library: String,
     target: Playable,
-    listener: Box<dyn Fn() + Send + Sync>,
+    listener: Arc<dyn Fn() + Send + Sync>,
     state: Mutex<State>,
 }
 
@@ -260,6 +260,18 @@ struct State {
     tasks: Vec<Task>,
     /// Bumped by each new search: an older one's results do not land.
     generation: u64,
+}
+
+impl Shared {
+    /// Tells the listener on the copy's runtime, as [`Sources::new`] promises: never
+    /// inside the app's own call, whatever executor it makes it from.
+    fn tell(&self) {
+        let listener = Arc::clone(&self.listener);
+        spawn(
+            self.copy.runtime().as_ref(),
+            Box::pin(async move { listener() }),
+        );
+    }
 }
 
 impl Drop for Shared {
@@ -293,7 +305,7 @@ impl Sources {
                 copy,
                 library: library.to_owned(),
                 target,
-                listener: Box::new(listener),
+                listener: Arc::new(listener),
                 state: Mutex::default(),
             }),
         };
@@ -322,7 +334,7 @@ impl Sources {
             state.generation
         };
         self.run(generation, None, None);
-        (self.shared.listener)();
+        self.shared.tell();
     }
 
     /// The next results of a source.
@@ -341,7 +353,7 @@ impl Sources {
             (generation, page_key)
         };
         self.run(generation, Some(source_id.to_owned()), Some(page_key));
-        (self.shared.listener)();
+        self.shared.tell();
     }
 
     fn run(&self, generation: u64, source: Option<String>, page_key: Option<String>) {
@@ -386,7 +398,7 @@ impl Sources {
                         }
                         apply(&mut state.view, event);
                     }
-                    (shared.listener)();
+                    shared.tell();
                 }
                 Ok::<_, Error>(())
             }
@@ -420,7 +432,7 @@ impl Sources {
                 }
                 view.summary = summary(view);
             }
-            (shared.listener)();
+            shared.tell();
         };
         let task = spawn(self.shared.copy.runtime().as_ref(), Box::pin(future));
         lock(&self.shared.state).tasks.push(task);
@@ -523,7 +535,7 @@ impl Sources {
                 }
             }
         }
-        (self.shared.listener)();
+        self.shared.tell();
     }
 }
 
