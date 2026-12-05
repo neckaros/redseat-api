@@ -179,9 +179,12 @@ pub struct NamedRelation {
 }
 
 /// Text as searches compare it: lower case, Latin letters without their accents
-/// ("Élodie" reads "elodie"), so typing without accents finds names with them.
+/// ("Élodie" reads "elodie"), so typing without accents finds names with them. An
+/// accent written apart from its letter (decomposed Unicode, as macOS file names
+/// have it) is a combining mark: dropped too.
 pub fn fold(text: &str) -> String {
     text.chars()
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
         .flat_map(char::to_lowercase)
         .map(|c| match c {
             'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
@@ -685,6 +688,9 @@ mod tests {
         assert_eq!(match_rank("Bernard", "rna"), Some(2));
         assert_eq!(match_rank("Ma Arnaud", "  ARN "), Some(1));
         assert_eq!(match_rank("Hélène", "helene"), Some(0));
+        // Decomposed: the accent apart from its letter.
+        assert_eq!(fold("Ame\u{301}lie"), "amelie");
+        assert_eq!(match_rank("Ame\u{301}lie", "Amélie"), Some(0));
         assert_eq!(match_rank("Arnaud", "bob"), None);
         assert_eq!(match_rank("Arnaud", "  "), None);
     }
