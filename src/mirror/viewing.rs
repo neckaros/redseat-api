@@ -1,5 +1,5 @@
 //! What the user watched and where they stopped: the per-user fields of movies and
-//! episodes (`watched`, `progress`, `progress_modified`).
+//! episodes (`watched`, `progress`, `progress_modified`), and a media's `progress`.
 //!
 //! The server keeps them per user, and changing them does not change an item's
 //! `modified`: a sync from a watermark never brings them again. So a screen that shows
@@ -12,14 +12,16 @@ use std::sync::{Mutex, PoisonError};
 use serde::de::DeserializeOwned;
 
 use super::actions::Action;
-use super::store::{Changes, FileLinks, SyncKind};
+use super::store::{Changes, FileLinks, SyncKind, Written};
 use super::sync::{PAGE_OVERLAP, fetch_page};
 use super::{Inner, Mirror, PAGE_SIZE, not_connected};
 use crate::client::now_ms;
 use crate::error::{Error, Result};
+use crate::library::MediaItem;
 use crate::types::ItemWithRelations;
 use crate::types::episode::Episode;
 use crate::types::library::LibraryType;
+use crate::types::media::Media;
 use crate::types::movie::Movie;
 
 /// Pages read at most by [`Mirror::refresh_viewing`]: a server that ignores `offset`
@@ -34,7 +36,8 @@ const MAX_PAGE_READS: usize = 3;
 /// old value. So what is written from a page read since `started` checks, under
 /// `write` (which the changes' own writes to the copy take too), that no change
 /// started since nor is under way: else a refresh reads the page again, and a sync or
-/// an event keeps the stored watched and progress ([`Inner::write_fetched`]). A
+/// an event keeps the stored watched and progress, a media's progress too
+/// ([`Inner::write_fetched`]). A
 /// deletion of medias the server did counts as a change started too: a page read
 /// before it leaves them out (`Queue::drop_deleted`).
 #[derive(Default)]
@@ -104,14 +107,45 @@ impl Inner {
         // Nor does it undo a change of the user's not sent yet, or bring back a media
         // deleted since.
         self.queue.drop_deleted(library, &mut changes, started);
-        let deletions = self.queue.rebase(library, &mut changes);
-        if !deletions.is_empty() {
-            self.store.update_actions(deletions).await?;
+        self.write_rebased(library, generation, changes).await
+    }
+
+    /// Writes what the server sent with the actions waiting applied again
+    /// ([`super::queue::Queue::rebase`]), and keeps their undo against it where the
+    /// copy took it. Under the copy's write lock.
+    pub(super) async fn write_rebased(
+        &self,
+        library: &str,
+        generation: i64,
+        mut changes: Changes,
+    ) -> Result<()> {
+        let (mut changed, undos) = self.queue.rebase(library, &mut changes, &[]);
+        let mut written = Written::default();
+        if !changes.is_empty() {
+            written = self.store.apply(library, generation, changes).await?;
+            changed.extend(self.queue.accept(&written, undos));
         }
-        self.write(library, generation, changes).await
+        if !changed.is_empty() {
+            self.store.update_actions(changed).await?;
+        }
+        self.told(library, written).await
     }
 
     async fn keep_viewing(&self, library: &str, changes: &mut Changes) -> Result<()> {
+        if !changes.medias.is_empty() {
+            let ids = changes.medias.iter().map(|m| m.item.id.clone()).collect();
+            let stored: HashMap<String, Media> = (self
+                .stored::<MediaItem>(library, SyncKind::Medias, ids)
+                .await?
+                .into_iter())
+            .map(|media| (media.item.id.clone(), media.item))
+            .collect();
+            for media in &mut changes.medias {
+                if let Some(stored) = stored.get(&media.item.id) {
+                    media.item.progress = stored.progress;
+                }
+            }
+        }
         if !changes.movies.is_empty() {
             let ids = changes.movies.iter().map(|m| m.item.id.clone()).collect();
             let stored: HashMap<String, Movie> = (self
@@ -211,9 +245,7 @@ impl Mirror {
             if written.is_some() {
                 // Only what differs is written and told: the same item is left alone.
                 // A change of the user's not sent yet stays.
-                let mut changes = page.changes;
-                self.inner.queue.rebase(library, &mut changes);
-                self.inner.write(library, generation, changes).await?;
+                (self.inner.write_rebased(library, generation, page.changes)).await?;
             }
             drop(written);
             if len < PAGE_SIZE as usize {

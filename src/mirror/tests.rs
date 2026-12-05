@@ -2256,9 +2256,11 @@ async fn a_write_never_lowers_a_rows_generation() {
     let mut film = mirror.movie(lib(), "film").await.unwrap().unwrap();
     film.item.progress = Some(1_000);
     for _ in 0..2 {
-        (mirror.inner.write("lib", 0, Changes::movie(film.clone())))
-            .await
-            .unwrap();
+        (mirror
+            .inner
+            .write_rebased("lib", 0, Changes::movie(film.clone())))
+        .await
+        .unwrap();
         assert_eq!(generation(), synced_at);
     }
 }
@@ -2852,6 +2854,76 @@ async fn discarding_a_refused_change_sends_the_next_of_its_item() {
     setup
         .fake
         .edit("lib", |library| assert_eq!(library.medias[0]["name"], "x"));
+}
+
+#[tokio::test]
+async fn discarding_after_a_sync_puts_back_what_the_server_last_sent() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    setup.fake.action_errors.lock().unwrap().extend([403]);
+    let rename = Action::MediaRename {
+        media: "m2".into(),
+        name: "local".into(),
+    };
+    mirror.queue(lib(), vec![rename]).await.unwrap();
+    until("the rename is refused", async || {
+        mirror.pending(None).failed == 1
+    })
+    .await;
+    // Renamed on the server meanwhile: the user's name stays while it waits.
+    setup.fake.edit("lib", |library| {
+        library.medias[1]["modified"] = json!(1000);
+        library.medias[1]["name"] = json!("remote");
+    });
+    sync_again(mirror, "lib").await;
+    let m2 = mirror.media(lib(), "m2").await.unwrap().unwrap();
+    assert_eq!(m2.item.name, "local");
+
+    let refused = mirror.actions(None)[0].id;
+    mirror.discard(refused).await.unwrap();
+    let m2 = mirror.media(lib(), "m2").await.unwrap().unwrap();
+    assert_eq!(m2.item.name, "remote");
+}
+
+#[tokio::test]
+async fn a_sync_page_older_than_a_media_progress_keeps_it() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    // The media changed on the server: the sync reads it before the progress reaches
+    // the server, and gets it after.
+    setup
+        .fake
+        .edit("lib", |l| l.medias[0]["modified"] = json!(1000));
+    *setup.fake.late.lock().unwrap() = Some("/libraries/lib/medias".into());
+    let gate = setup.fake.gate.lock().await;
+    setup.fake.clear_requests();
+    let sync = tokio::spawn({
+        let mirror = mirror.clone();
+        async move { sync_again(&mirror, "lib").await }
+    });
+    until("the sync reads the medias", async || {
+        let requests = setup.fake.requests();
+        requests.iter().any(|r| r.path == "/libraries/lib/medias")
+    })
+    .await;
+    let progress = Action::MediaProgress {
+        media: "m1".into(),
+        progress: 42,
+    };
+    mirror.queue(lib(), vec![progress]).await.unwrap();
+    sent(mirror).await;
+    drop(gate);
+    sync.await.unwrap();
+
+    let m1 = mirror.media(lib(), "m1").await.unwrap().unwrap().item;
+    assert_eq!(m1.modified, Some(1000), "the server's change is in");
+    assert_eq!(m1.progress, Some(42), "and the user's progress stays");
 }
 
 #[tokio::test]

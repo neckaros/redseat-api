@@ -263,12 +263,13 @@ impl Action {
         }
     }
 
-    /// Whether it changes what the user watched (a movie's or an episode's per-user
-    /// fields).
+    /// Whether it changes what the user watched (a media's progress, a movie's or an
+    /// episode's per-user fields).
     pub(super) fn is_viewing(&self) -> bool {
         matches!(
             self,
-            Action::MovieWatched { .. }
+            Action::MediaProgress { .. }
+                | Action::MovieWatched { .. }
                 | Action::MovieProgress { .. }
                 | Action::EpisodeWatched { .. }
                 | Action::EpisodeProgress { .. }
@@ -537,20 +538,33 @@ impl Undo {
     }
 }
 
+/// What [`rebase`] found: the medias left out for a deletion waiting, with its id, and
+/// each other action's undo against what the server sent (to keep once written).
+#[derive(Default)]
+pub(super) struct Rebased {
+    pub(super) left_out: Vec<(i64, MediaItem)>,
+    pub(super) undos: Vec<RebasedUndo>,
+}
+
+/// An action's undo against what the server sent: its id, its item, the undo.
+pub(super) type RebasedUndo = (i64, SyncKind, String, Undo);
+
 /// Applies the actions waiting in `library` (in queue order) to what the server sent,
 /// which does not have them yet: a media whose deletion waits is left out, the other
 /// changes are made again. Waiting and failed actions both count. Returns the medias
-/// left out, with the id of their deletion: what discarding it would put back.
+/// left out, with the id of their deletion (what discarding it would put back), and
+/// the other actions' undo against what the server sent.
 pub(super) fn rebase<'a>(
     actions: impl IntoIterator<Item = &'a QueuedAction>,
     library: &str,
     changes: &mut Changes,
-) -> Vec<(i64, MediaItem)> {
+) -> Rebased {
     let actions: Vec<&QueuedAction> = (actions.into_iter())
         .filter(|a| a.library == library)
         .collect();
+    let mut rebased = Rebased::default();
     if actions.is_empty() {
-        return Vec::new();
+        return rebased;
     }
     let deleted: HashMap<&str, i64> = (actions.iter())
         .filter_map(|a| match &a.action {
@@ -558,35 +572,31 @@ pub(super) fn rebase<'a>(
             _ => None,
         })
         .collect();
-    let mut left_out = Vec::new();
     for media in std::mem::take(&mut changes.medias) {
         match deleted.get(media.item.id.as_str()) {
-            Some(id) => left_out.push((*id, media)),
+            Some(id) => rebased.left_out.push((*id, media)),
             None => changes.medias.push(media),
         }
     }
     for queued in actions {
         let (kind, id) = queued.action.target();
-        match kind {
-            SyncKind::Medias => {
-                for media in changes.medias.iter_mut().filter(|m| m.item.id == id) {
-                    queued.action.apply_media(media);
-                }
-            }
-            SyncKind::Movies => {
-                for movie in changes.movies.iter_mut().filter(|m| m.item.id == id) {
-                    queued.action.apply_movie(&mut movie.item, queued.created);
-                }
-            }
-            SyncKind::Episodes => {
-                for episode in changes.episodes.iter_mut().filter(|e| e.id() == id) {
-                    queued.action.apply_episode(episode, queued.created);
-                }
-            }
-            _ => {}
+        let undo = match kind {
+            SyncKind::Medias => (changes.medias.iter_mut())
+                .find(|m| m.item.id == id)
+                .and_then(|media| queued.action.apply_media(media)),
+            SyncKind::Movies => (changes.movies.iter_mut())
+                .find(|m| m.item.id == id)
+                .and_then(|movie| queued.action.apply_movie(&mut movie.item, queued.created)),
+            SyncKind::Episodes => (changes.episodes.iter_mut())
+                .find(|e| e.id() == id)
+                .and_then(|episode| queued.action.apply_episode(episode, queued.created)),
+            _ => None,
+        };
+        if let Some(undo) = undo {
+            rebased.undos.push((queued.id, kind, id, undo));
         }
     }
-    left_out
+    rebased
 }
 
 #[cfg(test)]
@@ -785,7 +795,10 @@ mod tests {
             ),
             other_library,
         ];
-        let left_out = rebase(&actions, "lib", &mut changes);
+        let rebased = rebase(&actions, "lib", &mut changes);
+        let left_out = rebased.left_out;
+        let undone: Vec<i64> = rebased.undos.iter().map(|u| u.0).collect();
+        assert_eq!(undone, [2, 3]);
         assert_eq!(left_out.len(), 1);
         assert_eq!((left_out[0].0, left_out[0].1.item.id.as_str()), (1, "m1"));
         assert_eq!(changes.medias.len(), 1);

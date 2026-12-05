@@ -258,20 +258,6 @@ impl Inner {
         );
     }
 
-    /// Writes changes, removes the thumbnails of removed medias, and tells.
-    pub(super) async fn write(
-        &self,
-        library: &str,
-        generation: i64,
-        changes: Changes,
-    ) -> Result<()> {
-        if changes.is_empty() {
-            return Ok(());
-        }
-        let written = self.store.apply(library, generation, changes).await?;
-        self.told(library, written).await
-    }
-
     /// Tells what a write changed, after removing the thumbnails of removed medias.
     pub(super) async fn told(&self, library: &str, written: Written) -> Result<()> {
         if written.is_empty() {

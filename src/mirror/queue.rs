@@ -22,9 +22,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::actions::{
-    Action, ActionCounts, ActionStatus, MAX_ATTEMPTS, QueuedAction, Undo, rebase,
+    Action, ActionCounts, ActionStatus, MAX_ATTEMPTS, QueuedAction, RebasedUndo, Undo, rebase,
 };
-use super::store::{Changes, Removal, SyncKind};
+use super::store::{Changes, Removal, SyncKind, Written};
 use super::{Inner, MAX_RETRY_DELAY, Mirror, MirrorEvent, RETRY_DELAY};
 use crate::client::now_ms;
 use crate::error::{Error, ErrorKind, Result};
@@ -74,15 +74,22 @@ impl Queue {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Applies the actions waiting in `library` to what the server sent. A media whose
-    /// deletion waits becomes what discarding the deletion puts back, when newer than
-    /// the one kept: the sync goes past it meanwhile. Returns the deletions changed, to
-    /// store.
-    pub(super) fn rebase(&self, library: &str, changes: &mut Changes) -> Vec<QueuedAction> {
+    /// Applies the actions waiting in `library`, but `sent`, to what the server sent. A
+    /// media whose deletion waits becomes what discarding the deletion puts back, when
+    /// newer than the one kept: the sync goes past it meanwhile. Returns the deletions
+    /// changed, to store, and the other actions' undo against what the server sent: to
+    /// keep for the items the copy takes ([`Queue::accept`]).
+    pub(super) fn rebase(
+        &self,
+        library: &str,
+        changes: &mut Changes,
+        sent: &[i64],
+    ) -> (Vec<QueuedAction>, Vec<RebasedUndo>) {
         let mut state = self.lock();
-        let left_out = rebase(&state.actions, library, changes);
+        let waiting = state.actions.iter().filter(|a| !sent.contains(&a.id));
+        let rebased = rebase(waiting, library, changes);
         let mut changed = Vec::new();
-        for (id, media) in left_out {
+        for (id, media) in rebased.left_out {
             let Some(action) = state.actions.iter_mut().find(|a| a.id == id) else {
                 continue;
             };
@@ -99,6 +106,28 @@ impl Queue {
                 }
                 .to_json();
                 changed.push(action.clone());
+            }
+        }
+        (changed, rebased.undos)
+    }
+
+    /// Keeps the undo found by [`Queue::rebase`] of the actions whose item the copy took
+    /// (`written`): discarding one puts back what the server last sent. Returns the
+    /// actions changed, to store.
+    pub(super) fn accept(&self, written: &Written, undos: Vec<RebasedUndo>) -> Vec<QueuedAction> {
+        let mut state = self.lock();
+        let mut changed = Vec::new();
+        for (id, kind, item, undo) in undos {
+            let taken = written
+                .get(&kind)
+                .is_some_and(|ids| ids.added.contains(&item) || ids.updated.contains(&item));
+            let action = state.actions.iter_mut().find(|a| a.id == id);
+            if let (true, Some(action)) = (taken, action) {
+                let undo = undo.to_json();
+                if action.undo != undo {
+                    action.undo = undo;
+                    changed.push(action.clone());
+                }
             }
         }
         changed
@@ -919,16 +948,16 @@ impl Inner {
                         });
                     }
                 }
-                let remaining: Vec<QueuedAction> = (self.queue.lock().actions.iter())
-                    .filter(|a| !ids.contains(&a.id))
-                    .cloned()
-                    .collect();
-                rebase(&remaining, library, &mut changes);
             }
+            let (mut changed, undos) = self.queue.rebase(library, &mut changes, ids);
             let generation = self.generation(library).await?;
             let written = (self.store)
                 .remove_actions(library, generation, ids.to_vec(), changes)
                 .await?;
+            changed.extend(self.queue.accept(&written, undos));
+            if !changed.is_empty() {
+                self.store.update_actions(changed).await?;
+            }
             let mut state = self.queue.lock();
             // A page read before the server deleted them never writes them again
             // (`Queue::drop_deleted`): the action that kept them out is gone.
