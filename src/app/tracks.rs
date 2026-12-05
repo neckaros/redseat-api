@@ -121,119 +121,195 @@ pub fn tracks(details: impl IntoIterator<Item = (TrackKind, String, TrackDetails
 /// Codes that name no language: undetermined, multiple, none.
 const NO_LANGUAGE: &[&str] = &["", "und", "unk", "mis", "mul", "zxx", "qaa"];
 
-/// ISO 639-2 codes (bibliographic and terminology) to ISO 639-1.
-const ISO_639_2: &[(&str, &str)] = &[
-    ("ara", "ar"),
-    ("baq", "eu"),
-    ("bul", "bg"),
-    ("cat", "ca"),
-    ("chi", "zh"),
-    ("cze", "cs"),
-    ("ces", "cs"),
-    ("dan", "da"),
-    ("deu", "de"),
-    ("dut", "nl"),
-    ("ell", "el"),
-    ("eng", "en"),
-    ("est", "et"),
-    ("eus", "eu"),
-    ("fas", "fa"),
-    ("fin", "fi"),
-    ("fra", "fr"),
-    ("fre", "fr"),
-    ("ger", "de"),
-    ("glg", "gl"),
-    ("gre", "el"),
-    ("heb", "he"),
-    ("hin", "hi"),
-    ("hrv", "hr"),
-    ("hun", "hu"),
-    ("ice", "is"),
-    ("ind", "id"),
-    ("isl", "is"),
-    ("ita", "it"),
-    ("jpn", "ja"),
-    ("kor", "ko"),
-    ("lav", "lv"),
-    ("lit", "lt"),
-    ("may", "ms"),
-    ("msa", "ms"),
-    ("nld", "nl"),
-    ("nno", "nn"),
-    ("nob", "nb"),
-    ("nor", "no"),
-    ("per", "fa"),
-    ("pol", "pl"),
-    ("por", "pt"),
-    ("ron", "ro"),
-    ("rum", "ro"),
-    ("rus", "ru"),
-    ("slk", "sk"),
-    ("slo", "sk"),
-    ("slv", "sl"),
-    ("spa", "es"),
-    ("srp", "sr"),
-    ("swe", "sv"),
-    ("tam", "ta"),
-    ("tel", "te"),
-    ("tgl", "tl"),
-    ("tha", "th"),
-    ("tur", "tr"),
-    ("ukr", "uk"),
-    ("vie", "vi"),
-    ("zho", "zh"),
-];
-
-/// English names of ISO 639-1 codes.
-const LANGUAGE_NAMES: &[(&str, &str)] = &[
-    ("ar", "Arabic"),
-    ("bg", "Bulgarian"),
-    ("ca", "Catalan"),
-    ("cs", "Czech"),
-    ("da", "Danish"),
-    ("de", "German"),
-    ("el", "Greek"),
-    ("en", "English"),
-    ("es", "Spanish"),
-    ("et", "Estonian"),
-    ("eu", "Basque"),
-    ("fa", "Persian"),
-    ("fi", "Finnish"),
-    ("fil", "Filipino"),
-    ("fr", "French"),
-    ("gl", "Galician"),
-    ("he", "Hebrew"),
-    ("hi", "Hindi"),
-    ("hr", "Croatian"),
-    ("hu", "Hungarian"),
-    ("id", "Indonesian"),
-    ("is", "Icelandic"),
-    ("it", "Italian"),
-    ("ja", "Japanese"),
-    ("ko", "Korean"),
-    ("lt", "Lithuanian"),
-    ("lv", "Latvian"),
-    ("ms", "Malay"),
-    ("nb", "Norwegian Bokmål"),
-    ("nl", "Dutch"),
-    ("nn", "Norwegian Nynorsk"),
-    ("no", "Norwegian"),
-    ("pl", "Polish"),
-    ("pt", "Portuguese"),
-    ("ro", "Romanian"),
-    ("ru", "Russian"),
-    ("sk", "Slovak"),
-    ("sl", "Slovenian"),
-    ("sr", "Serbian"),
-    ("sv", "Swedish"),
-    ("ta", "Tamil"),
-    ("te", "Telugu"),
-    ("th", "Thai"),
-    ("tl", "Tagalog"),
-    ("tr", "Turkish"),
-    ("uk", "Ukrainian"),
-    ("vi", "Vietnamese"),
-    ("zh", "Chinese"),
+/// The ISO 639-1 languages (and Filipino, which has only a 639-2 code): the code the
+/// tracks keep, the ISO 639-2 terminology and bibliographic codes (empty when the
+/// same), the English name.
+const LANGUAGES: &[(&str, &str, &str, &str)] = &[
+    ("aa", "aar", "", "Afar"),
+    ("ab", "abk", "", "Abkhazian"),
+    ("ae", "ave", "", "Avestan"),
+    ("af", "afr", "", "Afrikaans"),
+    ("ak", "aka", "", "Akan"),
+    ("am", "amh", "", "Amharic"),
+    ("an", "arg", "", "Aragonese"),
+    ("ar", "ara", "", "Arabic"),
+    ("as", "asm", "", "Assamese"),
+    ("av", "ava", "", "Avaric"),
+    ("ay", "aym", "", "Aymara"),
+    ("az", "aze", "", "Azerbaijani"),
+    ("ba", "bak", "", "Bashkir"),
+    ("be", "bel", "", "Belarusian"),
+    ("bg", "bul", "", "Bulgarian"),
+    ("bh", "bih", "", "Bihari"),
+    ("bi", "bis", "", "Bislama"),
+    ("bm", "bam", "", "Bambara"),
+    ("bn", "ben", "", "Bengali"),
+    ("bo", "bod", "tib", "Tibetan"),
+    ("br", "bre", "", "Breton"),
+    ("bs", "bos", "", "Bosnian"),
+    ("ca", "cat", "", "Catalan"),
+    ("ce", "che", "", "Chechen"),
+    ("ch", "cha", "", "Chamorro"),
+    ("co", "cos", "", "Corsican"),
+    ("cr", "cre", "", "Cree"),
+    ("cs", "ces", "cze", "Czech"),
+    ("cu", "chu", "", "Church Slavic"),
+    ("cv", "chv", "", "Chuvash"),
+    ("cy", "cym", "wel", "Welsh"),
+    ("da", "dan", "", "Danish"),
+    ("de", "deu", "ger", "German"),
+    ("dv", "div", "", "Divehi"),
+    ("dz", "dzo", "", "Dzongkha"),
+    ("ee", "ewe", "", "Ewe"),
+    ("el", "ell", "gre", "Greek"),
+    ("en", "eng", "", "English"),
+    ("eo", "epo", "", "Esperanto"),
+    ("es", "spa", "", "Spanish"),
+    ("et", "est", "", "Estonian"),
+    ("eu", "eus", "baq", "Basque"),
+    ("fa", "fas", "per", "Persian"),
+    ("ff", "ful", "", "Fulah"),
+    ("fi", "fin", "", "Finnish"),
+    ("fj", "fij", "", "Fijian"),
+    ("fo", "fao", "", "Faroese"),
+    ("fr", "fra", "fre", "French"),
+    ("fy", "fry", "", "Western Frisian"),
+    ("ga", "gle", "", "Irish"),
+    ("gd", "gla", "", "Scottish Gaelic"),
+    ("gl", "glg", "", "Galician"),
+    ("gn", "grn", "", "Guarani"),
+    ("gu", "guj", "", "Gujarati"),
+    ("gv", "glv", "", "Manx"),
+    ("ha", "hau", "", "Hausa"),
+    ("he", "heb", "", "Hebrew"),
+    ("hi", "hin", "", "Hindi"),
+    ("ho", "hmo", "", "Hiri Motu"),
+    ("hr", "hrv", "", "Croatian"),
+    ("ht", "hat", "", "Haitian Creole"),
+    ("hu", "hun", "", "Hungarian"),
+    ("hy", "hye", "arm", "Armenian"),
+    ("hz", "her", "", "Herero"),
+    ("ia", "ina", "", "Interlingua"),
+    ("id", "ind", "", "Indonesian"),
+    ("ie", "ile", "", "Interlingue"),
+    ("ig", "ibo", "", "Igbo"),
+    ("ii", "iii", "", "Sichuan Yi"),
+    ("ik", "ipk", "", "Inupiaq"),
+    ("io", "ido", "", "Ido"),
+    ("is", "isl", "ice", "Icelandic"),
+    ("it", "ita", "", "Italian"),
+    ("iu", "iku", "", "Inuktitut"),
+    ("ja", "jpn", "", "Japanese"),
+    ("jv", "jav", "", "Javanese"),
+    ("ka", "kat", "geo", "Georgian"),
+    ("kg", "kon", "", "Kongo"),
+    ("ki", "kik", "", "Kikuyu"),
+    ("kj", "kua", "", "Kuanyama"),
+    ("kk", "kaz", "", "Kazakh"),
+    ("kl", "kal", "", "Kalaallisut"),
+    ("km", "khm", "", "Khmer"),
+    ("kn", "kan", "", "Kannada"),
+    ("ko", "kor", "", "Korean"),
+    ("kr", "kau", "", "Kanuri"),
+    ("ks", "kas", "", "Kashmiri"),
+    ("ku", "kur", "", "Kurdish"),
+    ("kv", "kom", "", "Komi"),
+    ("kw", "cor", "", "Cornish"),
+    ("ky", "kir", "", "Kyrgyz"),
+    ("la", "lat", "", "Latin"),
+    ("lb", "ltz", "", "Luxembourgish"),
+    ("lg", "lug", "", "Ganda"),
+    ("li", "lim", "", "Limburgish"),
+    ("ln", "lin", "", "Lingala"),
+    ("lo", "lao", "", "Lao"),
+    ("lt", "lit", "", "Lithuanian"),
+    ("lu", "lub", "", "Luba-Katanga"),
+    ("lv", "lav", "", "Latvian"),
+    ("mg", "mlg", "", "Malagasy"),
+    ("mh", "mah", "", "Marshallese"),
+    ("mi", "mri", "mao", "Maori"),
+    ("mk", "mkd", "mac", "Macedonian"),
+    ("ml", "mal", "", "Malayalam"),
+    ("mn", "mon", "", "Mongolian"),
+    ("mr", "mar", "", "Marathi"),
+    ("ms", "msa", "may", "Malay"),
+    ("mt", "mlt", "", "Maltese"),
+    ("my", "mya", "bur", "Burmese"),
+    ("na", "nau", "", "Nauru"),
+    ("nb", "nob", "", "Norwegian Bokmål"),
+    ("nd", "nde", "", "North Ndebele"),
+    ("ne", "nep", "", "Nepali"),
+    ("ng", "ndo", "", "Ndonga"),
+    ("nl", "nld", "dut", "Dutch"),
+    ("nn", "nno", "", "Norwegian Nynorsk"),
+    ("no", "nor", "", "Norwegian"),
+    ("nr", "nbl", "", "South Ndebele"),
+    ("nv", "nav", "", "Navajo"),
+    ("ny", "nya", "", "Chichewa"),
+    ("oc", "oci", "", "Occitan"),
+    ("oj", "oji", "", "Ojibwa"),
+    ("om", "orm", "", "Oromo"),
+    ("or", "ori", "", "Odia"),
+    ("os", "oss", "", "Ossetian"),
+    ("pa", "pan", "", "Punjabi"),
+    ("pi", "pli", "", "Pali"),
+    ("pl", "pol", "", "Polish"),
+    ("ps", "pus", "", "Pashto"),
+    ("pt", "por", "", "Portuguese"),
+    ("qu", "que", "", "Quechua"),
+    ("rm", "roh", "", "Romansh"),
+    ("rn", "run", "", "Rundi"),
+    ("ro", "ron", "rum", "Romanian"),
+    ("ru", "rus", "", "Russian"),
+    ("rw", "kin", "", "Kinyarwanda"),
+    ("sa", "san", "", "Sanskrit"),
+    ("sc", "srd", "", "Sardinian"),
+    ("sd", "snd", "", "Sindhi"),
+    ("se", "sme", "", "Northern Sami"),
+    ("sg", "sag", "", "Sango"),
+    ("si", "sin", "", "Sinhala"),
+    ("sk", "slk", "slo", "Slovak"),
+    ("sl", "slv", "", "Slovenian"),
+    ("sm", "smo", "", "Samoan"),
+    ("sn", "sna", "", "Shona"),
+    ("so", "som", "", "Somali"),
+    ("sq", "sqi", "alb", "Albanian"),
+    ("sr", "srp", "", "Serbian"),
+    ("ss", "ssw", "", "Swati"),
+    ("st", "sot", "", "Southern Sotho"),
+    ("su", "sun", "", "Sundanese"),
+    ("sv", "swe", "", "Swedish"),
+    ("sw", "swa", "", "Swahili"),
+    ("ta", "tam", "", "Tamil"),
+    ("te", "tel", "", "Telugu"),
+    ("tg", "tgk", "", "Tajik"),
+    ("th", "tha", "", "Thai"),
+    ("ti", "tir", "", "Tigrinya"),
+    ("tk", "tuk", "", "Turkmen"),
+    ("tl", "tgl", "", "Tagalog"),
+    ("tn", "tsn", "", "Tswana"),
+    ("to", "ton", "", "Tongan"),
+    ("tr", "tur", "", "Turkish"),
+    ("ts", "tso", "", "Tsonga"),
+    ("tt", "tat", "", "Tatar"),
+    ("tw", "twi", "", "Twi"),
+    ("ty", "tah", "", "Tahitian"),
+    ("ug", "uig", "", "Uyghur"),
+    ("uk", "ukr", "", "Ukrainian"),
+    ("ur", "urd", "", "Urdu"),
+    ("uz", "uzb", "", "Uzbek"),
+    ("ve", "ven", "", "Venda"),
+    ("vi", "vie", "", "Vietnamese"),
+    ("vo", "vol", "", "Volapük"),
+    ("wa", "wln", "", "Walloon"),
+    ("wo", "wol", "", "Wolof"),
+    ("xh", "xho", "", "Xhosa"),
+    ("yi", "yid", "", "Yiddish"),
+    ("yo", "yor", "", "Yoruba"),
+    ("za", "zha", "", "Zhuang"),
+    ("zh", "zho", "chi", "Chinese"),
+    ("zu", "zul", "", "Zulu"),
+    ("fil", "fil", "", "Filipino"),
 ];
 
 /// A language a viewer can pick, for a language setting.
@@ -247,9 +323,9 @@ pub struct Language {
 
 /// The languages with a name, by name.
 pub fn known_languages() -> Vec<Language> {
-    let mut languages: Vec<Language> = LANGUAGE_NAMES
+    let mut languages: Vec<Language> = LANGUAGES
         .iter()
-        .map(|(code, name)| Language {
+        .map(|(code, _, _, name)| Language {
             code: (*code).to_owned(),
             name: (*name).to_owned(),
         })
@@ -270,10 +346,13 @@ pub fn normalize_language(code: &str) -> String {
     if NO_LANGUAGE.contains(&base.as_str()) {
         return String::new();
     }
-    ISO_639_2
+    if base.len() != 3 {
+        return base;
+    }
+    LANGUAGES
         .iter()
-        .find(|(long, _)| *long == base)
-        .map_or(base, |(_, short)| (*short).to_owned())
+        .find(|(_, terminology, bibliographic, _)| *terminology == base || *bibliographic == base)
+        .map_or(base, |(code, ..)| (*code).to_owned())
 }
 
 /// Both codes name the same language.
@@ -289,10 +368,7 @@ pub fn language_name(code: &str) -> Option<String> {
     if normalized.is_empty() {
         return None;
     }
-    if let Some((_, name)) = LANGUAGE_NAMES
-        .iter()
-        .find(|(short, _)| *short == normalized)
-    {
+    if let Some((.., name)) = LANGUAGES.iter().find(|(code, ..)| *code == normalized) {
         return Some((*name).to_owned());
     }
     let raw = code.trim();
@@ -674,6 +750,43 @@ mod tests {
         assert!(same_language("fre", "fr"));
         assert!(!same_language("en", "de"));
         assert!(!same_language("", ""));
+        // Every ISO 639-1 language, by either of its ISO 639-2 codes.
+        for (two, three) in [
+            ("bn", "ben"),
+            ("ml", "mal"),
+            ("af", "afr"),
+            ("sq", "alb"),
+            ("sq", "sqi"),
+        ] {
+            assert!(same_language(two, three), "{two} {three}");
+        }
+        assert_eq!(language_name("ben").as_deref(), Some("Bengali"));
+        assert_eq!(language_name("fil").as_deref(), Some("Filipino"));
+        assert_eq!(normalize_language("tgl"), "tl");
+    }
+
+    #[test]
+    fn matches_tracks_and_preferences_written_with_different_codes() {
+        // Bengali audio tagged "ben", the title's language "bn".
+        let tracks = [
+            default(audio("en", "en")),
+            audio("bn", "ben"),
+            sub("bn-sub", "ben"),
+            sub("ml-sub", "mal"),
+        ];
+        let bengali = preferences(Some("bn"), Some("ml"));
+        let chosen = choose_audio(&tracks, None, &bengali);
+        assert_eq!(id(chosen), some("bn"));
+        assert_eq!(
+            id(choose_subtitle(&tracks, None, &bengali, chosen)),
+            some("ml-sub")
+        );
+        // No subtitles in the viewer's language: the original's.
+        let afrikaans = preferences(Some("bn"), Some("afr"));
+        assert_eq!(
+            id(choose_subtitle(&tracks, None, &afrikaans, chosen)),
+            some("bn-sub")
+        );
     }
 
     #[test]
@@ -692,7 +805,15 @@ mod tests {
         );
         assert_eq!(preferred_language(None, None), None);
         let languages = known_languages();
-        assert_eq!(languages.first().map(|l| l.name.as_str()), Some("Arabic"));
+        assert_eq!(
+            languages.first().map(|l| l.name.as_str()),
+            Some("Abkhazian")
+        );
+        assert!(
+            languages
+                .windows(2)
+                .all(|pair| pair[0].name <= pair[1].name)
+        );
         assert!(
             languages
                 .iter()
