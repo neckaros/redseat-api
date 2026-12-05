@@ -535,3 +535,452 @@ async fn a_source_prepared_first_names_the_title_it_joins() {
     assert_eq!(sent.albums, Some(vec!["show".to_owned()]));
     assert_eq!((sent.season, sent.episode), (Some(1), Some(2)));
 }
+
+// --- Play Best and Add Best, against the mirror's fake server
+
+mod best {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use rs_plugin_common_interfaces::domain::request_processing::RsRequestProcessing;
+    use rs_plugin_common_interfaces::request::{RsGroupDownload, RsRequest, RsRequestStatus};
+    use serde_json::Value;
+
+    use super::{event, file, request};
+    use crate::app::ServerCopy;
+    use crate::app::catalog::Playable;
+    use crate::app::sources::{BestAction, BestRun, SourceAction, Sources};
+    use crate::mirror::MirrorOptions;
+    use crate::mirror::tests::{FakeServer, TempDir, sample_library, server_api, until};
+    use crate::transport::{Body, Request, Response};
+    use crate::types::media::Media;
+    use crate::{Error, Result};
+
+    struct Setup {
+        _dir: TempDir,
+        fake: Arc<FakeServer>,
+        copy: ServerCopy,
+    }
+
+    impl Setup {
+        /// A copy connected to a server whose plugins answer with `routes`.
+        async fn new(
+            routes: impl Fn(&Request, RsRequest) -> Option<Result<Value>> + Send + Sync + 'static,
+        ) -> Setup {
+            let dir = TempDir::new();
+            let fake = FakeServer::new(vec![sample_library("photos")]);
+            *fake.plugins.lock().unwrap() = Some(Arc::new(move |request: &Request| {
+                let Some(Body::Json(body)) = &request.body else {
+                    return None;
+                };
+                // `/requests/add` wraps the request.
+                let sent = body.get("request").unwrap_or(body);
+                let sent = serde_json::from_value(sent.clone()).ok()?;
+                let answer = routes(request, sent)?;
+                Some(answer.map(|value| Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: value.to_string().into_bytes(),
+                }))
+            }));
+            let copy = ServerCopy::open(MirrorOptions::new(dir.0.join("mirror.db")), |_: &_| {})
+                .await
+                .unwrap();
+            let server = Arc::clone(&fake);
+            copy.connect(async move { Ok::<_, Error>(server_api(server)) });
+            until("connected", async || {
+                copy.mirror().library_api("photos").is_some()
+            })
+            .await;
+            Setup {
+                _dir: dir,
+                fake,
+                copy,
+            }
+        }
+
+        /// The search finds `requests`, one result each.
+        fn finds(&self, requests: Vec<RsRequest>) {
+            self.finds_events(vec![event("indexer", requests, None)]);
+        }
+
+        fn finds_events(
+            &self,
+            events: Vec<rs_plugin_common_interfaces::lookup::SseLookupSearchEvent>,
+        ) {
+            *self.fake.search_events.lock().unwrap() = (events.iter())
+                .map(|event| serde_json::to_value(event).unwrap())
+                .collect();
+        }
+
+        fn sources(&self, target: Playable) -> Sources {
+            Sources::new(self.copy.clone(), "photos", target, || {})
+        }
+
+        /// The names of the requests sent to `path_end`, in order.
+        fn sent(&self, path_end: &str) -> Vec<String> {
+            (self.fake.requests().iter())
+                .filter(|r| r.path.ends_with(path_end))
+                .map(|r| {
+                    let Some(Body::Json(body)) = &r.body else {
+                        panic!("a JSON body");
+                    };
+                    let sent = body.get("request").unwrap_or(body);
+                    sent["filename"].as_str().unwrap_or_default().to_owned()
+                })
+                .collect()
+        }
+    }
+
+    async fn searched(sources: &Sources) {
+        until("searched", async || !sources.view().searching).await;
+    }
+
+    async fn ended(sources: &Sources) -> BestRun {
+        until("the run ended", async || {
+            let best = sources.view().best_run;
+            !best.is_running() && best != BestRun::Idle
+        })
+        .await;
+        sources.view().best_run
+    }
+
+    fn film() -> Playable {
+        Playable::Movie("film".into())
+    }
+
+    fn failed(request: &Request) -> Option<Result<Value>> {
+        Some(Err(Error::from_status(
+            500,
+            Some(&request.path),
+            b"dead link",
+        )))
+    }
+
+    /// Processed: a public link to its chosen file, else to itself.
+    fn streams(mut sent: RsRequest) -> Option<Result<Value>> {
+        let file = sent.selected_file.clone().or(sent.filename.clone());
+        sent.status = RsRequestStatus::FinalPublic;
+        sent.url = format!("https://cdn.test/{}", file.unwrap_or_default());
+        Some(Ok(serde_json::to_value(sent).unwrap()))
+    }
+
+    fn pack(names: &[&str]) -> RsGroupDownload {
+        RsGroupDownload {
+            group: true,
+            group_filename: Some("Pack".into()),
+            requests: names.iter().map(|name| request(name)).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn play_best_passes_a_failing_source_and_a_pack_over() {
+        let setup = Setup::new(|request, sent| {
+            if !request.path.ends_with("/plugins/requests/process") {
+                return None;
+            }
+            match sent.filename.as_deref() {
+                Some("A.2160p.DV.mkv") => failed(request),
+                _ => streams(sent),
+            }
+        })
+        .await;
+        let mut found = event(
+            "indexer",
+            vec![
+                request("C.720p.mkv"),
+                request("A.2160p.DV.mkv"),
+                request("B.1080p.mkv"),
+            ],
+            None,
+        );
+        found
+            .downloads
+            .push(pack(&["P.2160p.DV.Atmos.mkv", "Q.mkv"]));
+        setup.finds_events(vec![found]);
+        let sources = setup.sources(film());
+        searched(&sources).await;
+
+        let url = sources.play_best().await;
+        assert_eq!(url.as_deref(), Some("https://cdn.test/B.1080p.mkv"));
+        assert_eq!(setup.sent("/process"), ["A.2160p.DV.mkv", "B.1080p.mkv"]);
+        let view = sources.view();
+        assert_eq!(view.best_run, BestRun::Idle);
+        // The results' own actions stay.
+        assert!(
+            (view.groups.iter().flat_map(|g| &g.results)).all(|r| r.action == SourceAction::Idle)
+        );
+    }
+
+    #[tokio::test]
+    async fn play_best_plays_the_episodes_file() {
+        let setup = Setup::new(|request, sent| {
+            request
+                .path
+                .ends_with("/plugins/requests/process")
+                .then(|| streams(sent))?
+        })
+        .await;
+        let in_files = |name: &str, files: &[&str]| RsRequest {
+            files: Some(files.iter().map(|f| file(f, 10)).collect()),
+            ..request(name)
+        };
+        setup.finds(vec![
+            // Its files hold other episodes only: passed over.
+            in_files(
+                "Show.S01.2160p.mkv",
+                &["Show.S01E01.mkv", "Show.S01E03.mkv"],
+            ),
+            in_files(
+                "Show.S01.1080p.mkv",
+                &["Show.S01E01.mkv", "Show.S01E02.mkv"],
+            ),
+        ]);
+        let episode = Playable::Episode {
+            serie: "show".into(),
+            season: 1,
+            number: 2,
+        };
+        let sources = setup.sources(episode);
+        searched(&sources).await;
+        let url = sources.play_best().await;
+        assert_eq!(url.as_deref(), Some("https://cdn.test/Show.S01E02.mkv"));
+        assert_eq!(setup.sent("/process"), ["Show.S01.1080p.mkv"]);
+    }
+
+    #[tokio::test]
+    async fn play_best_says_why_nothing_plays() {
+        let setup = Setup::new(|request, _| {
+            request
+                .path
+                .ends_with("/plugins/requests/process")
+                .then(|| failed(request))?
+        })
+        .await;
+        setup.finds(vec![
+            request("A.1080p.mkv"),
+            // Only the server can read it.
+            RsRequest {
+                status: RsRequestStatus::RequireAdd,
+                ..request("B.720p.mkv")
+            },
+        ]);
+        let sources = setup.sources(film());
+        assert_eq!(sources.play_best().await, None);
+        let nothing = |message: &str| BestRun::Nothing {
+            action: BestAction::Play,
+            message: message.to_owned(),
+        };
+        assert_eq!(
+            sources.view().best_run,
+            nothing("None of the 2 sources could be streamed. Add one to your library instead.")
+        );
+        assert_eq!(setup.sent("/process"), ["A.1080p.mkv"]);
+
+        // Packs only.
+        let mut packs = event("indexer", vec![], None);
+        packs.downloads.push(pack(&["P.mkv", "Q.mkv"]));
+        setup.finds_events(vec![packs]);
+        sources.search_again();
+        assert_eq!(sources.view().best_run, BestRun::Idle);
+        assert_eq!(sources.play_best().await, None);
+        assert_eq!(
+            sources.view().best_run,
+            nothing("None of the 1 sources can be tried.")
+        );
+
+        setup.finds(vec![]);
+        sources.search_again();
+        assert_eq!(sources.play_best().await, None);
+        assert_eq!(sources.view().best_run, nothing("No sources found."));
+    }
+
+    #[tokio::test]
+    async fn add_best_adds_the_first_that_works() {
+        let setup = Setup::new(|request, mut sent| {
+            let path = request.path.as_str();
+            if path.ends_with("/plugins/requests/permanent") {
+                return match sent.filename.as_deref() {
+                    Some(name) if name.starts_with("A.") => failed(request),
+                    // A torrent a plugin must fetch first.
+                    Some(name) if name.starts_with("C.") => {
+                        sent.permanent = true;
+                        sent.status = RsRequestStatus::RequireAdd;
+                        Some(Ok(serde_json::to_value(sent).unwrap()))
+                    }
+                    _ => {
+                        sent.permanent = true;
+                        sent.status = RsRequestStatus::FinalPublic;
+                        Some(Ok(serde_json::to_value(sent).unwrap()))
+                    }
+                };
+            }
+            if path.ends_with("/plugins/requests/add") {
+                return Some(Ok(
+                    serde_json::to_value(RsRequestProcessing::default()).unwrap()
+                ));
+            }
+            if path == "/libraries/photos/movies/film/search" {
+                let media = Media {
+                    id: "added".into(),
+                    ..Default::default()
+                };
+                return Some(Ok(serde_json::to_value(media).unwrap()));
+            }
+            None
+        })
+        .await;
+        setup.finds(vec![request("A.2160p.mkv"), request("B.1080p.mkv")]);
+        let sources = setup.sources(film());
+        sources.add_best();
+        let BestRun::Added {
+            key,
+            queued,
+            message,
+        } = ended(&sources).await
+        else {
+            panic!("not added: {:?}", sources.view().best_run);
+        };
+        assert!(!queued);
+        assert_eq!(message, "Added 1080p to your library.");
+        assert_eq!(sources.view().result(&key).unwrap().name, "B.1080p.mkv");
+        assert_eq!(setup.sent("/permanent"), ["A.2160p.mkv", "B.1080p.mkv"]);
+        assert_eq!(setup.sent("/film/search"), ["B.1080p.mkv"]);
+
+        // Prepared by the server first; no quality: its name.
+        setup.finds(vec![request("C.mkv")]);
+        sources.search_again();
+        sources.add_best();
+        assert_eq!(
+            ended(&sources).await,
+            BestRun::Added {
+                key: sources.view().ranked()[0].key.clone(),
+                queued: true,
+                message:
+                    "The server is preparing C.mkv. It appears in your library when it is ready."
+                        .into(),
+            }
+        );
+        assert_eq!(setup.sent("/requests/add"), ["C.mkv"]);
+
+        setup.finds(vec![request("A.2160p.mkv")]);
+        sources.search_again();
+        sources.add_best();
+        let BestRun::Nothing { action, message } = ended(&sources).await else {
+            panic!("added");
+        };
+        assert_eq!(action, BestAction::Add);
+        assert!(
+            message.starts_with("None of the 1 sources could be added. Last error: "),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chooses_once_every_source_answered() {
+        let setup = Setup::new(|request, sent| {
+            request
+                .path
+                .ends_with("/plugins/requests/process")
+                .then(|| streams(sent))?
+        })
+        .await;
+        setup
+            .fake
+            .hold_searches
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        setup.finds(vec![request("C.720p.mkv")]);
+        let sources = Arc::new(setup.sources(film()));
+        until("first answer", async || !sources.view().groups.is_empty()).await;
+        let playing = tokio::spawn({
+            let sources = Arc::clone(&sources);
+            async move { sources.play_best().await }
+        });
+        until("waiting", async || {
+            sources.view().best_run == BestRun::Searching(BestAction::Play)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(setup.sent("/process").is_empty(), "chose before the end");
+        // A better one comes last.
+        let better = event("other", vec![request("B.2160p.mkv")], None);
+        setup
+            .fake
+            .send_search(serde_json::to_value(better).unwrap());
+        setup.fake.end_searches();
+        let url = playing.await.unwrap();
+        assert_eq!(url.as_deref(), Some("https://cdn.test/B.2160p.mkv"));
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_a_run() {
+        let setup = Setup::new(|request, mut sent| {
+            if request.path.ends_with("/plugins/requests/permanent") {
+                sent.permanent = true;
+                sent.status = RsRequestStatus::FinalPublic;
+                return Some(Ok(serde_json::to_value(sent).unwrap()));
+            }
+            None
+        })
+        .await;
+        setup.finds(vec![request("A.2160p.mkv"), request("B.1080p.mkv")]);
+        let sources = setup.sources(film());
+        searched(&sources).await;
+
+        // Stopped while it checks the first.
+        *setup.fake.gated.lock().unwrap() = Some("photos".into());
+        let gate = setup.fake.gate.lock().await;
+        sources.add_best();
+        until("trying", async || {
+            matches!(sources.view().best_run, BestRun::Trying { index: 0, .. })
+        })
+        .await;
+        sources.cancel_best();
+        assert_eq!(sources.view().best_run, BestRun::Idle);
+        drop(gate);
+        until("checked", async || !setup.sent("/permanent").is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(sources.view().best_run, BestRun::Idle);
+        assert_eq!(setup.sent("/permanent"), ["A.2160p.mkv"], "tried another");
+        assert!(setup.sent("/film/search").is_empty(), "added after cancel");
+
+        // Stopped while it waits for the search.
+        *setup.fake.gated.lock().unwrap() = None;
+        setup
+            .fake
+            .hold_searches
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        sources.search_again();
+        sources.add_best();
+        assert_eq!(sources.view().best_run, BestRun::Searching(BestAction::Add));
+        sources.cancel_best();
+        until("first answer", async || !sources.view().groups.is_empty()).await;
+        setup.fake.end_searches();
+        searched(&sources).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(sources.view().best_run, BestRun::Idle);
+        assert_eq!(setup.sent("/permanent").len(), 1);
+
+        // A new search stops a run too.
+        let sources = Arc::new(sources);
+        sources.search_again();
+        let playing = tokio::spawn({
+            let sources = Arc::clone(&sources);
+            async move { sources.play_best().await }
+        });
+        until("waiting", async || sources.view().best_run.is_running()).await;
+        sources.search_again();
+        assert_eq!(playing.await.unwrap(), None);
+        assert_eq!(sources.view().best_run, BestRun::Idle);
+
+        // The app drops Play Best's future: the run stops showing.
+        let playing = tokio::spawn({
+            let sources = Arc::clone(&sources);
+            async move { sources.play_best().await }
+        });
+        until("waiting", async || sources.view().best_run.is_running()).await;
+        playing.abort();
+        until("idle", async || sources.view().best_run == BestRun::Idle).await;
+    }
+}

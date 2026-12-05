@@ -66,7 +66,19 @@ pub(crate) struct FakeServer {
     pub(crate) rejected_token: Mutex<Option<String>>,
     /// File requests wait on `gate` while this is true.
     pub(crate) gate_files: std::sync::atomic::AtomicBool,
+    /// Answers the requests it knows (`Some`) before the libraries do: the plugins'
+    /// routes a test needs. They wait on `gate` like their library's.
+    pub(crate) plugins: Mutex<Option<PluginRoutes>>,
+    /// The events of each search stream (`/searchstream`), sent as `results` events.
+    pub(crate) search_events: Mutex<Vec<Value>>,
+    /// Search streams stay open after their events, until [`Self::end_searches`].
+    pub(crate) hold_searches: std::sync::atomic::AtomicBool,
+    searches: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<crate::Result<RawEvent>>>>,
 }
+
+/// See [`FakeServer::plugins`].
+pub(crate) type PluginRoutes =
+    Arc<dyn Fn(&Request) -> Option<crate::Result<Response>> + Send + Sync>;
 
 fn param<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
     request
@@ -169,8 +181,43 @@ impl FakeServer {
         f(library);
     }
 
-    fn requests(&self) -> Vec<Request> {
+    pub(crate) fn requests(&self) -> Vec<Request> {
         self.state.lock().unwrap().requests.clone()
+    }
+
+    /// Sends a `results` event to the search streams held open.
+    pub(crate) fn send_search(&self, event: Value) {
+        for search in self.searches.lock().unwrap().iter() {
+            let _ = search.send(Ok(RawEvent {
+                event: "results".to_owned(),
+                data: event.to_string(),
+                ..Default::default()
+            }));
+        }
+    }
+
+    /// Ends the search streams held open.
+    pub(crate) fn end_searches(&self) {
+        self.searches.lock().unwrap().clear();
+    }
+
+    /// A search stream: [`Self::search_events`], then its end unless held.
+    fn search(&self) -> RawEventStream {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        for event in self.search_events.lock().unwrap().iter() {
+            let _ = sender.send(Ok(RawEvent {
+                event: "results".to_owned(),
+                data: event.to_string(),
+                ..Default::default()
+            }));
+        }
+        if self.hold_searches.load(std::sync::atomic::Ordering::SeqCst) {
+            self.searches.lock().unwrap().push(sender);
+        }
+        Box::pin(futures_util::stream::unfold(
+            receiver,
+            |mut receiver| async move { receiver.recv().await.map(|item| (item, receiver)) },
+        ))
     }
 
     fn clear_requests(&self) {
@@ -445,10 +492,18 @@ impl Transport for FakeServer {
         if gated.is_some() && gated == library {
             let _open = self.gate.lock().await;
         }
+        let plugins = self.plugins.lock().unwrap().clone();
+        if let Some(answer) = plugins.and_then(|routes| routes(&request)) {
+            self.state.lock().unwrap().requests.push(request);
+            return answer;
+        }
         self.answer(&request)
     }
 
-    async fn subscribe(&self, _request: EventRequest) -> crate::Result<RawEventStream> {
+    async fn subscribe(&self, request: EventRequest) -> crate::Result<RawEventStream> {
+        if request.path.ends_with("/searchstream") {
+            return Ok(self.search());
+        }
         self.subscriptions
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self
