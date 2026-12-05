@@ -1,0 +1,867 @@
+//! The queue of the user's changes ([`Action`]): kept in the store with the copy,
+//! applied to the copy at once, sent to the server in order when it can be reached.
+//! Port of the phone app's `action-queue.ts`.
+//!
+//! - **Queueing** ([`Mirror::queue`]): under the copy's write lock, the action is
+//!   stored, the actions it replaces removed and the copy changed, in one store
+//!   transaction; the screens are told as for any change.
+//! - **Sending** (`replay`): one runner at a time, while connected, in queue order.
+//!   Deletions of medias go together, and so do the same change of several medias
+//!   (`update_medias`). A library whose passphrase is not set waits: its names are
+//!   encrypted when sent. Done or gone (404): removed, the server's answer written. The
+//!   server unreachable: kept, without counting. Refused (403, another 4xx): failed.
+//!   Another error: counted, failed after [`MAX_ATTEMPTS`]. Actions left for later are
+//!   tried again after a growing delay; failed ones at each new connection.
+//! - **The sync** writes what the server sends with the waiting actions applied again
+//!   ([`super::actions::rebase`]), under the same lock: it never brings back a deleted
+//!   media nor undoes a change not sent yet.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use super::actions::{
+    Action, ActionCounts, ActionStatus, MAX_ATTEMPTS, QueuedAction, Undo, rebase,
+};
+use super::store::{Changes, Removal, SyncKind};
+use super::{Inner, MAX_RETRY_DELAY, Mirror, MirrorEvent, RETRY_DELAY};
+use crate::client::now_ms;
+use crate::error::{Error, ErrorKind, Result};
+use crate::library::{LibraryApi, MediaItem};
+use crate::types::ItemWithRelations;
+use crate::types::episode::Episode;
+use crate::types::media::Media;
+use crate::types::movie::Movie;
+
+/// Actions sent in one request at most: deletions, or one change of several medias.
+pub const BATCH: usize = 100;
+
+/// The queue as the mirror holds it: every library's actions, in order, as stored.
+#[derive(Default)]
+pub(super) struct Queue {
+    state: Mutex<QueueState>,
+}
+
+#[derive(Default)]
+struct QueueState {
+    actions: Vec<QueuedAction>,
+    /// A runner sends the actions.
+    running: bool,
+    /// Asked again while running: the runner looks once more before it stops.
+    again: bool,
+    /// Runs in a row that left actions for later: the delay of the next.
+    failures: u32,
+    /// A later run is scheduled.
+    timer: bool,
+}
+
+impl Queue {
+    pub(super) fn new(actions: Vec<QueuedAction>) -> Queue {
+        Queue {
+            state: Mutex::new(QueueState {
+                actions,
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, QueueState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Applies the actions waiting in `library` to what the server sent. A media whose
+    /// deletion waits becomes what discarding the deletion puts back, when newer than
+    /// the one kept: the sync goes past it meanwhile. Returns the deletions changed, to
+    /// store.
+    pub(super) fn rebase(&self, library: &str, changes: &mut Changes) -> Vec<QueuedAction> {
+        let mut state = self.lock();
+        let left_out = rebase(&state.actions, library, changes);
+        let mut changed = Vec::new();
+        for (id, media) in left_out {
+            let Some(action) = state.actions.iter_mut().find(|a| a.id == id) else {
+                continue;
+            };
+            let kept =
+                (action.undo.as_ref())
+                    .and_then(Undo::from_json)
+                    .and_then(|undo| match undo {
+                        Undo::Media { media } => media.item.modified,
+                        _ => None,
+                    });
+            if kept.is_none_or(|kept| media.item.modified.unwrap_or(0) >= kept) {
+                action.undo = Undo::Media {
+                    media: Box::new(media),
+                }
+                .to_json();
+                changed.push(action.clone());
+            }
+        }
+        changed
+    }
+
+    /// Forgets the actions of a removed library (the store removed them with it).
+    pub(super) fn forget(&self, library: &str) {
+        self.lock().actions.retain(|a| a.library != library);
+    }
+}
+
+/// What to do after an attempt.
+enum Step {
+    /// On with the next actions.
+    Next,
+    /// These actions wait for a later run; on with the others.
+    Later,
+    /// The server cannot be reached: stop until a later run.
+    Stop,
+}
+
+/// How an error of the server counts.
+enum Failure {
+    /// Not reached, or the user's credentials: not the action's fault.
+    Offline,
+    /// The server refuses the action: failed at once.
+    Refused,
+    /// Counted; failed after [`MAX_ATTEMPTS`].
+    Retry,
+}
+
+fn failure(error: &Error) -> Failure {
+    match error {
+        Error::Network { .. }
+        | Error::Timeout { .. }
+        | Error::Unauthorized { .. }
+        | Error::Cancelled { .. }
+        | Error::PassphraseRequired
+        | Error::Transport { status: None, .. } => Failure::Offline,
+        Error::Forbidden { .. }
+        | Error::Transport {
+            status: Some(_), ..
+        } => Failure::Refused,
+        _ => Failure::Retry,
+    }
+}
+
+/// The items queued actions change, read from the copy once, then changed in turn.
+#[derive(Default)]
+struct Items {
+    medias: HashMap<String, MediaItem>,
+    movies: HashMap<String, ItemWithRelations<Movie>>,
+    episodes: HashMap<String, Episode>,
+    changed: HashSet<(SyncKind, String)>,
+    removed: Vec<Removal>,
+}
+
+impl Items {
+    async fn read(
+        inner: &Inner,
+        library: &str,
+        ids: HashMap<SyncKind, Vec<String>>,
+    ) -> Result<Self> {
+        let mut items = Items::default();
+        for (kind, ids) in ids {
+            match kind {
+                SyncKind::Medias => {
+                    for media in inner.stored::<MediaItem>(library, kind, ids).await? {
+                        items.medias.insert(media.item.id.clone(), media);
+                    }
+                }
+                SyncKind::Movies => {
+                    let movies = inner.stored::<ItemWithRelations<Movie>>(library, kind, ids);
+                    for movie in movies.await? {
+                        items.movies.insert(movie.item.id.clone(), movie);
+                    }
+                }
+                SyncKind::Episodes => {
+                    for episode in inner.stored::<Episode>(library, kind, ids).await? {
+                        items.episodes.insert(episode.id(), episode);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(items)
+    }
+
+    /// The ids of the items `actions` change, by kind.
+    fn targets<'a>(
+        actions: impl IntoIterator<Item = &'a Action>,
+    ) -> HashMap<SyncKind, Vec<String>> {
+        let mut ids: HashMap<SyncKind, Vec<String>> = HashMap::new();
+        let mut seen = HashSet::new();
+        for action in actions {
+            let target = action.target();
+            if seen.insert(target.clone()) {
+                ids.entry(target.0).or_default().push(target.1);
+            }
+        }
+        ids
+    }
+
+    /// Makes an action's change; returns how to undo it (`None`: the copy does not
+    /// have its item).
+    fn apply(&mut self, action: &Action, at: i64) -> Option<Undo> {
+        let (kind, id) = action.target();
+        let undo = match kind {
+            SyncKind::Medias if matches!(action, Action::MediaDelete { .. }) => {
+                let media = self.medias.remove(&id)?;
+                self.changed.remove(&(kind, id.clone()));
+                self.removed.push(Removal {
+                    kind,
+                    id,
+                    date: None,
+                });
+                return Some(Undo::Media {
+                    media: Box::new(media),
+                });
+            }
+            SyncKind::Medias => action.apply_media(self.medias.get_mut(&id)?),
+            SyncKind::Movies => action.apply_movie(&mut self.movies.get_mut(&id)?.item, at),
+            SyncKind::Episodes => action.apply_episode(self.episodes.get_mut(&id)?, at),
+            _ => None,
+        };
+        self.changed.insert((kind, id));
+        undo
+    }
+
+    /// Puts back what an action changed.
+    fn undo(&mut self, action: &Action, undo: Undo) {
+        let (kind, id) = action.target();
+        match (kind, undo) {
+            (SyncKind::Medias, Undo::Media { media }) => {
+                self.medias.insert(id.clone(), *media);
+            }
+            (SyncKind::Medias, undo) => match self.medias.get_mut(&id) {
+                Some(media) => undo.undo_media(media),
+                None => return,
+            },
+            (SyncKind::Movies, undo) => match self.movies.get_mut(&id) {
+                Some(movie) => undo.undo_movie(&mut movie.item),
+                None => return,
+            },
+            (SyncKind::Episodes, undo) => match self.episodes.get_mut(&id) {
+                Some(episode) => undo.undo_episode(episode),
+                None => return,
+            },
+            _ => return,
+        }
+        self.changed.insert((kind, id));
+    }
+
+    fn into_changes(self) -> Changes {
+        let Items {
+            medias,
+            movies,
+            episodes,
+            changed,
+            removed,
+        } = self;
+        let changed = |kind, id: &String| changed.contains(&(kind, id.clone()));
+        Changes {
+            medias: (medias.into_iter())
+                .filter(|(id, _)| changed(SyncKind::Medias, id))
+                .map(|(_, media)| media)
+                .collect(),
+            movies: (movies.into_iter())
+                .filter(|(id, _)| changed(SyncKind::Movies, id))
+                .map(|(_, movie)| movie)
+                .collect(),
+            episodes: (episodes.into_iter())
+                .filter(|(id, _)| changed(SyncKind::Episodes, id))
+                .map(|(_, episode)| episode)
+                .collect(),
+            removed,
+            ..Default::default()
+        }
+    }
+}
+
+impl Mirror {
+    /// Queues changes of the user's in `library`, in order: the copy changes at once
+    /// (told as any change), and the server gets them when it can be reached, now if
+    /// connected. A newer value of a field replaces one not sent yet
+    /// ([`Action::replaces`]); a deletion drops what waits for its media. Works offline;
+    /// the actions stay across restarts.
+    pub async fn queue(&self, library: &str, actions: Vec<Action>) -> Result<()> {
+        self.inner.queue_actions(library, actions).await
+    }
+
+    /// Deletes medias, with their files: gone from the copy at once, deleted on the
+    /// server when it can be reached ([`Self::queue`]).
+    pub async fn remove_medias(&self, library: &str, medias: &[String]) -> Result<()> {
+        let actions = (medias.iter())
+            .map(|media| Action::MediaDelete {
+                media: media.clone(),
+            })
+            .collect();
+        self.queue(library, actions).await
+    }
+
+    /// The actions not sent yet, or failed, in the order they are sent: of one library,
+    /// or of all.
+    pub fn actions(&self, library: Option<&str>) -> Vec<QueuedAction> {
+        (self.inner.queue.lock().actions.iter())
+            .filter(|a| library.is_none_or(|l| a.library == l))
+            .cloned()
+            .collect()
+    }
+
+    /// How many actions wait and how many failed: in one library, or in all.
+    pub fn pending(&self, library: Option<&str>) -> ActionCounts {
+        let state = self.inner.queue.lock();
+        let mut counts = ActionCounts::default();
+        for action in (state.actions.iter()).filter(|a| library.is_none_or(|l| a.library == l)) {
+            match action.status {
+                ActionStatus::Failed => counts.failed += 1,
+                _ => counts.pending += 1,
+            }
+        }
+        counts
+    }
+
+    /// The status of the actions on one item: failed when one failed, else pending
+    /// when one waits, else `None`. `id` as in [`Action::target`].
+    pub fn item_status(&self, library: &str, kind: SyncKind, id: &str) -> Option<ActionStatus> {
+        let state = self.inner.queue.lock();
+        let mut found = None;
+        for action in state.actions.iter().filter(|a| a.library == library) {
+            let (target_kind, target) = action.action.target();
+            if target_kind == kind && target == id {
+                match action.status {
+                    ActionStatus::Failed => return Some(ActionStatus::Failed),
+                    status => found = Some(status),
+                }
+            }
+        }
+        found
+    }
+
+    /// Sends a failed action again (now if connected).
+    pub async fn retry(&self, id: i64) -> Result<()> {
+        self.inner.retry(|a| a.id == id).await
+    }
+
+    /// Sends the failed actions again: of one library, or of all.
+    pub async fn retry_failed(&self, library: Option<&str>) -> Result<()> {
+        self.inner
+            .retry(|a| library.is_none_or(|l| a.library == l))
+            .await
+    }
+
+    /// Drops an action not being sent, and puts back in the copy what it changed: a
+    /// deleted media comes back, a tag added goes away, a rating or a name is the one
+    /// before.
+    pub async fn discard(&self, id: i64) -> Result<()> {
+        self.inner.discard(|a| a.id == id).await
+    }
+
+    /// Discards the failed actions: of one library, or of all.
+    pub async fn discard_failed(&self, library: Option<&str>) -> Result<()> {
+        self.inner
+            .discard(|a| a.status == ActionStatus::Failed && library.is_none_or(|l| a.library == l))
+            .await
+    }
+}
+
+impl Inner {
+    pub(super) async fn queue_actions(
+        self: &Arc<Self>,
+        library: &str,
+        actions: Vec<Action>,
+    ) -> Result<()> {
+        if actions.is_empty() {
+            return Ok(());
+        }
+        if self.library(library).is_none() {
+            return Err(Error::NotFound {
+                message: format!("no library {library} in the local copy"),
+                path: None,
+            });
+        }
+        if actions.iter().any(Action::is_viewing) {
+            // A change of what the user watched started: a refresh page read before
+            // is read again (`ViewingWrites`).
+            drop(self.viewing.begin());
+        }
+        let written = {
+            let _write = self.viewing.write.lock().await;
+            let now = now_ms();
+            let mut items = Items::read(self, library, Items::targets(&actions)).await?;
+            let queued: Vec<QueuedAction> = (actions.into_iter())
+                .map(|action| {
+                    let undo = items.apply(&action, now);
+                    QueuedAction {
+                        id: 0,
+                        library: library.to_owned(),
+                        action,
+                        status: ActionStatus::Pending,
+                        attempts: 0,
+                        created: now,
+                        attempted: None,
+                        error: None,
+                        undo: undo.and_then(|undo| undo.to_json()),
+                    }
+                })
+                .collect();
+            let replaced: Vec<i64> = (self.queue.lock().actions.iter())
+                .filter(|old| {
+                    old.library == library
+                        && old.status != ActionStatus::Sending
+                        && queued.iter().any(|new| new.action.replaces(&old.action))
+                })
+                .map(|old| old.id)
+                .collect();
+            let generation = self.generation(library).await?;
+            let (ids, written) = (self.store)
+                .queue_actions(
+                    library,
+                    generation,
+                    queued.clone(),
+                    replaced.clone(),
+                    items.into_changes(),
+                )
+                .await?;
+            let mut state = self.queue.lock();
+            state.actions.retain(|a| !replaced.contains(&a.id));
+            for (mut action, id) in queued.into_iter().zip(ids) {
+                action.id = id;
+                state.actions.push(action);
+            }
+            written
+        };
+        self.told(library, written).await?;
+        self.emit(MirrorEvent::Actions {
+            library: library.to_owned(),
+        });
+        self.replay();
+        Ok(())
+    }
+
+    /// Makes failed actions matching `select` pending again, then sends them.
+    pub(super) async fn retry(
+        self: &Arc<Self>,
+        select: impl Fn(&QueuedAction) -> bool,
+    ) -> Result<()> {
+        let libraries = self
+            .update(|action| {
+                if action.status != ActionStatus::Failed || !select(action) {
+                    return false;
+                }
+                action.status = ActionStatus::Pending;
+                action.attempts = 0;
+                action.error = None;
+                true
+            })
+            .await?;
+        for library in libraries {
+            self.emit(MirrorEvent::Actions { library });
+        }
+        self.replay();
+        Ok(())
+    }
+
+    /// Changes the actions `change` says it changed (`true`), in memory and in the
+    /// store; returns their libraries.
+    async fn update(
+        &self,
+        mut change: impl FnMut(&mut QueuedAction) -> bool,
+    ) -> Result<Vec<String>> {
+        let _write = self.viewing.write.lock().await;
+        let changed: Vec<QueuedAction> = {
+            let mut state = self.queue.lock();
+            (state.actions.iter_mut())
+                .filter_map(|action| change(action).then(|| action.clone()))
+                .collect()
+        };
+        let mut libraries: Vec<String> = changed.iter().map(|a| a.library.clone()).collect();
+        libraries.dedup();
+        if !changed.is_empty() {
+            self.store.update_actions(changed).await?;
+        }
+        Ok(libraries)
+    }
+
+    /// Drops the actions matching `select` that are not being sent, and puts back what
+    /// they changed.
+    async fn discard(&self, select: impl Fn(&QueuedAction) -> bool) -> Result<()> {
+        let mut told = Vec::new();
+        {
+            let _write = self.viewing.write.lock().await;
+            let chosen: Vec<QueuedAction> = (self.queue.lock().actions.iter())
+                .filter(|a| a.status != ActionStatus::Sending && select(a))
+                .cloned()
+                .collect();
+            let mut libraries: Vec<String> = chosen.iter().map(|a| a.library.clone()).collect();
+            libraries.sort();
+            libraries.dedup();
+            for library in libraries {
+                let dropped: Vec<&QueuedAction> =
+                    chosen.iter().filter(|a| a.library == library).collect();
+                let ids: Vec<i64> = dropped.iter().map(|a| a.id).collect();
+                let targets = Items::targets(dropped.iter().map(|a| &a.action));
+                let mut items = Items::read(self, &library, targets).await?;
+                // The newest first: each puts back what was before it.
+                for action in dropped.iter().rev() {
+                    if let Some(undo) = action.undo.as_ref().and_then(Undo::from_json) {
+                        items.undo(&action.action, undo);
+                    }
+                }
+                let mut changes = items.into_changes();
+                let remaining: Vec<QueuedAction> = (self.queue.lock().actions.iter())
+                    .filter(|a| !ids.contains(&a.id))
+                    .cloned()
+                    .collect();
+                rebase(&remaining, &library, &mut changes);
+                let generation = self.generation(&library).await?;
+                let written = (self.store)
+                    .remove_actions(&library, generation, ids.clone(), changes)
+                    .await?;
+                self.queue.lock().actions.retain(|a| !ids.contains(&a.id));
+                told.push((library, written));
+            }
+        }
+        for (library, written) in told {
+            self.told(&library, written).await?;
+            self.emit(MirrorEvent::Actions { library });
+        }
+        Ok(())
+    }
+
+    /// Sends the waiting actions in the background, unless a runner does already.
+    /// Nothing while not connected: the next connection starts it.
+    pub(super) fn replay(self: &Arc<Self>) {
+        if self.lock().connection.is_none() {
+            return;
+        }
+        {
+            let mut state = self.queue.lock();
+            if !(state.actions.iter()).any(|a| a.status == ActionStatus::Pending) {
+                return;
+            }
+            if state.running {
+                state.again = true;
+                return;
+            }
+            state.running = true;
+            state.again = false;
+        }
+        let inner = self.clone();
+        self.runtime
+            .spawn(Box::pin(async move { inner.run_replay().await }));
+    }
+
+    /// At each new connection: the failed actions are tried again with the others.
+    pub(super) async fn reconnected(self: &Arc<Self>) {
+        let _ = self.retry(|_| true).await;
+        self.replay();
+    }
+
+    async fn run_replay(self: Arc<Self>) {
+        loop {
+            let mut later = false;
+            let mut skipped: HashSet<i64> = HashSet::new();
+            while let Some((api, batch)) = self.next_batch(&skipped) {
+                let ids: Vec<i64> = batch.iter().map(|a| a.id).collect();
+                match self.attempt(&api, &batch).await {
+                    Step::Next => {}
+                    Step::Later => {
+                        later = true;
+                        skipped.extend(ids);
+                    }
+                    Step::Stop => {
+                        later = true;
+                        break;
+                    }
+                }
+            }
+            let again = {
+                let mut state = self.queue.lock();
+                if state.again {
+                    state.again = false;
+                    true
+                } else {
+                    state.running = false;
+                    if !later {
+                        state.failures = 0;
+                    }
+                    false
+                }
+            };
+            if !again {
+                if later {
+                    self.schedule_replay();
+                }
+                return;
+            }
+        }
+    }
+
+    /// Runs the replay again after a delay that grows with each run in a row that left
+    /// actions for later.
+    fn schedule_replay(self: &Arc<Self>) {
+        let failures = {
+            let mut state = self.queue.lock();
+            state.failures = state.failures.saturating_add(1);
+            if state.timer {
+                return;
+            }
+            state.timer = true;
+            state.failures
+        };
+        let delay = RETRY_DELAY
+            .saturating_mul(1 << (failures - 1).min(16))
+            .min(MAX_RETRY_DELAY);
+        // Weak: a pending run does not keep a dropped mirror alive.
+        let inner = Arc::downgrade(self);
+        let sleep = self.runtime.sleep(delay);
+        self.runtime.spawn(Box::pin(async move {
+            sleep.await;
+            if let Some(inner) = inner.upgrade() {
+                inner.queue.lock().timer = false;
+                inner.replay();
+            }
+        }));
+    }
+
+    /// The library's connection when its actions can be sent: connected, and its
+    /// passphrase set if it is encrypted (names are encrypted when sent).
+    fn ready_api(&self, library: &str) -> Option<LibraryApi> {
+        let state = self.lock();
+        let api = state.connection.as_ref()?.apis.get(library)?.clone();
+        let crypt = state.libraries.iter().find(|l| l.id == library)?.crypt == Some(true);
+        (!crypt || state.text_keys.contains_key(library)).then_some(api)
+    }
+
+    /// The next actions to send, marked as being sent: the first pending one not
+    /// `skipped` whose library is ready, with the next ones of its library that go in
+    /// the same request (deletions; the same change of other medias, unless an action
+    /// in between changes them).
+    fn next_batch(&self, skipped: &HashSet<i64>) -> Option<(LibraryApi, Vec<QueuedAction>)> {
+        let pending: Vec<QueuedAction> = (self.queue.lock().actions.iter())
+            .filter(|a| a.status == ActionStatus::Pending && !skipped.contains(&a.id))
+            .cloned()
+            .collect();
+        let mut ready: HashMap<String, Option<LibraryApi>> = HashMap::new();
+        let mut first = None;
+        for (index, action) in pending.iter().enumerate() {
+            let api = (ready.entry(action.library.clone()))
+                .or_insert_with(|| self.ready_api(&action.library))
+                .clone();
+            if let Some(api) = api {
+                first = Some((index, api));
+                break;
+            }
+        }
+        let (index, api) = first?;
+        let lead = &pending[index];
+        let delete = matches!(lead.action, Action::MediaDelete { .. });
+        let update = lead
+            .action
+            .media_update()
+            .and_then(|u| serde_json::to_value(u).ok());
+        let mut batch = vec![lead.clone()];
+        if delete || update.is_some() {
+            let mut medias: HashSet<String> = [lead.action.target().1].into();
+            let mut blocked: HashSet<String> = HashSet::new();
+            for action in pending[index + 1..]
+                .iter()
+                .filter(|a| a.library == lead.library)
+            {
+                if batch.len() >= BATCH {
+                    break;
+                }
+                let media = action.action.target().1;
+                let same = if delete {
+                    matches!(action.action, Action::MediaDelete { .. })
+                } else {
+                    action.action.name() == lead.action.name()
+                        && (action.action.media_update()).and_then(|u| serde_json::to_value(u).ok())
+                            == update
+                };
+                if same && !blocked.contains(&media) && medias.insert(media.clone()) {
+                    batch.push(action.clone());
+                } else {
+                    blocked.insert(media);
+                }
+            }
+        }
+        let mut state = self.queue.lock();
+        let ids: HashSet<i64> = batch.iter().map(|a| a.id).collect();
+        let mut marked = HashSet::new();
+        for action in state.actions.iter_mut() {
+            if ids.contains(&action.id) && action.status == ActionStatus::Pending {
+                action.status = ActionStatus::Sending;
+                marked.insert(action.id);
+            }
+        }
+        // Discarded or replaced since they were read: not sent.
+        batch.retain(|a| marked.contains(&a.id));
+        (!batch.is_empty()).then_some((api, batch))
+    }
+
+    /// Sends a batch and keeps what happened.
+    async fn attempt(self: &Arc<Self>, api: &LibraryApi, batch: &[QueuedAction]) -> Step {
+        let library = api.id().to_owned();
+        let ids: Vec<i64> = batch.iter().map(|a| a.id).collect();
+        self.emit(MirrorEvent::Actions {
+            library: library.clone(),
+        });
+        // A refresh page read before the server has the change must not undo it.
+        let viewing = batch[0].action.is_viewing().then(|| self.viewing.begin());
+        let result = match self.send(api, batch).await {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            result => result,
+        };
+        let step = match result {
+            Ok(answers) => match self.sent(&library, &ids, answers).await {
+                Ok(()) => Step::Next,
+                Err(_) => {
+                    self.set_pending(&ids, None);
+                    Step::Stop
+                }
+            },
+            Err(error) => {
+                let failure = failure(&error);
+                if let Failure::Offline = failure {
+                    self.set_pending(&ids, Some(error.to_string()));
+                    Step::Stop
+                } else {
+                    let message = error.to_string();
+                    let now = now_ms();
+                    let refused = matches!(failure, Failure::Refused);
+                    let kept = self
+                        .update(|action| {
+                            if !ids.contains(&action.id) {
+                                return false;
+                            }
+                            action.attempts = action.attempts.saturating_add(1);
+                            action.attempted = Some(now);
+                            action.error = Some(message.clone());
+                            action.status = if refused || action.attempts >= MAX_ATTEMPTS {
+                                ActionStatus::Failed
+                            } else {
+                                ActionStatus::Pending
+                            };
+                            true
+                        })
+                        .await;
+                    match kept {
+                        Ok(_) if refused => Step::Next,
+                        Ok(_) => Step::Later,
+                        Err(_) => {
+                            self.set_pending(&ids, None);
+                            Step::Stop
+                        }
+                    }
+                }
+            }
+        };
+        drop(viewing);
+        self.emit(MirrorEvent::Actions { library });
+        step
+    }
+
+    /// Back to pending in memory only: the store has them pending already.
+    fn set_pending(&self, ids: &[i64], error: Option<String>) {
+        let mut state = self.queue.lock();
+        for action in state.actions.iter_mut().filter(|a| ids.contains(&a.id)) {
+            action.status = ActionStatus::Pending;
+            if error.is_some() {
+                action.error = error.clone();
+            }
+        }
+    }
+
+    /// Sends a batch ([`Self::next_batch`]): the server's answer for changes of medias.
+    async fn send(&self, api: &LibraryApi, batch: &[QueuedAction]) -> Result<Vec<Media>> {
+        let medias = || -> Vec<String> { batch.iter().map(|a| a.action.target().1).collect() };
+        match &batch[0].action {
+            Action::MediaDelete { .. } => {
+                api.remove_medias(&medias()).await?;
+            }
+            Action::MediaProgress { media, progress } => {
+                api.set_media_progress(media, *progress).await?;
+            }
+            Action::MovieWatched { movie, date } => {
+                api.set_movie_watched(movie, date.unwrap_or(0)).await?;
+            }
+            Action::MovieProgress { movie, progress } => {
+                api.set_movie_progress(movie, *progress).await?;
+            }
+            Action::EpisodeWatched {
+                serie,
+                season,
+                number,
+                date,
+            } => {
+                (api.set_episode_watched(serie, *season, *number, date.unwrap_or(0))).await?;
+            }
+            Action::EpisodeProgress {
+                serie,
+                season,
+                number,
+                progress,
+            } => {
+                (api.set_episode_progress(serie, *season, *number, *progress)).await?;
+            }
+            action => {
+                let mut update = action.media_update().ok_or_else(|| {
+                    Error::transport(format!("cannot send a {} action", action.name()))
+                })?;
+                if let Some(name) = update.name.take() {
+                    update.name = Some(self.name_to_send(api, name)?);
+                }
+                return api.update_medias(&medias(), &update).await;
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// A name as the server keeps it: encrypted with the library's text key in an
+    /// encrypted library.
+    fn name_to_send(&self, api: &LibraryApi, name: String) -> Result<String> {
+        if !api.is_encrypted() {
+            return Ok(name);
+        }
+        let key =
+            (self.lock().text_keys.get(api.id()).copied()).ok_or(Error::PassphraseRequired)?;
+        Ok(redseat_crypto::encrypt_text(&key, &name)?)
+    }
+
+    /// Removes actions the server has: the medias it answered are written to the copy
+    /// (their relations as the copy has them), with the actions still waiting applied.
+    /// Their newer date keeps an older page of a sync from undoing the change.
+    async fn sent(&self, library: &str, ids: &[i64], answers: Vec<Media>) -> Result<()> {
+        let written = {
+            let _write = self.viewing.write.lock().await;
+            let mut changes = Changes::default();
+            if !answers.is_empty() {
+                let wanted = answers.iter().map(|m| m.id.clone()).collect();
+                let stored: HashMap<String, MediaItem> = (self
+                    .stored::<MediaItem>(library, SyncKind::Medias, wanted)
+                    .await?
+                    .into_iter())
+                .map(|media| (media.item.id.clone(), media))
+                .collect();
+                for answer in answers {
+                    if let Some(media) = stored.get(&answer.id) {
+                        changes.medias.push(MediaItem {
+                            item: answer,
+                            relations: media.relations.clone(),
+                        });
+                    }
+                }
+                let remaining: Vec<QueuedAction> = (self.queue.lock().actions.iter())
+                    .filter(|a| !ids.contains(&a.id))
+                    .cloned()
+                    .collect();
+                rebase(&remaining, library, &mut changes);
+            }
+            let generation = self.generation(library).await?;
+            let written = (self.store)
+                .remove_actions(library, generation, ids.to_vec(), changes)
+                .await?;
+            self.queue.lock().actions.retain(|a| !ids.contains(&a.id));
+            written
+        };
+        self.told(library, written).await
+    }
+}

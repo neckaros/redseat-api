@@ -15,6 +15,10 @@
 //!   what a media is linked to ([`Mirror::related`]), and [`Mirror::thumb`], from the
 //!   disk cache.
 //! - [`Mirror::subscribe`]: what changed, and the sync progress.
+//! - [`Mirror::queue`]: the user's changes ([`Action`]: deletions, tags, people, series,
+//!   names, ratings, what was watched), in the copy at once, sent to the server when it
+//!   can be reached, offline too; [`Mirror::actions`] and [`Mirror::pending`] say what
+//!   waits or failed.
 //!
 //! How the sync works:
 //! - Per library and kind of item (tags, people, series, movies, episodes, books,
@@ -27,6 +31,8 @@
 //! - Live events are applied as they come; when the event stream reconnects, every
 //!   library catches up.
 
+mod actions;
+mod queue;
 mod reads;
 pub(crate) mod runtime;
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
@@ -47,6 +53,8 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use tokio::sync::{Notify, broadcast};
 
+pub use actions::{Action, ActionCounts, ActionStatus, MAX_ATTEMPTS, QueuedAction};
+pub use queue::BATCH;
 pub use reads::{Related, RelatedEpisode};
 #[cfg(not(target_arch = "wasm32"))]
 pub use runtime::TokioRuntime;
@@ -191,6 +199,12 @@ pub enum MirrorEvent {
         state: LibrarySyncState,
     },
     Connection(ConnectionState),
+    /// The queued actions of a library changed: queued, being sent, sent, failed,
+    /// retried or discarded ([`Mirror::actions`], [`Mirror::pending`]). What they
+    /// change in the copy comes as [`MirrorEvent::Changed`].
+    Actions {
+        library: String,
+    },
 }
 
 /// The state of a mirror, at once.
@@ -248,7 +262,10 @@ pub(crate) struct Inner {
     /// Wakes [`Mirror::wait_idle`].
     idle: Notify,
     /// The user's own watched and progress changes, so a refresh never writes over one.
+    /// Its lock also orders the queue's writes with the sync's.
     viewing: viewing::ViewingWrites,
+    /// The user's changes waiting for the server.
+    queue: queue::Queue,
 }
 
 #[derive(Default)]
@@ -343,6 +360,7 @@ impl Mirror {
             runtime,
         } = parts;
         let libraries = store.libraries().await?;
+        let actions = store.actions().await?;
         let (events, _) = broadcast::channel(1024);
         let statuses = libraries
             .iter()
@@ -362,6 +380,7 @@ impl Mirror {
             queue_changed: Notify::new(),
             idle: Notify::new(),
             viewing: Default::default(),
+            queue: queue::Queue::new(actions),
         });
         Ok(Mirror {
             _owner: Arc::new(Owner(inner.clone())),
@@ -544,12 +563,16 @@ impl Mirror {
         if let Some(api) = self.inner.api(library) {
             api.set_key(key);
         }
-        let mut state = self.inner.lock();
-        state.keys.insert(library.to_owned(), key);
-        state.text_keys.insert(
-            library.to_owned(),
-            redseat_crypto::derive_text_key(passphrase),
-        );
+        {
+            let mut state = self.inner.lock();
+            state.keys.insert(library.to_owned(), key);
+            state.text_keys.insert(
+                library.to_owned(),
+                redseat_crypto::derive_text_key(passphrase),
+            );
+        }
+        // Its actions wait for the key: their names are encrypted when sent.
+        self.inner.replay();
         Ok(())
     }
 
@@ -1135,6 +1158,7 @@ impl Inner {
                     .or_insert(LibrarySyncState::Idle);
             }
             for id in &removed {
+                self.queue.forget(id);
                 state.statuses.remove(id);
                 state.keys.remove(id);
                 state.text_keys.remove(id);
@@ -1186,6 +1210,7 @@ impl Inner {
     /// Removes one library and its data (a live event).
     async fn remove_library(&self, library: &str) -> Result<()> {
         self.store.remove_library(library).await?;
+        self.queue.forget(library);
         {
             let mut state = self.lock();
             state.libraries.retain(|l| l.id != library);
@@ -1316,6 +1341,8 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
                 // the libraries still sync now, and again at each retry.
                 inner.enqueue_all();
                 inner.set_connecting(epoch, false);
+                // The changes made offline, and the failed ones once more.
+                inner.reconnected().await;
                 match stream {
                     Ok(mut stream) => {
                         inner.set_connection(ConnectionState::Connected);

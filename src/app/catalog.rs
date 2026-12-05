@@ -1388,8 +1388,9 @@ impl ServerCopy {
         Ok(files)
     }
 
-    /// Marks a movie or an episode watched now, or not watched: on the server, then in
-    /// the copy, which tells it as a change of the library. Needs the server.
+    /// Marks a movie or an episode watched now, or not watched: in the copy at once,
+    /// which tells it as a change of the library, then on the server when it can be
+    /// reached (the copy's action queue, offline too).
     pub async fn set_watched(&self, library: &str, target: &Playable, watched: bool) -> Result<()> {
         match target {
             Playable::Movie(movie) => {
@@ -1406,8 +1407,8 @@ impl ServerCopy {
         }
     }
 
-    /// Saves where the user stopped in a movie or an episode, in milliseconds: on the
-    /// server, then in the copy. Needs the server.
+    /// Saves where the user stopped in a movie or an episode, in milliseconds: in the
+    /// copy at once, then on the server when it can be reached (offline too).
     pub async fn save_progress(
         &self,
         library: &str,
@@ -1430,8 +1431,8 @@ impl ServerCopy {
     }
 
     /// Records where playback of a movie or an episode is, in milliseconds of a
-    /// `duration`: watched once past [`WATCHED_AT`], else the resume position. Needs
-    /// the server.
+    /// `duration`: watched once past [`WATCHED_AT`], else the resume position. Offline
+    /// too: the server gets it when it can be reached.
     pub async fn record_playback(
         &self,
         library: &str,

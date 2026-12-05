@@ -14,6 +14,7 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 use serde::Serialize;
 
+use super::actions::{ActionStatus, QueuedAction};
 use super::store::{
     Changes, EpisodeSpan, FileLinks, ItemIds, MirrorStore, SyncKind, SyncState, ThumbRecord,
     Written,
@@ -98,6 +99,14 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX medias_size ON medias(library, size, id, type);
     CREATE INDEX medias_rating_desc ON medias(library, rating, added, id, type);
     CREATE INDEX medias_rating_asc ON medias(library, rating, added DESC, id, type);
+    ",
+    // 3: the user's changes waiting for the server (`queue.rs`): the action as JSON,
+    // sent in `id` order.
+    "
+    CREATE TABLE actions (id INTEGER PRIMARY KEY AUTOINCREMENT, library TEXT NOT NULL,
+        data TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL,
+        created INTEGER NOT NULL, attempted INTEGER, error TEXT, undo TEXT);
+    CREATE INDEX actions_library ON actions(library);
     ",
 ];
 
@@ -635,6 +644,7 @@ fn remove_library_data(tx: &Transaction<'_>, library: &str) -> rusqlite::Result<
         )?;
     }
     tx.execute("DELETE FROM sync_state WHERE library = ?1", [library])?;
+    tx.execute("DELETE FROM actions WHERE library = ?1", [library])?;
     tx.execute("DELETE FROM thumbs WHERE library = ?1", [library])?;
     Ok(())
 }
@@ -838,6 +848,29 @@ fn read_medias(
     let mut statement = conn.prepare_cached(&sql)?;
     let rows = statement.query_map(params_from_iter(values), |row| row.get::<_, String>(0))?;
     rows.map(|data| from_json(&data?)).collect()
+}
+
+/// An action's status as stored: one being sent is pending again after a restart.
+fn status_text(status: ActionStatus) -> &'static str {
+    match status {
+        ActionStatus::Failed => "failed",
+        ActionStatus::Pending | ActionStatus::Sending => "pending",
+    }
+}
+
+fn update_action(tx: &Transaction<'_>, action: &QueuedAction) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "UPDATE actions SET status = ?1, attempts = ?2, attempted = ?3, error = ?4, undo = ?5          WHERE id = ?6",
+    )?
+    .execute(params![
+        status_text(action.status),
+        action.attempts,
+        action.attempted,
+        action.error,
+        action.undo.as_ref().map(to_json).transpose()?,
+        action.id
+    ])?;
+    Ok(())
 }
 
 fn thumb_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThumbRecord> {
@@ -1135,6 +1168,118 @@ impl MirrorStore for SqliteStore {
                 links.episodes.entry(serie).or_default().push(span);
             }
             Ok(links)
+        })
+        .await
+    }
+
+    async fn actions(&self) -> Result<Vec<QueuedAction>> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT id, library, data, status, attempts, created, attempted, error, undo \
+                 FROM actions ORDER BY id",
+            )?;
+            let rows = statement.query_map([], |row| {
+                let data: String = row.get(2)?;
+                let status: String = row.get(3)?;
+                let undo: Option<String> = row.get(8)?;
+                let Ok(action) = serde_json::from_str(&data) else {
+                    return Ok(None);
+                };
+                Ok(Some(QueuedAction {
+                    id: row.get(0)?,
+                    library: row.get(1)?,
+                    action,
+                    status: if status == "failed" {
+                        ActionStatus::Failed
+                    } else {
+                        ActionStatus::Pending
+                    },
+                    attempts: row.get(4)?,
+                    created: row.get(5)?,
+                    attempted: row.get(6)?,
+                    error: row.get(7)?,
+                    undo: undo.and_then(|undo| serde_json::from_str(&undo).ok()),
+                }))
+            })?;
+            let mut actions = Vec::new();
+            for row in rows {
+                actions.extend(row?);
+            }
+            Ok(actions)
+        })
+        .await
+    }
+
+    async fn queue_actions(
+        &self,
+        library: &str,
+        generation: i64,
+        actions: Vec<QueuedAction>,
+        replaced: Vec<i64>,
+        changes: Changes,
+    ) -> Result<(Vec<i64>, Written)> {
+        let library = library.to_owned();
+        let queued = self
+            .write(move |tx| {
+                if !library_stored(tx, &library)? {
+                    return Ok(None);
+                }
+                for id in replaced {
+                    tx.prepare_cached("DELETE FROM actions WHERE id = ?1")?
+                        .execute([id])?;
+                }
+                let mut ids = Vec::with_capacity(actions.len());
+                for action in &actions {
+                    tx.prepare_cached(
+                        "INSERT INTO actions (library, data, status, attempts, created, \
+                         attempted, error, undo) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    )?
+                    .execute(params![
+                        library,
+                        to_json(&action.action)?,
+                        status_text(action.status),
+                        action.attempts,
+                        action.created,
+                        action.attempted,
+                        action.error,
+                        action.undo.as_ref().map(to_json).transpose()?,
+                    ])?;
+                    ids.push(tx.last_insert_rowid());
+                }
+                let written = apply_changes(tx, &library, generation, changes)?;
+                Ok(Some((ids, written)))
+            })
+            .await?;
+        queued.ok_or_else(|| storage("the library is not in the local copy"))
+    }
+
+    async fn update_actions(&self, actions: Vec<QueuedAction>) -> Result<()> {
+        self.write(move |tx| {
+            for action in &actions {
+                update_action(tx, action)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn remove_actions(
+        &self,
+        library: &str,
+        generation: i64,
+        ids: Vec<i64>,
+        changes: Changes,
+    ) -> Result<Written> {
+        let library = library.to_owned();
+        self.write(move |tx| {
+            for id in ids {
+                tx.prepare_cached("DELETE FROM actions WHERE id = ?1")?
+                    .execute([id])?;
+            }
+            if !library_stored(tx, &library)? {
+                return Ok(Written::new());
+            }
+            apply_changes(tx, &library, generation, changes)
         })
         .await
     }

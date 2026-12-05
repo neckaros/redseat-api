@@ -1,6 +1,6 @@
 //! The mirror against a fake server holding small libraries in memory.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -74,6 +74,9 @@ pub(crate) struct FakeServer {
     /// Search streams stay open after their events, until [`Self::end_searches`].
     pub(crate) hold_searches: std::sync::atomic::AtomicBool,
     searches: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<crate::Result<RawEvent>>>>,
+    /// The next requests of the user's changes (every method but GET) fail in turn
+    /// with these statuses; 0 is a lost connection.
+    pub(crate) action_errors: Mutex<VecDeque<u16>>,
 }
 
 /// See [`FakeServer::plugins`].
@@ -385,6 +388,60 @@ impl FakeServer {
                 body: Vec::new(),
             });
         }
+        // The user's changes of medias, as the server applies them.
+        if matches!(
+            request.method,
+            crate::transport::Method::Delete | crate::transport::Method::Patch
+        ) && path.get(2) == Some(&"medias")
+        {
+            let Some(crate::transport::Body::Json(body)) = &request.body else {
+                panic!("no body in {request:?}");
+            };
+            let library = (state.libraries.iter_mut())
+                .find(|l| l.info["id"] == path[1])
+                .unwrap();
+            let ids: Vec<String> = serde_json::from_value(body["ids"].clone()).unwrap_or_default();
+            let answer = match (&request.method, &path[3..]) {
+                (crate::transport::Method::Delete, []) => {
+                    let (removed, kept) = std::mem::take(&mut library.medias)
+                        .into_iter()
+                        .partition(|m| ids.contains(&item_id(m)));
+                    library.medias = kept;
+                    for media in &removed {
+                        library.deleted.push(RsDeleted::new(
+                            ElementType::Media,
+                            item_id(media),
+                            crate::client::now_ms(),
+                        ));
+                    }
+                    Value::Array(removed)
+                }
+                (crate::transport::Method::Patch, []) => {
+                    let update: crate::types::media::MediaForUpdate =
+                        serde_json::from_value(body["update"].clone()).unwrap();
+                    let next = library.medias.iter().map(modified).max().unwrap_or(0) + 1;
+                    let mut updated = Vec::new();
+                    for media in (library.medias.iter_mut()).filter(|m| ids.contains(&item_id(m))) {
+                        update_media(media, &update);
+                        media["modified"] = json!(next);
+                        let mut answer = media.clone();
+                        answer.as_object_mut().unwrap().remove("relations");
+                        updated.push(answer);
+                    }
+                    Value::Array(updated)
+                }
+                (crate::transport::Method::Patch, [id, "progress"]) => {
+                    let media = (library.medias.iter_mut())
+                        .find(|m| item_id(m) == *id)
+                        .ok_or_else(|| crate::Error::from_status(404, Some(&request.path), b""))?;
+                    media["progress"] = body["progress"].clone();
+                    json!({"mediaRef": id, "userRef": "u", "progress": body["progress"],
+                        "modified": 1})
+                }
+                other => panic!("unexpected request {other:?}"),
+            };
+            return Ok(json_response(answer));
+        }
         let library = state
             .libraries
             .iter()
@@ -473,6 +530,23 @@ impl Transport for FakeServer {
                 return Err(crate::Error::from_status(503, Some(&request.path), b""));
             }
         }
+        if request.method != crate::transport::Method::Get
+            && !request.path.starts_with("/users/")
+            && let Some(status) = self.action_errors.lock().unwrap().pop_front()
+        {
+            self.state.lock().unwrap().requests.push(request.clone());
+            return Err(match status {
+                0 => crate::Error::Network {
+                    message: "connection lost".into(),
+                    path: Some(request.path.clone()),
+                },
+                status => crate::Error::from_status(
+                    status,
+                    Some(&request.path),
+                    br#"{"message": "refused"}"#,
+                ),
+            });
+        }
         let late = self.late.lock().unwrap().clone();
         if late.as_deref() == Some(request.path.as_str()) {
             let answer = self.answer(&request);
@@ -519,6 +593,46 @@ impl Transport for FakeServer {
             |mut receiver| async move { receiver.recv().await.map(|item| (item, receiver)) },
         )))
     }
+}
+
+/// Applies a media update to a media of the fake server, as the server does.
+fn update_media(media: &mut Value, update: &crate::types::media::MediaForUpdate) {
+    if let Some(name) = &update.name {
+        media["name"] = json!(name);
+    }
+    if let Some(rating) = update.rating {
+        media["rating"] = json!(rating);
+    }
+    if !media["relations"].is_object() {
+        media["relations"] = json!({});
+    }
+    let relations = &mut media["relations"];
+    let mut references = |field: &str,
+                          add: &Option<Vec<crate::types::media::MediaItemReference>>,
+                          remove: &Option<Vec<String>>| {
+        let mut list: Vec<Value> = relations[field].as_array().cloned().unwrap_or_default();
+        for reference in add.iter().flatten() {
+            if !list.iter().any(|r| r["id"] == reference.id.as_str()) {
+                list.push(to_value(reference));
+            }
+        }
+        list.retain(|r| !remove.iter().flatten().any(|id| r["id"] == id.as_str()));
+        relations[field] = Value::Array(list);
+    };
+    references("tags", &update.add_tags, &update.remove_tags);
+    references("people", &update.add_people, &update.remove_people);
+    let mut series: Vec<Value> = relations["series"].as_array().cloned().unwrap_or_default();
+    for serie in update.add_series.iter().flatten() {
+        series.push(to_value(serie));
+    }
+    series.retain(|s| {
+        !update
+            .remove_series
+            .iter()
+            .flatten()
+            .any(|r| s["id"] == r.id.as_str())
+    });
+    relations["series"] = Value::Array(series);
 }
 
 pub(crate) fn server_api(fake: Arc<FakeServer>) -> ServerApi {
@@ -2285,11 +2399,31 @@ async fn what_the_user_watched_goes_to_the_server_then_the_copy() {
     assert_eq!(episode.progress, Some(60_000));
     assert!(episode.watched.is_some());
 
-    // Offline: refused, the copy unchanged.
+    until("the changes are sent", async || {
+        mirror.pending(None).total() == 0
+    })
+    .await;
+    setup.fake.edit("lib", |library| {
+        assert!(library.movies[0]["watched"].is_null());
+        assert_eq!(library.movies[0]["progress"], 90_000);
+        assert_eq!(library.episodes[0]["progress"], 60_000);
+        assert!(library.episodes[0]["watched"].as_i64().is_some());
+    });
+
+    // Offline: in the copy at once, on the server once connected.
     mirror.disconnect();
-    assert!(mirror.set_movie_watched(lib(), "film", true).await.is_err());
+    mirror.set_movie_watched(lib(), "film", true).await.unwrap();
     let film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
-    assert_eq!(film.watched, None);
+    let date = film.watched.unwrap();
+    assert_eq!(mirror.pending(None).pending, 1);
+    mirror.connect(server_api(setup.fake.clone()));
+    until("the change made offline is sent", async || {
+        mirror.pending(None).total() == 0
+    })
+    .await;
+    setup.fake.edit("lib", |library| {
+        assert_eq!(library.movies[0]["watched"], date, "the date of the change");
+    });
 }
 
 #[tokio::test]
@@ -2310,4 +2444,452 @@ async fn refreshing_what_was_watched_brings_what_a_sync_misses() {
     mirror.refresh_viewing(lib()).await.unwrap();
     let film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
     assert_eq!((film.watched, film.progress), (Some(1234), Some(5000)));
+}
+
+// --- The action queue
+
+fn reference(id: &str) -> crate::types::media::MediaItemReference {
+    crate::types::media::MediaItemReference {
+        id: id.into(),
+        conf: None,
+    }
+}
+
+fn tag_ids(media: &MediaItem) -> Vec<String> {
+    let tags = media.relations.as_ref().and_then(|r| r.tags.clone());
+    tags.unwrap_or_default().into_iter().map(|t| t.id).collect()
+}
+
+/// The user's changes the fake server received: method and path, in order.
+fn changes_sent(fake: &FakeServer) -> Vec<(crate::transport::Method, String, Value)> {
+    (fake.requests().into_iter())
+        .filter(|r| r.method != crate::transport::Method::Get && !r.path.starts_with("/users/"))
+        .map(|r| {
+            let body = match r.body {
+                Some(crate::transport::Body::Json(body)) => body,
+                _ => Value::Null,
+            };
+            (r.method, r.path, body)
+        })
+        .collect()
+}
+
+async fn sent(mirror: &Mirror) {
+    until("the changes are sent", async || {
+        mirror.pending(None).total() == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn changes_made_offline_show_at_once_and_reach_the_server_once_connected() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.disconnect();
+
+    let mut events = mirror.subscribe();
+    mirror.remove_medias(lib(), &["m1".into()]).await.unwrap();
+    let actions = vec![
+        Action::MediaAddTags {
+            media: "m3".into(),
+            tags: vec![reference("cats")],
+        },
+        Action::MediaRename {
+            media: "m2".into(),
+            name: "Renamed".into(),
+        },
+        Action::MediaRating {
+            media: "m2".into(),
+            rating: 8,
+        },
+        Action::MediaRemoveTags {
+            media: "m2".into(),
+            tags: vec!["cats".into()],
+        },
+        Action::MediaProgress {
+            media: "m3".into(),
+            progress: 42,
+        },
+    ];
+    mirror.queue(lib(), actions).await.unwrap();
+
+    // In the copy at once, and told.
+    assert!(mirror.media(lib(), "m1").await.unwrap().is_none());
+    let m2 = mirror.media(lib(), "m2").await.unwrap().unwrap();
+    assert_eq!(
+        (m2.item.name.as_str(), m2.item.rating),
+        ("Renamed", Some(8.0))
+    );
+    assert!(tag_ids(&m2).is_empty());
+    let m3 = mirror.media(lib(), "m3").await.unwrap().unwrap();
+    assert_eq!(
+        (tag_ids(&m3), m3.item.progress),
+        (vec!["cats".to_owned()], Some(42))
+    );
+    let mut told = ItemIds::default();
+    let mut queue_told = false;
+    while let Ok(event) = events.try_recv() {
+        match event {
+            MirrorEvent::Changed { changes, .. } => told.merge(changes[&SyncKind::Medias].clone()),
+            MirrorEvent::Actions { library } => queue_told |= library == "lib",
+            _ => {}
+        }
+    }
+    assert!(told.removed.contains("m1") && told.updated.contains("m2"));
+    assert!(queue_told);
+    assert_eq!(
+        mirror.pending(Some(lib())),
+        ActionCounts {
+            pending: 6,
+            failed: 0
+        }
+    );
+    let status = |id: &str| mirror.item_status(lib(), SyncKind::Medias, id);
+    assert_eq!(
+        (status("m2"), status("m4")),
+        (Some(ActionStatus::Pending), None)
+    );
+    assert_eq!(mirror.actions(None)[0].action.describe(), "Delete media");
+
+    setup.fake.clear_requests();
+    mirror.connect(server_api(setup.fake.clone()));
+    sent(mirror).await;
+    let paths: Vec<String> = (changes_sent(&setup.fake).into_iter())
+        .map(|(method, path, _)| format!("{method:?} {path}"))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "Delete /libraries/lib/medias",
+            "Patch /libraries/lib/medias",
+            "Patch /libraries/lib/medias",
+            "Patch /libraries/lib/medias",
+            "Patch /libraries/lib/medias",
+            "Patch /libraries/lib/medias/m3/progress",
+        ],
+        "in the order they were made"
+    );
+    setup.fake.edit("lib", |library| {
+        let ids: Vec<String> = library.medias.iter().map(item_id).collect();
+        assert_eq!(ids, ["m2", "m3"]);
+        assert_eq!(library.medias[0]["name"], "Renamed");
+        assert_eq!(library.medias[0]["rating"], 8);
+        assert_eq!(library.medias[0]["relations"]["tags"], json!([]));
+        assert_eq!(library.medias[1]["relations"]["tags"][0]["id"], "cats");
+    });
+
+    // A sync after brings nothing back and undoes nothing.
+    mirror.wait_idle().await;
+    sync_again(mirror, "lib").await;
+    assert!(mirror.media(lib(), "m1").await.unwrap().is_none());
+    let m2 = mirror.media(lib(), "m2").await.unwrap().unwrap();
+    assert_eq!(m2.item.name, "Renamed");
+    let m3 = mirror.media(lib(), "m3").await.unwrap().unwrap();
+    assert_eq!(tag_ids(&m3), ["cats"]);
+}
+
+#[tokio::test]
+async fn a_newer_value_replaces_the_one_waiting_and_alike_changes_go_together() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.disconnect();
+
+    let rename = |name: &str| Action::MediaRename {
+        media: "m1".into(),
+        name: name.into(),
+    };
+    mirror.queue(lib(), vec![rename("a")]).await.unwrap();
+    mirror.queue(lib(), vec![rename("b")]).await.unwrap();
+    let tag = |media: &str| Action::MediaAddTags {
+        media: media.into(),
+        tags: vec![reference("new")],
+    };
+    mirror
+        .queue(lib(), vec![tag("m1"), tag("m2"), tag("m3")])
+        .await
+        .unwrap();
+    // The deletion drops what waits for its media.
+    mirror.remove_medias(lib(), &["m2".into()]).await.unwrap();
+    let names: Vec<String> = (mirror.actions(None).into_iter())
+        .map(|a| format!("{} {}", a.action.name(), a.action.target().1))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "media.rename m1",
+            "media.addTags m1",
+            "media.addTags m3",
+            "media.delete m2"
+        ]
+    );
+
+    setup.fake.clear_requests();
+    mirror.connect(server_api(setup.fake.clone()));
+    sent(mirror).await;
+    let sent: Vec<(String, Value)> = (changes_sent(&setup.fake).into_iter())
+        .map(|(method, _, body)| (format!("{method:?}"), body["ids"].clone()))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            ("Patch".to_owned(), json!(["m1"])),
+            ("Patch".to_owned(), json!(["m1", "m3"])),
+            ("Delete".to_owned(), json!(["m2"])),
+        ]
+    );
+    setup.fake.edit("lib", |library| {
+        assert_eq!(library.medias[0]["name"], "b");
+    });
+}
+
+#[tokio::test]
+async fn a_refused_change_stays_until_retried_or_discarded() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    setup.fake.action_errors.lock().unwrap().extend([403, 403]);
+    mirror.remove_medias(lib(), &["m1".into()]).await.unwrap();
+    until("the deletion is refused", async || {
+        mirror.pending(None).failed == 1
+    })
+    .await;
+    let tag = Action::MediaAddTags {
+        media: "m3".into(),
+        tags: vec![reference("cats")],
+    };
+    mirror.queue(lib(), vec![tag]).await.unwrap();
+    until("the tag is refused", async || {
+        mirror.pending(None).failed == 2
+    })
+    .await;
+    let failed = mirror.actions(None);
+    assert_eq!(failed[0].status, ActionStatus::Failed);
+    assert_eq!(failed[0].error.as_deref(), Some("refused"));
+    assert_eq!(failed[0].attempts, 1);
+
+    // The server changes both: the sync brings them, the user's changes stay.
+    setup.fake.edit("lib", |library| {
+        library.medias[0]["modified"] = json!(1000);
+        library.medias[0]["name"] = json!("newer");
+        library.medias[2]["modified"] = json!(1001);
+        library.medias[2]["name"] = json!("server name");
+    });
+    sync_again(mirror, "lib").await;
+    assert!(mirror.media(lib(), "m1").await.unwrap().is_none());
+    let m3 = mirror.media(lib(), "m3").await.unwrap().unwrap();
+    assert_eq!(
+        (m3.item.name.as_str(), tag_ids(&m3)),
+        ("server name", vec!["cats".to_owned()])
+    );
+
+    // Discarded: the media comes back, as the server last sent it.
+    let delete = failed
+        .iter()
+        .find(|a| a.action.name() == "media.delete")
+        .unwrap();
+    mirror.discard(delete.id).await.unwrap();
+    let m1 = mirror.media(lib(), "m1").await.unwrap().unwrap();
+    assert_eq!(m1.item.name, "newer");
+    assert_eq!(mirror.pending(None).failed, 1);
+
+    // Retried: sent.
+    mirror.retry_failed(None).await.unwrap();
+    sent(mirror).await;
+    setup.fake.edit("lib", |library| {
+        assert_eq!(library.medias[2]["relations"]["tags"][0]["id"], "cats");
+        assert_eq!(
+            library.medias.len(),
+            3,
+            "the discarded deletion was not sent"
+        );
+    });
+    let m3 = mirror.media(lib(), "m3").await.unwrap().unwrap();
+    assert_eq!(tag_ids(&m3), ["cats"]);
+}
+
+#[tokio::test]
+async fn discarding_puts_back_what_a_change_did() {
+    let setup = setup(vec![catalog_library("movies")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.disconnect();
+
+    let actions = vec![
+        Action::MediaAddTags {
+            media: "m1".into(),
+            tags: vec![reference("animals"), reference("new")],
+        },
+        Action::MediaRemovePeople {
+            media: "m1".into(),
+            people: vec!["alice".into()],
+        },
+        Action::MediaRename {
+            media: "m1".into(),
+            name: "x".into(),
+        },
+        Action::MovieWatched {
+            movie: "film".into(),
+            date: Some(5),
+        },
+    ];
+    mirror.queue(lib(), actions).await.unwrap();
+    for action in mirror.actions(None) {
+        mirror.discard(action.id).await.unwrap();
+    }
+    assert_eq!(mirror.pending(None).total(), 0);
+    let m1 = mirror.media(lib(), "m1").await.unwrap().unwrap();
+    assert_eq!(m1.item.name, "m1.jpg");
+    assert_eq!(tag_ids(&m1), ["animals"]);
+    let people = m1.relations.unwrap().people.unwrap();
+    assert_eq!(people[0].id, "alice");
+    let film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
+    assert_eq!(film.watched, None);
+}
+
+#[tokio::test]
+async fn a_lost_connection_never_counts_and_server_errors_fail_the_change_at_last() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    // More losses than the attempts a change has: it is sent in the end.
+    setup
+        .fake
+        .action_errors
+        .lock()
+        .unwrap()
+        .extend([0; MAX_ATTEMPTS as usize]);
+    let rename = |name: &str| Action::MediaRename {
+        media: "m2".into(),
+        name: name.into(),
+    };
+    mirror.queue(lib(), vec![rename("A")]).await.unwrap();
+    sent(mirror).await;
+    setup
+        .fake
+        .edit("lib", |library| assert_eq!(library.medias[1]["name"], "A"));
+
+    setup
+        .fake
+        .action_errors
+        .lock()
+        .unwrap()
+        .extend([503; MAX_ATTEMPTS as usize]);
+    mirror.queue(lib(), vec![rename("B")]).await.unwrap();
+    until("failed", async || mirror.pending(None).failed == 1).await;
+    let action = &mirror.actions(None)[0];
+    assert_eq!(action.attempts, MAX_ATTEMPTS);
+    assert!(action.error.is_some());
+    // A failed change is tried again at the next connection.
+    mirror.connect(server_api(setup.fake.clone()));
+    sent(mirror).await;
+    setup
+        .fake
+        .edit("lib", |library| assert_eq!(library.medias[1]["name"], "B"));
+}
+
+#[tokio::test]
+async fn a_change_of_an_item_gone_from_the_server_is_dropped() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.disconnect();
+
+    let actions = vec![
+        Action::MediaRename {
+            media: "m2".into(),
+            name: "x".into(),
+        },
+        Action::MediaProgress {
+            media: "m2".into(),
+            progress: 3,
+        },
+    ];
+    mirror.queue(lib(), actions).await.unwrap();
+    setup
+        .fake
+        .edit("lib", |library| library.medias.retain(|m| m["id"] != "m2"));
+    mirror.connect(server_api(setup.fake.clone()));
+    sent(mirror).await;
+    assert_eq!(mirror.pending(None).failed, 0);
+}
+
+#[tokio::test]
+async fn waiting_changes_survive_a_restart() {
+    let Setup {
+        _dir,
+        path,
+        fake,
+        mirror,
+    } = setup(vec![sample_library("lib")], |_| {}).await;
+    mirror.connect(server_api(fake.clone()));
+    synced(&mirror, "lib", None).await;
+    mirror.disconnect();
+    mirror.remove_medias(lib(), &["m1".into()]).await.unwrap();
+    drop(mirror);
+
+    let mirror = Mirror::open(MirrorOptions::new(&path)).await.unwrap();
+    let actions = mirror.actions(None);
+    assert_eq!(actions.len(), 1);
+    assert_eq!(
+        actions[0].action,
+        Action::MediaDelete { media: "m1".into() }
+    );
+    assert!(mirror.media(lib(), "m1").await.unwrap().is_none());
+    mirror.connect(server_api(fake.clone()));
+    sent(&mirror).await;
+    fake.edit("lib", |library| assert_eq!(library.medias.len(), 2));
+}
+
+#[tokio::test]
+async fn an_encrypted_librarys_changes_wait_for_its_passphrase() {
+    let key = redseat_crypto::derive_key("secret");
+    let iv = redseat_crypto::random_iv().unwrap();
+    let encrypted = redseat_crypto::encrypt_buffer(&key, &iv, b"a thumbnail");
+    let mut item = media("e1", 10, json!({}));
+    item["iv"] = json!(base64::engine::general_purpose::STANDARD.encode(iv));
+    item["thumbsize"] = json!(encrypted.len());
+    let library = FakeLibrary {
+        info: library_info("lib", true),
+        medias: vec![item],
+        thumbs: HashMap::from([("e1".to_owned(), encrypted)]),
+        ..Default::default()
+    };
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    let rename = Action::MediaRename {
+        media: "e1".into(),
+        name: "Holidays".into(),
+    };
+    mirror.queue(lib(), vec![rename]).await.unwrap();
+    // Kept as typed in the copy meanwhile.
+    let e1 = mirror.media(lib(), "e1").await.unwrap().unwrap();
+    assert_eq!(e1.item.name, "Holidays");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(mirror.pending(None).pending, 1, "waits for the passphrase");
+    assert!(changes_sent(&setup.fake).is_empty());
+
+    mirror.set_passphrase(lib(), "secret").await.unwrap();
+    sent(mirror).await;
+    let text_key = redseat_crypto::derive_text_key("secret");
+    setup.fake.edit("lib", |library| {
+        let stored = library.medias[0]["name"].as_str().unwrap();
+        assert_ne!(stored, "Holidays");
+        assert_eq!(
+            redseat_crypto::decrypt_text(&text_key, stored).unwrap(),
+            "Holidays"
+        );
+    });
 }

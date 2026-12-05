@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::store::{Changes, ItemIds, Removal, SyncKind, SyncState, ThumbRecord};
+use super::store::{Changes, ItemIds, Removal, SyncKind, SyncState, ThumbRecord, Written};
 use super::{Inner, LibrarySyncState, MirrorEvent, OVERLAP_MS, PAGE_SIZE, SyncProgress};
 use crate::client::now_ms;
 use crate::error::{Error, Result};
@@ -269,6 +269,11 @@ impl Inner {
             return Ok(());
         }
         let written = self.store.apply(library, generation, changes).await?;
+        self.told(library, written).await
+    }
+
+    /// Tells what a write changed, after removing the thumbnails of removed medias.
+    pub(super) async fn told(&self, library: &str, written: Written) -> Result<()> {
         if written.is_empty() {
             // Only stamps: the copy already had these or newer.
             return Ok(());
@@ -436,6 +441,8 @@ impl Inner {
                 page_key: page_key.clone(),
                 ..Default::default()
             };
+            // Noted before the page is read, like the other kinds' (`write_fetched`).
+            let started = self.viewing.started();
             let medias = api.get_medias(&query).await?;
             let Some(last) = medias.last() else {
                 break;
@@ -455,15 +462,11 @@ impl Inner {
                     .unwrap_or(0),
             );
             fetched += medias.len() as u64;
-            self.write(
-                library,
-                state.generation,
-                Changes {
-                    medias,
-                    ..Default::default()
-                },
-            )
-            .await?;
+            let changes = Changes {
+                medias,
+                ..Default::default()
+            };
+            (self.write_fetched(library, state.generation, changes, started)).await?;
             if full {
                 state.media_resume = Some(next.clone());
             } else {

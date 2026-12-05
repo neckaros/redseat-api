@@ -18,8 +18,8 @@ use crate::error::{Error, Result};
 use crate::library::MediaItem;
 use crate::mirror::runtime::{Task, spawn, timeout};
 use crate::mirror::{
-    BoxFuture, ConnectionState, ItemIds, ItemImage, LibrarySyncState, Mirror, MirrorEvent, Related,
-    Runtime, SyncKind,
+    Action, ActionCounts, ActionStatus, BoxFuture, ConnectionState, ItemIds, ItemImage,
+    LibrarySyncState, Mirror, MirrorEvent, QueuedAction, Related, Runtime, SyncKind,
 };
 use crate::server::ServerApi;
 use crate::types::ItemWithRelations;
@@ -74,8 +74,9 @@ pub enum Change {
     /// The server: its library list, its connection ([`ServerCopy::reach`]) or its
     /// address and token ([`ServerCopy::base`]).
     Server,
-    /// A library: its count or its sync ([`ServerCopy::library`]), and the items of
-    /// each kind that changed (`items`; empty when only its sync moved on).
+    /// A library: its count or its sync ([`ServerCopy::library`]), its changes waiting
+    /// for the server ([`ServerCopy::pending`]), and the items of each kind that changed
+    /// (`items`; empty when only its sync or its waiting changes moved on).
     ///
     /// A grid can patch its cells from the ids when every updated media is one it shows
     /// and keeps its date. An updated media it does not show may have moved into view
@@ -842,6 +843,58 @@ impl ServerCopy {
         Ok(self.reveal(library, items))
     }
 
+    // --- The user's changes (the mirror's action queue)
+
+    /// Makes changes of the user's in `library`: in the copy at once (told as a
+    /// [`Change::Library`]), on the server when it can be reached, offline too. See
+    /// [`Mirror::queue`].
+    pub async fn queue(&self, library: &str, actions: Vec<Action>) -> Result<()> {
+        self.shared.mirror.queue(library, actions).await
+    }
+
+    /// Deletes medias with their files: gone from the copy at once, deleted on the
+    /// server when it can be reached.
+    pub async fn remove_medias(&self, library: &str, medias: &[String]) -> Result<()> {
+        self.shared.mirror.remove_medias(library, medias).await
+    }
+
+    /// The changes not sent yet, or failed, in the order they are sent: of one library,
+    /// or of all. [`Action::describe`] words each one.
+    pub fn actions(&self, library: Option<&str>) -> Vec<QueuedAction> {
+        self.shared.mirror.actions(library)
+    }
+
+    /// How many changes wait and how many failed: of one library, or of all. Read
+    /// again on each [`Change::Library`].
+    pub fn pending(&self, library: Option<&str>) -> ActionCounts {
+        self.shared.mirror.pending(library)
+    }
+
+    /// Whether changes of one item wait ([`ActionStatus::Pending`]) or one failed.
+    pub fn item_status(&self, library: &str, kind: SyncKind, id: &str) -> Option<ActionStatus> {
+        self.shared.mirror.item_status(library, kind, id)
+    }
+
+    /// Sends a failed change again.
+    pub async fn retry(&self, id: i64) -> Result<()> {
+        self.shared.mirror.retry(id).await
+    }
+
+    /// Sends the failed changes again: of one library, or of all.
+    pub async fn retry_failed(&self, library: Option<&str>) -> Result<()> {
+        self.shared.mirror.retry_failed(library).await
+    }
+
+    /// Drops a change not being sent and puts back what it changed in the copy.
+    pub async fn discard(&self, id: i64) -> Result<()> {
+        self.shared.mirror.discard(id).await
+    }
+
+    /// Discards the failed changes: of one library, or of all.
+    pub async fn discard_failed(&self, library: Option<&str>) -> Result<()> {
+        self.shared.mirror.discard_failed(library).await
+    }
+
     /// The names of a library's people and tags, from the copy, kept until the library
     /// changes or is unlocked (its passphrase set: they come decrypted). A failure is
     /// not kept: the next call reads them again.
@@ -1017,6 +1070,11 @@ async fn follow(
                 {
                     shown.mark();
                 }
+                libraries.entry(library).or_default();
+            }
+            // A library's queued changes: told as a change of the library, its items
+            // unchanged (what the changes did to them comes as `Changed`).
+            Ok(MirrorEvent::Actions { library }) => {
                 libraries.entry(library).or_default();
             }
             Ok(MirrorEvent::Libraries | MirrorEvent::Connection(_)) => server = true,

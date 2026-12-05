@@ -583,3 +583,40 @@ async fn a_shows_library_reads_as_a_catalog_and_its_pages() {
     assert!(page.seasons[0].episodes[0].watched);
     assert!(page.play.is_none(), "nothing left to watch");
 }
+
+#[tokio::test]
+async fn a_change_of_the_users_is_told_as_a_change_of_its_library() {
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, changes) = open(&dir).await;
+    connect(&copy, &fake);
+    synced(&copy, "photos").await;
+    // The sync's burst told first: the deletion is not merged into it.
+    until_told(&changes, "photos").await;
+    copy.disconnect();
+    changes.lock().unwrap().clear();
+
+    // Offline: gone from the copy at once, waiting for the server.
+    copy.remove_medias("photos", &["m1".into()]).await.unwrap();
+    until("the deletion told", async || {
+        (changes.lock().unwrap().iter()).any(|change| {
+            matches!(change.ids(SyncKind::Medias), Some(Ids::Listed(ids)) if ids.removed.contains("m1"))
+        })
+    })
+    .await;
+    assert_eq!(copy.library("photos").await.unwrap().count, 2);
+    assert_eq!(copy.pending(Some("photos")).pending, 1);
+    assert_eq!(copy.actions(None)[0].action.describe(), "Delete media");
+
+    // Sent once connected: told again, with nothing waiting.
+    changes.lock().unwrap().clear();
+    connect(&copy, &fake);
+    until("the deletion is sent", async || {
+        copy.pending(None).total() == 0
+    })
+    .await;
+    until("told", async || {
+        (changes.lock().unwrap().iter()).any(|c| c.library() == Some("photos"))
+    })
+    .await;
+}

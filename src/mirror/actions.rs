@@ -1,0 +1,795 @@
+//! The user's changes kept until the server has them: what each one is, what it changes
+//! in the copy, and what discarding it puts back. Port of the phone app's action queue
+//! (`redseat-gallery` `packages/core/src/types/action-queue.ts` and
+//! `src/services/action-queue.ts`). The queue itself (storage, sending) is in `queue.rs`.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use super::store::{Changes, SyncKind};
+use crate::library::MediaItem;
+use crate::types::episode::Episode;
+use crate::types::media::{FileEpisode, MediaForUpdate, MediaItemReference};
+use crate::types::movie::Movie;
+
+/// A change of the user's, applied to the copy at once and sent to the server when it
+/// can be reached ([`crate::Mirror::queue`]). Its JSON names (`type`) are the phone
+/// app's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+#[non_exhaustive]
+pub enum Action {
+    /// Removes a media, with its file.
+    #[serde(rename = "media.delete")]
+    MediaDelete { media: String },
+    #[serde(rename = "media.addTags")]
+    MediaAddTags {
+        media: String,
+        tags: Vec<MediaItemReference>,
+    },
+    /// Tag ids.
+    #[serde(rename = "media.removeTags")]
+    MediaRemoveTags { media: String, tags: Vec<String> },
+    #[serde(rename = "media.addPeople")]
+    MediaAddPeople {
+        media: String,
+        people: Vec<MediaItemReference>,
+    },
+    /// Person ids.
+    #[serde(rename = "media.removePeople")]
+    MediaRemovePeople { media: String, people: Vec<String> },
+    /// Adds a media to series (albums), or makes it the file of episodes.
+    #[serde(rename = "media.addSeries")]
+    MediaAddSeries {
+        media: String,
+        series: Vec<FileEpisode>,
+    },
+    /// Removes a media from series: each entry matches by id, and by season and
+    /// episode when given.
+    #[serde(rename = "media.removeSeries")]
+    MediaRemoveSeries {
+        media: String,
+        series: Vec<FileEpisode>,
+    },
+    /// Renames a media. In an encrypted library the name is kept as typed and
+    /// encrypted when sent.
+    #[serde(rename = "media.rename")]
+    MediaRename { media: String, name: String },
+    /// The user's rating, 0 to 10.
+    #[serde(rename = "media.rating")]
+    MediaRating { media: String, rating: u16 },
+    /// How far the user is in a media (a position in a video, a page of a book...).
+    #[serde(rename = "media.progress")]
+    MediaProgress { media: String, progress: u64 },
+    /// Watched at `date` (Unix ms), or not watched (`None`).
+    #[serde(rename = "movie.watched")]
+    MovieWatched { movie: String, date: Option<i64> },
+    /// Where the user stopped, in milliseconds.
+    #[serde(rename = "movie.progress")]
+    MovieProgress { movie: String, progress: u64 },
+    #[serde(rename = "episode.watched")]
+    EpisodeWatched {
+        serie: String,
+        season: u32,
+        number: u32,
+        date: Option<i64>,
+    },
+    #[serde(rename = "episode.progress")]
+    EpisodeProgress {
+        serie: String,
+        season: u32,
+        number: u32,
+        progress: u64,
+    },
+}
+
+/// Where an action stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ActionStatus {
+    /// Waiting to be sent.
+    Pending,
+    /// Being sent now (never stored: a pending one after a restart).
+    Sending,
+    /// Refused by the server, or failed [`MAX_ATTEMPTS`] times. Still applied to the
+    /// copy, and tried again at the next connection, by [`crate::Mirror::retry`], or
+    /// undone by [`crate::Mirror::discard`].
+    Failed,
+}
+
+/// Server errors (5xx, unreadable answers) an action may meet before it is failed. A
+/// lost connection does not count.
+pub const MAX_ATTEMPTS: u32 = 5;
+
+/// An action in the queue.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueuedAction {
+    /// Its place in the queue: actions are sent in this order. Given by the store.
+    pub id: i64,
+    pub library: String,
+    pub action: Action,
+    pub status: ActionStatus,
+    /// Server errors met so far.
+    pub attempts: u32,
+    /// When it was queued, in Unix ms.
+    pub created: i64,
+    /// When it was last sent, in Unix ms.
+    pub attempted: Option<i64>,
+    /// The last error.
+    pub error: Option<String>,
+    /// What discarding it puts back in the copy, as JSON the mirror reads. `None`
+    /// when the copy did not have its item.
+    pub undo: Option<serde_json::Value>,
+}
+
+/// How many actions wait, and how many failed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActionCounts {
+    /// Waiting or being sent.
+    pub pending: usize,
+    pub failed: usize,
+}
+
+impl ActionCounts {
+    pub fn total(&self) -> usize {
+        self.pending + self.failed
+    }
+}
+
+/// An episode's id in the copy ([`Episode::id`]).
+fn episode_id(serie: &str, season: u32, number: u32) -> String {
+    format!("{serie}x{season}x{number}")
+}
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+impl Action {
+    /// Its type, as the phone app names it (`media.delete`, `movie.watched`...).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Action::MediaDelete { .. } => "media.delete",
+            Action::MediaAddTags { .. } => "media.addTags",
+            Action::MediaRemoveTags { .. } => "media.removeTags",
+            Action::MediaAddPeople { .. } => "media.addPeople",
+            Action::MediaRemovePeople { .. } => "media.removePeople",
+            Action::MediaAddSeries { .. } => "media.addSeries",
+            Action::MediaRemoveSeries { .. } => "media.removeSeries",
+            Action::MediaRename { .. } => "media.rename",
+            Action::MediaRating { .. } => "media.rating",
+            Action::MediaProgress { .. } => "media.progress",
+            Action::MovieWatched { .. } => "movie.watched",
+            Action::MovieProgress { .. } => "movie.progress",
+            Action::EpisodeWatched { .. } => "episode.watched",
+            Action::EpisodeProgress { .. } => "episode.progress",
+        }
+    }
+
+    /// The item it changes: its kind and its id in the copy (an episode's is
+    /// [`Episode::id`]).
+    pub fn target(&self) -> (SyncKind, String) {
+        match self {
+            Action::MediaDelete { media }
+            | Action::MediaAddTags { media, .. }
+            | Action::MediaRemoveTags { media, .. }
+            | Action::MediaAddPeople { media, .. }
+            | Action::MediaRemovePeople { media, .. }
+            | Action::MediaAddSeries { media, .. }
+            | Action::MediaRemoveSeries { media, .. }
+            | Action::MediaRename { media, .. }
+            | Action::MediaRating { media, .. }
+            | Action::MediaProgress { media, .. } => (SyncKind::Medias, media.clone()),
+            Action::MovieWatched { movie, .. } | Action::MovieProgress { movie, .. } => {
+                (SyncKind::Movies, movie.clone())
+            }
+            Action::EpisodeWatched {
+                serie,
+                season,
+                number,
+                ..
+            }
+            | Action::EpisodeProgress {
+                serie,
+                season,
+                number,
+                ..
+            } => (SyncKind::Episodes, episode_id(serie, *season, *number)),
+        }
+    }
+
+    /// What the user sees in the list of changes waiting (the phone app's wording).
+    pub fn describe(&self) -> String {
+        match self {
+            Action::MediaDelete { .. } => "Delete media".to_owned(),
+            Action::MediaAddTags { tags, .. } => {
+                format!("Add {} to media", plural(tags.len(), "tag", "tags"))
+            }
+            Action::MediaRemoveTags { tags, .. } => {
+                format!("Remove {} from media", plural(tags.len(), "tag", "tags"))
+            }
+            Action::MediaAddPeople { people, .. } => {
+                format!("Add {} to media", plural(people.len(), "person", "people"))
+            }
+            Action::MediaRemovePeople { people, .. } => format!(
+                "Remove {} from media",
+                plural(people.len(), "person", "people")
+            ),
+            Action::MediaAddSeries { series, .. } => {
+                format!("Add media to {}", plural(series.len(), "album", "albums"))
+            }
+            Action::MediaRemoveSeries { series, .. } => format!(
+                "Remove media from {}",
+                plural(series.len(), "album", "albums")
+            ),
+            Action::MediaRename { .. } => "Rename media".to_owned(),
+            Action::MediaRating { rating, .. } => format!("Rate media {rating}/10"),
+            Action::MediaProgress { .. } => "Update media progress".to_owned(),
+            Action::MovieWatched { date, .. } => if date.is_some() {
+                "Mark movie as watched"
+            } else {
+                "Mark movie as unwatched"
+            }
+            .to_owned(),
+            Action::MovieProgress { .. } => "Update movie progress".to_owned(),
+            Action::EpisodeWatched { date, .. } => if date.is_some() {
+                "Mark episode as watched"
+            } else {
+                "Mark episode as unwatched"
+            }
+            .to_owned(),
+            Action::EpisodeProgress { .. } => "Update episode progress".to_owned(),
+        }
+    }
+
+    /// Whether queuing `self` removes `older`, not sent yet: a newer value of the same
+    /// field of the same item, or anything on a media `self` deletes. Additions and
+    /// removals of relations are kept, in order.
+    pub fn replaces(&self, older: &Action) -> bool {
+        if self.target() != older.target() {
+            return false;
+        }
+        match self {
+            Action::MediaDelete { .. } => true,
+            Action::MediaRename { .. }
+            | Action::MediaRating { .. }
+            | Action::MediaProgress { .. }
+            | Action::MovieWatched { .. }
+            | Action::MovieProgress { .. }
+            | Action::EpisodeWatched { .. }
+            | Action::EpisodeProgress { .. } => self.name() == older.name(),
+            _ => false,
+        }
+    }
+
+    /// Whether it changes what the user watched (a movie's or an episode's per-user
+    /// fields).
+    pub(super) fn is_viewing(&self) -> bool {
+        matches!(
+            self,
+            Action::MovieWatched { .. }
+                | Action::MovieProgress { .. }
+                | Action::EpisodeWatched { .. }
+                | Action::EpisodeProgress { .. }
+        )
+    }
+
+    /// The change of a media sent with the server's update of medias: several medias
+    /// with the same one go in one request. `None` for the actions sent otherwise.
+    pub(super) fn media_update(&self) -> Option<MediaForUpdate> {
+        let update = match self {
+            Action::MediaAddTags { tags, .. } => MediaForUpdate {
+                add_tags: Some(tags.clone()),
+                ..Default::default()
+            },
+            Action::MediaRemoveTags { tags, .. } => MediaForUpdate {
+                remove_tags: Some(tags.clone()),
+                ..Default::default()
+            },
+            Action::MediaAddPeople { people, .. } => MediaForUpdate {
+                add_people: Some(people.clone()),
+                ..Default::default()
+            },
+            Action::MediaRemovePeople { people, .. } => MediaForUpdate {
+                remove_people: Some(people.clone()),
+                ..Default::default()
+            },
+            Action::MediaAddSeries { series, .. } => MediaForUpdate {
+                add_series: Some(series.clone()),
+                ..Default::default()
+            },
+            Action::MediaRemoveSeries { series, .. } => MediaForUpdate {
+                remove_series: Some(series.clone()),
+                ..Default::default()
+            },
+            Action::MediaRename { name, .. } => MediaForUpdate {
+                name: Some(name.clone()),
+                ..Default::default()
+            },
+            Action::MediaRating { rating, .. } => MediaForUpdate {
+                rating: Some(*rating),
+                ..Default::default()
+            },
+            _ => return None,
+        };
+        Some(update)
+    }
+
+    /// Changes a media as the action does, and says how to undo it. Changing again
+    /// what is already changed changes nothing: the server's version may have it.
+    pub(super) fn apply_media(&self, media: &mut MediaItem) -> Option<Undo> {
+        let relations = || -> Undo { Undo::Relations(RelationsUndo::default()) };
+        let mut undo = match self {
+            Action::MediaRename { name, .. } => {
+                Undo::Name(std::mem::replace(&mut media.item.name, name.clone()))
+            }
+            Action::MediaRating { rating, .. } => {
+                Undo::Rating(media.item.rating.replace(f32::from(*rating)))
+            }
+            Action::MediaProgress { progress, .. } => Undo::MediaProgress(
+                (media.item.progress).replace(usize::try_from(*progress).unwrap_or(usize::MAX)),
+            ),
+            Action::MediaAddTags { .. }
+            | Action::MediaRemoveTags { .. }
+            | Action::MediaAddPeople { .. }
+            | Action::MediaRemovePeople { .. }
+            | Action::MediaAddSeries { .. }
+            | Action::MediaRemoveSeries { .. } => relations(),
+            _ => return None,
+        };
+        if let Undo::Relations(undo) = &mut undo {
+            let relations = media.relations.get_or_insert_with(Default::default);
+            match self {
+                Action::MediaAddTags { tags, .. } => {
+                    undo.remove_tags = add_references(&mut relations.tags, tags);
+                }
+                Action::MediaRemoveTags { tags, .. } => {
+                    undo.add_tags = remove_references(&mut relations.tags, tags);
+                }
+                Action::MediaAddPeople { people, .. } => {
+                    undo.remove_people = add_references(&mut relations.people, people);
+                }
+                Action::MediaRemovePeople { people, .. } => {
+                    undo.add_people = remove_references(&mut relations.people, people);
+                }
+                Action::MediaAddSeries { series, .. } => {
+                    let list = relations.series.get_or_insert_with(Vec::new);
+                    for serie in series {
+                        if !list.contains(serie) {
+                            list.push(serie.clone());
+                            undo.remove_series.push(serie.clone());
+                        }
+                    }
+                }
+                Action::MediaRemoveSeries { series, .. } => {
+                    let list = relations.series.get_or_insert_with(Vec::new);
+                    let (removed, kept) = (std::mem::take(list).into_iter())
+                        .partition(|stored| series.iter().any(|s| episode_matches(s, stored)));
+                    *list = kept;
+                    undo.add_series = removed;
+                }
+                _ => {}
+            }
+        }
+        Some(undo)
+    }
+
+    /// Changes a movie as the action does (at `at`, Unix ms: the progress's date), and
+    /// says how to undo it.
+    pub(super) fn apply_movie(&self, movie: &mut Movie, at: i64) -> Option<Undo> {
+        match self {
+            Action::MovieWatched { date, .. } => {
+                Some(Undo::Watched(std::mem::replace(&mut movie.watched, *date)))
+            }
+            Action::MovieProgress { progress, .. } => Some(Undo::Progress {
+                progress: movie.progress.replace(*progress),
+                modified: movie.progress_modified.replace(at.max(0) as u64),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Changes an episode as the action does, like [`Self::apply_movie`].
+    pub(super) fn apply_episode(&self, episode: &mut Episode, at: i64) -> Option<Undo> {
+        match self {
+            Action::EpisodeWatched { date, .. } => Some(Undo::Watched(std::mem::replace(
+                &mut episode.watched,
+                *date,
+            ))),
+            Action::EpisodeProgress { progress, .. } => Some(Undo::Progress {
+                progress: episode.progress.replace(*progress),
+                modified: episode.progress_modified.replace(at.max(0) as u64),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `wanted` (an entry of a removal) names `stored`: the same series, and the
+/// same season and episode when it gives them.
+fn episode_matches(wanted: &FileEpisode, stored: &FileEpisode) -> bool {
+    wanted.id == stored.id
+        && (wanted.season.is_none() || wanted.season == stored.season)
+        && (wanted.episode.is_none() || wanted.episode == stored.episode)
+}
+
+/// Adds the references not there yet; returns the ids added.
+fn add_references(
+    list: &mut Option<Vec<MediaItemReference>>,
+    added: &[MediaItemReference],
+) -> Vec<String> {
+    if added.is_empty() {
+        return Vec::new();
+    }
+    let list = list.get_or_insert_with(Vec::new);
+    let mut ids = Vec::new();
+    for reference in added {
+        if !list.iter().any(|r| r.id == reference.id) {
+            list.push(reference.clone());
+            ids.push(reference.id.clone());
+        }
+    }
+    ids
+}
+
+/// Removes the references with these ids; returns those removed.
+fn remove_references(
+    list: &mut Option<Vec<MediaItemReference>>,
+    ids: &[String],
+) -> Vec<MediaItemReference> {
+    let Some(list) = list else {
+        return Vec::new();
+    };
+    let (removed, kept) = std::mem::take(list)
+        .into_iter()
+        .partition(|r| ids.contains(&r.id));
+    *list = kept;
+    removed
+}
+
+/// What discarding an action puts back: the media it deleted, or the values it
+/// replaced (the relations it really added or removed).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "camelCase")]
+pub(super) enum Undo {
+    Media {
+        media: Box<MediaItem>,
+    },
+    Relations(RelationsUndo),
+    Name(String),
+    Rating(Option<f32>),
+    MediaProgress(Option<usize>),
+    Watched(Option<i64>),
+    Progress {
+        progress: Option<u64>,
+        modified: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(super) struct RelationsUndo {
+    add_tags: Vec<MediaItemReference>,
+    remove_tags: Vec<String>,
+    add_people: Vec<MediaItemReference>,
+    remove_people: Vec<String>,
+    add_series: Vec<FileEpisode>,
+    remove_series: Vec<FileEpisode>,
+}
+
+impl Undo {
+    pub(super) fn to_json(&self) -> Option<serde_json::Value> {
+        serde_json::to_value(self).ok()
+    }
+
+    pub(super) fn from_json(value: &serde_json::Value) -> Option<Undo> {
+        serde_json::from_value(value.clone()).ok()
+    }
+
+    /// Puts back in a media what an action changed (not a deleted media: see
+    /// [`Undo::Media`]).
+    pub(super) fn undo_media(self, media: &mut MediaItem) {
+        match self {
+            Undo::Name(name) => media.item.name = name,
+            Undo::Rating(rating) => media.item.rating = rating,
+            Undo::MediaProgress(progress) => media.item.progress = progress,
+            Undo::Relations(undo) => {
+                let relations = media.relations.get_or_insert_with(Default::default);
+                add_references(&mut relations.tags, &undo.add_tags);
+                remove_references(&mut relations.tags, &undo.remove_tags);
+                add_references(&mut relations.people, &undo.add_people);
+                remove_references(&mut relations.people, &undo.remove_people);
+                if !undo.add_series.is_empty() || !undo.remove_series.is_empty() {
+                    let series = relations.series.get_or_insert_with(Vec::new);
+                    for serie in undo.add_series {
+                        if !series.contains(&serie) {
+                            series.push(serie);
+                        }
+                    }
+                    series.retain(|s| !undo.remove_series.contains(s));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn undo_movie(self, movie: &mut Movie) {
+        match self {
+            Undo::Watched(date) => movie.watched = date,
+            Undo::Progress { progress, modified } => {
+                movie.progress = progress;
+                movie.progress_modified = modified;
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn undo_episode(self, episode: &mut Episode) {
+        match self {
+            Undo::Watched(date) => episode.watched = date,
+            Undo::Progress { progress, modified } => {
+                episode.progress = progress;
+                episode.progress_modified = modified;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Applies the actions waiting in `library` (in queue order) to what the server sent,
+/// which does not have them yet: a media whose deletion waits is left out, the other
+/// changes are made again. Waiting and failed actions both count. Returns the medias
+/// left out, with the id of their deletion: what discarding it would put back.
+pub(super) fn rebase<'a>(
+    actions: impl IntoIterator<Item = &'a QueuedAction>,
+    library: &str,
+    changes: &mut Changes,
+) -> Vec<(i64, MediaItem)> {
+    let actions: Vec<&QueuedAction> = (actions.into_iter())
+        .filter(|a| a.library == library)
+        .collect();
+    if actions.is_empty() {
+        return Vec::new();
+    }
+    let deleted: HashMap<&str, i64> = (actions.iter())
+        .filter_map(|a| match &a.action {
+            Action::MediaDelete { media } => Some((media.as_str(), a.id)),
+            _ => None,
+        })
+        .collect();
+    let mut left_out = Vec::new();
+    for media in std::mem::take(&mut changes.medias) {
+        match deleted.get(media.item.id.as_str()) {
+            Some(id) => left_out.push((*id, media)),
+            None => changes.medias.push(media),
+        }
+    }
+    for queued in actions {
+        let (kind, id) = queued.action.target();
+        match kind {
+            SyncKind::Medias => {
+                for media in changes.medias.iter_mut().filter(|m| m.item.id == id) {
+                    queued.action.apply_media(media);
+                }
+            }
+            SyncKind::Movies => {
+                for movie in changes.movies.iter_mut().filter(|m| m.item.id == id) {
+                    queued.action.apply_movie(&mut movie.item, queued.created);
+                }
+            }
+            SyncKind::Episodes => {
+                for episode in changes.episodes.iter_mut().filter(|e| e.id() == id) {
+                    queued.action.apply_episode(episode, queued.created);
+                }
+            }
+            _ => {}
+        }
+    }
+    left_out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ItemWithRelations;
+    use crate::types::Relations;
+    use crate::types::media::Media;
+
+    fn media(id: &str, tags: &[&str]) -> MediaItem {
+        ItemWithRelations {
+            item: Media {
+                id: id.into(),
+                name: format!("{id}.jpg"),
+                ..Default::default()
+            },
+            relations: Some(Relations {
+                tags: Some(
+                    (tags.iter())
+                        .map(|t| MediaItemReference {
+                            id: (*t).into(),
+                            conf: None,
+                        })
+                        .collect(),
+                ),
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn tag_ids(media: &MediaItem) -> Vec<&str> {
+        let relations = media.relations.as_ref().unwrap();
+        (relations.tags.iter().flatten())
+            .map(|t| t.id.as_str())
+            .collect()
+    }
+
+    fn queued(id: i64, action: Action) -> QueuedAction {
+        QueuedAction {
+            id,
+            library: "lib".into(),
+            action,
+            status: ActionStatus::Pending,
+            attempts: 0,
+            created: 1000,
+            attempted: None,
+            error: None,
+            undo: None,
+        }
+    }
+
+    fn reference(id: &str) -> MediaItemReference {
+        MediaItemReference {
+            id: id.into(),
+            conf: None,
+        }
+    }
+
+    #[test]
+    fn keeps_the_phone_apps_names_in_json() {
+        let action = Action::EpisodeWatched {
+            serie: "show".into(),
+            season: 1,
+            number: 2,
+            date: Some(5),
+        };
+        let json = serde_json::to_value(&action).unwrap();
+        assert_eq!(json["type"], "episode.watched");
+        assert_eq!(json["type"], action.name());
+        assert_eq!(serde_json::from_value::<Action>(json).unwrap(), action);
+        assert_eq!(action.target(), (SyncKind::Episodes, "showx1x2".into()));
+    }
+
+    #[test]
+    fn a_change_and_its_undo_leave_a_media_as_it_was() {
+        let before = media("m1", &["a", "b"]);
+        let actions = [
+            Action::MediaAddTags {
+                media: "m1".into(),
+                tags: vec![reference("b"), reference("c")],
+            },
+            Action::MediaRemoveTags {
+                media: "m1".into(),
+                tags: vec!["a".into(), "z".into()],
+            },
+            Action::MediaRename {
+                media: "m1".into(),
+                name: "new".into(),
+            },
+            Action::MediaRating {
+                media: "m1".into(),
+                rating: 8,
+            },
+            Action::MediaAddSeries {
+                media: "m1".into(),
+                series: vec![FileEpisode {
+                    id: "album".into(),
+                    season: None,
+                    episode: None,
+                    episode_to: None,
+                }],
+            },
+        ];
+        for action in actions {
+            let mut media = before.clone();
+            let undo = action.apply_media(&mut media).unwrap();
+            assert_ne!(media, before, "{action:?} changes the media");
+            // Applied again (the server's version has it): nothing more.
+            let again = media.clone();
+            action.apply_media(&mut media);
+            assert_eq!(media, again);
+            Undo::from_json(&undo.to_json().unwrap())
+                .unwrap()
+                .undo_media(&mut media);
+            // A list made empty is the list that was not there; a tag put back comes
+            // last.
+            let relations = media.relations.as_mut().unwrap();
+            relations.series = relations.series.take().filter(|s| !s.is_empty());
+            if let Some(tags) = relations.tags.as_mut() {
+                tags.sort_by(|a, b| a.id.cmp(&b.id));
+            }
+            assert_eq!(media, before, "{action:?} undone");
+        }
+    }
+
+    #[test]
+    fn adding_and_removing_tags_keeps_the_others() {
+        let mut media = media("m1", &["a"]);
+        Action::MediaAddTags {
+            media: "m1".into(),
+            tags: vec![reference("b")],
+        }
+        .apply_media(&mut media);
+        assert_eq!(tag_ids(&media), ["a", "b"]);
+        let undo = Action::MediaRemoveTags {
+            media: "m1".into(),
+            tags: vec!["a".into()],
+        }
+        .apply_media(&mut media)
+        .unwrap();
+        assert_eq!(tag_ids(&media), ["b"]);
+        undo.undo_media(&mut media);
+        assert_eq!(tag_ids(&media), ["b", "a"]);
+    }
+
+    #[test]
+    fn replaces_a_newer_value_of_the_same_field_only() {
+        let rename = |name: &str| Action::MediaRename {
+            media: "m1".into(),
+            name: name.into(),
+        };
+        let tags = Action::MediaAddTags {
+            media: "m1".into(),
+            tags: vec![reference("a")],
+        };
+        assert!(rename("b").replaces(&rename("a")));
+        assert!(!rename("b").replaces(&tags));
+        assert!(!tags.replaces(&tags));
+        let delete = Action::MediaDelete { media: "m1".into() };
+        assert!(delete.replaces(&tags) && delete.replaces(&rename("a")));
+        let other = Action::MediaDelete { media: "m2".into() };
+        assert!(!other.replaces(&tags));
+    }
+
+    #[test]
+    fn rebase_drops_deleted_medias_and_makes_the_changes_again() {
+        let mut changes = Changes {
+            medias: vec![media("m1", &["a"]), media("m2", &[])],
+            movies: vec![ItemWithRelations {
+                item: Movie {
+                    id: "film".into(),
+                    watched: Some(1),
+                    ..Default::default()
+                },
+                relations: None,
+            }],
+            ..Default::default()
+        };
+        let mut other_library = queued(9, Action::MediaDelete { media: "m2".into() });
+        other_library.library = "other".into();
+        let actions = [
+            queued(1, Action::MediaDelete { media: "m1".into() }),
+            queued(
+                2,
+                Action::MediaAddTags {
+                    media: "m2".into(),
+                    tags: vec![reference("b")],
+                },
+            ),
+            queued(
+                3,
+                Action::MovieWatched {
+                    movie: "film".into(),
+                    date: None,
+                },
+            ),
+            other_library,
+        ];
+        let left_out = rebase(&actions, "lib", &mut changes);
+        assert_eq!(left_out.len(), 1);
+        assert_eq!((left_out[0].0, left_out[0].1.item.id.as_str()), (1, "m1"));
+        assert_eq!(changes.medias.len(), 1);
+        assert_eq!(tag_ids(&changes.medias[0]), ["b"]);
+        assert_eq!(changes.movies[0].item.watched, None);
+    }
+}
