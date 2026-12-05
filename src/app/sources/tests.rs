@@ -465,3 +465,73 @@ async fn the_listener_hears_on_the_runtime_whoever_calls() {
     assert_eq!(*outside.lock().unwrap(), 0, "always on the runtime");
     drop(sources);
 }
+
+#[tokio::test]
+async fn a_source_prepared_first_names_the_title_it_joins() {
+    use std::sync::Arc;
+
+    use rs_plugin_common_interfaces::domain::request_processing::RsRequestProcessing;
+    use rs_plugin_common_interfaces::request::RsRequestStatus;
+
+    use super::add_request;
+    use crate::client::{ClientOptions, RedseatClient};
+    use crate::cloud::ServerToken;
+    use crate::library::LibraryApi;
+    use crate::test_support::FakeTransport;
+    use crate::transport::Body;
+
+    let fake = FakeTransport::new(|request| {
+        let Some(Body::Json(body)) = &request.body else {
+            panic!("a JSON body");
+        };
+        Ok(match request.path.as_str() {
+            // A torrent a plugin must fetch first.
+            "/libraries/lib/plugins/requests/permanent" => {
+                let mut sent: RsRequest = serde_json::from_value(body.clone()).unwrap();
+                sent.permanent = true;
+                sent.status = RsRequestStatus::RequireAdd;
+                FakeTransport::json(serde_json::to_value(&sent).unwrap())
+            }
+            "/libraries/lib/plugins/requests/add" => {
+                FakeTransport::json(serde_json::to_value(RsRequestProcessing::default()).unwrap())
+            }
+            path => panic!("unexpected {path}"),
+        })
+    });
+    let client = RedseatClient::new(ClientOptions::new(Arc::clone(&fake) as _));
+    client.set_token(ServerToken {
+        token: "t".into(),
+        expires: i64::MAX,
+    });
+    let library = serde_json::from_value(serde_json::json!({
+        "id": "lib", "name": "Shows", "source": "PathProvider", "type": "shows"
+    }))
+    .unwrap();
+    let api = LibraryApi::new(client, library);
+    let sent_to_prepare = || -> RsRequest {
+        let requests = fake.requests();
+        let add = (requests.iter().rev())
+            .find(|r| r.path.ends_with("/requests/add"))
+            .unwrap();
+        let Some(Body::Json(body)) = &add.body else {
+            panic!("a JSON body");
+        };
+        serde_json::from_value(body["request"].clone()).unwrap()
+    };
+
+    let movie = Playable::Movie("film".into());
+    let action = add_request(&api, request("Film.torrent"), &movie).await;
+    assert_eq!(action.unwrap(), SourceAction::Preparing);
+    assert_eq!(sent_to_prepare().movie.as_deref(), Some("film"));
+
+    let episode = Playable::Episode {
+        serie: "show".into(),
+        season: 1,
+        number: 2,
+    };
+    let action = add_request(&api, request("Show.S01E02.torrent"), &episode).await;
+    assert_eq!(action.unwrap(), SourceAction::Preparing);
+    let sent = sent_to_prepare();
+    assert_eq!(sent.albums, Some(vec!["show".to_owned()]));
+    assert_eq!((sent.season, sent.episode), (Some(1), Some(2)));
+}

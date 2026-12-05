@@ -1153,7 +1153,7 @@ async fn add_request(
         request.status == RsRequestStatus::NeedFileSelection && request.selected_file.is_some()
     };
     if resolved.status == RsRequestStatus::RequireAdd {
-        api.add_request(&resolved, None).await?;
+        prepare(api, resolved, target).await?;
         return Ok(SourceAction::Preparing);
     }
     // Processing may list the files only then: a file is picked, and processed again.
@@ -1176,7 +1176,7 @@ async fn add_request(
             resolved.selected_file = chosen;
         }
         if resolved.status == RsRequestStatus::RequireAdd {
-            api.add_request(&resolved, None).await?;
+            prepare(api, resolved, target).await?;
             return Ok(SourceAction::Preparing);
         }
     }
@@ -1198,6 +1198,34 @@ async fn add_request(
         }
     };
     Ok(SourceAction::Added)
+}
+
+/// Has a plugin prepare a request in the background. Once ready, the server downloads
+/// it into the library and links it to the title the request names (`target`).
+async fn prepare(api: &LibraryApi, mut request: RsRequest, target: &Playable) -> Result<()> {
+    link_to(&mut request, target);
+    api.add_request(&request, None).await?;
+    Ok(())
+}
+
+/// Names the title a request's file joins once the server downloads it: a movie, or
+/// an episode (its series as the album, with its season and number).
+fn link_to(request: &mut RsRequest, target: &Playable) {
+    match target {
+        Playable::Movie(movie) => request.movie = Some(movie.clone()),
+        Playable::Episode {
+            serie,
+            season,
+            number,
+        } => {
+            request.season = Some(*season);
+            request.episode = Some(*number);
+            let albums = request.albums.get_or_insert_with(Vec::new);
+            albums.retain(|album| album != serie);
+            // First: the series the server links it to.
+            albums.insert(0, serie.clone());
+        }
+    }
 }
 
 /// A pack added to a movie or an episode: every file linked to it.
@@ -1223,15 +1251,10 @@ fn pack_for(download: &RsGroupDownload, target: &Playable) -> RsGroupDownload {
                     episode_to: None,
                 });
             }
-            for request in &mut group.requests {
-                request.season = Some(*season);
-                request.episode = Some(*number);
-                let albums = request.albums.get_or_insert_with(Vec::new);
-                if !albums.contains(serie) {
-                    albums.push(serie.clone());
-                }
-            }
         }
+    }
+    for request in &mut group.requests {
+        link_to(request, target);
     }
     group.infos = Some(infos);
     group
