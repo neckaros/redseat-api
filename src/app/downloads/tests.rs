@@ -357,3 +357,31 @@ async fn a_file_that_cannot_be_removed_stays_listed() {
     downloads.remove(&id).await.unwrap();
     assert!(downloads.offline_files().is_empty());
 }
+
+#[tokio::test]
+async fn a_file_longer_than_the_servers_downloads_again() {
+    let setup = Setup::new(bytes(3000)).await;
+    let media = setup.media().await;
+    let id = OfflineId::new("photos", "m3");
+    let path = (setup.folder().join("files")).join(file_name("photos", &media, false));
+    {
+        let downloads = setup.downloads().await;
+        downloads.keep_offline("photos", &media, &film());
+        available(&downloads, &id).await;
+    }
+    // Grown behind the app's back: missing once reopened, kept again on demand.
+    std::fs::write(&path, bytes(3500)).unwrap();
+    let downloads = setup.downloads().await;
+    let missing = downloads.offline_file("photos", "m3").unwrap();
+    assert_eq!(missing.state, OfflineState::Missing);
+    downloads.keep_offline("photos", &media, &film());
+    available(&downloads, &id).await;
+    assert!(
+        std::fs::read(&path).unwrap() == bytes(3000),
+        "the server's file"
+    );
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().total,
+        Some(3000)
+    );
+}

@@ -1266,12 +1266,19 @@ async fn fetch_to_file(
         let range = format!("bytes={}-{}", offset, offset + CHUNK - 1);
         let request = Request::get(api.media_path(media)).header("Range", range);
         let response = match api.client().request(request).await {
-            // Asked past the end: the file was already complete.
+            // Asked past the end: complete if the server's file is that long, else it
+            // changed since (now shorter): start over.
             Err(Error::Transport {
                 status: Some(416), ..
             }) if offset > 0 => {
-                on_total(offset);
-                return Ok(());
+                if remote_len(api, media).await? == offset {
+                    on_total(offset);
+                    return Ok(());
+                }
+                truncate(&runtime, path, &writing).await?;
+                offset = 0;
+                received.store(0, Ordering::Relaxed);
+                continue;
             }
             other => other?,
         };
@@ -1308,6 +1315,40 @@ async fn fetch_to_file(
         }
     }
     Ok(())
+}
+
+/// The length of a media's file on the server (its data part in an encrypted
+/// library).
+async fn remote_len(api: &LibraryApi, media: &str) -> Result<u64> {
+    let request = Request::get(api.media_path(media)).header("Range", "bytes=0-0");
+    let response = api.client().request(request).await?;
+    match response.status {
+        206 => content_range_total(response.header("content-range"))
+            .ok_or_else(|| Error::malformed("a part of the file came without its size", None)),
+        _ => Ok(response.body.len() as u64),
+    }
+}
+
+/// Empties the file at `path` on the blocking pool, holding `writing` until done.
+/// Through a handle of its own: one that appends cannot truncate (Windows).
+async fn truncate(
+    runtime: &tokio::runtime::Handle,
+    path: &Path,
+    writing: &Arc<OwnedMutexGuard<()>>,
+) -> Result<()> {
+    let (path, writing) = (path.to_owned(), Arc::clone(writing));
+    let emptied = runtime.spawn_blocking(move || {
+        let _writing = writing;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .set_len(0)
+    });
+    (emptied.await)
+        .map_err(|error| Error::Storage {
+            message: format!("cannot write the file: {error}"),
+        })?
+        .map_err(storage("cannot write the file"))
 }
 
 /// Appends `bytes` to `file` on the blocking pool, holding `writing` until done.
