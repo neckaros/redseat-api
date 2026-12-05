@@ -2038,6 +2038,39 @@ async fn a_refresh_never_writes_over_a_change_made_meanwhile() {
 }
 
 #[tokio::test]
+async fn a_sync_page_older_than_a_change_keeps_what_the_user_watched() {
+    let setup = setup(vec![catalog_library("movies")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    // The film changed on the server: the sync reads it before the user marks it
+    // watched, and gets it after.
+    setup
+        .fake
+        .edit("lib", |l| l.movies[0]["modified"] = json!(50));
+    *setup.fake.late.lock().unwrap() = Some("/libraries/lib/movies".into());
+    let gate = setup.fake.gate.lock().await;
+    setup.fake.clear_requests();
+    let sync = tokio::spawn({
+        let mirror = mirror.clone();
+        async move { sync_again(&mirror, "lib").await }
+    });
+    until("the sync reads the movies", async || {
+        let requests = setup.fake.requests();
+        requests.iter().any(|r| r.path == "/libraries/lib/movies")
+    })
+    .await;
+    mirror.set_movie_watched(lib(), "film", true).await.unwrap();
+    drop(gate);
+    sync.await.unwrap();
+
+    let film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
+    assert_eq!(film.modified, 50, "the server's change is in");
+    assert!(film.watched.is_some(), "and the user's stays");
+}
+
+#[tokio::test]
 async fn two_changes_of_one_title_at_once_both_stay() {
     let setup = setup(vec![catalog_library("shows")], |_| {}).await;
     let mirror = &setup.mirror;

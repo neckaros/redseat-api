@@ -9,12 +9,15 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
+use serde::de::DeserializeOwned;
+
 use super::store::{Changes, FileLinks, SyncKind};
 use super::sync::{PAGE_OVERLAP, fetch_page};
-use super::{Mirror, PAGE_SIZE, not_connected};
+use super::{Inner, Mirror, PAGE_SIZE, not_connected};
 use crate::client::now_ms;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::library::LibraryApi;
+use crate::types::ItemWithRelations;
 use crate::types::episode::Episode;
 use crate::types::library::LibraryType;
 use crate::types::movie::Movie;
@@ -26,51 +29,129 @@ const MAX_PAGES: usize = 1000;
 /// coming: past them the page is left as it is, for the next refresh.
 const MAX_PAGE_READS: usize = 3;
 
-/// The user's own watched and progress changes, by library. A refresh page read before
-/// one of them reached the server may hold the old value: it is written only when no
-/// change started while it was read, nor is under way, and the check and its write
-/// happen under `write`, which the changes' own writes to the copy take too.
+/// The user's own watched and progress changes, in any library: rare enough to count
+/// together. A page read from the server before one of them reached it may hold the
+/// old value. So what is written from a page read since `started` checks, under
+/// `write` (which the changes' own writes to the copy take too), that no change
+/// started since nor is under way: else a refresh reads the page again, and a sync or
+/// an event keeps the stored watched and progress ([`Inner::write_fetched`]).
 #[derive(Default)]
 pub(super) struct ViewingWrites {
-    /// By library: changes under way, and changes started so far.
-    counts: Mutex<HashMap<String, (usize, u64)>>,
+    /// Changes under way, and changes started so far.
+    counts: Mutex<(usize, u64)>,
     write: tokio::sync::Mutex<()>,
 }
 
 impl ViewingWrites {
-    fn counts(&self) -> std::sync::MutexGuard<'_, HashMap<String, (usize, u64)>> {
+    fn counts(&self) -> std::sync::MutexGuard<'_, (usize, u64)> {
         self.counts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Changes of `library` under way, and started so far.
-    fn seen(&self, library: &str) -> (usize, u64) {
-        self.counts().get(library).copied().unwrap_or_default()
+    /// Changes under way, and started so far.
+    fn seen(&self) -> (usize, u64) {
+        *self.counts()
     }
 
-    /// A change of `library` starts; it ends when the guard drops, done or failed.
-    fn begin(&self, library: &str) -> Pending<'_> {
+    /// The changes started so far: noted before a page is read.
+    pub(super) fn started(&self) -> u64 {
+        self.seen().1
+    }
+
+    /// No change started since `started`, nor is under way.
+    fn quiet_since(&self, started: u64) -> bool {
+        self.seen() == (0, started)
+    }
+
+    /// A change starts; it ends when the guard drops, done or failed.
+    fn begin(&self) -> Pending<'_> {
         let mut counts = self.counts();
-        let (under_way, started) = counts.entry(library.to_owned()).or_default();
-        *under_way += 1;
-        *started += 1;
-        Pending {
-            writes: self,
-            library: library.to_owned(),
-        }
+        counts.0 += 1;
+        counts.1 += 1;
+        Pending { writes: self }
     }
 }
 
 /// A change of the user's under way.
 struct Pending<'a> {
     writes: &'a ViewingWrites,
-    library: String,
 }
 
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
-        if let Some((under_way, _)) = self.writes.counts().get_mut(&self.library) {
-            *under_way = under_way.saturating_sub(1);
+        let mut counts = self.writes.counts();
+        counts.0 = counts.0.saturating_sub(1);
+    }
+}
+
+impl Inner {
+    /// Writes a page of a sync or an event read from the server since `started`
+    /// ([`ViewingWrites::started`]). If a change of the user's started since, or is
+    /// under way, its movies and episodes keep the stored watched and progress: the
+    /// page may be older than the change.
+    pub(super) async fn write_fetched(
+        &self,
+        library: &str,
+        generation: i64,
+        mut changes: Changes,
+        started: u64,
+    ) -> Result<()> {
+        let _write = self.viewing.write.lock().await;
+        if !self.viewing.quiet_since(started) {
+            self.keep_viewing(library, &mut changes).await?;
         }
+        self.write(library, generation, changes).await
+    }
+
+    async fn keep_viewing(&self, library: &str, changes: &mut Changes) -> Result<()> {
+        if !changes.movies.is_empty() {
+            let ids = changes.movies.iter().map(|m| m.item.id.clone()).collect();
+            let stored: HashMap<String, Movie> = (self
+                .stored::<ItemWithRelations<Movie>>(library, SyncKind::Movies, ids)
+                .await?
+                .into_iter())
+            .map(|movie| (movie.item.id.clone(), movie.item))
+            .collect();
+            for movie in &mut changes.movies {
+                if let Some(stored) = stored.get(&movie.item.id) {
+                    movie.item.watched = stored.watched;
+                    movie.item.progress = stored.progress;
+                    movie.item.progress_modified = stored.progress_modified;
+                }
+            }
+        }
+        if !changes.episodes.is_empty() {
+            let ids = changes.episodes.iter().map(Episode::id).collect();
+            let stored: HashMap<String, Episode> = (self
+                .stored::<Episode>(library, SyncKind::Episodes, ids)
+                .await?
+                .into_iter())
+            .map(|episode| (episode.id(), episode))
+            .collect();
+            for episode in &mut changes.episodes {
+                if let Some(stored) = stored.get(&episode.id()) {
+                    episode.watched = stored.watched;
+                    episode.progress = stored.progress;
+                    episode.progress_modified = stored.progress_modified;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn stored<T: DeserializeOwned>(
+        &self,
+        library: &str,
+        kind: SyncKind,
+        ids: Vec<String>,
+    ) -> Result<Vec<T>> {
+        let values = self.store.items_by_id(library, kind, ids).await?;
+        (values.into_iter())
+            .map(|value| {
+                serde_json::from_value(value).map_err(|e| {
+                    Error::storage(format!("local copy: unreadable {}: {e}", kind.name()))
+                })
+            })
+            .collect()
     }
 }
 
@@ -100,11 +181,11 @@ impl Mirror {
         for _ in 0..MAX_PAGES {
             let mut reads = 0;
             let (page, written) = loop {
-                let (_, started) = viewing.seen(library);
+                let started = viewing.started();
                 let page = fetch_page(&api, kind, None, offset).await?;
                 let write = viewing.write.lock().await;
                 reads += 1;
-                if viewing.seen(library) == (0, started) {
+                if viewing.quiet_since(started) {
                     break (page, Some(write));
                 }
                 // A change of the user's came meanwhile: this page may be older.
@@ -133,7 +214,7 @@ impl Mirror {
 
     /// Marks a movie watched now, or not watched, on the server then in the copy.
     pub async fn set_movie_watched(&self, library: &str, movie: &str, watched: bool) -> Result<()> {
-        let _pending = self.inner.viewing.begin(library);
+        let _pending = self.inner.viewing.begin();
         let date = watched.then(now_ms);
         self.connected(library)?
             .set_movie_watched(movie, date.unwrap_or(0))
@@ -150,7 +231,7 @@ impl Mirror {
         movie: &str,
         progress: u64,
     ) -> Result<()> {
-        let _pending = self.inner.viewing.begin(library);
+        let _pending = self.inner.viewing.begin();
         self.connected(library)?
             .set_movie_progress(movie, progress)
             .await?;
@@ -168,7 +249,7 @@ impl Mirror {
         episode: &Episode,
         watched: bool,
     ) -> Result<()> {
-        let _pending = self.inner.viewing.begin(library);
+        let _pending = self.inner.viewing.begin();
         let date = watched.then(now_ms);
         let Episode {
             serie,
@@ -191,7 +272,7 @@ impl Mirror {
         episode: &Episode,
         progress: u64,
     ) -> Result<()> {
-        let _pending = self.inner.viewing.begin(library);
+        let _pending = self.inner.viewing.begin();
         let Episode {
             serie,
             season,

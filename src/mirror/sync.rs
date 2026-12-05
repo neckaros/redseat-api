@@ -358,6 +358,7 @@ impl Inner {
             let mut previous: Option<(String, String)> = None;
             loop {
                 self.progress(library, kind, fetched, None, full);
+                let started = self.viewing.started();
                 let page = fetch_page(api, kind, after, offset).await?;
                 let mut fresh = page.len;
                 if let Some((first, last)) = &previous {
@@ -390,7 +391,7 @@ impl Inner {
                 fetched += fresh as u64;
                 let len = page.len;
                 previous = page.ids.first().cloned().zip(page.ids.last().cloned());
-                self.write(library, state.generation, page.changes).await?;
+                (self.write_fetched(library, state.generation, page.changes, started)).await?;
                 if len < PAGE_SIZE as usize {
                     break 'scan max;
                 }
@@ -481,6 +482,8 @@ impl Inner {
 
     /// Applies a live event of a mirrored library.
     pub(super) async fn apply_event(&self, event: ServerEvent) -> Result<()> {
+        // The event may be older than a change of the user's made since it came.
+        let started = self.viewing.started();
         fn split<T>(
             items: Vec<T>,
             kind: SyncKind,
@@ -653,7 +656,7 @@ impl Inner {
             .sync_state(&library)
             .await?
             .map_or(0, |state| state.generation);
-        self.write(&library, generation, changes).await?;
+        (self.write_fetched(&library, generation, changes, started)).await?;
         if catch_up {
             self.enqueue(&library, false);
         }
