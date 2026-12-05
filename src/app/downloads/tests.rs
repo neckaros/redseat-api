@@ -849,6 +849,24 @@ async fn native_401_gives_a_fresh_job_with_new_token_and_offset() {
             .unwrap()
     );
     let job2 = next_start(&transfers, &mut seen).await;
+    // The previous run is cancelled before its replacement starts.
+    {
+        let events = transfers.lock().unwrap();
+        let cancel_pos = events
+            .iter()
+            .position(|e| {
+                *e == TransferEvent::Cancel {
+                    id: job1.id.clone(),
+                    run: job1.run,
+                }
+            })
+            .expect("cancel for previous run");
+        let start2_pos = events
+            .iter()
+            .position(|e| *e == TransferEvent::Start(job2.clone()))
+            .expect("start for replacement run");
+        assert!(cancel_pos < start2_pos);
+    }
     assert_eq!(job2.source.token, "srv-t2");
     assert!(job2.run > job1.run);
     assert_eq!(job2.offset, 500);
@@ -1141,6 +1159,7 @@ async fn native_concurrent_pause_never_delivers_cancel_before_start() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     let mut started = std::collections::HashSet::new();
+    let mut cancelled = std::collections::HashSet::new();
     for event in transfers.lock().unwrap().iter() {
         match event {
             TransferEvent::Start(job) => {
@@ -1155,6 +1174,7 @@ async fn native_concurrent_pause_never_delivers_cancel_before_start() {
                     started.contains(run),
                     "Cancel arrived before Start for run {run}"
                 );
+                assert!(cancelled.insert(*run), "duplicate cancel for run {run}");
             }
         }
     }
@@ -1233,6 +1253,7 @@ async fn native_refresh_and_pause_never_delivers_cancel_before_start() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     let mut started = std::collections::HashSet::new();
+    let mut cancelled = std::collections::HashSet::new();
     for event in transfers.lock().unwrap().iter() {
         match event {
             TransferEvent::Start(job) => {
@@ -1247,7 +1268,57 @@ async fn native_refresh_and_pause_never_delivers_cancel_before_start() {
                     started.contains(run),
                     "Cancel arrived before Start for run {run}"
                 );
+                assert!(cancelled.insert(*run), "duplicate cancel for run {run}");
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_remove_flushes_delayed_listener_before_deleting_file() {
+    let setup = Setup::new(bytes(2000)).await;
+    let media = setup.media().await;
+    let id = OfflineId::new("photos", "m3");
+    let path = setup
+        .folder()
+        .join("files")
+        .join(file_name("photos", &media, false));
+    let events: Arc<Mutex<Vec<TransferEvent>>> = Arc::default();
+    let captured = Arc::clone(&events);
+    let downloads = Downloads::open_native(
+        setup.copy.clone(),
+        setup.folder(),
+        |_| {},
+        move |ev| {
+            if let TransferEvent::Start(job) = &ev {
+                // Simulate a delayed listener that creates the destination on Start.
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                std::fs::write(&job.path, b"partial").unwrap();
+            }
+            captured.lock().unwrap().push(ev);
+        },
+    )
+    .await
+    .unwrap();
+
+    downloads.keep_offline("photos", &media, &film());
+    // Wait until the job is active (Start queued on the delayed listener).
+    until("job queued", async || {
+        !downloads.pending_transfers().is_empty()
+    })
+    .await;
+    let run = downloads.pending_transfers()[0].run;
+
+    // Remove immediately while the delayed listener is still handling Start.
+    downloads.remove(&id).await.unwrap();
+
+    // By the time remove() returns, Cancel has been processed and the file is gone.
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .contains(&TransferEvent::Cancel { id, run })
+    );
+    assert!(!path.exists());
+    assert!(downloads.offline_files().is_empty());
 }

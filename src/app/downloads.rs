@@ -52,7 +52,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt as _;
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, oneshot};
 use tokio::task::AbortHandle;
 
 use super::ServerCopy;
@@ -372,6 +372,12 @@ impl std::fmt::Debug for Downloads {
     }
 }
 
+enum TransferMsg {
+    Event(TransferEvent),
+    /// Completes once all prior events have been delivered to `on_transfer`.
+    Flush(oneshot::Sender<()>),
+}
+
 struct Shared {
     copy: ServerCopy,
     dir: PathBuf,
@@ -380,7 +386,7 @@ struct Shared {
     events: mpsc::UnboundedSender<DownloadsEvent>,
     /// Ordered delivery to the [`OnTransfer`] listener in native mode; `None` in
     /// in-process mode.
-    transfers: Option<mpsc::UnboundedSender<TransferEvent>>,
+    transfers: Option<mpsc::UnboundedSender<TransferMsg>>,
     state: Mutex<State>,
     /// When the listener last heard of progress alone.
     last_progress: Mutex<Option<Instant>>,
@@ -403,7 +409,7 @@ impl Shared {
     /// Tells the native transfer listener on the runtime, in order.
     fn tell_transfer(&self, event: TransferEvent) {
         if let Some(transfers) = &self.transfers {
-            let _ = transfers.send(event);
+            let _ = transfers.send(TransferMsg::Event(event));
         }
     }
 }
@@ -420,7 +426,7 @@ impl Drop for Shared {
             // background downloads survive app close.
             match kept.active.take() {
                 Some(Active::Task(task) | Active::Preparing(task)) => task.abort(),
-                Some(Active::Native(_) | Active::Restored(_)) | None => {}
+                Some(Active::Native(_) | Active::Restored(_) | Active::Refreshing) | None => {}
             }
         }
         for copy in &mut state.copies {
@@ -454,6 +460,9 @@ enum Active {
     /// ends, refreshes, cancels, or [`Downloads::reconcile_transfers`] reports
     /// that the OS no longer has it.
     Restored(u64),
+    /// Previous native run cancelled; waiting for `on_transfer` to finish
+    /// cancelling it and settling the disk offset before starting the replacement.
+    Refreshing,
 }
 
 struct Kept {
@@ -507,7 +516,8 @@ impl Kept {
             }
             Some(Active::Native(job)) => Some(job.run),
             Some(Active::Restored(run)) => Some(run),
-            None => None,
+            // Cancel for the previous run was already enqueued by `refresh_transfer`.
+            Some(Active::Refreshing) | None => None,
         }
     }
 }
@@ -735,10 +745,15 @@ impl Downloads {
             }
         });
         let transfers = on_transfer.map(|on_transfer| {
-            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (tx, mut rx) = mpsc::unbounded_channel::<TransferMsg>();
             runtime.spawn(async move {
-                while let Some(event) = rx.recv().await {
-                    on_transfer(event);
+                while let Some(msg) = rx.recv().await {
+                    match msg {
+                        TransferMsg::Event(event) => on_transfer(event),
+                        TransferMsg::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
                 }
             });
             tx
@@ -884,6 +899,10 @@ impl Downloads {
     /// Removes a file kept offline, or stops its download: the file is deleted. The
     /// media stays in the library. A file that cannot be deleted stays listed (its
     /// download paused), to remove again.
+    ///
+    /// In native mode, waits until `on_transfer` has finished processing any
+    /// preceding [`TransferEvent::Start`] and [`TransferEvent::Cancel`] before
+    /// deleting the file so a queued start cannot recreate it after removal.
     pub async fn remove(&self, id: &OfflineId) -> Result<()> {
         let file = {
             let mut state = lock(&self.shared.state);
@@ -901,6 +920,9 @@ impl Downloads {
         self.save_offline();
         self.changed();
         self.pump();
+        // Wait for `on_transfer` to finish processing any queued Start and Cancel
+        // (including from a preceding pause) before deleting the destination file.
+        self.flush_transfers().await;
         // Once its writer stopped, else a write would come after the removal.
         let _writing = self.writer(&file).lock_owned().await;
         // On the runtime: the app may await this on its own executor.
@@ -913,14 +935,28 @@ impl Downloads {
         .map_err(|error| Error::Storage {
             message: format!("cannot remove the file: {error}"),
         })??;
-        {
+        let resumed_path = {
             let mut state = lock(&self.shared.state);
             if let Some(ix) = state.offline.iter().position(|k| &k.record.id() == id) {
                 // Resumed meanwhile: stopped for good.
-                if let Some(run) = state.offline.remove(ix).stop() {
+                let mut removed = state.offline.remove(ix);
+                if let Some(run) = removed.stop() {
                     self.cancel_transfer(id.clone(), run);
+                    Some(self.files_dir().join(&removed.record.file))
+                } else {
+                    None
                 }
+            } else {
+                None
             }
+        };
+        if let Some(path) = resumed_path {
+            self.flush_transfers().await;
+            let _ = self
+                .shared
+                .runtime
+                .spawn_blocking(move || remove_file(&path))
+                .await;
         }
         self.save_offline();
         self.changed();
@@ -1439,12 +1475,17 @@ impl Downloads {
     /// Renews the server token and queues a fresh [`TransferJob`] on `on_transfer`
     /// for a running native transfer whose token expired or was refused with 401.
     ///
-    /// Reads the current byte offset on disk, advances [`TransferJob::run`], and
-    /// enqueues [`TransferEvent::Start`] atomically with activating the new run so a
-    /// concurrent [`Self::pause`] or [`Self::remove`] cannot deliver
-    /// [`TransferEvent::Cancel`] ahead of it. Returns `Ok(true)` if a fresh job was
-    /// emitted, or `Ok(false)` if `id` is no longer running `run` (for example after
-    /// a pause, removal or a concurrent refresh).
+    /// Once the new token is obtained, cancels `run` on `on_transfer` and waits for
+    /// `on_transfer` to finish processing that cancellation before reading the
+    /// settled byte offset on disk (for proactive refreshes, ensure the OS task
+    /// stops writing inside `on_transfer` or before calling this). Then advances
+    /// [`TransferJob::run`] and enqueues [`TransferEvent::Start`] atomically with
+    /// activating the new run so a concurrent [`Self::pause`] or [`Self::remove`]
+    /// cannot deliver [`TransferEvent::Cancel`] ahead of it.
+    ///
+    /// Returns `Ok(true)` if a fresh job was emitted, or `Ok(false)` if `id` is no
+    /// longer running `run` (for example after a pause, removal or a concurrent
+    /// refresh).
     pub async fn refresh_transfer(&self, id: &OfflineId, run: u64) -> Result<bool> {
         let info = {
             let state = lock(&self.shared.state);
@@ -1467,6 +1508,48 @@ impl Downloads {
             .ok_or_else(offline_error)?;
         api.client().renew_token().await?;
         let source = api.media_url(&media, &MediaFileQuery::default()).await?;
+        // Stop the previous run before reading the resume offset so the old OS
+        // transfer cannot write concurrently with the replacement.
+        {
+            let mut state = lock(&self.shared.state);
+            let Some(kept) = state
+                .offline
+                .iter_mut()
+                .find(|k| &k.record.id() == id && k.is_native_run(run))
+            else {
+                return Ok(false);
+            };
+            kept.active = Some(Active::Refreshing);
+            kept.record.transfer_run = None;
+            self.cancel_transfer(id.clone(), run);
+        }
+        // If this future is dropped or errors before activating the replacement,
+        // requeue the file so it is never left stuck in `Active::Refreshing`.
+        struct RefreshGuard<'a> {
+            downloads: &'a Downloads,
+            id: OfflineId,
+            run: u64,
+            armed: bool,
+        }
+        impl Drop for RefreshGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.downloads.offline_ended(
+                        &self.id,
+                        self.run,
+                        TransferOutcome::NetworkLost,
+                        false,
+                    );
+                }
+            }
+        }
+        let mut guard = RefreshGuard {
+            downloads: self,
+            id: id.clone(),
+            run,
+            armed: true,
+        };
+        self.flush_transfers().await;
         let path = self.files_dir().join(&file);
         let offset = {
             let writing = Arc::new(self.writer(&file).lock_owned().await);
@@ -1480,11 +1563,10 @@ impl Downloads {
         };
         {
             let mut state = lock(&self.shared.state);
-            let Some(ix) = state
-                .offline
-                .iter()
-                .position(|k| &k.record.id() == id && k.is_native_run(run))
-            else {
+            let Some(ix) = state.offline.iter().position(|k| {
+                &k.record.id() == id && matches!(k.active, Some(Active::Refreshing)) && k.run == run
+            }) else {
+                guard.armed = false;
                 return Ok(false);
             };
             state.next_run += 1;
@@ -1505,6 +1587,7 @@ impl Downloads {
             // Enqueue Start while holding `state` so a concurrent pause or remove
             // cannot enqueue Cancel ahead of it.
             self.shared.tell_transfer(TransferEvent::Start(job));
+            guard.armed = false;
         }
         self.save_offline();
         self.changed();
@@ -1706,6 +1789,17 @@ impl Downloads {
 
     fn cancel_transfer(&self, id: OfflineId, run: u64) {
         self.shared.tell_transfer(TransferEvent::Cancel { id, run });
+    }
+
+    /// Waits until `on_transfer` has processed every event enqueued so far.
+    async fn flush_transfers(&self) {
+        let Some(transfers) = &self.shared.transfers else {
+            return;
+        };
+        let (tx, rx) = oneshot::channel();
+        if transfers.send(TransferMsg::Flush(tx)).is_ok() {
+            let _ = rx.await;
+        }
     }
 
     /// Sets a kept file's status, then lets `change` change it further.
