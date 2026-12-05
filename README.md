@@ -143,6 +143,7 @@ match copy.reach() { Reach::Offline { retry: true, .. } => { /* Retry: connect a
 - `TokenStore`: the cloud session token between runs (the OS credential store). A session controller that runs restore, sign-in and sign-out is planned (#20).
 - `details` (a media's details as rows) and `text` (durations, sizes, initials, the sync's progress, cloud errors).
 - `tracks`: a video's audio and subtitle tracks, from what a player engine says of them (`TrackDetails`): their labels ("English · Dolby Digital Plus 5.1", "French (Forced)") and the ones to play first (`choose_audio`, `choose_subtitle`: the original language's audio, subtitles in the viewer's language, forced only when the audio is in it), following the viewer's earlier picks (`TrackChoice`).
+- `downloads` (native): movie and episode files kept offline (`Downloads::open`, or `Downloads::open_native` on mobile to hand byte transfers to iOS `URLSession` / Android `WorkManager` while keeping the queue, progress, pause/resume, retries, page and on-the-fly encrypted playback shared) and saved copies (`save_copy`).
 - Builds on every target, `wasm32-unknown-unknown` included without `wasm-bindgen`: `ServerCopy::with_mirror` takes the app's own mirror and runtime.
 
 Desktop apps can get the Google ID token with `google::GoogleSignIn` (browser sign-in with a loopback redirect and PKCE). See `examples/sign_in.rs`.

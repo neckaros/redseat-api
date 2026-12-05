@@ -14,8 +14,8 @@
 //!   errors.
 //! - [`tracks`]: a video's audio and subtitle tracks: their labels and the ones to
 //!   play first.
-//! - [`downloads`] (native): files kept offline to play without the server, and
-//!   copies saved where the user chose.
+//! - [`downloads`] (native): files kept offline to play without the server (in-process
+//!   or handed to a mobile OS downloader), and copies saved where the user chose.
 //! - [`sources`]: a movie's or an episode's files found online by the server's
 //!   plugins: grouped, ranked, played or added to the library.
 //!

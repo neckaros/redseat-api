@@ -62,6 +62,8 @@ pub(crate) struct FakeServer {
     pub(crate) ranges: Mutex<Vec<String>>,
     /// The next file requests that fail as a lost network would.
     pub(crate) failing_files: Mutex<usize>,
+    /// File requests carrying this bearer token are refused with 401.
+    pub(crate) rejected_token: Mutex<Option<String>>,
 }
 
 fn param<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
@@ -210,6 +212,20 @@ impl FakeServer {
         }
         let files = self.files.lock().unwrap();
         let data = files.get(id)?;
+        if let Some(rejected) = self.rejected_token.lock().unwrap().as_deref() {
+            let bearer = request
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .and_then(|(_, value)| value.strip_prefix("Bearer "));
+            if bearer == Some(rejected) {
+                return Some(Err(crate::Error::from_status(
+                    401,
+                    Some(&request.path),
+                    b"",
+                )));
+            }
+        }
         let total = data.len() as u64;
         let Some((_, range)) = request.headers.iter().find(|(name, _)| name == "Range") else {
             return Some(Ok(Response {

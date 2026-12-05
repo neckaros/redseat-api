@@ -1,17 +1,24 @@
 //! Downloads against the mirror's fake server.
 
+use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::{
-    CHUNK, CopyState, Downloads, DownloadsEvent, OfflineId, OfflineSource, OfflineState, file_name,
+    CHUNK, CopyState, Downloads, DownloadsEvent, OfflineId, OfflineSource, OfflineState,
+    TransferEvent, TransferJob, TransferOutcome, file_name,
 };
-use crate::Error;
 use crate::app::ServerCopy;
 use crate::app::catalog::Playable;
+use crate::client::{ClientOptions, RedseatClient, ServerTokenSource};
+use crate::cloud::ServerToken;
 use crate::mirror::MirrorOptions;
 use crate::mirror::tests::{FakeServer, TempDir, sample_library, server_api, until};
+use crate::server::ServerApi;
+use crate::transport::{Request, Transport as _};
 use crate::types::media::Media;
+use crate::{Error, ErrorKind};
 
 /// A file of `len` bytes that tells its bytes apart.
 fn bytes(len: usize) -> Vec<u8> {
@@ -62,6 +69,21 @@ impl Setup {
         })
         .await
         .unwrap()
+    }
+
+    async fn native_downloads(&self) -> (Downloads, Arc<Mutex<Vec<TransferEvent>>>) {
+        let events = Arc::clone(&self.events);
+        let transfers: Arc<Mutex<Vec<TransferEvent>>> = Arc::default();
+        let captured = Arc::clone(&transfers);
+        let downloads = Downloads::open_native(
+            self.copy.clone(),
+            self.folder(),
+            move |event| events.lock().unwrap().push(event),
+            move |event| captured.lock().unwrap().push(event),
+        )
+        .await
+        .unwrap();
+        (downloads, transfers)
     }
 
     fn folder(&self) -> PathBuf {
@@ -432,4 +454,575 @@ async fn a_download_cut_by_the_network_goes_on_by_itself() {
     available(&downloads, &id).await;
     let path = (setup.folder().join("files")).join(file_name("photos", &media, false));
     assert!(std::fs::read(&path).unwrap() == file, "the file is whole");
+}
+
+// --- Native transfers
+
+struct CountingSource {
+    calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl ServerTokenSource for CountingSource {
+    async fn server_token(&self, server_id: &str) -> crate::Result<ServerToken> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(ServerToken {
+            token: format!("{server_id}-t{n}"),
+            expires: i64::MAX,
+        })
+    }
+}
+
+fn request_for(job: &TransferJob) -> Request {
+    let parsed = url::Url::parse(&job.source.url).unwrap();
+    let mut request = Request::get(parsed.path());
+    for (name, value) in job.headers() {
+        request = request.header(name, value);
+    }
+    request
+}
+
+/// Plays a native downloader: fetches `job` from `fake` starting at `job.offset`
+/// (with `job.headers()`), appends the bytes to `job.path`, and reports progress.
+async fn fetch_native_job(fake: &FakeServer, downloads: &Downloads, job: &TransferJob) {
+    let response = fake.request(request_for(job)).await.unwrap();
+    let total = match response.status {
+        206 => super::content_range_total(response.header("content-range")).unwrap(),
+        200 => response.body.len() as u64,
+        other => panic!("unexpected status {other}"),
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&job.path)
+        .unwrap();
+    file.write_all(&response.body).unwrap();
+    let written = job.offset + response.body.len() as u64;
+    downloads.transferred(&job.id, job.run, written, Some(total));
+}
+
+async fn next_start(transfers: &Arc<Mutex<Vec<TransferEvent>>>, seen: &mut usize) -> TransferJob {
+    until("transfer start", async || {
+        let events = transfers.lock().unwrap();
+        events[*seen..]
+            .iter()
+            .any(|event| matches!(event, TransferEvent::Start(_)))
+    })
+    .await;
+    let events = transfers.lock().unwrap();
+    for (offset, event) in events[*seen..].iter().enumerate() {
+        if let TransferEvent::Start(job) = event {
+            *seen += offset + 1;
+            return job.clone();
+        }
+    }
+    unreachable!()
+}
+
+#[tokio::test]
+async fn native_transfer_completes_and_becomes_available() {
+    let file = bytes(6000);
+    let setup = Setup::new(file.clone()).await;
+    let (downloads, transfers) = setup.native_downloads().await;
+    let media = setup.media().await;
+    let id = OfflineId::new("photos", "m3");
+    let mut seen = 0;
+
+    downloads.keep_offline("photos", &media, &film());
+    let job = next_start(&transfers, &mut seen).await;
+    assert_eq!(job.id, id);
+    assert_eq!(job.offset, 0);
+    assert!(job.path.is_absolute());
+    assert!(job.source.url.ends_with("/libraries/photos/medias/m3"));
+    assert_eq!(
+        job.headers(),
+        vec![("Authorization".to_owned(), job.source.authorization())]
+    );
+    assert_eq!(downloads.pending_transfers(), vec![job.clone()]);
+
+    // Fetch in two chunks from the fake server and report progress.
+    let parsed = url::Url::parse(&job.source.url).unwrap();
+    let part1 = setup
+        .fake
+        .request(
+            Request::get(parsed.path())
+                .header("Authorization", job.source.authorization())
+                .header("Range", "bytes=0-2999"),
+        )
+        .await
+        .unwrap();
+    let mut handle = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&job.path)
+        .unwrap();
+    handle.write_all(&part1.body).unwrap();
+    downloads.transferred(&job.id, job.run, 3000, Some(6000));
+    let mid = downloads.offline_file("photos", "m3").unwrap();
+    assert_eq!(mid.state, OfflineState::Downloading);
+    assert_eq!((mid.received, mid.total), (3000, Some(6000)));
+    assert_eq!(mid.progress(), Some(0.5));
+
+    let part2 = setup
+        .fake
+        .request(
+            Request::get(parsed.path())
+                .header("Authorization", job.source.authorization())
+                .header("Range", "bytes=3000-5999"),
+        )
+        .await
+        .unwrap();
+    handle.write_all(&part2.body).unwrap();
+    drop(handle);
+    downloads.transferred(&job.id, job.run, 6000, Some(6000));
+    downloads
+        .transfer_ended(&job.id, job.run, TransferOutcome::Completed)
+        .await;
+
+    let kept = downloads.offline_file("photos", "m3").unwrap();
+    assert_eq!(kept.state, OfflineState::Available);
+    assert_eq!((kept.received, kept.total), (6000, Some(6000)));
+    assert!(downloads.pending_transfers().is_empty());
+    until("available event", async || {
+        setup
+            .events
+            .lock()
+            .unwrap()
+            .contains(&DownloadsEvent::Available(id.clone()))
+    })
+    .await;
+
+    let Some(OfflineSource::File(path)) = downloads.source("photos", "m3").await.unwrap() else {
+        panic!("a plain file");
+    };
+    assert_eq!(std::fs::read(&path).unwrap(), file);
+    let page = downloads.page().await.unwrap();
+    assert_eq!(page.available.len(), 1);
+}
+
+#[tokio::test]
+async fn native_transfer_resumes_from_offset() {
+    let file = bytes(4000);
+    let setup = Setup::new(file.clone()).await;
+    setup.copy.disconnect();
+    let media = setup.media().await;
+    {
+        let (downloads, _) = setup.native_downloads().await;
+        downloads.keep_offline("photos", &media, &film());
+        assert!(downloads.pending_transfers().is_empty());
+    }
+    // Partial file left on disk from an earlier run.
+    let part = setup
+        .folder()
+        .join("files")
+        .join(file_name("photos", &media, false));
+    std::fs::write(&part, &file[..1000]).unwrap();
+
+    let (downloads, transfers) = setup.native_downloads().await;
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().received,
+        1000
+    );
+    setup.connect();
+    let mut seen = 0;
+    let job = next_start(&transfers, &mut seen).await;
+    assert_eq!(job.offset, 1000);
+    assert!(
+        job.headers()
+            .contains(&("Range".to_owned(), "bytes=1000-".to_owned()))
+    );
+
+    fetch_native_job(&setup.fake, &downloads, &job).await;
+    downloads
+        .transfer_ended(&job.id, job.run, TransferOutcome::Completed)
+        .await;
+
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().state,
+        OfflineState::Available
+    );
+    assert_eq!(std::fs::read(&part).unwrap(), file);
+    assert_eq!(
+        setup.fake.ranges.lock().unwrap().as_slice(),
+        ["bytes=1000-"]
+    );
+}
+
+#[tokio::test]
+async fn native_pause_and_remove_cancel_the_job_and_free_the_slot() {
+    let setup = Setup::new(bytes(1000)).await;
+    setup
+        .fake
+        .files
+        .lock()
+        .unwrap()
+        .insert("m1".into(), bytes(1000));
+    setup
+        .fake
+        .files
+        .lock()
+        .unwrap()
+        .insert("m2".into(), bytes(1000));
+    let (downloads, transfers) = setup.native_downloads().await;
+
+    let m1 = setup
+        .copy
+        .media("photos", "m1")
+        .await
+        .unwrap()
+        .unwrap()
+        .item;
+    let m2 = setup
+        .copy
+        .media("photos", "m2")
+        .await
+        .unwrap()
+        .unwrap()
+        .item;
+    let m3 = setup
+        .copy
+        .media("photos", "m3")
+        .await
+        .unwrap()
+        .unwrap()
+        .item;
+    downloads.keep_offline("photos", &m1, &film());
+    downloads.keep_offline("photos", &m2, &film());
+    downloads.keep_offline("photos", &m3, &film());
+
+    let mut seen = 0;
+    let job1 = next_start(&transfers, &mut seen).await;
+    let job2 = next_start(&transfers, &mut seen).await;
+    assert_eq!(job1.id, OfflineId::new("photos", "m1"));
+    assert_eq!(job2.id, OfflineId::new("photos", "m2"));
+    assert_eq!(downloads.pending_transfers().len(), 2);
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().state,
+        OfflineState::Queued
+    );
+
+    // Pausing m1 cancels its job and starts m3 in the freed slot.
+    downloads.pause(&job1.id);
+    until("cancel m1", async || {
+        transfers.lock().unwrap().contains(&TransferEvent::Cancel {
+            id: job1.id.clone(),
+            run: job1.run,
+        })
+    })
+    .await;
+    let job3 = next_start(&transfers, &mut seen).await;
+    assert_eq!(job3.id, OfflineId::new("photos", "m3"));
+    assert!(
+        !downloads
+            .pending_transfers()
+            .iter()
+            .any(|job| job.id == job1.id)
+    );
+
+    // Removing m2 cancels its job and deletes its partial file.
+    std::fs::write(&job2.path, b"partial").unwrap();
+    downloads.remove(&job2.id).await.unwrap();
+    until("cancel m2", async || {
+        transfers.lock().unwrap().contains(&TransferEvent::Cancel {
+            id: job2.id.clone(),
+            run: job2.run,
+        })
+    })
+    .await;
+    assert!(!job2.path.exists());
+    assert!(downloads.offline_file("photos", "m2").is_none());
+    assert!(
+        !downloads
+            .pending_transfers()
+            .iter()
+            .any(|job| job.id == job2.id)
+    );
+}
+
+#[tokio::test]
+async fn native_stale_reports_after_pause_and_resume_are_ignored() {
+    let file = bytes(3000);
+    let setup = Setup::new(file.clone()).await;
+    let (downloads, transfers) = setup.native_downloads().await;
+    let media = setup.media().await;
+    let id = OfflineId::new("photos", "m3");
+    let mut seen = 0;
+
+    downloads.keep_offline("photos", &media, &film());
+    let job1 = next_start(&transfers, &mut seen).await;
+
+    downloads.pause(&id);
+    until("cancelled", async || {
+        transfers.lock().unwrap().contains(&TransferEvent::Cancel {
+            id: id.clone(),
+            run: job1.run,
+        })
+    })
+    .await;
+
+    // Late progress, completion and refresh from the paused run are all ignored.
+    std::fs::write(&job1.path, &file).unwrap();
+    downloads.transferred(&id, job1.run, 1500, Some(3000));
+    downloads
+        .transfer_ended(&id, job1.run, TransferOutcome::Completed)
+        .await;
+    assert!(
+        downloads
+            .refresh_transfer(&id, job1.run)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let paused = downloads.offline_file("photos", "m3").unwrap();
+    assert_eq!(paused.state, OfflineState::Paused);
+    assert_eq!((paused.received, paused.total), (0, None));
+    assert!(
+        !setup
+            .events
+            .lock()
+            .unwrap()
+            .contains(&DownloadsEvent::Available(id.clone()))
+    );
+
+    // Resume starts a newer run; late failure from run 1 does not affect run 2.
+    std::fs::remove_file(&job1.path).unwrap();
+    downloads.resume(&id);
+    let job2 = next_start(&transfers, &mut seen).await;
+    assert!(job2.run > job1.run);
+    downloads.transferred(&id, job1.run, 500, Some(3000));
+    downloads
+        .transfer_ended(&id, job1.run, TransferOutcome::Failed("cancelled".into()))
+        .await;
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().state,
+        OfflineState::Downloading
+    );
+    assert_eq!(downloads.pending_transfers(), vec![job2.clone()]);
+
+    fetch_native_job(&setup.fake, &downloads, &job2).await;
+    downloads
+        .transfer_ended(&job2.id, job2.run, TransferOutcome::Completed)
+        .await;
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().state,
+        OfflineState::Available
+    );
+}
+
+#[tokio::test]
+async fn native_401_gives_a_fresh_job_with_new_token_and_offset() {
+    let file = bytes(4000);
+    let setup = Setup::new(file.clone()).await;
+    let source = Arc::new(CountingSource {
+        calls: AtomicUsize::new(0),
+    });
+    let fake = Arc::clone(&setup.fake);
+    let token_source = Arc::clone(&source);
+    setup.copy.connect(async move {
+        let client =
+            RedseatClient::new(ClientOptions::new(fake).with_token_source("srv", token_source));
+        Ok::<_, Error>(ServerApi::new(client))
+    });
+    until("reconnected with source", async || {
+        setup
+            .copy
+            .api()
+            .is_some_and(|api| api.client().server_id() == Some("srv"))
+    })
+    .await;
+
+    // First token issued is rejected by the server with 401.
+    *setup.fake.rejected_token.lock().unwrap() = Some("srv-t1".into());
+    let (downloads, transfers) = setup.native_downloads().await;
+    let media = setup.media().await;
+    let mut seen = 0;
+
+    downloads.keep_offline("photos", &media, &film());
+    let job1 = next_start(&transfers, &mut seen).await;
+    assert_eq!(job1.source.token, "srv-t1");
+    // Debug must never leak the token.
+    assert!(!format!("{job1:?}").contains(&job1.source.token));
+
+    // Simulate 500 bytes written before the server rejects the expired token.
+    std::fs::write(&job1.path, &file[..500]).unwrap();
+    let refused = setup.fake.request(request_for(&job1)).await.unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Unauthorized);
+
+    let job2 = downloads
+        .refresh_transfer(&job1.id, job1.run)
+        .await
+        .unwrap()
+        .expect("fresh job");
+    assert_eq!(job2.source.token, "srv-t2");
+    assert!(job2.run > job1.run);
+    assert_eq!(job2.offset, 500);
+    assert_eq!(downloads.pending_transfers(), vec![job2.clone()]);
+    assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+
+    // Late error from the superseded run is ignored.
+    downloads
+        .transfer_ended(&job1.id, job1.run, TransferOutcome::Failed("401".into()))
+        .await;
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().state,
+        OfflineState::Downloading
+    );
+
+    fetch_native_job(&setup.fake, &downloads, &job2).await;
+    downloads
+        .transfer_ended(&job2.id, job2.run, TransferOutcome::Completed)
+        .await;
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().state,
+        OfflineState::Available
+    );
+    assert_eq!(std::fs::read(&job2.path).unwrap(), file);
+}
+
+#[tokio::test]
+async fn native_network_loss_requeues_and_resumes_from_disk() {
+    let file = bytes(4000);
+    let setup = Setup::new(file.clone()).await;
+    let (downloads, transfers) = setup.native_downloads().await;
+    let media = setup.media().await;
+    let mut seen = 0;
+
+    downloads.keep_offline("photos", &media, &film());
+    let job1 = next_start(&transfers, &mut seen).await;
+    assert_eq!(job1.offset, 0);
+
+    // Partial write before the network drops.
+    std::fs::write(&job1.path, &file[..1200]).unwrap();
+    downloads
+        .transfer_ended(&job1.id, job1.run, TransferOutcome::NetworkLost)
+        .await;
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().state,
+        OfflineState::Queued
+    );
+    assert!(downloads.pending_transfers().is_empty());
+
+    // After RETRY_AFTER, a new job resumes from 1200 bytes.
+    let job2 = next_start(&transfers, &mut seen).await;
+    assert!(job2.run > job1.run);
+    assert_eq!(job2.offset, 1200);
+
+    fetch_native_job(&setup.fake, &downloads, &job2).await;
+    downloads
+        .transfer_ended(&job2.id, job2.run, TransferOutcome::Completed)
+        .await;
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().state,
+        OfflineState::Available
+    );
+    assert_eq!(std::fs::read(&job2.path).unwrap(), file);
+}
+
+#[tokio::test]
+async fn native_failure_and_incomplete_file_are_reported() {
+    let file = bytes(3000);
+    let setup = Setup::new(file.clone()).await;
+    let (downloads, transfers) = setup.native_downloads().await;
+    let media = setup.media().await;
+    let id = OfflineId::new("photos", "m3");
+    let mut seen = 0;
+
+    downloads.keep_offline("photos", &media, &film());
+    let job1 = next_start(&transfers, &mut seen).await;
+    downloads
+        .transfer_ended(&id, job1.run, TransferOutcome::Failed("disk full".into()))
+        .await;
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().state,
+        OfflineState::Failed("disk full".into())
+    );
+
+    // Resuming tries again; claiming completion with a truncated file fails.
+    downloads.resume(&id);
+    let job2 = next_start(&transfers, &mut seen).await;
+    std::fs::write(&job2.path, &file[..1000]).unwrap();
+    downloads.transferred(&id, job2.run, 1000, Some(3000));
+    downloads
+        .transfer_ended(&id, job2.run, TransferOutcome::Completed)
+        .await;
+    assert!(matches!(
+        downloads.offline_file("photos", "m3").unwrap().state,
+        OfflineState::Failed(_)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_listener_runs_on_runtime_and_callbacks_work_outside_tokio() {
+    let file = bytes(2000);
+    let setup = Setup::new(file.clone()).await;
+    let media = setup.media().await;
+    let (heard, outside) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(0)));
+    let downloads = {
+        let (heard, outside) = (Arc::clone(&heard), Arc::clone(&outside));
+        Downloads::open_native(
+            setup.copy.clone(),
+            setup.folder(),
+            |_| {},
+            move |event| {
+                if tokio::runtime::Handle::try_current().is_err() {
+                    *outside.lock().unwrap() += 1;
+                }
+                heard.lock().unwrap().push(event);
+            },
+        )
+        .await
+        .unwrap()
+    };
+    let mut seen = 0;
+    downloads.keep_offline("photos", &media, &film());
+    let job = next_start(&heard, &mut seen).await;
+    std::fs::write(&job.path, &file).unwrap();
+
+    // Complete from an app thread outside tokio.
+    let app = downloads.clone();
+    let done_job = job.clone();
+    let thread = std::thread::spawn(move || {
+        crate::mirror::runtime::tests::block_on(async move {
+            app.transferred(&done_job.id, done_job.run, 2000, Some(2000));
+            app.transfer_ended(&done_job.id, done_job.run, TransferOutcome::Completed)
+                .await;
+        })
+    });
+    tokio::task::spawn_blocking(move || thread.join().unwrap())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().state,
+        OfflineState::Available
+    );
+    assert_eq!(*outside.lock().unwrap(), 0, "always on the runtime");
+}
+
+#[tokio::test]
+async fn native_file_finished_while_closed_becomes_available_on_reopen() {
+    let file = bytes(3000);
+    let setup = Setup::new(file.clone()).await;
+    let media = setup.media().await;
+    let id = OfflineId::new("photos", "m3");
+    let path = {
+        let (downloads, transfers) = setup.native_downloads().await;
+        let mut seen = 0;
+        downloads.keep_offline("photos", &media, &film());
+        let job = next_start(&transfers, &mut seen).await;
+        // Progress learned total, then the app closed while the OS kept going.
+        std::fs::write(&job.path, &file[..1000]).unwrap();
+        downloads.transferred(&id, job.run, 1000, Some(3000));
+        job.path
+    };
+    // The OS finished writing the file while the app was closed.
+    std::fs::write(&path, &file).unwrap();
+
+    let (downloads, transfers) = setup.native_downloads().await;
+    available(&downloads, &id).await;
+    assert!(transfers.lock().unwrap().is_empty());
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().total,
+        Some(3000)
+    );
 }
