@@ -2794,6 +2794,67 @@ async fn a_change_replacing_another_is_discarded_back_to_before_both() {
 }
 
 #[tokio::test]
+async fn discarding_a_change_keeps_the_undo_of_the_next_ones_right() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.disconnect();
+
+    // m3 has no tag: one added, then removed.
+    let actions = vec![
+        Action::MediaAddTags {
+            media: "m3".into(),
+            tags: vec![reference("cats")],
+        },
+        Action::MediaRemoveTags {
+            media: "m3".into(),
+            tags: vec!["cats".into()],
+        },
+    ];
+    mirror.queue(lib(), actions).await.unwrap();
+    for action in mirror.actions(None) {
+        mirror.discard(action.id).await.unwrap();
+    }
+    let m3 = mirror.media(lib(), "m3").await.unwrap().unwrap();
+    assert!(tag_ids(&m3).is_empty());
+}
+
+#[tokio::test]
+async fn discarding_a_refused_change_sends_the_next_of_its_item() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    // The tag is refused: the rename waits behind it, and the runner stops.
+    setup.fake.action_errors.lock().unwrap().extend([403]);
+    let actions = vec![
+        Action::MediaAddTags {
+            media: "m1".into(),
+            tags: vec![reference("cats")],
+        },
+        Action::MediaRename {
+            media: "m1".into(),
+            name: "x".into(),
+        },
+    ];
+    mirror.queue(lib(), actions).await.unwrap();
+    until("the tag is refused", async || {
+        mirror.pending(None).failed == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(mirror.pending(None).pending, 1);
+    let refused = mirror.actions(None)[0].id;
+    mirror.discard(refused).await.unwrap();
+    sent(mirror).await;
+    setup
+        .fake
+        .edit("lib", |library| assert_eq!(library.medias[0]["name"], "x"));
+}
+
+#[tokio::test]
 async fn an_items_changes_reach_the_server_in_order() {
     let setup = setup(vec![sample_library("lib")], |_| {}).await;
     let mirror = &setup.mirror;

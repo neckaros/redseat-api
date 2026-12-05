@@ -245,6 +245,7 @@ impl Items {
         let (kind, id) = action.target();
         match (kind, undo) {
             (SyncKind::Medias, Undo::Media { media }) => {
+                self.removed.retain(|r| !(r.kind == kind && r.id == id));
                 self.medias.insert(id.clone(), *media);
             }
             (SyncKind::Medias, undo) => match self.medias.get_mut(&id) {
@@ -514,10 +515,14 @@ impl Inner {
     }
 
     /// Drops the actions matching `select` that are not being sent, and puts back what
-    /// they changed.
-    async fn discard(&self, select: impl Fn(&QueuedAction) -> bool) -> Result<()> {
+    /// they changed. The actions kept that change the same items are made again from
+    /// what was before them all, so their own undo stays right. Then sends what waited
+    /// behind the dropped ones.
+    async fn discard(self: &Arc<Self>, select: impl Fn(&QueuedAction) -> bool) -> Result<()> {
         let mut told = Vec::new();
         {
+            // Held until they are gone: the runner marks actions as being sent under
+            // it too (`next_batch`), so none of these starts meanwhile.
             let _write = self.viewing.write.lock().await;
             let chosen: Vec<QueuedAction> = (self.queue.lock().actions.iter())
                 .filter(|a| a.status != ActionStatus::Sending && select(a))
@@ -530,25 +535,48 @@ impl Inner {
                 let dropped: Vec<&QueuedAction> =
                     chosen.iter().filter(|a| a.library == library).collect();
                 let ids: Vec<i64> = dropped.iter().map(|a| a.id).collect();
-                let targets = Items::targets(dropped.iter().map(|a| &a.action));
-                let mut items = Items::read(self, &library, targets).await?;
+                let targets: HashSet<_> = dropped.iter().map(|a| a.action.target()).collect();
+                let kept: Vec<QueuedAction> = (self.queue.lock().actions.iter())
+                    .filter(|a| {
+                        a.library == library
+                            && !ids.contains(&a.id)
+                            && targets.contains(&a.action.target())
+                    })
+                    .cloned()
+                    .collect();
+                let read = Items::targets(dropped.iter().map(|a| &a.action));
+                let mut items = Items::read(self, &library, read).await?;
                 // The newest first: each puts back what was before it.
-                for action in dropped.iter().rev() {
+                let mut all: Vec<&QueuedAction> = dropped.iter().copied().chain(&kept).collect();
+                all.sort_by_key(|a| a.id);
+                for action in all.iter().rev() {
                     if let Some(undo) = action.undo.as_ref().and_then(Undo::from_json) {
                         items.undo(&action.action, undo);
                     }
                 }
-                let mut changes = items.into_changes();
-                let remaining: Vec<QueuedAction> = (self.queue.lock().actions.iter())
-                    .filter(|a| !ids.contains(&a.id))
-                    .cloned()
+                let undos: HashMap<i64, Option<serde_json::Value>> = (kept.iter())
+                    .map(|a| {
+                        let undo = items.apply(&a.action, a.created);
+                        (a.id, undo.and_then(|undo| undo.to_json()))
+                    })
                     .collect();
-                rebase(&remaining, &library, &mut changes);
                 let generation = self.generation(&library).await?;
                 let written = (self.store)
-                    .remove_actions(&library, generation, ids.clone(), changes)
+                    .remove_actions(&library, generation, ids.clone(), items.into_changes())
                     .await?;
-                self.queue.lock().actions.retain(|a| !ids.contains(&a.id));
+                let redone: Vec<QueuedAction> = {
+                    let mut state = self.queue.lock();
+                    state.actions.retain(|a| !ids.contains(&a.id));
+                    (state.actions.iter_mut())
+                        .filter_map(|a| {
+                            a.undo = undos.get(&a.id)?.clone();
+                            Some(a.clone())
+                        })
+                        .collect()
+                };
+                if !redone.is_empty() {
+                    self.store.update_actions(redone).await?;
+                }
                 told.push((library, written));
             }
         }
@@ -556,6 +584,7 @@ impl Inner {
             self.told(&library, written).await?;
             self.emit(MirrorEvent::Actions { library });
         }
+        self.replay();
         Ok(())
     }
 
@@ -592,7 +621,7 @@ impl Inner {
         loop {
             let mut later = false;
             let mut skipped: HashSet<i64> = HashSet::new();
-            while let Some((api, batch)) = self.next_batch(&skipped) {
+            while let Some((api, batch)) = self.next_batch(&skipped).await {
                 let ids: Vec<i64> = batch.iter().map(|a| a.id).collect();
                 match self.attempt(&api, &batch).await {
                     Step::Next => {}
@@ -669,7 +698,10 @@ impl Inner {
     /// next ones of its library that go in the same request (deletions; the same change
     /// of other medias). An item's actions go one after the other: one waits while an
     /// older one is left for later, or failed until retried or discarded.
-    fn next_batch(&self, skipped: &HashSet<i64>) -> Option<(LibraryApi, Vec<QueuedAction>)> {
+    async fn next_batch(&self, skipped: &HashSet<i64>) -> Option<(LibraryApi, Vec<QueuedAction>)> {
+        // Under the copy's write lock: an action discarded or replaced never starts
+        // while it goes.
+        let _write = self.viewing.write.lock().await;
         // Only the oldest action of an item goes: the others wait for it to be done,
         // or discarded.
         let pending: Vec<QueuedAction> = {
