@@ -121,7 +121,7 @@ mirror.disconnect();                             // sign-out: stop syncing, keep
 
 ## App state (feature `app`)
 
-The state every Redseat app shows, so each app (GPUI on desktop, Exact, native mobile apps through bindings) only draws it. Apps read it, and read it again when a `Change` says it changed. `app` alone is `details`, `text` and `TokenStore`, with no other dependency; `ServerCopy` comes with `mirror` (and `ServerCopy::open` with `sqlite`).
+The state every Redseat app shows, so each app (GPUI on desktop, Exact, native mobile apps through bindings) only draws it. Apps read it, and read it again when a `Change` says it changed. `app` alone is `details`, `text`, `tracks` and `TokenStore`, with no other dependency; `ServerCopy` comes with `mirror` (and `ServerCopy::open` with `sqlite`).
 
 ```rust
 use redseat_api::app::{Change, Reach, ServerCopy, grid_query};
@@ -142,6 +142,7 @@ match copy.reach() { Reach::Offline { retry: true, .. } => { /* Retry: connect a
 - `Change`: `Server` (library list, connection, address and token), `Library { library, items }` (its count or sync, and the ids of each kind that changed), `All` (changes were missed). Told on the runtime's threads, grouped over 250 ms. `items` maps each kind to `Ids::Listed` (the net added, updated and removed ids over the burst) or `Ids::Many` (more than `MAX_IDS`, 1000: read them all again); it is empty when only the sync moved on. A grid can patch its cells from them (`ServerCopy::media` reads one): an updated media keeps its place unless its date changed, an added or removed one moves those after it. Each view picks the kinds it shows: `change.ids(SyncKind::People)` gives the people that changed (`None` when none did, `Ids::Many` after `All`), `change.touches(kind)` whether any may have.
 - `TokenStore`: the cloud session token between runs (the OS credential store). A session controller that runs restore, sign-in and sign-out is planned (#20).
 - `details` (a media's details as rows) and `text` (durations, sizes, initials, the sync's progress, cloud errors).
+- `tracks`: a video's audio and subtitle tracks, from what a player engine says of them (`TrackDetails`): their labels ("English · Dolby Digital Plus 5.1", "French (Forced)") and the ones to play first (`choose_audio`, `choose_subtitle`: the original language's audio, subtitles in the viewer's language, forced only when the audio is in it), following the viewer's earlier picks (`TrackChoice`).
 - Builds on every target, `wasm32-unknown-unknown` included without `wasm-bindgen`: `ServerCopy::with_mirror` takes the app's own mirror and runtime.
 
 Desktop apps can get the Google ID token with `google::GoogleSignIn` (browser sign-in with a loopback redirect and PKCE). See `examples/sign_in.rs`.

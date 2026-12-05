@@ -1,6 +1,6 @@
 [package]
 name = "redseat-api"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 rust-version = "1.90"
 description = "Rust client for Redseat media servers"
@@ -27,7 +27,7 @@ mirror = ["dep:tokio"]
 # Our storage for the mirror: SQLite (bundled), `Mirror::open` and `ServerCopy::open`.
 # Leave it out to store the copy elsewhere (the host's SQLite, IndexedDB...). Native only.
 sqlite = ["mirror", "dep:rusqlite"]
-# What every Redseat app shows: `details`, `text` and `TokenStore`, with no other
+# What every Redseat app shows: `details`, `text`, `tracks` and `TokenStore`, with no other
 # dependency. With `mirror`, also a server through its local copy (`ServerCopy`: the
 # connection, libraries, a library's count and sync, changes by kind).
 app = []
