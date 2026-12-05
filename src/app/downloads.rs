@@ -23,8 +23,11 @@
 //! on-the-fly decryption) stay shared; instead of fetching bytes itself, `Downloads`
 //! emits [`TransferEvent::Start`] with a [`TransferJob`] (URL, server token, absolute
 //! destination path, and resume offset) and [`TransferEvent::Cancel`] on pause or
-//! removal (active jobs can also be read with [`Downloads::pending_transfers`]). The
-//! app reports progress with [`Downloads::transferred`], completion or failure with
+//! removal (active jobs can also be read with [`Downloads::pending_transfers`]). On
+//! launch, the app calls [`Downloads::reconcile_transfers`] with the `(id, run)`
+//! pairs still running in the OS so surviving transfers keep running without
+//! duplicate starts and dropped ones restart with a higher run number. The app
+//! reports progress with [`Downloads::transferred`], completion or failure with
 //! [`Downloads::transfer_ended`], and asks [`Downloads::refresh_transfer`] for a
 //! fresh job when a token expires or the server answers 401.
 //!
@@ -413,8 +416,12 @@ impl Drop for Shared {
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         for kept in &mut state.offline {
             // Abort in-process tasks and native preparations; active OS transfers
-            // are left running so background downloads survive app close.
-            let _ = kept.stop();
+            // are left running (keeping `transfer_run` in `offline.json`) so
+            // background downloads survive app close.
+            match kept.active.take() {
+                Some(Active::Task(task) | Active::Preparing(task)) => task.abort(),
+                Some(Active::Native(_) | Active::Restored(_)) | None => {}
+            }
         }
         for copy in &mut state.copies {
             if let Some(task) = copy.task.take() {
@@ -441,8 +448,12 @@ enum Active {
     Task(AbortHandle),
     /// Native transfer being prepared (reading disk offset and server token).
     Preparing(AbortHandle),
-    /// Native transfer handed to the app.
+    /// Native transfer handed to the app in this session.
     Native(TransferJob),
+    /// Native transfer left running in the OS from a previous session, until it
+    /// ends, refreshes, cancels, or [`Downloads::reconcile_transfers`] reports
+    /// that the OS no longer has it.
+    Restored(u64),
 }
 
 struct Kept {
@@ -482,18 +493,20 @@ impl Kept {
     }
 
     fn is_native_run(&self, run: u64) -> bool {
-        matches!(self.active, Some(Active::Native(_))) && self.run == run
+        matches!(self.active, Some(Active::Native(_) | Active::Restored(_))) && self.run == run
     }
 
     /// Stops any active work on this file. Returns the run number if a native
     /// transfer had been handed to the app and must be cancelled.
     fn stop(&mut self) -> Option<u64> {
+        self.record.transfer_run = None;
         match self.active.take() {
             Some(Active::Task(task) | Active::Preparing(task)) => {
                 task.abort();
                 None
             }
             Some(Active::Native(job)) => Some(job.run),
+            Some(Active::Restored(run)) => Some(run),
             None => None,
         }
     }
@@ -528,8 +541,20 @@ struct OfflineRecord {
     iv: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     total: Option<u64>,
+    /// Run number of the native transfer handed to the OS, kept across restarts
+    /// until it ends or [`Downloads::reconcile_transfers`] clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transfer_run: Option<u64>,
+    /// Highest native run number issued for this record, so `next_run` stays
+    /// monotonic across restarts.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    last_run: u64,
     status: Stored,
     added: i64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl OfflineRecord {
@@ -623,10 +648,16 @@ impl Downloads {
     /// downloader (iOS `URLSession`, Android `WorkManager` / `DownloadManager`)
     /// through `on_transfer` instead of fetching bytes in-process.
     ///
+    /// Native transfers that were running before an app restart are restored as
+    /// active so no duplicate [`TransferEvent::Start`] is emitted and surviving OS
+    /// callbacks match their persisted run numbers. Call
+    /// [`Self::reconcile_transfers`] after launch with the `(id, run)` pairs still
+    /// alive in the OS so dropped transfers restart and orphaned OS tasks cancel.
+    ///
     /// The app reports progress with [`Self::transferred`], completion or failure
     /// with [`Self::transfer_ended`], and asks [`Self::refresh_transfer`] for a fresh
-    /// job when a token expires or the server answers 401. Active jobs are also
-    /// listed by [`Self::pending_transfers`].
+    /// job when a token expires or the server answers 401. Active jobs issued in
+    /// this session are also listed by [`Self::pending_transfers`].
     pub async fn open_native(
         copy: ServerCopy,
         dir: PathBuf,
@@ -648,8 +679,13 @@ impl Downloads {
             .map_err(storage("cannot create the downloads folder"))?;
         let records: Vec<OfflineRecord> = read_json(&dir.join("offline.json")).await;
         let copies: Vec<SavedCopy> = read_json(&dir.join("copies.json")).await;
+        let native = on_transfer.is_some();
+        let mut next_run = 0u64;
         let mut offline = Vec::with_capacity(records.len());
         for mut record in records {
+            next_run = next_run
+                .max(record.last_run)
+                .max(record.transfer_run.unwrap_or(0));
             let len = tokio::fs::metadata(dir.join("files").join(&record.file))
                 .await
                 .map(|meta| meta.len())
@@ -659,11 +695,21 @@ impl Downloads {
             } else if record.status == Stored::Missing && record.total == Some(len) {
                 record.status = Stored::Completed;
             }
+            let (active, run) = if native && record.status == Stored::Queued {
+                if let Some(run) = record.transfer_run {
+                    (Some(Active::Restored(run)), run)
+                } else {
+                    (None, 0)
+                }
+            } else {
+                record.transfer_run = None;
+                (None, 0)
+            };
             offline.push(Kept {
                 record,
                 received: Arc::new(AtomicU64::new(len)),
-                active: None,
-                run: 0,
+                active,
+                run,
                 wait_until: None,
             });
         }
@@ -708,7 +754,7 @@ impl Downloads {
                     offline,
                     copies,
                     next_copy,
-                    next_run: 0,
+                    next_run,
                 }),
                 last_progress: Mutex::new(None),
                 follow: Mutex::new(None),
@@ -774,6 +820,8 @@ impl Downloads {
                         file: file_name(library, media, encrypted),
                         iv: media.iv.clone(),
                         total: None,
+                        transfer_run: None,
+                        last_run: 0,
                         status: Stored::Queued,
                         added: now_ms(),
                     },
@@ -791,7 +839,7 @@ impl Downloads {
 
     /// Stops a download where it is; [`Self::resume`] goes on from there.
     pub fn pause(&self, id: &OfflineId) {
-        let cancelled = {
+        {
             let mut state = lock(&self.shared.state);
             let Some(kept) = state.offline.iter_mut().find(|k| &k.record.id() == id) else {
                 return;
@@ -799,12 +847,12 @@ impl Downloads {
             if kept.record.status != Stored::Queued {
                 return;
             }
-            let cancelled = kept.stop();
+            // Enqueue Cancel while holding `state` so it stays strictly ordered
+            // after the corresponding Start.
+            if let Some(run) = kept.stop() {
+                self.cancel_transfer(id.clone(), run);
+            }
             kept.record.status = Stored::Paused;
-            cancelled
-        };
-        if let Some(run) = cancelled {
-            self.cancel_transfer(id.clone(), run);
         }
         self.save_offline();
         self.changed();
@@ -837,20 +885,19 @@ impl Downloads {
     /// media stays in the library. A file that cannot be deleted stays listed (its
     /// download paused), to remove again.
     pub async fn remove(&self, id: &OfflineId) -> Result<()> {
-        let (file, cancelled) = {
+        let file = {
             let mut state = lock(&self.shared.state);
             let Some(kept) = state.offline.iter_mut().find(|k| &k.record.id() == id) else {
                 return Ok(());
             };
-            let cancelled = kept.stop();
+            if let Some(run) = kept.stop() {
+                self.cancel_transfer(id.clone(), run);
+            }
             if kept.record.status == Stored::Queued {
                 kept.record.status = Stored::Paused;
             }
-            (kept.record.file.clone(), cancelled)
+            kept.record.file.clone()
         };
-        if let Some(run) = cancelled {
-            self.cancel_transfer(id.clone(), run);
-        }
         self.save_offline();
         self.changed();
         self.pump();
@@ -866,17 +913,14 @@ impl Downloads {
         .map_err(|error| Error::Storage {
             message: format!("cannot remove the file: {error}"),
         })??;
-        let cancelled = {
+        {
             let mut state = lock(&self.shared.state);
             if let Some(ix) = state.offline.iter().position(|k| &k.record.id() == id) {
                 // Resumed meanwhile: stopped for good.
-                state.offline.remove(ix).stop()
-            } else {
-                None
+                if let Some(run) = state.offline.remove(ix).stop() {
+                    self.cancel_transfer(id.clone(), run);
+                }
             }
-        };
-        if let Some(run) = cancelled {
-            self.cancel_transfer(id.clone(), run);
         }
         self.save_offline();
         self.changed();
@@ -1226,7 +1270,10 @@ impl Downloads {
 
     // --- Native transfers
 
-    /// Active native transfer jobs handed to the app (empty in in-process mode).
+    /// Active native transfer jobs handed to the app in this session (empty in
+    /// in-process mode). Transfers restored from a previous session are not listed
+    /// here because tokens are never written to disk; call [`Self::refresh_transfer`]
+    /// if a restored transfer needs a fresh URL and token.
     pub fn pending_transfers(&self) -> Vec<TransferJob> {
         let state = lock(&self.shared.state);
         state
@@ -1237,6 +1284,59 @@ impl Downloads {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Reconciles OS background transfers that survived an app restart.
+    ///
+    /// Pass the `(id, run)` pairs still alive in the OS downloader (from
+    /// `URLSession.getAllTasks` or Android `WorkManager`) right after
+    /// [`Self::open_native`]:
+    ///
+    /// - Restored transfers still in `running` stay active without emitting a
+    ///   duplicate [`TransferEvent::Start`] and keep accepting
+    ///   [`Self::transferred`], [`Self::transfer_ended`] and
+    ///   [`Self::refresh_transfer`].
+    /// - Restored transfers absent from `running` (dropped by the OS while the app
+    ///   was closed, or already finished without delivering a callback) are
+    ///   requeued and pumped with a higher run number resuming from the bytes on
+    ///   disk (or marked [`OfflineState::Available`] if already complete).
+    /// - Any `(id, run)` in `running` that is not active here (for example paused
+    ///   or removed before a crash) gets a [`TransferEvent::Cancel`].
+    pub fn reconcile_transfers(&self, running: &[(OfflineId, u64)]) {
+        let mut changed = false;
+        {
+            let mut state = lock(&self.shared.state);
+            for (_, run) in running {
+                state.next_run = state.next_run.max(*run);
+            }
+            for kept in &mut state.offline {
+                if let Some(Active::Restored(run)) = kept.active {
+                    let id = kept.record.id();
+                    if !running
+                        .iter()
+                        .any(|(r_id, r_run)| r_id == &id && *r_run == run)
+                    {
+                        kept.active = None;
+                        kept.record.transfer_run = None;
+                        changed = true;
+                    }
+                }
+            }
+            for (id, run) in running {
+                let active = state
+                    .offline
+                    .iter()
+                    .any(|kept| &kept.record.id() == id && kept.is_native_run(*run));
+                if !active {
+                    self.cancel_transfer(id.clone(), *run);
+                }
+            }
+        }
+        if changed {
+            self.save_offline();
+            self.changed();
+            self.pump();
+        }
     }
 
     /// Reports progress of a running native transfer: `received` bytes are now on
@@ -1398,9 +1498,12 @@ impl Downloads {
             let kept = &mut state.offline[ix];
             kept.received.store(offset, Ordering::Relaxed);
             kept.run = next_run;
+            kept.record.transfer_run = Some(next_run);
+            kept.record.last_run = kept.record.last_run.max(next_run);
             kept.active = Some(Active::Native(job.clone()));
             job
         };
+        self.save_offline();
         Ok(Some(job))
     }
 
@@ -1493,7 +1596,7 @@ impl Downloads {
                 self.offline_ended(id, run, TransferOutcome::Completed, false);
             }
             Ok(Prepared::Job { job, new_total }) => {
-                let save = {
+                {
                     let mut state = lock(&self.shared.state);
                     let Some(kept) = state
                         .offline
@@ -1502,20 +1605,17 @@ impl Downloads {
                     else {
                         return;
                     };
-                    let save = match new_total {
-                        Some(total) if kept.record.total != Some(total) => {
-                            kept.record.total = Some(total);
-                            true
-                        }
-                        _ => false,
-                    };
+                    if let Some(total) = new_total {
+                        kept.record.total = Some(total);
+                    }
+                    kept.record.transfer_run = Some(run);
+                    kept.record.last_run = kept.record.last_run.max(run);
                     kept.active = Some(Active::Native(job.clone()));
-                    save
-                };
-                if save {
-                    self.save_offline();
+                    // Enqueue Start while holding `state` so a concurrent pause or
+                    // remove cannot enqueue Cancel ahead of it.
+                    self.shared.tell_transfer(TransferEvent::Start(job));
                 }
-                self.shared.tell_transfer(TransferEvent::Start(job));
+                self.save_offline();
                 self.changed();
             }
             Err(error) => {
@@ -1569,6 +1669,7 @@ impl Downloads {
                 return;
             }
             kept.active = None;
+            kept.record.transfer_run = None;
             kept.record.status = match &outcome {
                 TransferOutcome::Completed => Stored::Completed,
                 // Lost with the connection: it goes on once the server is back.

@@ -1015,14 +1015,151 @@ async fn native_file_finished_while_closed_becomes_available_on_reopen() {
         downloads.transferred(&id, job.run, 1000, Some(3000));
         job.path
     };
-    // The OS finished writing the file while the app was closed.
+    // The OS finished writing the file while the app was closed and has no
+    // remaining active task.
     std::fs::write(&path, &file).unwrap();
 
     let (downloads, transfers) = setup.native_downloads().await;
+    // Before reconciliation, the persisted run is kept active without a duplicate Start.
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().state,
+        OfflineState::Downloading
+    );
+    downloads.reconcile_transfers(&[]);
     available(&downloads, &id).await;
     assert!(transfers.lock().unwrap().is_empty());
     assert_eq!(
         downloads.offline_file("photos", "m3").unwrap().total,
         Some(3000)
     );
+}
+
+#[tokio::test]
+async fn native_reopen_preserves_surviving_transfer_without_duplicate_start() {
+    let file = bytes(3000);
+    let setup = Setup::new(file.clone()).await;
+    let media = setup.media().await;
+    let id = OfflineId::new("photos", "m3");
+    let job1 = {
+        let (downloads, transfers) = setup.native_downloads().await;
+        let mut seen = 0;
+        downloads.keep_offline("photos", &media, &film());
+        next_start(&transfers, &mut seen).await
+    };
+
+    // App reopens while the OS transfer for job1 is still alive.
+    let (downloads, transfers) = setup.native_downloads().await;
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().state,
+        OfflineState::Downloading
+    );
+    downloads.reconcile_transfers(&[(id.clone(), job1.run)]);
+    // Yield so any spurious Start/Cancel would have arrived.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(transfers.lock().unwrap().is_empty());
+
+    // Surviving OS task finishes and reports back using its original run, even offline.
+    setup.copy.disconnect();
+    std::fs::write(&job1.path, &file).unwrap();
+    downloads.transferred(&id, job1.run, 3000, Some(3000));
+    downloads
+        .transfer_ended(&id, job1.run, TransferOutcome::Completed)
+        .await;
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().state,
+        OfflineState::Available
+    );
+    assert_eq!(std::fs::read(&job1.path).unwrap(), file);
+}
+
+#[tokio::test]
+async fn native_reconcile_restarts_dropped_transfer_with_higher_run_and_cancels_orphans() {
+    let file = bytes(4000);
+    let setup = Setup::new(file.clone()).await;
+    let media = setup.media().await;
+    let id = OfflineId::new("photos", "m3");
+    let job1 = {
+        let (downloads, transfers) = setup.native_downloads().await;
+        let mut seen = 0;
+        downloads.keep_offline("photos", &media, &film());
+        let job = next_start(&transfers, &mut seen).await;
+        std::fs::write(&job.path, &file[..1000]).unwrap();
+        job
+    };
+
+    let (downloads, transfers) = setup.native_downloads().await;
+    let orphan = OfflineId::new("photos", "m1");
+    let mut seen = 0;
+    // OS dropped m3 and still holds an orphaned task for m1 (run 7).
+    downloads.reconcile_transfers(&[(orphan.clone(), 7)]);
+    until("orphan cancelled", async || {
+        transfers.lock().unwrap().contains(&TransferEvent::Cancel {
+            id: orphan.clone(),
+            run: 7,
+        })
+    })
+    .await;
+
+    let job2 = next_start(&transfers, &mut seen).await;
+    assert_eq!(job2.id, id);
+    assert!(job2.run > job1.run);
+    assert!(job2.run > 7);
+    assert_eq!(job2.offset, 1000);
+
+    // Late callback from job1's run cannot interfere with job2.
+    downloads
+        .transfer_ended(&id, job1.run, TransferOutcome::Failed("stale".into()))
+        .await;
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().state,
+        OfflineState::Downloading
+    );
+
+    fetch_native_job(&setup.fake, &downloads, &job2).await;
+    downloads
+        .transfer_ended(&job2.id, job2.run, TransferOutcome::Completed)
+        .await;
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().state,
+        OfflineState::Available
+    );
+    assert_eq!(std::fs::read(&job2.path).unwrap(), file);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_concurrent_pause_never_delivers_cancel_before_start() {
+    let setup = Setup::new(bytes(2000)).await;
+    let (downloads, transfers) = setup.native_downloads().await;
+    let media = setup.media().await;
+    let id = OfflineId::new("photos", "m3");
+
+    downloads.keep_offline("photos", &media, &film());
+    for _ in 0..40 {
+        downloads.pause(&id);
+        downloads.resume(&id);
+        tokio::task::yield_now().await;
+    }
+    downloads.pause(&id);
+    // Let the ordered transfer dispatcher drain every queued event.
+    drop(downloads);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let mut started = std::collections::HashSet::new();
+    for event in transfers.lock().unwrap().iter() {
+        match event {
+            TransferEvent::Start(job) => {
+                assert!(
+                    started.insert(job.run),
+                    "duplicate start for run {}",
+                    job.run
+                );
+            }
+            TransferEvent::Cancel { run, .. } => {
+                assert!(
+                    started.contains(run),
+                    "Cancel arrived before Start for run {run}"
+                );
+            }
+        }
+    }
 }
