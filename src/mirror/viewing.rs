@@ -34,7 +34,9 @@ const MAX_PAGE_READS: usize = 3;
 /// old value. So what is written from a page read since `started` checks, under
 /// `write` (which the changes' own writes to the copy take too), that no change
 /// started since nor is under way: else a refresh reads the page again, and a sync or
-/// an event keeps the stored watched and progress ([`Inner::write_fetched`]).
+/// an event keeps the stored watched and progress ([`Inner::write_fetched`]). A
+/// deletion of medias the server did counts as a change started too: a page read
+/// before it leaves them out (`Queue::drop_deleted`).
 #[derive(Default)]
 pub(super) struct ViewingWrites {
     /// Changes under way, and changes started so far.
@@ -99,7 +101,9 @@ impl Inner {
         if !self.viewing.quiet_since(started) {
             self.keep_viewing(library, &mut changes).await?;
         }
-        // Nor does it undo a change of the user's not sent yet.
+        // Nor does it undo a change of the user's not sent yet, or bring back a media
+        // deleted since.
+        self.queue.drop_deleted(library, &mut changes, started);
         let deletions = self.queue.rebase(library, &mut changes);
         if !deletions.is_empty() {
             self.store.update_actions(deletions).await?;

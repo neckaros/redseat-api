@@ -7,14 +7,16 @@
 //!   transaction; the screens are told as for any change.
 //! - **Sending** (`replay`): one runner at a time, while connected, in queue order.
 //!   Deletions of medias go together, and so do the same change of several medias
-//!   (`update_medias`). A library whose passphrase is not set waits: its names are
+//!   (`update_medias`). An item's actions go one after the other: one waits while an
+//!   older one is not done. A library whose passphrase is not set waits: its names are
 //!   encrypted when sent. Done or gone (404): removed, the server's answer written. The
 //!   server unreachable: kept, without counting. Refused (403, another 4xx): failed.
 //!   Another error: counted, failed after [`MAX_ATTEMPTS`]. Actions left for later are
 //!   tried again after a growing delay; failed ones at each new connection.
 //! - **The sync** writes what the server sends with the waiting actions applied again
 //!   ([`super::actions::rebase`]), under the same lock: it never brings back a deleted
-//!   media nor undoes a change not sent yet.
+//!   media nor undoes a change not sent yet. Once the server deleted a media, a page
+//!   read before still leaves it out (`Queue::drop_deleted`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -52,6 +54,10 @@ struct QueueState {
     failures: u32,
     /// A later run is scheduled.
     timer: bool,
+    /// The medias the server deleted for this app, by library: with the changes
+    /// started once it had ([`super::viewing::ViewingWrites::started`]). A page read
+    /// before may still have them.
+    deleted: HashMap<String, HashMap<String, u64>>,
 }
 
 impl Queue {
@@ -98,9 +104,21 @@ impl Queue {
         changed
     }
 
+    /// Drops from a page read from the server since `started` the medias it deleted
+    /// for this app after: the page is older than the deletion.
+    pub(super) fn drop_deleted(&self, library: &str, changes: &mut Changes, started: u64) {
+        let state = self.lock();
+        if let Some(deleted) = state.deleted.get(library) {
+            (changes.medias)
+                .retain(|media| deleted.get(&media.item.id).is_none_or(|at| started >= *at));
+        }
+    }
+
     /// Forgets the actions of a removed library (the store removed them with it).
     pub(super) fn forget(&self, library: &str) {
-        self.lock().actions.retain(|a| a.library != library);
+        let mut state = self.lock();
+        state.actions.retain(|a| a.library != library);
+        state.deleted.remove(library);
     }
 }
 
@@ -385,30 +403,46 @@ impl Inner {
             let _write = self.viewing.write.lock().await;
             let now = now_ms();
             let mut items = Items::read(self, library, Items::targets(&actions)).await?;
-            let queued: Vec<QueuedAction> = (actions.into_iter())
-                .map(|action| {
-                    let undo = items.apply(&action, now);
-                    QueuedAction {
-                        id: 0,
-                        library: library.to_owned(),
-                        action,
-                        status: ActionStatus::Pending,
-                        attempts: 0,
-                        created: now,
-                        attempted: None,
-                        error: None,
-                        undo: undo.and_then(|undo| undo.to_json()),
+            let older: Vec<QueuedAction> = (self.queue.lock().actions.iter())
+                .filter(|old| old.library == library && old.status != ActionStatus::Sending)
+                .cloned()
+                .collect();
+            let mut replaced: Vec<i64> = Vec::new();
+            let mut queued: Vec<QueuedAction> = Vec::new();
+            for action in actions {
+                let mut undo = items.apply(&action, now);
+                // It puts back what was before the actions it replaces, the newest
+                // first: discarding it gives what was before the oldest.
+                for old in older
+                    .iter()
+                    .rev()
+                    .filter(|old| action.replaces(&old.action))
+                {
+                    if !replaced.contains(&old.id) {
+                        replaced.push(old.id);
                     }
-                })
-                .collect();
-            let replaced: Vec<i64> = (self.queue.lock().actions.iter())
-                .filter(|old| {
-                    old.library == library
-                        && old.status != ActionStatus::Sending
-                        && queued.iter().any(|new| new.action.replaces(&old.action))
-                })
-                .map(|old| old.id)
-                .collect();
+                    let old_undo = old.undo.as_ref().and_then(Undo::from_json);
+                    if old.action.name() == action.name() {
+                        undo = old_undo.or(undo);
+                    } else if let (Some(Undo::Media { media }), Some(old_undo)) =
+                        (undo.as_mut(), old_undo)
+                    {
+                        // A deletion: the media it keeps without the other change.
+                        old_undo.undo_media(media);
+                    }
+                }
+                queued.push(QueuedAction {
+                    id: 0,
+                    library: library.to_owned(),
+                    action,
+                    status: ActionStatus::Pending,
+                    attempts: 0,
+                    created: now,
+                    attempted: None,
+                    error: None,
+                    undo: undo.and_then(|undo| undo.to_json()),
+                });
+            }
             let generation = self.generation(library).await?;
             let (ids, written) = (self.store)
                 .queue_actions(
@@ -631,14 +665,22 @@ impl Inner {
     }
 
     /// The next actions to send, marked as being sent: the first pending one not
-    /// `skipped` whose library is ready, with the next ones of its library that go in
-    /// the same request (deletions; the same change of other medias, unless an action
-    /// in between changes them).
+    /// `skipped` whose library is ready and that is the oldest of its item, with the
+    /// next ones of its library that go in the same request (deletions; the same change
+    /// of other medias). An item's actions go one after the other: one waits while an
+    /// older one is left for later, or failed until retried or discarded.
     fn next_batch(&self, skipped: &HashSet<i64>) -> Option<(LibraryApi, Vec<QueuedAction>)> {
-        let pending: Vec<QueuedAction> = (self.queue.lock().actions.iter())
-            .filter(|a| a.status == ActionStatus::Pending && !skipped.contains(&a.id))
-            .cloned()
-            .collect();
+        // Only the oldest action of an item goes: the others wait for it to be done,
+        // or discarded.
+        let pending: Vec<QueuedAction> = {
+            let state = self.queue.lock();
+            let mut items = HashSet::new();
+            (state.actions.iter())
+                .filter(|a| items.insert((a.library.as_str(), a.action.target())))
+                .filter(|a| a.status == ActionStatus::Pending && !skipped.contains(&a.id))
+                .cloned()
+                .collect()
+        };
         let mut ready: HashMap<String, Option<LibraryApi>> = HashMap::new();
         let mut first = None;
         for (index, action) in pending.iter().enumerate() {
@@ -659,8 +701,7 @@ impl Inner {
             .and_then(|u| serde_json::to_value(u).ok());
         let mut batch = vec![lead.clone()];
         if delete || update.is_some() {
-            let mut medias: HashSet<String> = [lead.action.target().1].into();
-            let mut blocked: HashSet<String> = HashSet::new();
+            // Each the oldest of its media: no action in between changes it.
             for action in pending[index + 1..]
                 .iter()
                 .filter(|a| a.library == lead.library)
@@ -668,7 +709,6 @@ impl Inner {
                 if batch.len() >= BATCH {
                     break;
                 }
-                let media = action.action.target().1;
                 let same = if delete {
                     matches!(action.action, Action::MediaDelete { .. })
                 } else {
@@ -676,10 +716,8 @@ impl Inner {
                         && (action.action.media_update()).and_then(|u| serde_json::to_value(u).ok())
                             == update
                 };
-                if same && !blocked.contains(&media) && medias.insert(media.clone()) {
+                if same {
                     batch.push(action.clone());
-                } else {
-                    blocked.insert(media);
                 }
             }
         }
@@ -859,7 +897,23 @@ impl Inner {
             let written = (self.store)
                 .remove_actions(library, generation, ids.to_vec(), changes)
                 .await?;
-            self.queue.lock().actions.retain(|a| !ids.contains(&a.id));
+            let mut state = self.queue.lock();
+            // A page read before the server deleted them never writes them again
+            // (`Queue::drop_deleted`): the action that kept them out is gone.
+            let deleted: Vec<String> = (state.actions.iter())
+                .filter(|a| ids.contains(&a.id))
+                .filter_map(|a| match &a.action {
+                    Action::MediaDelete { media } => Some(media.clone()),
+                    _ => None,
+                })
+                .collect();
+            if !deleted.is_empty() {
+                drop(self.viewing.begin());
+                let at = self.viewing.started();
+                let medias = state.deleted.entry(library.to_owned()).or_default();
+                medias.extend(deleted.into_iter().map(|media| (media, at)));
+            }
+            state.actions.retain(|a| !ids.contains(&a.id));
             written
         };
         self.told(library, written).await

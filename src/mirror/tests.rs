@@ -44,7 +44,7 @@ pub(crate) struct FakeServer {
     state: Mutex<FakeState>,
     pub(crate) gate: tokio::sync::Mutex<()>,
     pub(crate) gated: Mutex<Option<String>>,
-    /// Requests of this path are answered at once but returned once the gate opens:
+    /// Reads of this path are answered at once but returned once the gate opens:
     /// an answer that is old when it arrives.
     late: Mutex<Option<String>>,
     /// The next requests of a library that fail (library, how many).
@@ -548,7 +548,9 @@ impl Transport for FakeServer {
             });
         }
         let late = self.late.lock().unwrap().clone();
-        if late.as_deref() == Some(request.path.as_str()) {
+        if request.method == crate::transport::Method::Get
+            && late.as_deref() == Some(request.path.as_str())
+        {
             let answer = self.answer(&request);
             let _open = self.gate.lock().await;
             return answer;
@@ -2751,6 +2753,131 @@ async fn discarding_puts_back_what_a_change_did() {
     assert_eq!(people[0].id, "alice");
     let film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
     assert_eq!(film.watched, None);
+}
+
+#[tokio::test]
+async fn a_change_replacing_another_is_discarded_back_to_before_both() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.disconnect();
+
+    let rename = |media: &str, name: &str| Action::MediaRename {
+        media: media.into(),
+        name: name.into(),
+    };
+    mirror.queue(lib(), vec![rename("m2", "a")]).await.unwrap();
+    mirror.queue(lib(), vec![rename("m2", "b")]).await.unwrap();
+    // The deletion replaces the rename and the tag.
+    let tag = Action::MediaAddTags {
+        media: "m1".into(),
+        tags: vec![reference("cats")],
+    };
+    mirror
+        .queue(lib(), vec![rename("m1", "x"), tag])
+        .await
+        .unwrap();
+    mirror.remove_medias(lib(), &["m1".into()]).await.unwrap();
+    assert_eq!(mirror.actions(None).len(), 2);
+
+    for action in mirror.actions(None) {
+        mirror.discard(action.id).await.unwrap();
+    }
+    let m2 = mirror.media(lib(), "m2").await.unwrap().unwrap();
+    assert_eq!(m2.item.name, "m2.jpg");
+    let m1 = mirror.media(lib(), "m1").await.unwrap().unwrap();
+    assert_eq!(
+        (m1.item.name.as_str(), tag_ids(&m1)),
+        ("m1.jpg", vec!["animals".to_owned()])
+    );
+}
+
+#[tokio::test]
+async fn an_items_changes_reach_the_server_in_order() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    setup.fake.clear_requests();
+
+    // The tag is left for later: its removal waits for it, another media's change
+    // goes.
+    setup.fake.action_errors.lock().unwrap().extend([503]);
+    let actions = vec![
+        Action::MediaAddTags {
+            media: "m1".into(),
+            tags: vec![reference("cats")],
+        },
+        Action::MediaRemoveTags {
+            media: "m1".into(),
+            tags: vec!["cats".into()],
+        },
+        Action::MediaRename {
+            media: "m2".into(),
+            name: "x".into(),
+        },
+    ];
+    mirror.queue(lib(), actions).await.unwrap();
+    sent(mirror).await;
+    let changes: Vec<(Value, Vec<String>)> = (changes_sent(&setup.fake).into_iter())
+        .map(|(_, _, body)| {
+            let keys = (body["update"].as_object().unwrap().iter())
+                .filter(|(key, value)| !value.is_null() && *key != "ignoreOriginDuplicate")
+                .map(|(key, _)| key.clone())
+                .collect();
+            (body["ids"].clone(), keys)
+        })
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            (json!(["m1"]), vec!["addTags".to_owned()]),
+            (json!(["m2"]), vec!["name".to_owned()]),
+            (json!(["m1"]), vec!["addTags".to_owned()]),
+            (json!(["m1"]), vec!["removeTags".to_owned()]),
+        ]
+    );
+    setup.fake.edit("lib", |library| {
+        assert_eq!(
+            library.medias[0]["relations"]["tags"],
+            json!([{"id": "animals"}])
+        );
+    });
+}
+
+#[tokio::test]
+async fn a_sync_page_read_before_a_deletion_never_brings_the_media_back() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    // The media changed on the server: the sync reads it before the deletion reaches
+    // the server, and gets it after.
+    setup
+        .fake
+        .edit("lib", |l| l.medias[0]["modified"] = json!(1000));
+    *setup.fake.late.lock().unwrap() = Some("/libraries/lib/medias".into());
+    let gate = setup.fake.gate.lock().await;
+    setup.fake.clear_requests();
+    let sync = tokio::spawn({
+        let mirror = mirror.clone();
+        async move { sync_again(&mirror, "lib").await }
+    });
+    until("the sync reads the medias", async || {
+        let requests = setup.fake.requests();
+        requests.iter().any(|r| r.path == "/libraries/lib/medias")
+    })
+    .await;
+    mirror.remove_medias(lib(), &["m1".into()]).await.unwrap();
+    sent(mirror).await;
+    // Nor does the list of deletions tell it: the page alone must not write it.
+    setup.fake.edit("lib", |l| l.deleted.clear());
+    drop(gate);
+    sync.await.unwrap();
+
+    assert!(mirror.media(lib(), "m1").await.unwrap().is_none());
 }
 
 #[tokio::test]
