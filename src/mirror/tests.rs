@@ -2038,6 +2038,33 @@ async fn a_refresh_never_writes_over_a_change_made_meanwhile() {
 }
 
 #[tokio::test]
+async fn two_changes_of_one_title_at_once_both_stay() {
+    let setup = setup(vec![catalog_library("shows")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    let (watched, progress) = tokio::join!(
+        mirror.set_movie_watched(lib(), "film", true),
+        mirror.set_movie_progress(lib(), "film", 90_000),
+    );
+    watched.unwrap();
+    progress.unwrap();
+    let film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
+    assert!(film.watched.is_some() && film.progress == Some(90_000));
+
+    let episode = mirror.episode(lib(), "showx1x2").await.unwrap().unwrap();
+    let (watched, progress) = tokio::join!(
+        mirror.set_episode_progress(lib(), &episode, 60_000),
+        mirror.set_episode_watched(lib(), &episode, true),
+    );
+    watched.unwrap();
+    progress.unwrap();
+    let episode = mirror.episode(lib(), "showx1x2").await.unwrap().unwrap();
+    assert!(episode.watched.is_some() && episode.progress == Some(60_000));
+}
+
+#[tokio::test]
 async fn what_the_user_watched_goes_to_the_server_then_the_copy() {
     let setup = setup(vec![catalog_library("movies")], |_| {}).await;
     let mirror = &setup.mirror;

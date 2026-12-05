@@ -17,6 +17,7 @@ use crate::error::Result;
 use crate::library::LibraryApi;
 use crate::types::episode::Episode;
 use crate::types::library::LibraryType;
+use crate::types::movie::Movie;
 
 /// Pages read at most by [`Mirror::refresh_viewing`]: a server that ignores `offset`
 /// would otherwise be read forever.
@@ -137,11 +138,8 @@ impl Mirror {
         self.connected(library)?
             .set_movie_watched(movie, date.unwrap_or(0))
             .await?;
-        if let Some(mut stored) = self.movie(library, movie).await? {
-            stored.item.watched = date;
-            self.write_one(library, Changes::movie(stored)).await?;
-        }
-        Ok(())
+        self.patch_movie(library, movie, |movie| movie.watched = date)
+            .await
     }
 
     /// Saves where the user stopped in a movie (milliseconds), on the server then in
@@ -156,12 +154,11 @@ impl Mirror {
         self.connected(library)?
             .set_movie_progress(movie, progress)
             .await?;
-        if let Some(mut stored) = self.movie(library, movie).await? {
-            stored.item.progress = Some(progress);
-            stored.item.progress_modified = Some(now_ms().max(0) as u64);
-            self.write_one(library, Changes::movie(stored)).await?;
-        }
-        Ok(())
+        self.patch_movie(library, movie, |movie| {
+            movie.progress = Some(progress);
+            movie.progress_modified = Some(now_ms().max(0) as u64);
+        })
+        .await
     }
 
     /// Marks an episode watched now, or not watched, on the server then in the copy.
@@ -182,11 +179,8 @@ impl Mirror {
         self.connected(library)?
             .set_episode_watched(serie, *season, *number, date.unwrap_or(0))
             .await?;
-        if let Some(mut stored) = self.episode(library, &episode.id()).await? {
-            stored.watched = date;
-            self.write_one(library, Changes::episode(stored)).await?;
-        }
-        Ok(())
+        self.patch_episode(library, &episode.id(), |episode| episode.watched = date)
+            .await
     }
 
     /// Saves where the user stopped in an episode (milliseconds), on the server then
@@ -207,12 +201,11 @@ impl Mirror {
         self.connected(library)?
             .set_episode_progress(serie, *season, *number, progress)
             .await?;
-        if let Some(mut stored) = self.episode(library, &episode.id()).await? {
-            stored.progress = Some(progress);
-            stored.progress_modified = Some(now_ms().max(0) as u64);
-            self.write_one(library, Changes::episode(stored)).await?;
-        }
-        Ok(())
+        self.patch_episode(library, &episode.id(), |episode| {
+            episode.progress = Some(progress);
+            episode.progress_modified = Some(now_ms().max(0) as u64);
+        })
+        .await
     }
 
     /// The library's connection, or the error saying there is none.
@@ -227,11 +220,40 @@ impl Mirror {
         Ok(state.map_or(0, |state| state.generation))
     }
 
-    /// Writes a change of the user's to the copy, never at the same time as a refresh
-    /// page.
-    async fn write_one(&self, library: &str, changes: Changes) -> Result<()> {
+    /// Changes a stored movie: read, changed and written under the viewing lock, so
+    /// neither a refresh page nor another change of the user's comes in between.
+    async fn patch_movie(
+        &self,
+        library: &str,
+        movie: &str,
+        patch: impl FnOnce(&mut Movie),
+    ) -> Result<()> {
         let _write = self.inner.viewing.write.lock().await;
-        let generation = self.generation(library).await?;
-        self.inner.write(library, generation, changes).await
+        if let Some(mut stored) = self.movie(library, movie).await? {
+            patch(&mut stored.item);
+            let generation = self.generation(library).await?;
+            (self.inner)
+                .write(library, generation, Changes::movie(stored))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Changes a stored episode, like [`Self::patch_movie`].
+    async fn patch_episode(
+        &self,
+        library: &str,
+        id: &str,
+        patch: impl FnOnce(&mut Episode),
+    ) -> Result<()> {
+        let _write = self.inner.viewing.write.lock().await;
+        if let Some(mut stored) = self.episode(library, id).await? {
+            patch(&mut stored);
+            let generation = self.generation(library).await?;
+            (self.inner)
+                .write(library, generation, Changes::episode(stored))
+                .await?;
+        }
+        Ok(())
     }
 }
