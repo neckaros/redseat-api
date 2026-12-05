@@ -55,6 +55,13 @@ pub(crate) struct FakeServer {
     /// series positions (once): items deleted on the server between two pages.
     shift_series: Mutex<Option<Vec<usize>>>,
     subscriptions: std::sync::atomic::AtomicUsize,
+    /// Media files served by ranges (`GET /libraries/<id>/medias/<media>`), by media
+    /// id: the data part of an encrypted library's.
+    pub(crate) files: Mutex<HashMap<String, Vec<u8>>>,
+    /// The ranges of files asked, in order.
+    pub(crate) ranges: Mutex<Vec<String>>,
+    /// The next file requests that fail as a lost network would.
+    pub(crate) failing_files: Mutex<usize>,
 }
 
 fn param<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
@@ -181,6 +188,61 @@ impl FakeServer {
 
     pub(crate) fn has_event_stream(&self) -> bool {
         self.state.lock().unwrap().events.is_some()
+    }
+
+    /// A range of a file of [`Self::files`], as the server answers it.
+    fn serve_file(&self, request: &Request) -> Option<crate::Result<Response>> {
+        let path: Vec<&str> = request.path.trim_start_matches('/').split('/').collect();
+        let [_, _, "medias", id] = path[..] else {
+            return None;
+        };
+        let failing = {
+            let mut failing = self.failing_files.lock().unwrap();
+            let fails = *failing > 0;
+            *failing = failing.saturating_sub(1);
+            fails
+        };
+        if failing {
+            return Some(Err(crate::Error::Network {
+                message: "connection lost".to_owned(),
+                path: Some(request.path.clone()),
+            }));
+        }
+        let files = self.files.lock().unwrap();
+        let data = files.get(id)?;
+        let total = data.len() as u64;
+        let Some((_, range)) = request.headers.iter().find(|(name, _)| name == "Range") else {
+            return Some(Ok(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: data.clone(),
+            }));
+        };
+        self.ranges.lock().unwrap().push(range.clone());
+        let range = range.trim_start_matches("bytes=");
+        let (start, end) = match range.split_once('-').unwrap() {
+            ("", count) => (total.saturating_sub(count.parse().unwrap()), total - 1),
+            (start, "") => (start.parse().unwrap(), total - 1),
+            (start, end) => (
+                start.parse().unwrap(),
+                end.parse::<u64>().unwrap().min(total - 1),
+            ),
+        };
+        if start >= total {
+            return Some(Err(crate::Error::from_status(
+                416,
+                Some(&request.path),
+                b"",
+            )));
+        }
+        Some(Ok(Response {
+            status: 206,
+            headers: vec![(
+                "content-range".to_owned(),
+                format!("bytes {start}-{end}/{total}"),
+            )],
+            body: data[start as usize..=end as usize].to_vec(),
+        }))
     }
 
     /// Closes the event stream: the mirror reconnects.
@@ -351,6 +413,9 @@ impl Transport for FakeServer {
             let answer = self.answer(&request);
             let _open = self.gate.lock().await;
             return answer;
+        }
+        if let Some(response) = self.serve_file(&request) {
+            return response;
         }
         let gated = self.gated.lock().unwrap().clone();
         let library = request.path.split('/').nth(2).map(str::to_owned);
