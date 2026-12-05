@@ -23,12 +23,12 @@ use crate::types::serie::SerieQuery;
 use crate::types::tag::TagQuery;
 
 /// One page of a list.
-struct Page {
-    changes: Changes,
-    len: usize,
+pub(super) struct Page {
+    pub(super) changes: Changes,
+    pub(super) len: usize,
     /// The ids, in order: the first identifies the page (to notice a server that
     /// ignores `offset`), the last must be in the next page (see `PAGE_OVERLAP`).
-    ids: Vec<String>,
+    pub(super) ids: Vec<String>,
     /// The largest `modified` (or deletion date) in it.
     max: i64,
 }
@@ -37,7 +37,7 @@ struct Page {
 /// position: an item deleted or moved on the server between two pages shifts the
 /// rest, which would skip one. Reading the end of the previous page again absorbs up
 /// to this many shifts, and the previous page's last item must be in the new page.
-const PAGE_OVERLAP: u32 = 50;
+pub(super) const PAGE_OVERLAP: u32 = 50;
 /// Scans of a list started again when it shifted more than `PAGE_OVERLAP`, before
 /// the sync fails (and is retried later).
 const MAX_SCAN_RESTARTS: usize = 3;
@@ -89,7 +89,7 @@ pub(super) fn thumb_version(media: &Media) -> String {
 }
 
 /// What the server sends for one page of a kind other than medias.
-async fn fetch_page(
+pub(super) async fn fetch_page(
     api: &LibraryApi,
     kind: SyncKind,
     after: Option<i64>,
@@ -259,7 +259,12 @@ impl Inner {
     }
 
     /// Writes changes, removes the thumbnails of removed medias, and tells.
-    async fn write(&self, library: &str, generation: i64, changes: Changes) -> Result<()> {
+    pub(super) async fn write(
+        &self,
+        library: &str,
+        generation: i64,
+        changes: Changes,
+    ) -> Result<()> {
         if changes.is_empty() {
             return Ok(());
         }
@@ -353,6 +358,7 @@ impl Inner {
             let mut previous: Option<(String, String)> = None;
             loop {
                 self.progress(library, kind, fetched, None, full);
+                let started = self.viewing.started();
                 let page = fetch_page(api, kind, after, offset).await?;
                 let mut fresh = page.len;
                 if let Some((first, last)) = &previous {
@@ -385,7 +391,7 @@ impl Inner {
                 fetched += fresh as u64;
                 let len = page.len;
                 previous = page.ids.first().cloned().zip(page.ids.last().cloned());
-                self.write(library, state.generation, page.changes).await?;
+                (self.write_fetched(library, state.generation, page.changes, started)).await?;
                 if len < PAGE_SIZE as usize {
                     break 'scan max;
                 }
@@ -476,6 +482,8 @@ impl Inner {
 
     /// Applies a live event of a mirrored library.
     pub(super) async fn apply_event(&self, event: ServerEvent) -> Result<()> {
+        // The event may be older than a change of the user's made since it came.
+        let started = self.viewing.started();
         fn split<T>(
             items: Vec<T>,
             kind: SyncKind,
@@ -648,7 +656,7 @@ impl Inner {
             .sync_state(&library)
             .await?
             .map_or(0, |state| state.generation);
-        self.write(&library, generation, changes).await?;
+        (self.write_fetched(&library, generation, changes, started)).await?;
         if catch_up {
             self.enqueue(&library, false);
         }

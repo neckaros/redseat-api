@@ -14,7 +14,10 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 use serde::Serialize;
 
-use super::store::{Changes, ItemIds, MirrorStore, SyncKind, SyncState, ThumbRecord, Written};
+use super::store::{
+    Changes, EpisodeSpan, FileLinks, ItemIds, MirrorStore, SyncKind, SyncState, ThumbRecord,
+    Written,
+};
 use crate::client::now_ms;
 use crate::error::{Error, Result};
 use crate::library::MediaItem;
@@ -287,9 +290,12 @@ fn upsert(
     let mut columns = vec!["library", "id", "name", "modified", "gen", "data"];
     columns.extend(row.extra.iter().map(|(name, _)| *name));
     let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("?{i}")).collect();
-    let updates: Vec<String> = columns[2..]
-        .iter()
-        .map(|c| format!("{c} = excluded.{c}"))
+    // The stamp only goes up: see `MirrorStore::apply`.
+    let updates: Vec<String> = (columns[2..].iter())
+        .map(|&c| match c {
+            "gen" => format!("gen = MAX({table}.gen, excluded.gen)"),
+            c => format!("{c} = excluded.{c}"),
+        })
         .collect();
     let sql = format!(
         "INSERT INTO {table} ({}) VALUES ({}) ON CONFLICT(library, id) DO UPDATE SET {} \
@@ -312,7 +318,7 @@ fn upsert(
     let written = tx.prepare_cached(&sql)?.execute(params_from_iter(values))? > 0;
     if !written {
         tx.prepare_cached(&format!(
-            "UPDATE {table} SET gen = ?1 WHERE library = ?2 AND id = ?3"
+            "UPDATE {table} SET gen = MAX(gen, ?1) WHERE library = ?2 AND id = ?3"
         ))?
         .execute(params![generation, library, row.id])?;
         return Ok(Upsert::Kept);
@@ -1088,6 +1094,47 @@ impl MirrorStore for SqliteStore {
                 |row| row.get(0),
             )?;
             Ok(count.max(0) as u64)
+        })
+        .await
+    }
+
+    async fn file_links(&self, library: &str) -> Result<FileLinks> {
+        /// The video medias of links `l`, as `catalog::is_video` reads a media.
+        const VIDEO_JOIN: &str = "JOIN medias m ON m.library = l.library AND m.id = l.media              AND (m.type = 'video' OR json_extract(m.data, '$.mimetype') LIKE 'video/%')";
+        let library = library.to_owned();
+        self.read(move |conn| {
+            let mut links = FileLinks::default();
+            // Only a video plays: a photo or a subtitle linked to a title is no file of it.
+            let mut movies = conn.prepare_cached(&format!(
+                "SELECT DISTINCT l.movie FROM media_movies l {VIDEO_JOIN} WHERE l.library = ?1",
+            ))?;
+            for movie in movies.query_map([&library], |row| row.get::<_, String>(0))? {
+                links.movies.insert(movie?);
+            }
+            // A media linked to a series without an episode is no episode's file.
+            let mut episodes = conn.prepare_cached(&format!(
+                "SELECT l.serie, l.season, l.episode, l.episode_to FROM media_series l                  {VIDEO_JOIN} WHERE l.library = ?1 AND l.season IS NOT NULL                  AND l.episode IS NOT NULL",
+            ))?;
+            let rows = episodes.query_map([&library], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (serie, season, first, last) = row?;
+                let number = |n: i64| u32::try_from(n).unwrap_or(0);
+                let first = number(first);
+                let span = EpisodeSpan {
+                    season: number(season),
+                    first,
+                    last: last.map(number).unwrap_or(first).max(first),
+                };
+                links.episodes.entry(serie).or_default().push(span);
+            }
+            Ok(links)
         })
         .await
     }

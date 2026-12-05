@@ -34,6 +34,7 @@ mod sqlite;
 mod store;
 mod sync;
 mod thumbs;
+mod viewing;
 
 #[cfg(all(test, feature = "sqlite"))]
 pub(crate) mod tests;
@@ -53,7 +54,8 @@ pub use runtime::{BoxFuture, Runtime};
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 pub use sqlite::{SCHEMA_VERSION, SqliteStore};
 pub use store::{
-    Changes, ItemIds, MirrorStore, Removal, SyncKind, SyncState, ThumbRecord, Written,
+    Changes, EpisodeSpan, FileLinks, ItemIds, MirrorStore, Removal, SyncKind, SyncState,
+    ThumbRecord, Written,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use thumbs::ThumbDir;
@@ -67,6 +69,7 @@ use crate::server::ServerApi;
 use crate::types::ItemWithRelations;
 use crate::types::book::Book;
 use crate::types::episode::Episode;
+use crate::types::external_images::ImageType;
 use crate::types::image::{ImageRequestOptions, ImageSize};
 use crate::types::library::ServerLibraryForRead;
 use crate::types::media::{Media, MediaQuery};
@@ -244,6 +247,8 @@ pub(crate) struct Inner {
     queue_changed: Notify,
     /// Wakes [`Mirror::wait_idle`].
     idle: Notify,
+    /// The user's own watched and progress changes, so a refresh never writes over one.
+    viewing: viewing::ViewingWrites,
 }
 
 #[derive(Default)]
@@ -356,6 +361,7 @@ impl Mirror {
             }),
             queue_changed: Notify::new(),
             idle: Notify::new(),
+            viewing: Default::default(),
         });
         Ok(Mirror {
             _owner: Arc::new(Owner(inner.clone())),
@@ -742,32 +748,83 @@ impl Mirror {
         }
     }
 
-    /// A small image of a person (their portrait) or a series (its poster), for a list
-    /// or a picker: from the disk cache, or fetched and cached with the thumbnails
-    /// (their size limit counts it; offline it is read from there). `None` when it has
-    /// none.
-    ///
-    /// The cache follows the item's `posterv`. At 0 the server may still make one on
-    /// the first request (a person's best face, an external source) and then raises
-    /// `posterv`: so it is asked once, and a "not found" is cached too (an empty
-    /// entry), never asked again until a new image raises `posterv`.
+    /// A small image of a person (their portrait), a series or a movie (its poster), or
+    /// an episode (its still), for a list or a picker: [`Self::artwork`] of its
+    /// [`ImageType::Poster`] at [`ImageSize::Thumb`].
     pub async fn item_image(&self, library: &str, item: ItemImage<'_>) -> Result<Option<Vec<u8>>> {
+        (self.artwork(library, item, ImageType::Poster, Some(ImageSize::Thumb))).await
+    }
+
+    /// An image of an item: a person's portrait, a series' or a movie's poster,
+    /// background or card (a 16:9 image; the server gives the background without one),
+    /// an episode's still (the series' card or background without one; an episode has
+    /// only that one, whatever `kind`). From the disk cache, or fetched and cached with
+    /// the thumbnails (their size limit counts it; offline it is read from there).
+    /// `None` when it has none. A `Custom` size or kind is refused: the server cannot
+    /// read one. Without the image asked, a series or a movie gives another one of its
+    /// own (`defaulting`).
+    ///
+    /// `size` `None` is the original image, as large as the server stored it: the
+    /// server makes every other size 512 pixels wide (it reads `large` as `small`), too
+    /// small for a backdrop across a window.
+    ///
+    /// The cache follows the item's version of that image (`posterv`, `backgroundv`,
+    /// `cardv`; an episode's `modified`). At 0 the server may still make one on the
+    /// first request (a person's best face, an external source) and then raises the
+    /// version: so it is asked once, and a "not found" is cached too (an empty entry),
+    /// never asked again until a new image raises the version.
+    pub async fn artwork(
+        &self,
+        library: &str,
+        item: ItemImage<'_>,
+        kind: ImageType,
+        size: Option<ImageSize>,
+    ) -> Result<Option<Vec<u8>>> {
         let options = ImageRequestOptions {
-            size: Some(ImageSize::Thumb),
-            ..Default::default()
+            size: size.clone(),
+            kind: Some(kind.clone()),
+            // Another image of a series or a movie stands in for a missing one, as in
+            // the other apps; a person without a portrait shows initials instead.
+            defaulting: !matches!(item, ItemImage::Person(_)),
         };
+        let mut version = item.version();
+        if let ItemImage::Episode(episode) = &item {
+            // Without a still, the server gives the series' card or background: a new
+            // one of those is another image too.
+            if let Some(serie) = self.serie(library, &episode.serie).await? {
+                let serie = &serie.item;
+                version = format!("{version}.{}.{}", serie.cardv, serie.backgroundv);
+            }
+        }
         let read = self
             .inner
             .cached_image(
                 library,
-                &item.key(),
-                item.version().to_string(),
+                &item.key(&kind, &size),
+                version,
                 |api| async move {
                     let image = match item {
                         ItemImage::Person(person) => {
                             api.get_person_image(&person.id, &options).await
                         }
                         ItemImage::Serie(serie) => api.get_serie_image(&serie.id, &options).await,
+                        ItemImage::Movie(movie) => api.get_movie_image(&movie.id, &options).await,
+                        ItemImage::Episode(episode) => {
+                            let ImageRequestOptions { size, .. } = options;
+                            // The server reads no kind for an episode: its still.
+                            let options = ImageRequestOptions {
+                                size,
+                                kind: None,
+                                defaulting: true,
+                            };
+                            (api.get_episode_image(
+                                &episode.serie,
+                                episode.season,
+                                episode.number,
+                                &options,
+                            ))
+                            .await
+                        }
                     };
                     match image {
                         // Cached as none: empty bytes.
@@ -786,29 +843,55 @@ impl Mirror {
     }
 }
 
-/// An item with a small image of its own, for [`Mirror::item_image`].
+/// An item with images of its own, for [`Mirror::item_image`] and [`Mirror::artwork`].
 #[derive(Clone, Copy, Debug)]
 pub enum ItemImage<'a> {
     /// A person's portrait.
     Person(&'a Person),
-    /// A series' poster.
+    /// A series' poster, background or card.
     Serie(&'a Serie),
+    /// A movie's poster, background or card.
+    Movie(&'a Movie),
+    /// An episode's still.
+    Episode(&'a Episode),
 }
 
 impl ItemImage<'_> {
-    /// The version of its image: raised by the server with each new one.
-    fn version(&self) -> u64 {
+    /// The version of its image of `kind`: raised by the server with each new one.
+    /// A series' or a movie's follows all three of its images: without the one asked,
+    /// the server gives another (`defaulting`), so a new one of any may change it.
+    fn version(&self) -> String {
         match self {
-            ItemImage::Person(person) => u64::from(person.posterv),
-            ItemImage::Serie(serie) => serie.posterv,
+            ItemImage::Person(person) => person.posterv.to_string(),
+            ItemImage::Serie(serie) => {
+                format!("{}.{}.{}", serie.posterv, serie.backgroundv, serie.cardv)
+            }
+            ItemImage::Movie(movie) => {
+                format!("{}.{}.{}", movie.posterv, movie.backgroundv, movie.cardv)
+            }
+            // No version of its own: a change of the episode may bring a new still.
+            ItemImage::Episode(episode) => episode.modified.to_string(),
         }
     }
 
     /// Its key in the thumbnail cache, apart from the medias' ids (which hold no dot).
-    fn key(&self) -> String {
-        match self {
+    /// A poster at the thumbnail size keeps the key it always had.
+    fn key(&self, kind: &ImageType, size: &Option<ImageSize>) -> String {
+        let item = match self {
             ItemImage::Person(person) => format!("person.{}", person.id),
             ItemImage::Serie(serie) => format!("serie.{}", serie.id),
+            ItemImage::Movie(movie) => format!("movie.{}", movie.id),
+            ItemImage::Episode(episode) => format!("episode.{}", episode.id()),
+        };
+        let size = match size {
+            Some(size) => size.to_string(),
+            None => "original".to_owned(),
+        };
+        match (self, kind, size.as_str()) {
+            (ItemImage::Person(_) | ItemImage::Serie(_), ImageType::Poster, "thumb") => item,
+            // One image per size: an episode's still whatever the kind asked.
+            (ItemImage::Episode(_), _, _) => format!("{item}.still.{size}"),
+            (_, kind, _) => format!("{item}.{kind}.{size}"),
         }
     }
 }

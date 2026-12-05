@@ -522,3 +522,64 @@ async fn a_new_token_is_told_as_a_server_change() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_shows_library_reads_as_a_catalog_and_its_pages() {
+    use crate::app::catalog::{CatalogKind, Playable, TitleSort, WatchedFilter};
+
+    let dir = TempDir::new();
+    let mut library = sample_library("shows");
+    library.info["type"] = json!("shows");
+    // m3, linked to S1E2, as a video: a photo is no episode's file.
+    let m3 = (library.medias.iter_mut())
+        .find(|m| m["id"] == "m3")
+        .unwrap();
+    m3["type"] = json!("video");
+    m3["mimetype"] = json!("video/mp4");
+    // More images linked to it than a page of files, all sorting before its video.
+    for i in 0..101 {
+        let mut image = media(
+            &format!("a{i:03}"),
+            100,
+            json!({"series": [{"id": "show", "season": 1, "episode": 2}]}),
+        );
+        image["name"] = json!(format!("a{i:03}.jpg"));
+        library.medias.push(image);
+    }
+    let fake = FakeServer::new(vec![library, sample_library("photos")]);
+    let (copy, _) = open(&dir).await;
+    connect(&copy, &fake);
+    synced(&copy, "shows").await;
+    synced(&copy, "photos").await;
+
+    assert!(copy.catalog("photos").await.unwrap().is_none());
+    let catalog = copy.catalog("shows").await.unwrap().unwrap();
+    assert_eq!((catalog.kind(), catalog.len()), (CatalogKind::Shows, 1));
+    let titles = catalog.titles(TitleSort::Name, WatchedFilter::All);
+    assert!(titles[0].available, "its episode has a file");
+
+    let page = copy.show_page("shows", "show").await.unwrap().unwrap();
+    assert_eq!(page.seasons.len(), 1);
+    assert_eq!(page.play.as_ref().unwrap().label, "Play S1, E2");
+    assert!(copy.show_page("shows", "nothing").await.unwrap().is_none());
+    let episode = Playable::Episode {
+        serie: "show".into(),
+        season: 1,
+        number: 2,
+    };
+    let files = copy.files("shows", &episode).await.unwrap();
+    assert_eq!(files.len(), 1, "its video");
+
+    // Stopped early: it resumes there. Near the end: watched.
+    (copy.record_playback("shows", &episode, 30_000, 1_000_000))
+        .await
+        .unwrap();
+    let page = copy.show_page("shows", "show").await.unwrap().unwrap();
+    assert_eq!(page.play.as_ref().unwrap().start, 30_000);
+    (copy.record_playback("shows", &episode, 950_000, 1_000_000))
+        .await
+        .unwrap();
+    let page = copy.show_page("shows", "show").await.unwrap().unwrap();
+    assert!(page.seasons[0].episodes[0].watched);
+    assert!(page.play.is_none(), "nothing left to watch");
+}

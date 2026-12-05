@@ -44,6 +44,9 @@ pub(crate) struct FakeServer {
     state: Mutex<FakeState>,
     pub(crate) gate: tokio::sync::Mutex<()>,
     pub(crate) gated: Mutex<Option<String>>,
+    /// Requests of this path are answered at once but returned once the gate opens:
+    /// an answer that is old when it arrives.
+    late: Mutex<Option<String>>,
     /// The next requests of a library that fail (library, how many).
     failing: Mutex<Option<(String, usize)>>,
     /// `subscribe` never answers.
@@ -223,6 +226,38 @@ impl FakeServer {
                 ));
             }
         }
+        // What the user watched: stored on the item, its `modified` left alone, as
+        // the server keeps it per user.
+        if request.method == crate::transport::Method::Post
+            && matches!(path.last(), Some(&"watched") | Some(&"progress"))
+        {
+            let Some(crate::transport::Body::Json(body)) = &request.body else {
+                panic!("no body in {request:?}");
+            };
+            let library = (state.libraries.iter_mut())
+                .find(|l| l.info["id"] == path[1])
+                .unwrap();
+            let (items, id) = match &path[2..] {
+                ["movies", id, _] => (&mut library.movies, (*id).to_owned()),
+                ["series", serie, "seasons", season, "episodes", number, _] => {
+                    (&mut library.episodes, format!("{serie}x{season}x{number}"))
+                }
+                other => panic!("unexpected request {other:?}"),
+            };
+            let item = items.iter_mut().find(|i| item_id(i) == id).unwrap();
+            match *path.last().unwrap() {
+                "watched" => {
+                    let date = body["date"].as_i64().unwrap();
+                    item["watched"] = if date > 0 { json!(date) } else { Value::Null };
+                }
+                _ => item["progress"] = body["progress"].clone(),
+            }
+            return Ok(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: Vec::new(),
+            });
+        }
         let library = state
             .libraries
             .iter()
@@ -255,11 +290,24 @@ impl FakeServer {
                 };
                 json!({"count": medias(&library.medias, &query).len()})
             }
-            [kind @ ("medias" | "people" | "series"), id, "image"] => {
-                // A portrait or a poster is in `thumbs` as `person.<id>` or `serie.<id>`.
-                let key = match *kind {
-                    "people" => format!("person.{id}"),
-                    "series" => format!("serie.{id}"),
+            [
+                kind @ ("medias" | "people" | "series" | "movies"),
+                id,
+                "image",
+            ]
+            | [kind @ "series", id, "seasons", _, "episodes", _, "image"] => {
+                // A portrait or a poster is in `thumbs` as `person.<id>` or `serie.<id>`,
+                // a movie's image as `movie.<id>.<type>`, an episode's still as
+                // `episode.<serie>.<season>.<number>`.
+                let key = match (*kind, &path[2..]) {
+                    ("series", [_, _, "seasons", season, _, number, _]) => {
+                        format!("episode.{id}.{season}.{number}")
+                    }
+                    ("people", _) => format!("person.{id}"),
+                    ("series", _) => format!("serie.{id}"),
+                    ("movies", _) => {
+                        format!("movie.{id}.{}", param(request, "type").unwrap_or(""))
+                    }
                     _ => (*id).to_owned(),
                 };
                 let data = library
@@ -297,6 +345,12 @@ impl Transport for FakeServer {
                 *left -= 1;
                 return Err(crate::Error::from_status(503, Some(&request.path), b""));
             }
+        }
+        let late = self.late.lock().unwrap().clone();
+        if late.as_deref() == Some(request.path.as_str()) {
+            let answer = self.answer(&request);
+            let _open = self.gate.lock().await;
+            return answer;
         }
         let gated = self.gated.lock().unwrap().clone();
         let library = request.path.split('/').nth(2).map(str::to_owned);
@@ -1800,4 +1854,317 @@ async fn runs_on_the_storage_and_the_runtime_it_is_given() {
         thumbs.0.lock().unwrap().is_empty()
     })
     .await;
+}
+
+/// The library with a bit of everything, as a movies or shows library.
+fn catalog_library(kind: &str) -> FakeLibrary {
+    let mut library = sample_library("lib");
+    library.info["type"] = json!(kind);
+    library
+}
+
+#[tokio::test]
+async fn caches_each_image_of_a_movie_or_an_episode_by_kind_and_size() {
+    let mut library = catalog_library("movies");
+    library
+        .thumbs
+        .insert("movie.film.background".into(), vec![1u8; 4]);
+    library
+        .thumbs
+        .insert("episode.show.1.2".into(), vec![2u8; 4]);
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let image_requests = || {
+        (setup.fake.requests().into_iter())
+            .filter(|r| r.path.ends_with("/image"))
+            .collect::<Vec<_>>()
+    };
+
+    let mut film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
+    film.backgroundv = 3;
+    let backdrop = || mirror.artwork(lib(), ItemImage::Movie(&film), ImageType::Background, None);
+    assert_eq!(backdrop().await.unwrap(), Some(vec![1u8; 4]));
+    assert_eq!(backdrop().await.unwrap(), Some(vec![1u8; 4]));
+    let asked = image_requests();
+    assert_eq!(asked.len(), 1, "cached");
+    let query: Vec<(&str, &str)> = (asked[0].query.iter())
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert!(query.contains(&("type", "background")), "{query:?}");
+    assert!(
+        !query.iter().any(|(k, _)| *k == "size"),
+        "the original: {query:?}"
+    );
+    assert!(query.contains(&("defaulting", "true")), "{query:?}");
+    // Another kind is another image: this one the server does not have.
+    assert_eq!(
+        mirror
+            .item_image(lib(), ItemImage::Movie(&film))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(image_requests().len(), 2);
+
+    let episode = mirror.episode(lib(), "showx1x2").await.unwrap().unwrap();
+    let still = mirror
+        .artwork(
+            lib(),
+            ItemImage::Episode(&episode),
+            ImageType::Still,
+            Some(ImageSize::Small),
+        )
+        .await
+        .unwrap();
+    assert_eq!(still, Some(vec![2u8; 4]));
+    // Without a still of its own it is the series' card: a new card is a new image.
+    let still = || {
+        mirror.artwork(
+            lib(),
+            ItemImage::Episode(&episode),
+            ImageType::Still,
+            Some(ImageSize::Small),
+        )
+    };
+    still().await.unwrap();
+    let before = image_requests().len();
+    setup.fake.edit("lib", |l| {
+        l.series[0]["cardv"] = json!(5);
+        l.series[0]["modified"] = json!(20);
+    });
+    sync_again(mirror, "lib").await;
+    still().await.unwrap();
+    assert_eq!(image_requests().len(), before + 1, "asked again");
+    // Offline, the cache answers.
+    mirror.disconnect();
+    assert_eq!(backdrop().await.unwrap(), Some(vec![1u8; 4]));
+
+    // The server gives another image for a missing one: a new poster may be the
+    // background, which is asked again.
+    mirror.connect(server_api(setup.fake.clone()));
+    let before = image_requests().len();
+    let mut with_poster = film.clone();
+    with_poster.posterv = 1;
+    let item = ItemImage::Movie(&with_poster);
+    (mirror.artwork(lib(), item, ImageType::Background, None))
+        .await
+        .unwrap();
+    assert_eq!(image_requests().len(), before + 1);
+}
+
+#[tokio::test]
+async fn file_links_say_which_movies_and_episodes_have_a_file() {
+    let mut library = catalog_library("shows");
+    // m3, a photo, is linked to the film and to S1E2: no file of theirs. m4 is a video.
+    let mut video = media(
+        "m4",
+        400,
+        json!({"series": [{"id": "show", "season": 1, "episode": 1}]}),
+    );
+    video["type"] = json!("video");
+    video["mimetype"] = json!("video/mp4");
+    library.medias.push(video);
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let links = mirror.file_links(lib()).await.unwrap();
+    assert!(links.movies.is_empty(), "only a photo: {:?}", links.movies);
+    assert!(links.has_episode("show", 1, 1));
+    assert!(!links.has_episode("show", 1, 2) && !links.has_episode("other", 1, 1));
+}
+
+#[tokio::test]
+async fn a_write_never_lowers_a_rows_generation() {
+    let setup = setup(vec![catalog_library("movies")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let generation = || {
+        let conn = rusqlite::Connection::open(&setup.path).unwrap();
+        conn.query_row("SELECT gen FROM movies WHERE id = 'film'", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let synced_at = generation();
+    assert!(synced_at > 0);
+
+    // A refresh that read generation 0 before the sync: changed, then the same again
+    // (only stamped). A full sweep of the sync's generation would remove the film.
+    let mut film = mirror.movie(lib(), "film").await.unwrap().unwrap();
+    film.item.progress = Some(1_000);
+    for _ in 0..2 {
+        (mirror.inner.write("lib", 0, Changes::movie(film.clone())))
+            .await
+            .unwrap();
+        assert_eq!(generation(), synced_at);
+    }
+}
+
+#[tokio::test]
+async fn a_refresh_never_writes_over_a_change_made_meanwhile() {
+    let setup = setup(vec![catalog_library("movies")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    // The refresh reads the movies before the film is marked watched, and gets them
+    // after.
+    *setup.fake.late.lock().unwrap() = Some("/libraries/lib/movies".into());
+    let gate = setup.fake.gate.lock().await;
+    setup.fake.clear_requests();
+    let refresh = tokio::spawn({
+        let mirror = mirror.clone();
+        async move { mirror.refresh_viewing("lib").await }
+    });
+    until("the refresh reads", async || {
+        let requests = setup.fake.requests();
+        requests.iter().any(|r| r.path == "/libraries/lib/movies")
+    })
+    .await;
+    mirror.set_movie_watched(lib(), "film", true).await.unwrap();
+    drop(gate);
+    refresh.await.unwrap().unwrap();
+
+    let film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
+    assert!(film.watched.is_some(), "the old page was read again");
+    let reads = (setup.fake.requests().iter())
+        .filter(|r| r.path == "/libraries/lib/movies")
+        .count();
+    assert_eq!(reads, 2);
+}
+
+#[tokio::test]
+async fn a_sync_page_older_than_a_change_keeps_what_the_user_watched() {
+    let setup = setup(vec![catalog_library("movies")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    // The film changed on the server: the sync reads it before the user marks it
+    // watched, and gets it after.
+    setup
+        .fake
+        .edit("lib", |l| l.movies[0]["modified"] = json!(50));
+    *setup.fake.late.lock().unwrap() = Some("/libraries/lib/movies".into());
+    let gate = setup.fake.gate.lock().await;
+    setup.fake.clear_requests();
+    let sync = tokio::spawn({
+        let mirror = mirror.clone();
+        async move { sync_again(&mirror, "lib").await }
+    });
+    until("the sync reads the movies", async || {
+        let requests = setup.fake.requests();
+        requests.iter().any(|r| r.path == "/libraries/lib/movies")
+    })
+    .await;
+    mirror.set_movie_watched(lib(), "film", true).await.unwrap();
+    drop(gate);
+    sync.await.unwrap();
+
+    let film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
+    assert_eq!(film.modified, 50, "the server's change is in");
+    assert!(film.watched.is_some(), "and the user's stays");
+}
+
+#[tokio::test]
+async fn two_changes_of_one_title_at_once_both_stay() {
+    let setup = setup(vec![catalog_library("shows")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    let (watched, progress) = tokio::join!(
+        mirror.set_movie_watched(lib(), "film", true),
+        mirror.set_movie_progress(lib(), "film", 90_000),
+    );
+    watched.unwrap();
+    progress.unwrap();
+    let film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
+    assert!(film.watched.is_some() && film.progress == Some(90_000));
+
+    let episode = mirror.episode(lib(), "showx1x2").await.unwrap().unwrap();
+    let (watched, progress) = tokio::join!(
+        mirror.set_episode_progress(lib(), &episode, 60_000),
+        mirror.set_episode_watched(lib(), &episode, true),
+    );
+    watched.unwrap();
+    progress.unwrap();
+    let episode = mirror.episode(lib(), "showx1x2").await.unwrap().unwrap();
+    assert!(episode.watched.is_some() && episode.progress == Some(60_000));
+}
+
+#[tokio::test]
+async fn what_the_user_watched_goes_to_the_server_then_the_copy() {
+    let setup = setup(vec![catalog_library("movies")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let mut events = mirror.subscribe();
+
+    mirror.set_movie_watched(lib(), "film", true).await.unwrap();
+    let film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
+    assert!(film.watched.is_some_and(|date| date > 0));
+    assert_eq!(film.modified, 10, "the item's own date stays");
+    loop {
+        if let MirrorEvent::Changed { changes, .. } = events.recv().await.unwrap() {
+            assert!(changes[&SyncKind::Movies].updated.contains("film"));
+            break;
+        }
+    }
+    mirror
+        .set_movie_watched(lib(), "film", false)
+        .await
+        .unwrap();
+    let film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
+    assert_eq!(film.watched, None);
+    mirror
+        .set_movie_progress(lib(), "film", 90_000)
+        .await
+        .unwrap();
+    let film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
+    assert_eq!(film.progress, Some(90_000));
+    assert!(film.progress_modified.is_some());
+
+    let episode = mirror.episode(lib(), "showx1x2").await.unwrap().unwrap();
+    mirror
+        .set_episode_progress(lib(), &episode, 60_000)
+        .await
+        .unwrap();
+    mirror
+        .set_episode_watched(lib(), &episode, true)
+        .await
+        .unwrap();
+    let episode = mirror.episode(lib(), "showx1x2").await.unwrap().unwrap();
+    assert_eq!(episode.progress, Some(60_000));
+    assert!(episode.watched.is_some());
+
+    // Offline: refused, the copy unchanged.
+    mirror.disconnect();
+    assert!(mirror.set_movie_watched(lib(), "film", true).await.is_err());
+    let film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
+    assert_eq!(film.watched, None);
+}
+
+#[tokio::test]
+async fn refreshing_what_was_watched_brings_what_a_sync_misses() {
+    // A library of photos has nothing to refresh, offline too.
+    let photos = setup(vec![sample_library("lib")], |_| {}).await;
+    photos.mirror.refresh_viewing(lib()).await.unwrap();
+
+    let setup = setup(vec![catalog_library("movies")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    // Watched on another device: the server keeps it per user, `modified` stays.
+    setup.fake.edit("lib", |library| {
+        library.movies[0]["watched"] = json!(1234);
+        library.movies[0]["progress"] = json!(5000);
+    });
+    mirror.refresh_viewing(lib()).await.unwrap();
+    let film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
+    assert_eq!((film.watched, film.progress), (Some(1234), Some(5000)));
 }
