@@ -12,6 +12,11 @@
 //! files has one picked: the episode's, or a movie's main video; else the user
 //! chooses ([`SourceAction::ChooseFile`]).
 //!
+//! "Play Best" and "Add Best" ([`Sources::play_best`], [`Sources::add_best`]) wait
+//! for every source to answer, then try the results from best to worst
+//! ([`SourcesView::ranked`]) until one streams or is added; [`SourcesView::best_run`]
+//! says how it goes.
+//!
 //! The app reads [`Sources::view`] and reads it again when the listener is called.
 //! The rules, wording and tiers are the gallery's (`packages/core/src/utils/
 //! source-ranking.ts` and `source-selection.ts`).
@@ -19,9 +24,10 @@
 #[cfg(test)]
 mod tests;
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use futures_util::StreamExt as _;
+use tokio::sync::Notify;
 
 use super::ServerCopy;
 use super::catalog::Playable;
@@ -206,6 +212,8 @@ pub struct SourcesView {
     pub best: Option<String>,
     /// "12 results from 3 sources", "Searching…", "No sources found.".
     pub summary: String,
+    /// Play Best or Add Best: what it does now, or how it ended.
+    pub best_run: BestRun,
 }
 
 impl SourcesView {
@@ -230,6 +238,110 @@ impl SourcesView {
     }
 }
 
+/// What a best run does with the result it picks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BestAction {
+    /// Play Best: the first result that streams ([`Sources::play_best`]).
+    Play,
+    /// Add Best: the first result the server adds ([`Sources::add_best`]).
+    Add,
+}
+
+/// Where Play Best or Add Best is. The app shows [`BestRun::message`], a Cancel
+/// button while it runs ([`BestRun::is_running`]), and highlights the result tried by
+/// its key.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum BestRun {
+    /// Not running: Play Best and Add Best.
+    #[default]
+    Idle,
+    /// Waiting for every source to answer before choosing.
+    Searching(BestAction),
+    /// Trying a result of [`SourcesView::ranked`].
+    Trying {
+        action: BestAction,
+        /// The result tried, by [`SourceResult::key`].
+        key: String,
+        /// Its place in the ranked results, from 0.
+        index: usize,
+        /// How many results the run may try.
+        total: usize,
+        /// "Trying source 2 of 7", "Checking source 2 of 7", "Adding it to your
+        /// library…".
+        status: String,
+    },
+    /// Add Best added a result: the server downloads it, or prepares it first
+    /// (`queued`).
+    Added {
+        key: String,
+        queued: bool,
+        /// "Added 4K Dolby Vision · Dolby Atmos to your library."
+        message: String,
+    },
+    /// Nothing could be played or added: why.
+    Nothing { action: BestAction, message: String },
+}
+
+impl BestRun {
+    /// What to show: `None` when idle.
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            BestRun::Idle => None,
+            BestRun::Searching(_) => Some("Waiting for every source to answer…"),
+            BestRun::Trying { status, .. } => Some(status),
+            BestRun::Added { message, .. } | BestRun::Nothing { message, .. } => Some(message),
+        }
+    }
+
+    /// It waits or tries results: Cancel stops it.
+    pub fn is_running(&self) -> bool {
+        matches!(self, BestRun::Searching(_) | BestRun::Trying { .. })
+    }
+
+    fn trying(action: BestAction, result: &SourceResult, index: usize, total: usize) -> BestRun {
+        let verb = match action {
+            BestAction::Play => "Trying",
+            BestAction::Add => "Checking",
+        };
+        BestRun::Trying {
+            action,
+            key: result.key.clone(),
+            index,
+            total,
+            status: format!("{verb} source {} of {total}", index + 1),
+        }
+    }
+
+    /// Add Best's result handed to the server to download.
+    fn saving(result: &SourceResult, index: usize, total: usize) -> BestRun {
+        BestRun::Trying {
+            action: BestAction::Add,
+            key: result.key.clone(),
+            index,
+            total,
+            status: "Adding it to your library…".to_owned(),
+        }
+    }
+
+    fn added(result: &SourceResult, queued: bool) -> BestRun {
+        let label = if result.quality.is_empty() {
+            &result.name
+        } else {
+            &result.quality
+        };
+        let message = if queued {
+            format!("The server is preparing {label}. It appears in your library when it is ready.")
+        } else {
+            format!("Added {label} to your library.")
+        };
+        BestRun::Added {
+            key: result.key.clone(),
+            queued,
+            message,
+        }
+    }
+}
+
 /// What Play found.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SourcePlay {
@@ -251,15 +363,21 @@ struct Shared {
     target: Playable,
     listener: Arc<dyn Fn() + Send + Sync>,
     state: Mutex<State>,
+    /// Told when the search ends and when a best run is cancelled or replaced: a run
+    /// waiting for the search looks again.
+    best_signal: Arc<Notify>,
 }
 
 #[derive(Default)]
 struct State {
     view: SourcesView,
-    /// The search and the "more" searches under way.
+    /// The search, the "more" searches and Add and Add Best under way.
     tasks: Vec<Task>,
     /// Bumped by each new search: an older one's results do not land.
     generation: u64,
+    /// Bumped by each best run, its cancel and each new search: an older run stops
+    /// trying and sets nothing.
+    best_generation: u64,
 }
 
 impl Shared {
@@ -271,6 +389,26 @@ impl Shared {
             self.copy.runtime().as_ref(),
             Box::pin(async move { listener() }),
         );
+    }
+
+    fn api(&self) -> Result<LibraryApi> {
+        (self.copy.mirror())
+            .library_api(&self.library)
+            .ok_or_else(not_connected)
+    }
+
+    /// Sets the best run's state when `run` is still the current one; else it was
+    /// cancelled or replaced: `false`, and nothing is set.
+    fn set_best(&self, run: u64, best: BestRun) -> bool {
+        {
+            let mut state = lock(&self.state);
+            if state.best_generation != run {
+                return false;
+            }
+            state.view.best_run = best;
+        }
+        self.tell();
+        true
     }
 }
 
@@ -307,6 +445,7 @@ impl Sources {
                 target,
                 listener: Arc::new(listener),
                 state: Mutex::default(),
+                best_signal: Arc::new(Notify::new()),
             }),
         };
         sources.search_again();
@@ -318,7 +457,7 @@ impl Sources {
         lock(&self.shared.state).view.clone()
     }
 
-    /// Searches again from scratch.
+    /// Searches again from scratch. A best run under way stops.
     pub fn search_again(&self) {
         let generation = {
             let mut state = lock(&self.shared.state);
@@ -326,6 +465,7 @@ impl Sources {
                 task.abort();
             }
             state.generation += 1;
+            state.best_generation += 1;
             state.view = SourcesView {
                 searching: true,
                 ..Default::default()
@@ -333,6 +473,7 @@ impl Sources {
             state.view.summary = summary(&state.view);
             state.generation
         };
+        self.shared.best_signal.notify_waiters();
         self.run(generation, None, None);
         self.shared.tell();
     }
@@ -432,6 +573,9 @@ impl Sources {
                 }
                 view.summary = summary(view);
             }
+            if source.is_none() {
+                shared.best_signal.notify_waiters();
+            }
             shared.tell();
         };
         let task = spawn(self.shared.copy.runtime().as_ref(), Box::pin(future));
@@ -512,10 +656,90 @@ impl Sources {
         self.set_action(key, SourceAction::Idle);
     }
 
+    /// Play Best: once every source answered, tries the results from best to worst
+    /// until one streams, and gives its URL. A source of several files plays the
+    /// episode's file or a movie's main video, or is passed over, like one only the
+    /// server can read. `None` when nothing streams ([`BestRun::Nothing`]) or the run
+    /// was cancelled. [`SourcesView::best_run`] follows it; the results' actions stay.
+    pub async fn play_best(&self) -> Option<String> {
+        let run = self.start_best(BestAction::Play);
+        // The future dropped before the end (the app left): the run stops showing.
+        let _unfinished = Unfinished(&self.shared, run);
+        let weak = Arc::downgrade(&self.shared);
+        let (ranked, count) = search_over(&weak, &self.shared.best_signal, run).await?;
+        if ranked.is_empty() {
+            self.shared
+                .set_best(run, nothing(BestAction::Play, count, 0, None));
+            return None;
+        }
+        let total = ranked.len();
+        for (index, result) in ranked.iter().enumerate() {
+            let trying = BestRun::trying(BestAction::Play, result, index, total);
+            if !self.shared.set_best(run, trying) {
+                return None;
+            }
+            let api = self.api();
+            let outcome = async {
+                resolve_playable(result.request.clone(), &api?, &self.shared.target).await
+            }
+            .await;
+            // No file fits, only the server can read it, or it failed: the next one.
+            if let Ok(Playable_::Play(url)) = outcome {
+                // Cancelled meanwhile: a late stream opens no player.
+                return self.shared.set_best(run, BestRun::Idle).then_some(url);
+            }
+        }
+        self.shared
+            .set_best(run, nothing(BestAction::Play, count, total, None));
+        None
+    }
+
+    /// Add Best: once every source answered, tries the results from best to worst
+    /// until the server adds one (it downloads it, or prepares it first). A source of
+    /// several files adds the episode's file or a movie's main video, or is passed
+    /// over. Runs in the background; [`SourcesView::best_run`] follows it, the
+    /// results' actions stay.
+    pub fn add_best(&self) {
+        let run = self.start_best(BestAction::Add);
+        let weak = Arc::downgrade(&self.shared);
+        let signal = Arc::clone(&self.shared.best_signal);
+        let target = self.shared.target.clone();
+        let future = async move { add_best(weak, signal, run, target).await };
+        let task = spawn(self.shared.copy.runtime().as_ref(), Box::pin(future));
+        lock(&self.shared.state).tasks.push(task);
+    }
+
+    /// Stops Play Best or Add Best, back to [`BestRun::Idle`]. A download the server
+    /// already started goes on.
+    pub fn cancel_best(&self) {
+        {
+            let mut state = lock(&self.shared.state);
+            state.best_generation += 1;
+            state.view.best_run = BestRun::Idle;
+        }
+        self.shared.best_signal.notify_waiters();
+        self.shared.tell();
+    }
+
+    /// Starts a best run, replacing one under way: its number.
+    fn start_best(&self, action: BestAction) -> u64 {
+        let run = {
+            let mut state = lock(&self.shared.state);
+            state.best_generation += 1;
+            state.view.best_run = if state.view.searching {
+                BestRun::Searching(action)
+            } else {
+                BestRun::Idle
+            };
+            state.best_generation
+        };
+        self.shared.best_signal.notify_waiters();
+        self.shared.tell();
+        run
+    }
+
     fn api(&self) -> Result<LibraryApi> {
-        (self.shared.copy.mirror())
-            .library_api(&self.shared.library)
-            .ok_or_else(not_connected)
+        self.shared.api()
     }
 
     fn result(&self, key: &str) -> Option<SourceResult> {
@@ -544,6 +768,146 @@ fn not_connected() -> Error {
         message: "Connect to the server to search for sources.".to_owned(),
         path: None,
     }
+}
+
+// --- Play Best and Add Best
+
+/// Puts run `.1` back to [`BestRun::Idle`] when dropped while it still waits or
+/// tries.
+struct Unfinished<'a>(&'a Shared, u64);
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        {
+            let mut state = lock(&self.0.state);
+            if state.best_generation != self.1 || !state.view.best_run.is_running() {
+                return;
+            }
+            state.view.best_run = BestRun::Idle;
+        }
+        self.0.tell();
+    }
+}
+
+/// Waits until the search is over, then gives the results to try (ranked) and how
+/// many results there are. `None` once run `run` is cancelled or replaced.
+async fn search_over(
+    shared: &Weak<Shared>,
+    signal: &Notify,
+    run: u64,
+) -> Option<(Vec<SourceResult>, usize)> {
+    loop {
+        // Made before looking: it hears the search end even if it ends meanwhile.
+        let told = signal.notified();
+        {
+            let shared = shared.upgrade()?;
+            let state = lock(&shared.state);
+            if state.best_generation != run {
+                return None;
+            }
+            if !state.view.searching {
+                let view = &state.view;
+                let count = view.groups.iter().map(|g| g.results.len()).sum();
+                return Some((view.ranked().into_iter().cloned().collect(), count));
+            }
+        }
+        told.await;
+    }
+}
+
+/// Why a best run found nothing: no result, none to try (packs only), or none of
+/// the `tried` that streamed or was added.
+fn nothing(action: BestAction, count: usize, tried: usize, last_error: Option<String>) -> BestRun {
+    let message = if count == 0 {
+        "No sources found.".to_owned()
+    } else if tried == 0 {
+        format!("None of the {count} sources can be tried.")
+    } else {
+        match action {
+            BestAction::Play => format!(
+                "None of the {tried} sources could be streamed. Add one to your library instead."
+            ),
+            BestAction::Add => match last_error {
+                Some(error) => {
+                    format!("None of the {tried} sources could be added. Last error: {error}")
+                }
+                None => format!("None of the {tried} sources could be added."),
+            },
+        }
+    };
+    BestRun::Nothing { action, message }
+}
+
+/// Sets the best run's state when `run` is still the current one.
+fn set_best(shared: &Weak<Shared>, run: u64, best: BestRun) -> bool {
+    shared.upgrade().is_some_and(|s| s.set_best(run, best))
+}
+
+fn is_current(shared: &Weak<Shared>, run: u64) -> bool {
+    (shared.upgrade()).is_some_and(|s| lock(&s.state).best_generation == run)
+}
+
+/// Add Best's run (see [`Sources::add_best`]).
+async fn add_best(shared: Weak<Shared>, signal: Arc<Notify>, run: u64, target: Playable) {
+    let Some((ranked, count)) = search_over(&shared, &signal, run).await else {
+        return;
+    };
+    let total = ranked.len();
+    let mut last_error = None;
+    for (index, result) in ranked.iter().enumerate() {
+        if !set_best(
+            &shared,
+            run,
+            BestRun::trying(BestAction::Add, result, index, total),
+        ) {
+            return;
+        }
+        // Not kept while it waits on the server: a dropped `Sources` stops the run.
+        let api = shared
+            .upgrade()
+            .map_or_else(|| Err(not_connected()), |s| s.api());
+        let step = match api {
+            Ok(api) => {
+                (resolve_add(&api, result.request.clone(), &target).await).map(|step| (api, step))
+            }
+            Err(error) => Err(error),
+        };
+        let (api, step) = match step {
+            Ok(step) => step,
+            Err(error) => {
+                last_error = Some(error.to_string());
+                continue;
+            }
+        };
+        let added = match step {
+            // No file fits: the next one.
+            AddStep::ChooseFile(_) => continue,
+            AddStep::Prepare(request) => {
+                if !is_current(&shared, run) {
+                    return;
+                }
+                prepare(&api, request, &target).await.map(|()| true)
+            }
+            AddStep::Save(request) => {
+                if !set_best(&shared, run, BestRun::saving(result, index, total)) {
+                    return;
+                }
+                save(&api, &request, &target).await.map(|()| false)
+            }
+        };
+        match added {
+            Ok(queued) => {
+                set_best(&shared, run, BestRun::added(result, queued));
+                return;
+            }
+            Err(error) => last_error = Some(error.to_string()),
+        }
+    }
+    set_best(
+        &shared,
+        run,
+        nothing(BestAction::Add, count, total, last_error),
+    );
 }
 
 /// Adds a search event to the view: a new source's group, or more of a source's.
@@ -1135,6 +1499,32 @@ async fn add_request(
     request: RsRequest,
     target: &Playable,
 ) -> Result<SourceAction> {
+    Ok(match resolve_add(api, request, target).await? {
+        AddStep::Prepare(request) => {
+            prepare(api, request, target).await?;
+            SourceAction::Preparing
+        }
+        AddStep::Save(request) => {
+            save(api, &request, target).await?;
+            SourceAction::Added
+        }
+        AddStep::ChooseFile(files) => SourceAction::ChooseFile(files),
+    })
+}
+
+/// What adding a checked source takes.
+enum AddStep {
+    /// The server prepares it in the background first: [`prepare`].
+    Prepare(RsRequest),
+    /// The server downloads it into the library: [`save`].
+    Save(RsRequest),
+    /// No file fits: the user chooses.
+    ChooseFile(Vec<SourceFile>),
+}
+
+/// Checks a source and processes it when needed, its file picked: what adding it
+/// takes.
+async fn resolve_add(api: &LibraryApi, request: RsRequest, target: &Playable) -> Result<AddStep> {
     let chosen = request.selected_file.clone();
     let mut resolved = if request.permanent {
         request
@@ -1153,8 +1543,7 @@ async fn add_request(
         request.status == RsRequestStatus::NeedFileSelection && request.selected_file.is_some()
     };
     if resolved.status == RsRequestStatus::RequireAdd {
-        prepare(api, resolved, target).await?;
-        return Ok(SourceAction::Preparing);
+        return Ok(AddStep::Prepare(resolved));
     }
     // Processing may list the files only then: a file is picked, and processed again.
     for pass in 0..2 {
@@ -1162,7 +1551,7 @@ async fn add_request(
             let files = resolved.files.clone().unwrap_or_default();
             match best_file(&files, target) {
                 Some(file) => resolved.selected_file = Some(file),
-                None => return Ok(SourceAction::ChooseFile(sort_files(&files, target))),
+                None => return Ok(AddStep::ChooseFile(sort_files(&files, target))),
             }
         } else if pass > 0 {
             break;
@@ -1176,8 +1565,7 @@ async fn add_request(
             resolved.selected_file = chosen;
         }
         if resolved.status == RsRequestStatus::RequireAdd {
-            prepare(api, resolved, target).await?;
-            return Ok(SourceAction::Preparing);
+            return Ok(AddStep::Prepare(resolved));
         }
     }
     if needs_file(&resolved) || awaits_chosen(&resolved) {
@@ -1186,18 +1574,23 @@ async fn add_request(
             None,
         ));
     }
+    Ok(AddStep::Save(resolved))
+}
+
+/// Has the server download a checked source into the library, joined to `target`.
+async fn save(api: &LibraryApi, request: &RsRequest, target: &Playable) -> Result<()> {
     let _: Media = match target {
-        Playable::Movie(movie) => api.add_searched_movie_media(movie, &resolved).await?,
+        Playable::Movie(movie) => api.add_searched_movie_media(movie, request).await?,
         Playable::Episode {
             serie,
             season,
             number,
         } => {
-            api.add_searched_episode_media(serie, *season, *number, &resolved)
+            api.add_searched_episode_media(serie, *season, *number, request)
                 .await?
         }
     };
-    Ok(SourceAction::Added)
+    Ok(())
 }
 
 /// Has a plugin prepare a request in the background. Once ready, the server downloads

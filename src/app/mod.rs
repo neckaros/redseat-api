@@ -17,7 +17,8 @@
 //! - [`downloads`] (native): files kept offline to play without the server (in-process
 //!   or handed to a mobile OS downloader), and copies saved where the user chose.
 //! - [`sources`]: a movie's or an episode's files found online by the server's
-//!   plugins: grouped, ranked, played or added to the library.
+//!   plugins: grouped, ranked, played or added to the library, or the best one that
+//!   works played or added (Play Best, Add Best).
 //!
 //! The state is read, not pushed: an app reads what it shows, and reads it again when
 //! a [`Change`] says it changed. That fits every UI: an Exact source observes a topic,
