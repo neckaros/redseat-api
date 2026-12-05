@@ -12,6 +12,8 @@
 //!   wording, and the query they make.
 //! - [`text`]: what the screens say: durations, sizes, the sync's progress, cloud
 //!   errors.
+//! - [`tracks`]: a video's audio and subtitle tracks: their labels and the ones to
+//!   play first.
 //!
 //! The state is read, not pushed: an app reads what it shows, and reads it again when
 //! a [`Change`] says it changed. That fits every UI: an Exact source observes a topic,
@@ -32,6 +34,7 @@ mod reveal;
 mod server;
 pub mod text;
 mod tokens;
+pub mod tracks;
 
 #[cfg(feature = "mirror")]
 pub use crate::mirror::{ItemIds, ItemImage, Related, RelatedEpisode, SyncKind};
