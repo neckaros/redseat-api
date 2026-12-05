@@ -103,8 +103,11 @@ async fn keeps_a_file_offline_by_ranges_and_plays_it() {
     assert_eq!(downloads.offline_files_of("photos", &film()), vec![kept]);
     // Three ranges of a chunk each.
     assert_eq!(setup.fake.ranges.lock().unwrap().len(), 3);
-    let events = setup.events.lock().unwrap().clone();
-    assert!(events.contains(&DownloadsEvent::Available(id.clone())));
+    until("told", async || {
+        let events = setup.events.lock().unwrap().clone();
+        events.contains(&DownloadsEvent::Available(id.clone()))
+    })
+    .await;
 
     let Some(OfflineSource::File(path)) = downloads.source("photos", "m3").await.unwrap() else {
         panic!("a plain file");
@@ -384,4 +387,34 @@ async fn a_file_longer_than_the_servers_downloads_again() {
         downloads.offline_file("photos", "m3").unwrap().total,
         Some(3000)
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_listener_hears_on_the_runtime_whoever_calls() {
+    let setup = Setup::new(bytes(3000)).await;
+    let media = setup.media().await;
+    let (heard, outside) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+    let downloads = {
+        let (heard, outside) = (Arc::clone(&heard), Arc::clone(&outside));
+        Downloads::open(setup.copy.clone(), setup.folder(), move |_| {
+            *heard.lock().unwrap() += 1;
+            if tokio::runtime::Handle::try_current().is_err() {
+                *outside.lock().unwrap() += 1;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let id = OfflineId::new("photos", "m3");
+    // From a thread of the app's, outside tokio.
+    let calling = downloads.clone();
+    std::thread::spawn(move || {
+        calling.keep_offline("photos", &media, &film());
+        calling.pause(&id);
+        calling.resume(&id);
+    })
+    .join()
+    .unwrap();
+    until("heard", async || *heard.lock().unwrap() >= 3).await;
+    assert_eq!(*outside.lock().unwrap(), 0, "always on the runtime");
 }

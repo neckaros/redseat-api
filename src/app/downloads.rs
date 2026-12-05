@@ -294,7 +294,7 @@ struct Shared {
     copy: ServerCopy,
     dir: PathBuf,
     runtime: tokio::runtime::Handle,
-    listener: Box<dyn Fn(DownloadsEvent) + Send + Sync>,
+    listener: Arc<dyn Fn(DownloadsEvent) + Send + Sync>,
     state: Mutex<State>,
     /// When the listener last heard of progress alone.
     last_progress: Mutex<Option<Instant>>,
@@ -305,6 +305,15 @@ struct Shared {
     /// Per file in `files/`, held by the download writing it until its last write is
     /// on disk, aborted or not: the next one goes on from the end of that.
     writers: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+}
+
+impl Shared {
+    /// Tells the listener on the runtime, as [`OnDownloads`] promises: never inside
+    /// the app's own call, whatever executor it makes it from.
+    fn tell(&self, event: DownloadsEvent) {
+        let listener = Arc::clone(&self.listener);
+        self.runtime.spawn(async move { listener(event) });
+    }
 }
 
 impl Drop for Shared {
@@ -527,7 +536,7 @@ impl Downloads {
                 copy,
                 dir,
                 runtime: tokio::runtime::Handle::current(),
-                listener: Box::new(listener),
+                listener: Arc::new(listener),
                 state: Mutex::new(State {
                     offline,
                     copies,
@@ -1032,7 +1041,7 @@ impl Downloads {
             ended
         };
         self.save_copies();
-        (self.shared.listener)(DownloadsEvent::CopyEnded(ended));
+        self.shared.tell(DownloadsEvent::CopyEnded(ended));
         self.changed();
     }
 
@@ -1130,7 +1139,7 @@ impl Downloads {
         self.save_offline();
         self.changed();
         if result.is_ok() {
-            (self.shared.listener)(DownloadsEvent::Available(id.clone()));
+            self.shared.tell(DownloadsEvent::Available(id.clone()));
         }
         self.pump();
     }
@@ -1163,7 +1172,7 @@ impl Downloads {
 
     fn changed(&self) {
         *lock(&self.shared.last_progress) = Some(Instant::now());
-        (self.shared.listener)(DownloadsEvent::Changed);
+        self.shared.tell(DownloadsEvent::Changed);
     }
 
     fn save_offline(&self) {
@@ -1196,7 +1205,7 @@ fn progressed(shared: &Weak<Shared>) {
         }
         *last = Some(Instant::now());
     }
-    (shared.listener)(DownloadsEvent::Changed);
+    shared.tell(DownloadsEvent::Changed);
 }
 
 /// The name of a kept file in `files/`: the library and media ids, made safe, with
