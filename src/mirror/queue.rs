@@ -940,13 +940,29 @@ impl Inner {
                     .into_iter())
                 .map(|media| (media.item.id.clone(), media))
                 .collect();
+                // The answer has no relations: the copy's, without what the actions
+                // still waiting did (newest first), so `rebase` makes them again and
+                // finds their undo against what the server has.
+                let waiting: Vec<QueuedAction> = (self.queue.lock().actions.iter())
+                    .filter(|a| a.library == library && !ids.contains(&a.id))
+                    .cloned()
+                    .collect();
                 for answer in answers {
-                    if let Some(media) = stored.get(&answer.id) {
-                        changes.medias.push(MediaItem {
-                            item: answer,
-                            relations: media.relations.clone(),
-                        });
+                    let Some(mut media) = stored.get(&answer.id).cloned() else {
+                        continue;
+                    };
+                    for action in waiting.iter().rev() {
+                        if action.action.target() != (SyncKind::Medias, answer.id.clone()) {
+                            continue;
+                        }
+                        if let Some(undo) = action.undo.as_ref().and_then(Undo::from_json) {
+                            undo.undo_media(&mut media);
+                        }
                     }
+                    changes.medias.push(MediaItem {
+                        item: answer,
+                        relations: media.relations,
+                    });
                 }
             }
             let (mut changed, undos) = self.queue.rebase(library, &mut changes, ids);

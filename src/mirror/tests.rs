@@ -75,7 +75,7 @@ pub(crate) struct FakeServer {
     pub(crate) hold_searches: std::sync::atomic::AtomicBool,
     searches: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<crate::Result<RawEvent>>>>,
     /// The next requests of the user's changes (every method but GET) fail in turn
-    /// with these statuses; 0 is a lost connection.
+    /// with these statuses; 0 is a lost connection, 200 goes through.
     pub(crate) action_errors: Mutex<VecDeque<u16>>,
 }
 
@@ -532,7 +532,8 @@ impl Transport for FakeServer {
         }
         if request.method != crate::transport::Method::Get
             && !request.path.starts_with("/users/")
-            && let Some(status) = self.action_errors.lock().unwrap().pop_front()
+            && let Some(status) =
+                (self.action_errors.lock().unwrap().pop_front()).filter(|status| *status != 200)
         {
             self.state.lock().unwrap().requests.push(request.clone());
             return Err(match status {
@@ -2924,6 +2925,43 @@ async fn a_sync_page_older_than_a_media_progress_keeps_it() {
     let m1 = mirror.media(lib(), "m1").await.unwrap().unwrap().item;
     assert_eq!(m1.modified, Some(1000), "the server's change is in");
     assert_eq!(m1.progress, Some(42), "and the user's progress stays");
+}
+
+#[tokio::test]
+async fn a_change_sent_keeps_the_undo_of_the_next_ones_of_its_media() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    // The rename goes, the tag after it is refused: discarding the tag takes it away.
+    // Connected all along: no sync reads the media again meanwhile.
+    setup.fake.action_errors.lock().unwrap().extend([200, 403]);
+    let actions = vec![
+        Action::MediaRename {
+            media: "m3".into(),
+            name: "x".into(),
+        },
+        Action::MediaAddTags {
+            media: "m3".into(),
+            tags: vec![reference("cats")],
+        },
+    ];
+    mirror.queue(lib(), actions).await.unwrap();
+    until("the tag is refused", async || {
+        mirror.pending(None).failed == 1
+    })
+    .await;
+    let m3 = mirror.media(lib(), "m3").await.unwrap().unwrap();
+    assert_eq!(
+        (m3.item.name.as_str(), tag_ids(&m3)),
+        ("x", vec!["cats".to_owned()])
+    );
+
+    let refused = mirror.actions(None)[0].id;
+    mirror.discard(refused).await.unwrap();
+    let m3 = mirror.media(lib(), "m3").await.unwrap().unwrap();
+    assert_eq!((m3.item.name.as_str(), tag_ids(&m3)), ("x", vec![]));
 }
 
 #[tokio::test]
