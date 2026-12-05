@@ -247,6 +247,8 @@ pub(crate) struct Inner {
     queue_changed: Notify,
     /// Wakes [`Mirror::wait_idle`].
     idle: Notify,
+    /// The user's own watched and progress changes, so a refresh never writes over one.
+    viewing: viewing::ViewingWrites,
 }
 
 #[derive(Default)]
@@ -359,6 +361,7 @@ impl Mirror {
             }),
             queue_changed: Notify::new(),
             idle: Notify::new(),
+            viewing: Default::default(),
         });
         Ok(Mirror {
             _owner: Arc::new(Owner(inner.clone())),

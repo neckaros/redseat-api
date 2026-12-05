@@ -44,6 +44,9 @@ pub(crate) struct FakeServer {
     state: Mutex<FakeState>,
     pub(crate) gate: tokio::sync::Mutex<()>,
     pub(crate) gated: Mutex<Option<String>>,
+    /// Requests of this path are answered at once but returned once the gate opens:
+    /// an answer that is old when it arrives.
+    late: Mutex<Option<String>>,
     /// The next requests of a library that fail (library, how many).
     failing: Mutex<Option<(String, usize)>>,
     /// `subscribe` never answers.
@@ -342,6 +345,12 @@ impl Transport for FakeServer {
                 *left -= 1;
                 return Err(crate::Error::from_status(503, Some(&request.path), b""));
             }
+        }
+        let late = self.late.lock().unwrap().clone();
+        if late.as_deref() == Some(request.path.as_str()) {
+            let answer = self.answer(&request);
+            let _open = self.gate.lock().await;
+            return answer;
         }
         let gated = self.gated.lock().unwrap().clone();
         let library = request.path.split('/').nth(2).map(str::to_owned);
@@ -1993,6 +2002,39 @@ async fn a_write_never_lowers_a_rows_generation() {
             .unwrap();
         assert_eq!(generation(), synced_at);
     }
+}
+
+#[tokio::test]
+async fn a_refresh_never_writes_over_a_change_made_meanwhile() {
+    let setup = setup(vec![catalog_library("movies")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    // The refresh reads the movies before the film is marked watched, and gets them
+    // after.
+    *setup.fake.late.lock().unwrap() = Some("/libraries/lib/movies".into());
+    let gate = setup.fake.gate.lock().await;
+    setup.fake.clear_requests();
+    let refresh = tokio::spawn({
+        let mirror = mirror.clone();
+        async move { mirror.refresh_viewing("lib").await }
+    });
+    until("the refresh reads", async || {
+        let requests = setup.fake.requests();
+        requests.iter().any(|r| r.path == "/libraries/lib/movies")
+    })
+    .await;
+    mirror.set_movie_watched(lib(), "film", true).await.unwrap();
+    drop(gate);
+    refresh.await.unwrap().unwrap();
+
+    let film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
+    assert!(film.watched.is_some(), "the old page was read again");
+    let reads = (setup.fake.requests().iter())
+        .filter(|r| r.path == "/libraries/lib/movies")
+        .count();
+    assert_eq!(reads, 2);
 }
 
 #[tokio::test]
