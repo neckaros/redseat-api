@@ -22,11 +22,11 @@ use crate::transport::{Request, Response};
 const BLOCK: u64 = 16;
 
 /// Reads the plaintext of an encrypted media by ranges. Get one with
-/// [`LibraryApi::open_encrypted_media`]. Cheap to clone.
+/// [`LibraryApi::open_encrypted_media`], or for a file kept on this device with
+/// [`Downloads::source`](crate::app::downloads::Downloads::source). Cheap to clone.
 #[derive(Clone)]
 pub struct EncryptedMediaReader {
-    library: LibraryApi,
-    media_id: String,
+    source: DataSource,
     key: Key,
     iv: Iv,
     /// Bytes of encrypted data, a multiple of 16.
@@ -35,11 +35,34 @@ pub struct EncryptedMediaReader {
     len: u64,
 }
 
+/// Where the encrypted data is read: from the server by range requests, or from a
+/// file holding the data part as the server serves it (a download kept offline).
+// One per reader: its size does not matter.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
+enum DataSource {
+    Server {
+        library: LibraryApi,
+        media_id: String,
+    },
+    /// Read on `runtime`'s blocking threads, so any executor can await the reader.
+    #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
+    File {
+        path: std::path::PathBuf,
+        runtime: tokio::runtime::Handle,
+    },
+}
+
 impl std::fmt::Debug for EncryptedMediaReader {
     // Never print the key.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let source = match &self.source {
+            DataSource::Server { media_id, .. } => media_id.clone(),
+            #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
+            DataSource::File { path, .. } => path.display().to_string(),
+        };
         f.debug_struct("EncryptedMediaReader")
-            .field("media_id", &self.media_id)
+            .field("source", &source)
             .field("len", &self.len)
             .finish_non_exhaustive()
     }
@@ -126,9 +149,25 @@ impl EncryptedMediaReader {
         iv: Iv,
         size: Option<u64>,
     ) -> Result<Self> {
+        let source = DataSource::Server { library, media_id };
+        Self::open_source(source, key, iv, size).await
+    }
+
+    /// The data part of an encrypted media in a file of this device, as the server
+    /// serves it by ranges, read on `runtime`.
+    #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
+    pub(crate) async fn open_file(
+        path: std::path::PathBuf,
+        runtime: tokio::runtime::Handle,
+        key: Key,
+        iv: Iv,
+    ) -> Result<Self> {
+        Self::open_source(DataSource::File { path, runtime }, key, iv, None).await
+    }
+
+    async fn open_source(source: DataSource, key: Key, iv: Iv, size: Option<u64>) -> Result<Self> {
         let mut reader = EncryptedMediaReader {
-            library,
-            media_id,
+            source,
             key,
             iv,
             data_len: 0,
@@ -202,9 +241,20 @@ impl EncryptedMediaReader {
 
     /// Fetches a range of the encrypted data; returns it and the data size.
     async fn fetch(&self, range: DataRange) -> Result<(Vec<u8>, u64)> {
-        let request =
-            Request::get(self.library.media_path(&self.media_id)).header("Range", range.header());
-        let response = self.library.client().request(request).await?;
+        let (library, media_id) = match &self.source {
+            DataSource::Server { library, media_id } => (library, media_id),
+            #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
+            DataSource::File { path, runtime } => {
+                let path = path.clone();
+                return (runtime.spawn_blocking(move || read_file_range(&path, range)))
+                    .await
+                    .map_err(|error| Error::Storage {
+                        message: format!("cannot read the downloaded file: {error}"),
+                    })?;
+            }
+        };
+        let request = Request::get(library.media_path(media_id)).header("Range", range.header());
+        let response = library.client().request(request).await?;
         // An older server ignores the range and sends the whole data.
         let total = match (response.status, content_range_total(&response)) {
             (206, Some(total)) => total,
@@ -217,6 +267,29 @@ impl EncryptedMediaReader {
         };
         Ok((response.body, total))
     }
+}
+
+/// A range of a file holding encrypted data, and the file's size.
+#[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
+fn read_file_range(path: &std::path::Path, range: DataRange) -> Result<(Vec<u8>, u64)> {
+    use std::io::{Read as _, Seek as _};
+    let storage = |error: std::io::Error| Error::Storage {
+        message: format!("cannot read the downloaded file: {error}"),
+    };
+    let mut file = std::fs::File::open(path).map_err(storage)?;
+    let total = file.metadata().map_err(storage)?.len();
+    let (start, end) = match range {
+        DataRange::Bytes(start, end) => (start, end.min(total.saturating_sub(1))),
+        DataRange::Suffix(count) => (total.saturating_sub(count), total.saturating_sub(1)),
+    };
+    if total == 0 || start > end {
+        return Ok((Vec::new(), total));
+    }
+    file.seek(std::io::SeekFrom::Start(start))
+        .map_err(storage)?;
+    let mut bytes = vec![0; (end - start + 1) as usize];
+    file.read_exact(&mut bytes).map_err(storage)?;
+    Ok((bytes, total))
 }
 
 #[cfg(test)]
@@ -356,6 +429,37 @@ mod tests {
                 first_read.headers
             );
         }
+    }
+
+    /// A download kept offline holds the data part as the server serves it.
+    #[cfg(feature = "mirror")]
+    #[tokio::test]
+    async fn reads_a_downloaded_file_by_ranges() {
+        let key = redseat_crypto::derive_key("secret");
+        let iv = redseat_crypto::random_iv().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "redseat-encrypted-file-{}-{}",
+            std::process::id(),
+            crate::client::now_ms()
+        ));
+        for size in [1usize, 16, 17, 1000] {
+            let plain: Vec<u8> = (0..size).map(|i| (i * 7 % 251) as u8).collect();
+            std::fs::write(&path, encrypted_data(&key, &iv, &plain)).unwrap();
+            let reader = super::EncryptedMediaReader::open_file(
+                path.clone(),
+                tokio::runtime::Handle::current(),
+                key,
+                iv,
+            )
+            .await
+            .unwrap();
+            assert_eq!(reader.len(), size as u64);
+            assert_eq!(reader.read_at(0, size).await.unwrap(), plain);
+            let middle = reader.read_at(size as u64 / 2, 20).await.unwrap();
+            let end = (size / 2 + 20).min(size);
+            assert_eq!(middle, plain[size / 2..end]);
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[tokio::test]

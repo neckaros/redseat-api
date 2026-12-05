@@ -446,6 +446,11 @@ impl ServerCopy {
         }
     }
 
+    /// The runtime the copy's background work runs on.
+    pub(crate) fn runtime(&self) -> Arc<dyn Runtime> {
+        Arc::clone(&self.shared.runtime)
+    }
+
     /// The copy itself, for what this does not cover (passphrases, thumbnails, hidden
     /// libraries...).
     pub fn mirror(&self) -> &Mirror {
