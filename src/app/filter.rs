@@ -1,6 +1,8 @@
 //! What a library's grid shows: its order ([`Sorting`]) and its filters
 //! ([`MediaFilter`]), as a user sets them, turned into a [`MediaQuery`] by
 //! [`MediaFilter::query`], and the wording of their tokens ([`MediaFilter::tokens`]).
+//! A search field offers people, tags and series as the user types ([`suggestions`],
+//! matched by [`match_rank`] without case or accents).
 //!
 //! An app keeps these values and draws their controls; it never builds a query itself.
 //! Ranges here are inclusive and in the user's units (megabytes, minutes, local days,
@@ -174,6 +176,86 @@ pub enum Relation {
 pub struct NamedRelation {
     pub relation: Relation,
     pub name: String,
+}
+
+/// Text as searches compare it: lower case, Latin letters without their accents
+/// ("Élodie" reads "elodie"), so typing without accents finds names with them.
+pub fn fold(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+            'ď' | 'đ' => 'd',
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+            'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+            'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+            'ł' | 'ľ' | 'ĺ' | 'ļ' => 'l',
+            'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
+            'ŕ' | 'ř' => 'r',
+            'ś' | 'ŝ' | 'ş' | 'š' => 's',
+            'ţ' | 'ť' => 't',
+            'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+            'ý' | 'ÿ' => 'y',
+            'ź' | 'ż' | 'ž' => 'z',
+            c => c,
+        })
+        .collect()
+}
+
+/// How well a name matches what was typed, folded both ([`fold`]): 0 when the name
+/// starts with it, 1 when a word of it does, 2 when it is anywhere else; `None` when
+/// it is not in the name or nothing was typed.
+pub fn match_rank(name: &str, typed: &str) -> Option<u8> {
+    let typed = fold(typed.trim());
+    if typed.is_empty() {
+        return None;
+    }
+    let name = fold(name);
+    (name.match_indices(&typed))
+        .map(|(at, _)| match name[..at].chars().next_back() {
+            None => 0,
+            Some(before) if !before.is_alphanumeric() => 1,
+            Some(_) => 2,
+        })
+        .min()
+}
+
+/// What a search field offers for what was typed: the people, tags and series among
+/// `choices` whose name matches ([`match_rank`]), `per_kind` of each at most, people
+/// first, then tags, then series, the best match first in each (then by name). The
+/// ones already `picked` are left out.
+pub fn suggestions(
+    typed: &str,
+    choices: &[NamedRelation],
+    picked: &[NamedRelation],
+    per_kind: usize,
+) -> Vec<NamedRelation> {
+    let mut found: Vec<(&NamedRelation, u8, String)> = (choices.iter())
+        .filter(|choice| !picked.iter().any(|p| p.relation == choice.relation))
+        .filter_map(|choice| {
+            let rank = match_rank(&choice.name, typed)?;
+            Some((choice, rank, fold(&choice.name)))
+        })
+        .collect();
+    let kind = |relation: &Relation| match relation {
+        Relation::Person(_) => 0,
+        Relation::Tag(_) => 1,
+        Relation::Serie(_) => 2,
+    };
+    found.sort_by(|(a, rank_a, name_a), (b, rank_b, name_b)| {
+        (kind(&a.relation), rank_a, name_a).cmp(&(kind(&b.relation), rank_b, name_b))
+    });
+    let mut taken = [0; 3];
+    (found.into_iter())
+        .filter(|(choice, _, _)| {
+            let count = &mut taken[kind(&choice.relation)];
+            *count += 1;
+            *count <= per_kind
+        })
+        .map(|(choice, _, _)| choice.clone())
+        .collect()
 }
 
 /// Local days, both included; either end may be open.
@@ -433,7 +515,8 @@ mod tests {
 
     use super::{
         Bounds, DEFAULT_TAG_CONFIDENCE, DayRange, KindFilter, MAX_RATING, MediaFilter,
-        NamedRelation, Relation, SortKey, Sorting, Token, utc_day_start,
+        NamedRelation, Relation, SortKey, Sorting, Token, fold, match_rank, suggestions,
+        utc_day_start,
     };
     use crate::types::media::{FileType, RsSort, SqlOrder};
 
@@ -591,6 +674,59 @@ mod tests {
             (Some(59), Some(121))
         );
         assert_eq!(filter.tokens()[0].1, "Size 1–2 MB");
+    }
+
+    #[test]
+    fn names_match_without_case_or_accents() {
+        assert_eq!(fold("Élodie ÇA Ñu"), "elodie ca nu");
+        // The name's start, a word's start, elsewhere.
+        assert_eq!(match_rank("Arnaud", "arn"), Some(0));
+        assert_eq!(match_rank("Jean-Arnaud", "arn"), Some(1));
+        assert_eq!(match_rank("Bernard", "rna"), Some(2));
+        assert_eq!(match_rank("Ma Arnaud", "  ARN "), Some(1));
+        assert_eq!(match_rank("Hélène", "helene"), Some(0));
+        assert_eq!(match_rank("Arnaud", "bob"), None);
+        assert_eq!(match_rank("Arnaud", "  "), None);
+    }
+
+    #[test]
+    fn suggestions_go_by_kind_then_match() {
+        let choices = [
+            named(Relation::Serie("s1".into()), "Arnold's trip"),
+            named(Relation::Tag("t1".into()), "Barnyard"),
+            named(Relation::Person("p1".into()), "Barnabé"),
+            named(Relation::Person("p2".into()), "Jean Arnaud"),
+            named(Relation::Person("p3".into()), "Arnaud"),
+            named(Relation::Person("p4".into()), "Alice"),
+            named(Relation::Tag("t2".into()), "Arnhem"),
+        ];
+        let names = |found: Vec<NamedRelation>| -> Vec<String> {
+            found.into_iter().map(|n| n.name).collect()
+        };
+        assert_eq!(
+            names(suggestions("arn", &choices, &[], 5)),
+            [
+                "Arnaud",
+                "Jean Arnaud",
+                "Barnabé",
+                "Arnhem",
+                "Barnyard",
+                "Arnold's trip"
+            ]
+        );
+        // At most two of each kind, without the ones picked.
+        let picked = [named(Relation::Person("p3".into()), "Arnaud")];
+        assert_eq!(
+            names(suggestions("arn", &choices, &picked, 2)),
+            [
+                "Jean Arnaud",
+                "Barnabé",
+                "Arnhem",
+                "Barnyard",
+                "Arnold's trip"
+            ]
+        );
+        assert!(suggestions("", &choices, &[], 5).is_empty());
     }
 
     #[test]

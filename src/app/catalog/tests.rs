@@ -3,13 +3,15 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    Catalog, Playable, ShelfKind, ShelfStyle, TitleSort, WatchedFilter, movie_page, next_episode,
-    show_page,
+    Catalog, Playable, ShelfKind, ShelfStyle, TitleSearch, TitleSort, WatchedFilter, movie_page,
+    next_episode, show_page,
 };
+use crate::app::filter::{NamedRelation, Relation, Token};
 use crate::mirror::{EpisodeSpan, FileLinks};
 use crate::types::episode::Episode;
 use crate::types::media::MediaItemReference;
 use crate::types::movie::Movie;
+use crate::types::person::{Person, PersonWithRoles};
 use crate::types::serie::Serie;
 use crate::types::tag::Tag;
 use crate::types::{ItemWithRelations, Relations};
@@ -224,6 +226,114 @@ fn every_title_in_its_order_and_by_what_was_watched() {
     let tile = &catalog.titles(TitleSort::Name, WatchedFilter::All)[0];
     assert!(tile.watched && !tile.available);
     assert_eq!(tile.subtitle, "2020");
+}
+
+/// A movie with genres and a cast.
+fn with_cast(movie: Movie, tags: &[&str], cast: &[(&str, &str)]) -> ItemWithRelations<Movie> {
+    let mut item = with_tags(movie, tags);
+    if let Some(relations) = &mut item.relations {
+        relations.people_details = Some(
+            (cast.iter())
+                .map(|(id, name)| PersonWithRoles {
+                    person: Person {
+                        id: (*id).into(),
+                        name: (*name).into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .collect(),
+        );
+    }
+    item
+}
+
+#[test]
+fn a_search_finds_titles_by_name_genre_and_person() {
+    let mut heat = movie("heat", 1);
+    heat.name = "Heat".into();
+    let mut amelie = movie("amelie", 2);
+    amelie.name = "Le Fabuleux Destin d'Amélie Poulain".into();
+    let mut ronin = movie("ronin", 3);
+    ronin.name = "Ronin".into();
+    let catalog = Catalog::movies(
+        vec![
+            with_cast(
+                heat,
+                &["crime"],
+                &[("deniro", "Robert De Niro"), ("pacino", "Al Pacino")],
+            ),
+            with_cast(amelie, &["comedy"], &[("tautou", "Audrey Tautou")]),
+            with_cast(ronin, &["crime"], &[("deniro", "Robert De Niro")]),
+        ],
+        &[
+            tag("crime", "Crime"),
+            tag("comedy", "Comedy"),
+            tag("unused", "Crimea"),
+        ],
+        FileLinks::default(),
+        NOW,
+    );
+    let ids = |search: &TitleSearch| -> Vec<String> {
+        (catalog
+            .search(TitleSort::Name, WatchedFilter::All, search)
+            .into_iter())
+        .map(|t| t.title.id().to_owned())
+        .collect()
+    };
+    let named = |relation: Relation, name: &str| NamedRelation {
+        relation,
+        name: name.into(),
+    };
+    // A text without case or accents.
+    let text = TitleSearch {
+        text: " AMELIE ".into(),
+        ..Default::default()
+    };
+    assert_eq!(ids(&text), ["amelie"]);
+    // A genre and a person, both.
+    let crime = named(Relation::Tag("crime".into()), "Crime");
+    let pacino = named(Relation::Person("pacino".into()), "Al Pacino");
+    let search = TitleSearch {
+        relations: vec![crime.clone()],
+        ..Default::default()
+    };
+    assert_eq!(ids(&search), ["heat", "ronin"]);
+    let mut search = TitleSearch {
+        relations: vec![crime.clone(), pacino.clone()],
+        ..Default::default()
+    };
+    assert_eq!(ids(&search), ["heat"]);
+    assert_eq!(
+        search.tokens(),
+        [
+            (Token::Relation(crime.relation.clone()), "Crime".to_owned()),
+            (
+                Token::Relation(pacino.relation.clone()),
+                "Al Pacino".to_owned()
+            ),
+        ]
+    );
+    search.remove(&Token::Relation(pacino.relation.clone()));
+    assert_eq!(search.relations, std::slice::from_ref(&crime));
+    assert!(TitleSearch::default().is_empty());
+
+    // Suggestions: the people, then the genres the titles have (not "Crimea"), the
+    // ones picked left out.
+    let names =
+        |found: Vec<NamedRelation>| -> Vec<String> { found.into_iter().map(|n| n.name).collect() };
+    assert_eq!(names(catalog.suggestions("cri", &[], 5)), ["Crime"]);
+    assert_eq!(
+        names(catalog.suggestions("ro", &[], 5)),
+        ["Robert De Niro"],
+        "titles are searched as text, not suggested"
+    );
+    assert_eq!(names(catalog.suggestions("au", &[], 5)), ["Audrey Tautou"]);
+    assert!(catalog.suggestions("crime", &[crime], 5).is_empty());
+    assert_eq!(
+        catalog.person("pacino").map(|p| p.name.as_str()),
+        Some("Al Pacino")
+    );
 }
 
 #[test]
