@@ -22,10 +22,12 @@ use crate::types::ItemWithRelations;
 use crate::types::episode::Episode;
 use crate::types::media::FileType;
 use crate::types::movie::Movie;
+use crate::types::person::Person;
 use crate::types::serie::{Serie, SerieStatus};
 use crate::types::tag::Tag;
 
 use super::ServerCopy;
+use super::filter::{self, NamedRelation, Relation, Token};
 use super::text;
 use crate::client::now_ms;
 use crate::error::Result;
@@ -292,12 +294,54 @@ impl WatchedFilter {
     }
 }
 
+/// What the user searched among every title: a text in their names, and genres or
+/// people each title must have. The default finds every title.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TitleSearch {
+    /// Searched in the titles' names, without case or accents ([`filter::fold`]).
+    pub text: String,
+    /// Each must match: a genre ([`Relation::Tag`]) or someone in the cast or crew
+    /// ([`Relation::Person`]).
+    pub relations: Vec<NamedRelation>,
+}
+
+impl TitleSearch {
+    /// Whether it finds every title: no token.
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.relations.is_empty()
+    }
+
+    /// What is searched, each with what its removable token reads: the text, then
+    /// the genres and people in the order picked.
+    pub fn tokens(&self) -> Vec<(Token, String)> {
+        let text = self.text.trim();
+        let text = (!text.is_empty()).then(|| (Token::Text, format!("“{text}”")));
+        (text.into_iter())
+            .chain(
+                (self.relations.iter())
+                    .map(|named| (Token::Relation(named.relation.clone()), named.name.clone())),
+            )
+            .collect()
+    }
+
+    /// Removes what a token shows.
+    pub fn remove(&mut self, token: &Token) {
+        match token {
+            Token::Text => self.text.clear(),
+            Token::Relation(relation) => self.relations.retain(|r| &r.relation != relation),
+            _ => {}
+        }
+    }
+}
+
 /// A title of a catalog, with what its screens need.
 #[derive(Debug, Clone)]
 struct Entry {
     title: Title,
     /// Its tags' ids: its genres.
     genres: Vec<String>,
+    /// The ids of its cast and crew.
+    people: Vec<String>,
     /// A file can be played: a movie with a media, a show with an episode's.
     available: bool,
     /// A show's episodes in order, specials (season 0) last.
@@ -311,6 +355,8 @@ pub struct Catalog {
     entries: Vec<Entry>,
     /// Tag names by id.
     genres: HashMap<String, String>,
+    /// The cast and crew of its titles, by id.
+    people: HashMap<String, Person>,
     links: FileLinks,
     /// When it was read, in Unix milliseconds: what aired and what is recent.
     now: i64,
@@ -324,16 +370,18 @@ impl Catalog {
         links: FileLinks,
         now: i64,
     ) -> Catalog {
+        let people = cast(movies.iter().map(|movie| movie.relations.as_ref()));
         let entries = movies
             .into_iter()
             .map(|movie| Entry {
                 genres: tag_ids(movie.relations.as_ref()),
+                people: person_ids(movie.relations.as_ref()),
                 available: links.movies.contains(&movie.item.id),
                 title: Title::Movie(movie.item),
                 episodes: Vec::new(),
             })
             .collect();
-        Catalog::new(CatalogKind::Movies, entries, tags, links, now)
+        Catalog::new(CatalogKind::Movies, entries, tags, links, now).with_people(people)
     }
 
     /// A catalog of shows with their episodes (of every show, in any order).
@@ -351,6 +399,7 @@ impl Catalog {
                 .or_default()
                 .push(episode);
         }
+        let people = cast(series.iter().map(|serie| serie.relations.as_ref()));
         let entries = series
             .into_iter()
             .map(|serie| {
@@ -358,7 +407,12 @@ impl Catalog {
                 show_entry(serie, episodes, &links)
             })
             .collect();
-        Catalog::new(CatalogKind::Shows, entries, tags, links, now)
+        Catalog::new(CatalogKind::Shows, entries, tags, links, now).with_people(people)
+    }
+
+    fn with_people(mut self, people: HashMap<String, Person>) -> Catalog {
+        self.people = people;
+        self
     }
 
     fn new(
@@ -375,6 +429,7 @@ impl Catalog {
             kind,
             entries,
             genres,
+            people: HashMap::new(),
             links,
             now,
         }
@@ -403,11 +458,30 @@ impl Catalog {
 
     /// Every title matching `filter`, in `order`, as poster tiles.
     pub fn titles(&self, order: TitleSort, filter: WatchedFilter) -> Vec<Tile> {
+        self.search(order, filter, &TitleSearch::default())
+    }
+
+    /// The titles matching `filter` and `search`, in `order`, as poster tiles.
+    pub fn search(
+        &self,
+        order: TitleSort,
+        filter: WatchedFilter,
+        search: &TitleSearch,
+    ) -> Vec<Tile> {
+        let text = filter::fold(search.text.trim());
         let mut entries: Vec<&Entry> = (self.entries.iter())
             .filter(|entry| match filter {
                 WatchedFilter::All => true,
                 WatchedFilter::Unwatched => !self.finished(entry),
                 WatchedFilter::Watched => self.finished(entry),
+            })
+            .filter(|entry| text.is_empty() || filter::fold(entry.title.name()).contains(&text))
+            .filter(|entry| {
+                (search.relations.iter()).all(|named| match &named.relation {
+                    Relation::Tag(id) => entry.genres.contains(id),
+                    Relation::Person(id) => entry.people.contains(id),
+                    Relation::Serie(_) => false,
+                })
             })
             .collect();
         let name = |entry: &&Entry| entry.title.name().to_lowercase();
@@ -433,6 +507,43 @@ impl Catalog {
             }),
         }
         entries.into_iter().map(|e| self.poster(e)).collect()
+    }
+
+    /// What a search field offers for what was typed: the genres and the people of
+    /// these titles whose name matches, `per_kind` of each at most, people first, the
+    /// ones already `picked` left out ([`filter::suggestions`]).
+    pub fn suggestions(
+        &self,
+        typed: &str,
+        picked: &[NamedRelation],
+        per_kind: usize,
+    ) -> Vec<NamedRelation> {
+        let mut genres = HashSet::new();
+        let mut people = HashSet::new();
+        for entry in &self.entries {
+            genres.extend(entry.genres.iter());
+            people.extend(entry.people.iter());
+        }
+        let genres = (genres.into_iter()).filter_map(|id| {
+            Some(NamedRelation {
+                relation: Relation::Tag(id.clone()),
+                name: self.genres.get(id)?.clone(),
+            })
+        });
+        let people = (people.into_iter()).filter_map(|id| {
+            Some(NamedRelation {
+                relation: Relation::Person(id.clone()),
+                name: self.people.get(id)?.name.clone(),
+            })
+        });
+        let choices: Vec<NamedRelation> = genres.chain(people).collect();
+        filter::suggestions(typed, &choices, picked, per_kind)
+    }
+
+    /// Someone in the cast or crew of these titles: their portrait for a suggestion
+    /// or a token.
+    pub fn person(&self, id: &str) -> Option<&Person> {
+        self.people.get(id)
     }
 
     /// Whether the user watched it all: a movie marked watched, a show whose aired
@@ -965,6 +1076,7 @@ fn show_entry(
     let available = (episodes.iter()).any(|e| links.has_episode(&e.serie, e.season, e.number));
     Entry {
         genres: tag_ids(serie.relations.as_ref()),
+        people: person_ids(serie.relations.as_ref()),
         available,
         title: Title::Show(serie.item),
         episodes,
@@ -1003,6 +1115,29 @@ pub fn next_episode<'a>(regular: &[&'a Episode]) -> Option<&'a Episode> {
             .copied(),
         None => regular.first().copied(),
     }
+}
+
+/// The ids of a title's cast and crew, with or without their details.
+fn person_ids(relations: Option<&crate::types::Relations>) -> Vec<String> {
+    let Some(relations) = relations else {
+        return Vec::new();
+    };
+    let detailed = (relations.people_details.iter().flatten()).map(|p| &p.person.id);
+    let referenced = (relations.people.iter().flatten()).map(|p| &p.id);
+    let mut ids: Vec<String> = detailed.chain(referenced).cloned().collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// The cast and crew the titles' details name, by id.
+fn cast<'a>(
+    relations: impl Iterator<Item = Option<&'a crate::types::Relations>>,
+) -> HashMap<String, Person> {
+    (relations.flatten())
+        .flat_map(|r| r.people_details.iter().flatten())
+        .map(|credit| (credit.person.id.clone(), credit.person.clone()))
+        .collect()
 }
 
 fn tag_ids(relations: Option<&crate::types::Relations>) -> Vec<String> {
