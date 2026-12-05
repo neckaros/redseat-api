@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use super::actions::Undo;
 use super::store::{Changes, ItemIds, Removal, SyncKind, SyncState, ThumbRecord, Written};
 use super::{Inner, LibrarySyncState, MirrorEvent, OVERLAP_MS, PAGE_SIZE, SyncProgress};
 use crate::client::now_ms;
@@ -524,6 +525,20 @@ impl Inner {
                             self.store.media(&message.library, &media.item.id).await?
                         {
                             media.relations = stored.relations;
+                            // Without what the actions waiting did: `rebase` makes it
+                            // again.
+                            let (library, id) = (&message.library, media.item.id.clone());
+                            (self.queue).undo_waiting(
+                                library,
+                                SyncKind::Medias,
+                                &id,
+                                &[],
+                                |undo| {
+                                    if matches!(undo, Undo::Relations(_)) {
+                                        undo.undo_media(&mut media)
+                                    }
+                                },
+                            );
                         }
                         catch_up = true;
                     }

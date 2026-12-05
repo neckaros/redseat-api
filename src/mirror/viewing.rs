@@ -11,7 +11,7 @@ use std::sync::{Mutex, PoisonError};
 
 use serde::de::DeserializeOwned;
 
-use super::actions::Action;
+use super::actions::{Action, Undo};
 use super::store::{Changes, FileLinks, SyncKind, Written};
 use super::sync::{PAGE_OVERLAP, fetch_page};
 use super::{Inner, Mirror, PAGE_SIZE, not_connected};
@@ -145,6 +145,16 @@ impl Inner {
                     media.item.progress = stored.progress;
                 }
             }
+            // The copy's progress without the actions waiting: `rebase` makes them
+            // again. The page's other fields are the server's.
+            for media in &mut changes.medias {
+                let id = media.item.id.clone();
+                (self.queue).undo_waiting(library, SyncKind::Medias, &id, &[], |undo| {
+                    if matches!(undo, Undo::MediaProgress(_)) {
+                        undo.undo_media(media)
+                    }
+                });
+            }
         }
         if !changes.movies.is_empty() {
             let ids = changes.movies.iter().map(|m| m.item.id.clone()).collect();
@@ -160,6 +170,10 @@ impl Inner {
                     movie.item.progress = stored.progress;
                     movie.item.progress_modified = stored.progress_modified;
                 }
+                let id = movie.item.id.clone();
+                (self.queue).undo_waiting(library, SyncKind::Movies, &id, &[], |undo| {
+                    undo.undo_movie(&mut movie.item)
+                });
             }
         }
         if !changes.episodes.is_empty() {
@@ -176,6 +190,10 @@ impl Inner {
                     episode.progress = stored.progress;
                     episode.progress_modified = stored.progress_modified;
                 }
+                let id = episode.id();
+                (self.queue).undo_waiting(library, SyncKind::Episodes, &id, &[], |undo| {
+                    undo.undo_episode(episode)
+                });
             }
         }
         Ok(())

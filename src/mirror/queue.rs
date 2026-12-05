@@ -133,6 +133,32 @@ impl Queue {
         changed
     }
 
+    /// Takes out of an item read from the copy what the actions waiting on it did, the
+    /// newest first, but those `sent` (the server has them): for the copy's values
+    /// that stand in for the server's in what it sent (relations an event or an answer
+    /// leaves out, the values `keep_viewing` keeps), so `rebase` makes the actions
+    /// again and finds their undo against what the server has.
+    pub(super) fn undo_waiting(
+        &self,
+        library: &str,
+        kind: SyncKind,
+        id: &str,
+        sent: &[i64],
+        mut undo: impl FnMut(Undo),
+    ) {
+        let state = self.lock();
+        let waiting = (state.actions.iter().rev()).filter(|a| {
+            a.library == library
+                && !sent.contains(&a.id)
+                && a.action.target() == (kind, id.to_owned())
+        });
+        for action in waiting {
+            if let Some(value) = action.undo.as_ref().and_then(Undo::from_json) {
+                undo(value);
+            }
+        }
+    }
+
     /// Drops from a page read from the server since `started` the medias it deleted
     /// for this app after: the page is older than the deletion.
     pub(super) fn drop_deleted(&self, library: &str, changes: &mut Changes, started: u64) {
@@ -941,24 +967,14 @@ impl Inner {
                 .map(|media| (media.item.id.clone(), media))
                 .collect();
                 // The answer has no relations: the copy's, without what the actions
-                // still waiting did (newest first), so `rebase` makes them again and
-                // finds their undo against what the server has.
-                let waiting: Vec<QueuedAction> = (self.queue.lock().actions.iter())
-                    .filter(|a| a.library == library && !ids.contains(&a.id))
-                    .cloned()
-                    .collect();
+                // still waiting did.
                 for answer in answers {
                     let Some(mut media) = stored.get(&answer.id).cloned() else {
                         continue;
                     };
-                    for action in waiting.iter().rev() {
-                        if action.action.target() != (SyncKind::Medias, answer.id.clone()) {
-                            continue;
-                        }
-                        if let Some(undo) = action.undo.as_ref().and_then(Undo::from_json) {
-                            undo.undo_media(&mut media);
-                        }
-                    }
+                    (self.queue).undo_waiting(library, SyncKind::Medias, &answer.id, ids, |undo| {
+                        undo.undo_media(&mut media)
+                    });
                     changes.medias.push(MediaItem {
                         item: answer,
                         relations: media.relations,

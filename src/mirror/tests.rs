@@ -2965,6 +2965,95 @@ async fn a_change_sent_keeps_the_undo_of_the_next_ones_of_its_media() {
 }
 
 #[tokio::test]
+async fn a_refused_progress_kept_from_an_older_page_is_discarded_back() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    // The sync reads the media before the progress, which the server refuses, and
+    // gets it after.
+    setup
+        .fake
+        .edit("lib", |l| l.medias[0]["modified"] = json!(1000));
+    *setup.fake.late.lock().unwrap() = Some("/libraries/lib/medias".into());
+    let gate = setup.fake.gate.lock().await;
+    setup.fake.clear_requests();
+    let sync = tokio::spawn({
+        let mirror = mirror.clone();
+        async move { sync_again(&mirror, "lib").await }
+    });
+    until("the sync reads the medias", async || {
+        let requests = setup.fake.requests();
+        requests.iter().any(|r| r.path == "/libraries/lib/medias")
+    })
+    .await;
+    setup.fake.action_errors.lock().unwrap().extend([403]);
+    let progress = Action::MediaProgress {
+        media: "m1".into(),
+        progress: 42,
+    };
+    mirror.queue(lib(), vec![progress]).await.unwrap();
+    until("the progress is refused", async || {
+        mirror.pending(None).failed == 1
+    })
+    .await;
+    drop(gate);
+    sync.await.unwrap();
+    let m1 = mirror.media(lib(), "m1").await.unwrap().unwrap().item;
+    assert_eq!((m1.modified, m1.progress), (Some(1000), Some(42)));
+
+    let refused = mirror.actions(None)[0].id;
+    mirror.discard(refused).await.unwrap();
+    let m1 = mirror.media(lib(), "m1").await.unwrap().unwrap().item;
+    assert_eq!(m1.progress, None);
+}
+
+#[tokio::test]
+async fn a_live_event_without_relations_keeps_a_waiting_tags_undo() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    until("the event stream", async || setup.fake.has_event_stream()).await;
+
+    setup.fake.action_errors.lock().unwrap().extend([403]);
+    let tag = Action::MediaAddTags {
+        media: "m3".into(),
+        tags: vec![reference("cats")],
+    };
+    mirror.queue(lib(), vec![tag]).await.unwrap();
+    until("the tag is refused", async || {
+        mirror.pending(None).failed == 1
+    })
+    .await;
+
+    // Renamed on the server, told without relations; the catch-up sync waits.
+    *setup.fake.gated.lock().unwrap() = Some("lib".into());
+    let gate = setup.fake.gate.lock().await;
+    let mut renamed = media("m3", 1000, json!({}));
+    renamed["name"] = json!("renamed.jpg");
+    renamed.as_object_mut().unwrap().remove("relations");
+    setup.fake.send_event(
+        "medias",
+        "medias",
+        json!({"library": "lib", "medias": [{"action": "updated", "media": renamed}]}),
+    );
+    until("the rename", async || {
+        (mirror.media(lib(), "m3").await.unwrap()).is_some_and(|m| m.item.name == "renamed.jpg")
+    })
+    .await;
+    let m3 = mirror.media(lib(), "m3").await.unwrap().unwrap();
+    assert_eq!(tag_ids(&m3), ["cats"]);
+
+    let refused = mirror.actions(None)[0].id;
+    mirror.discard(refused).await.unwrap();
+    let m3 = mirror.media(lib(), "m3").await.unwrap().unwrap();
+    assert!(tag_ids(&m3).is_empty());
+    drop(gate);
+}
+
+#[tokio::test]
 async fn an_items_changes_reach_the_server_in_order() {
     let setup = setup(vec![sample_library("lib")], |_| {}).await;
     let mirror = &setup.mirror;
