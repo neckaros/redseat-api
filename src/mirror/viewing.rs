@@ -90,7 +90,8 @@ impl Drop for Pending<'_> {
 
 impl Inner {
     /// Writes a page of a sync or an event read from the server since `started`
-    /// ([`ViewingWrites::started`]). If a change of the user's started since, or is
+    /// ([`ViewingWrites::started`]); the medias `relations_kept` keep the copy's
+    /// relations (sent without them). If a change of the user's started since, or is
     /// under way, its movies and episodes keep the stored watched and progress: the
     /// page may be older than the change.
     pub(super) async fn write_fetched(
@@ -99,8 +100,13 @@ impl Inner {
         generation: i64,
         mut changes: Changes,
         started: u64,
+        relations_kept: Vec<String>,
     ) -> Result<()> {
         let _write = self.viewing.write.lock().await;
+        if !relations_kept.is_empty() {
+            self.keep_relations(library, &mut changes, relations_kept)
+                .await?;
+        }
         if !self.viewing.quiet_since(started) {
             self.keep_viewing(library, &mut changes).await?;
         }
@@ -179,6 +185,36 @@ impl Inner {
             .filter(|(key, modified)| stored.get(key).is_none_or(|kept| modified >= kept))
             .map(|(key, _)| key)
             .collect())
+    }
+
+    /// Gives the medias `ids` (sent without their relations) the copy's relations,
+    /// without what the actions waiting did: `rebase` makes it again. Under the copy's
+    /// write lock, so the copy and the queue agree.
+    async fn keep_relations(
+        &self,
+        library: &str,
+        changes: &mut Changes,
+        ids: Vec<String>,
+    ) -> Result<()> {
+        let stored: HashMap<String, MediaItem> = (self
+            .stored::<MediaItem>(library, SyncKind::Medias, ids)
+            .await?
+            .into_iter())
+        .map(|media| (media.item.id.clone(), media))
+        .collect();
+        for media in changes.medias.iter_mut().filter(|m| m.relations.is_none()) {
+            let Some(stored) = stored.get(&media.item.id) else {
+                continue;
+            };
+            media.relations = stored.relations.clone();
+            let id = media.item.id.clone();
+            (self.queue).undo_waiting(library, SyncKind::Medias, &id, &[], |undo| {
+                if matches!(undo, Undo::Relations(_)) {
+                    undo.undo_media(media)
+                }
+            });
+        }
+        Ok(())
     }
 
     async fn keep_viewing(&self, library: &str, changes: &mut Changes) -> Result<()> {
