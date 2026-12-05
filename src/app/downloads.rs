@@ -1484,8 +1484,9 @@ impl Downloads {
     /// cannot deliver [`TransferEvent::Cancel`] ahead of it.
     ///
     /// Returns `Ok(true)` if a fresh job was emitted, or `Ok(false)` if `id` is no
-    /// longer running `run` (for example after a pause, removal or a concurrent
-    /// refresh).
+    /// longer running `run` (for example after a pause, removal, concurrent
+    /// refresh, or because the file finished on disk while refreshing and was
+    /// marked [`OfflineState::Available`]).
     pub async fn refresh_transfer(&self, id: &OfflineId, run: u64) -> Result<bool> {
         let info = {
             let state = lock(&self.shared.state);
@@ -1497,10 +1498,11 @@ impl Downloads {
                         kept.record.media.clone(),
                         kept.record.file.clone(),
                         kept.record.total,
+                        Arc::clone(&kept.received),
                     )
                 })
         };
-        let Some((library, media, file, total)) = info else {
+        let Some((library, media, file, total, received)) = info else {
             return Ok(false);
         };
         let api = (self.shared.copy.mirror())
@@ -1550,48 +1552,87 @@ impl Downloads {
             armed: true,
         };
         self.flush_transfers().await;
-        let path = self.files_dir().join(&file);
-        let offset = {
-            let writing = Arc::new(self.writer(&file).lock_owned().await);
-            let len = file_len(&self.shared.runtime, &path).await;
-            if total.is_some_and(|expected| len > expected) {
-                truncate(&self.shared.runtime, &path, &writing).await?;
-                0
-            } else {
-                len
-            }
-        };
+        // Re-check before touching disk in case pause/remove ran during flush.
         {
-            let mut state = lock(&self.shared.state);
-            let Some(ix) = state.offline.iter().position(|k| {
+            let state = lock(&self.shared.state);
+            let still_refreshing = state.offline.iter().any(|k| {
                 &k.record.id() == id && matches!(k.active, Some(Active::Refreshing)) && k.run == run
-            }) else {
+            });
+            if !still_refreshing {
                 guard.armed = false;
                 return Ok(false);
-            };
-            state.next_run += 1;
-            let next_run = state.next_run;
-            let job = TransferJob {
-                id: id.clone(),
-                run: next_run,
-                source,
-                path,
-                offset,
-            };
-            let kept = &mut state.offline[ix];
-            kept.received.store(offset, Ordering::Relaxed);
-            kept.run = next_run;
-            kept.record.transfer_run = Some(next_run);
-            kept.record.last_run = kept.record.last_run.max(next_run);
-            kept.active = Some(Active::Native(job.clone()));
-            // Enqueue Start while holding `state` so a concurrent pause or remove
-            // cannot enqueue Cancel ahead of it.
-            self.shared.tell_transfer(TransferEvent::Start(job));
-            guard.armed = false;
+            }
         }
-        self.save_offline();
-        self.changed();
-        Ok(true)
+        let path = self.files_dir().join(&file);
+        let writer = self.writer(&file);
+        let settled = settled_offset(
+            &api,
+            &self.shared.runtime,
+            &media,
+            &path,
+            &writer,
+            total,
+            &received,
+        )
+        .await?;
+        match settled {
+            OffsetState::AlreadyComplete(len) => {
+                {
+                    let mut state = lock(&self.shared.state);
+                    let Some(kept) = state.offline.iter_mut().find(|k| {
+                        &k.record.id() == id
+                            && matches!(k.active, Some(Active::Refreshing))
+                            && k.run == run
+                    }) else {
+                        guard.armed = false;
+                        return Ok(false);
+                    };
+                    kept.received.store(len, Ordering::Relaxed);
+                    kept.record.total = Some(len);
+                    guard.armed = false;
+                }
+                self.offline_ended(id, run, TransferOutcome::Completed, false);
+                Ok(false)
+            }
+            OffsetState::Resume { offset, new_total } => {
+                {
+                    let mut state = lock(&self.shared.state);
+                    let Some(ix) = state.offline.iter().position(|k| {
+                        &k.record.id() == id
+                            && matches!(k.active, Some(Active::Refreshing))
+                            && k.run == run
+                    }) else {
+                        guard.armed = false;
+                        return Ok(false);
+                    };
+                    state.next_run += 1;
+                    let next_run = state.next_run;
+                    let job = TransferJob {
+                        id: id.clone(),
+                        run: next_run,
+                        source,
+                        path,
+                        offset,
+                    };
+                    let kept = &mut state.offline[ix];
+                    if let Some(total) = new_total {
+                        kept.record.total = Some(total);
+                    }
+                    kept.received.store(offset, Ordering::Relaxed);
+                    kept.run = next_run;
+                    kept.record.transfer_run = Some(next_run);
+                    kept.record.last_run = kept.record.last_run.max(next_run);
+                    kept.active = Some(Active::Native(job.clone()));
+                    // Enqueue Start while holding `state` so a concurrent pause or remove
+                    // cannot enqueue Cancel ahead of it.
+                    self.shared.tell_transfer(TransferEvent::Start(job));
+                    guard.armed = false;
+                }
+                self.save_offline();
+                self.changed();
+                Ok(true)
+            }
+        }
     }
 
     // --- The queue
@@ -1628,6 +1669,14 @@ impl Downloads {
                 if native {
                     let task = self.shared.runtime.spawn(async move {
                         let id = record.id();
+                        // Wait for any pending Cancel (e.g. from an immediate
+                        // pause+resume) to finish in `on_transfer` so the disk
+                        // offset is settled before preparing the new job.
+                        if let Some(shared) = weak.upgrade() {
+                            Downloads { shared }.flush_transfers().await;
+                        } else {
+                            return;
+                        }
                         let result =
                             prepare_transfer(&api, &record, run, path, writer, &received).await;
                         if let Some(shared) = weak.upgrade() {
@@ -1910,6 +1959,55 @@ enum Prepared {
     AlreadyComplete(u64),
 }
 
+enum OffsetState {
+    Resume { offset: u64, new_total: Option<u64> },
+    AlreadyComplete(u64),
+}
+
+/// Checks the settled bytes on disk for a native transfer: truncates if the file
+/// outgrew `total` or the server's file changed size, confirms completion when the
+/// file already reached the server's length (even if `total` was never persisted),
+/// and otherwise returns the byte offset to resume from.
+async fn settled_offset(
+    api: &LibraryApi,
+    runtime: &tokio::runtime::Handle,
+    media: &str,
+    path: &Path,
+    writer: &Arc<AsyncMutex<()>>,
+    total: Option<u64>,
+    received: &AtomicU64,
+) -> Result<OffsetState> {
+    let mut offset = {
+        let writing = Arc::new(Arc::clone(writer).lock_owned().await);
+        let len = file_len(runtime, path).await;
+        if total.is_some_and(|expected| len > expected) {
+            truncate(runtime, path, &writing).await?;
+            received.store(0, Ordering::Relaxed);
+            0
+        } else {
+            received.store(len, Ordering::Relaxed);
+            len
+        }
+    };
+    let mut new_total = None;
+    if offset > 0 && total.is_none_or(|expected| offset == expected) {
+        let remote = remote_len(api, media).await?;
+        if remote == offset {
+            return Ok(OffsetState::AlreadyComplete(offset));
+        }
+        new_total = Some(remote);
+        // Keep a partial file whose size was not yet known; truncate if it outgrew
+        // the server's file or the server's file changed size since `total`.
+        if offset > remote || total.is_some() {
+            let writing = Arc::new(Arc::clone(writer).lock_owned().await);
+            truncate(runtime, path, &writing).await?;
+            offset = 0;
+            received.store(0, Ordering::Relaxed);
+        }
+    }
+    Ok(OffsetState::Resume { offset, new_total })
+}
+
 /// Prepares a [`TransferJob`] on the runtime: checks the bytes already on disk
 /// (truncating if the file outgrew the expected size, or confirming completion if it
 /// already reached it) and obtains an [`AuthorizedUrl`] with a valid server token.
@@ -1922,34 +2020,20 @@ async fn prepare_transfer(
     received: &AtomicU64,
 ) -> Result<Prepared> {
     let runtime = tokio::runtime::Handle::current();
-    let mut offset = {
-        let writing = Arc::new(Arc::clone(&writer).lock_owned().await);
-        let len = file_len(&runtime, &path).await;
-        if record.total.is_some_and(|total| len > total) {
-            truncate(&runtime, &path, &writing).await?;
-            received.store(0, Ordering::Relaxed);
-            0
-        } else {
-            received.store(len, Ordering::Relaxed);
-            len
-        }
+    let (offset, new_total) = match settled_offset(
+        api,
+        &runtime,
+        &record.media,
+        &path,
+        &writer,
+        record.total,
+        received,
+    )
+    .await?
+    {
+        OffsetState::AlreadyComplete(len) => return Ok(Prepared::AlreadyComplete(len)),
+        OffsetState::Resume { offset, new_total } => (offset, new_total),
     };
-    let mut new_total = None;
-    if offset > 0 && record.total.is_none_or(|total| offset == total) {
-        let remote = remote_len(api, &record.media).await?;
-        if remote == offset {
-            return Ok(Prepared::AlreadyComplete(offset));
-        }
-        new_total = Some(remote);
-        // Keep a partial file whose size was not yet known; truncate if it outgrew
-        // the server's file or the server's file changed size since `record.total`.
-        if offset > remote || record.total.is_some() {
-            let writing = Arc::new(Arc::clone(&writer).lock_owned().await);
-            truncate(&runtime, &path, &writing).await?;
-            offset = 0;
-            received.store(0, Ordering::Relaxed);
-        }
-    }
     let source = api
         .media_url(&record.media, &MediaFileQuery::default())
         .await?;

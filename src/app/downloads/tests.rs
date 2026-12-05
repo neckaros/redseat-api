@@ -1322,3 +1322,109 @@ async fn native_remove_flushes_delayed_listener_before_deleting_file() {
     assert!(!path.exists());
     assert!(downloads.offline_files().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_pause_and_resume_flushes_cancel_before_reading_offset() {
+    let file = bytes(4000);
+    let setup = Setup::new(file.clone()).await;
+    let media = setup.media().await;
+    let id = OfflineId::new("photos", "m3");
+    let path = setup
+        .folder()
+        .join("files")
+        .join(file_name("photos", &media, false));
+    let events: Arc<Mutex<Vec<TransferEvent>>> = Arc::default();
+    let captured = Arc::clone(&events);
+    let cancel_bytes = file[..1500].to_vec();
+    let cancel_path = path.clone();
+    let downloads = Downloads::open_native(
+        setup.copy.clone(),
+        setup.folder(),
+        |_| {},
+        move |ev| {
+            if let TransferEvent::Cancel { .. } = &ev {
+                // Simulate in-flight bytes written while stopping the previous OS task.
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                std::fs::write(&cancel_path, &cancel_bytes).unwrap();
+            }
+            captured.lock().unwrap().push(ev);
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut seen = 0;
+    downloads.keep_offline("photos", &media, &film());
+    let job1 = next_start(&events, &mut seen).await;
+    assert_eq!(job1.offset, 0);
+
+    // Pause and immediately resume: the resumed job must see the bytes written
+    // while Cancel was processed rather than a stale 0 offset.
+    downloads.pause(&id);
+    downloads.resume(&id);
+    let job2 = next_start(&events, &mut seen).await;
+    assert!(job2.run > job1.run);
+    assert_eq!(job2.offset, 1500);
+}
+
+#[tokio::test]
+async fn native_refresh_detects_file_already_completed_on_disk() {
+    let file = bytes(3000);
+    let setup = Setup::new(file.clone()).await;
+    let source = Arc::new(CountingSource {
+        calls: AtomicUsize::new(0),
+    });
+    let fake = Arc::clone(&setup.fake);
+    let token_source = Arc::clone(&source);
+    setup.copy.connect(async move {
+        let client =
+            RedseatClient::new(ClientOptions::new(fake).with_token_source("srv", token_source));
+        Ok::<_, Error>(ServerApi::new(client))
+    });
+    until("reconnected with source", async || {
+        setup
+            .copy
+            .api()
+            .is_some_and(|api| api.client().server_id() == Some("srv"))
+    })
+    .await;
+
+    let (downloads, transfers) = setup.native_downloads().await;
+    let media = setup.media().await;
+    let id = OfflineId::new("photos", "m3");
+    let mut seen = 0;
+    downloads.keep_offline("photos", &media, &film());
+    let job1 = next_start(&transfers, &mut seen).await;
+
+    // The existing transfer finishes writing the whole file while a proactive
+    // token refresh runs, even before any progress callback set `total`.
+    std::fs::write(&job1.path, &file).unwrap();
+    let started_replacement = downloads
+        .refresh_transfer(&job1.id, job1.run)
+        .await
+        .unwrap();
+    assert!(!started_replacement);
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().state,
+        OfflineState::Available
+    );
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().total,
+        Some(3000)
+    );
+    assert!(downloads.pending_transfers().is_empty());
+    // No replacement Start was emitted (only Cancel for job1).
+    assert!(
+        !transfers.lock().unwrap()[seen..]
+            .iter()
+            .any(|e| matches!(e, TransferEvent::Start(_)))
+    );
+    until("available event", async || {
+        setup
+            .events
+            .lock()
+            .unwrap()
+            .contains(&DownloadsEvent::Available(id.clone()))
+    })
+    .await;
+}
