@@ -653,7 +653,16 @@ impl Downloads {
         self.save_offline();
         self.changed();
         self.pump();
-        remove_file(&self.files_dir().join(&removed.file)).await
+        // On the runtime: the app may await this on its own executor.
+        let path = self.files_dir().join(&removed.file);
+        (self
+            .shared
+            .runtime
+            .spawn_blocking(move || remove_file(&path)))
+        .await
+        .map_err(|error| Error::Storage {
+            message: format!("cannot remove the file: {error}"),
+        })?
     }
 
     /// Removes every file kept offline of a library, as [`Self::remove`].
@@ -889,24 +898,22 @@ impl Downloads {
             .library_api(library)
             .ok_or_else(offline_error)?;
         let received = Arc::new(AtomicU64::new(0));
+        let weak = Arc::downgrade(&self.shared);
         let id = {
+            // Held until the copy is listed: its task, ending at once (a file that
+            // cannot be created), finds it there.
             let mut state = lock(&self.shared.state);
             let id = state.next_copy;
             state.next_copy += 1;
-            id
-        };
-        let weak = Arc::downgrade(&self.shared);
-        let task = {
-            let (media, path, received) = (media.clone(), path.clone(), received.clone());
-            self.shared.runtime.spawn(async move {
-                let result = save_media(&api, &media, &path, &received, &weak).await;
-                if let Some(shared) = weak.upgrade() {
-                    Downloads { shared }.copy_ended(id, result);
-                }
-            })
-        };
-        {
-            let mut state = lock(&self.shared.state);
+            let task = {
+                let (media, path, received) = (media.clone(), path.clone(), received.clone());
+                self.shared.runtime.spawn(async move {
+                    let result = save_media(&api, &media, &path, &received, &weak).await;
+                    if let Some(shared) = weak.upgrade() {
+                        Downloads { shared }.copy_ended(id, result);
+                    }
+                })
+            };
             state.copies.insert(
                 0,
                 Copy {
@@ -924,7 +931,8 @@ impl Downloads {
                     task: Some(task.abort_handle()),
                 },
             );
-        }
+            id
+        };
         self.changed();
         Ok(id)
     }
@@ -1348,8 +1356,8 @@ async fn create_part(path: &Path) -> Result<Part> {
     })
 }
 
-async fn remove_file(path: &Path) -> Result<()> {
-    match tokio::fs::remove_file(path).await {
+fn remove_file(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
             Err(storage("cannot remove the file")(error))
         }

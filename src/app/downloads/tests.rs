@@ -250,3 +250,56 @@ async fn saves_a_copy_where_the_user_chose() {
     setup.copy.disconnect();
     assert!(downloads.save_copy("photos", &media, target).is_err());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plays_and_removes_from_a_thread_outside_tokio() {
+    let file = bytes(3000);
+    let setup = Setup::new(file.clone()).await;
+    let downloads = setup.downloads().await;
+    let media = setup.media().await;
+    downloads.keep_offline("photos", &media, &film());
+    let id = OfflineId::new("photos", "m3");
+    available(&downloads, &id).await;
+    let path = (setup.folder().join("files")).join(file_name("photos", &media, false));
+
+    // An app's UI thread: no tokio runtime there.
+    let app = downloads.clone();
+    let thread = std::thread::spawn(move || {
+        crate::mirror::runtime::tests::block_on(async move {
+            let played = app.source("photos", "m3").await.unwrap().is_some();
+            app.remove(&OfflineId::new("photos", "m3")).await.unwrap();
+            played
+        })
+    });
+    let played = tokio::task::spawn_blocking(move || thread.join().unwrap())
+        .await
+        .unwrap();
+    assert!(played);
+    assert!(!path.exists());
+    assert!(downloads.offline_files().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_cannot_start_says_so() {
+    let setup = Setup::new(bytes(100)).await;
+    let downloads = setup.downloads().await;
+    let media = setup.media().await;
+    // A folder that does not exist: its partial file fails at once.
+    let target = setup.dir.0.join("missing").join("film.jpg");
+    for _ in 0..20 {
+        downloads
+            .save_copy("photos", &media, target.clone())
+            .unwrap();
+    }
+    until("ended", async || {
+        !downloads.is_saving("m3") && !downloads.busy()
+    })
+    .await;
+    let copies = downloads.copies();
+    assert_eq!(copies.len(), 20);
+    assert!(
+        copies
+            .iter()
+            .all(|c| matches!(c.state, CopyState::Failed(_)))
+    );
+}
