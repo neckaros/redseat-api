@@ -45,8 +45,12 @@ enum DataSource {
         library: LibraryApi,
         media_id: String,
     },
+    /// Read on `runtime`'s blocking threads, so any executor can await the reader.
     #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
-    File(std::path::PathBuf),
+    File {
+        path: std::path::PathBuf,
+        runtime: tokio::runtime::Handle,
+    },
 }
 
 impl std::fmt::Debug for EncryptedMediaReader {
@@ -55,7 +59,7 @@ impl std::fmt::Debug for EncryptedMediaReader {
         let source = match &self.source {
             DataSource::Server { media_id, .. } => media_id.clone(),
             #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
-            DataSource::File(path) => path.display().to_string(),
+            DataSource::File { path, .. } => path.display().to_string(),
         };
         f.debug_struct("EncryptedMediaReader")
             .field("source", &source)
@@ -150,10 +154,15 @@ impl EncryptedMediaReader {
     }
 
     /// The data part of an encrypted media in a file of this device, as the server
-    /// serves it by ranges.
+    /// serves it by ranges, read on `runtime`.
     #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
-    pub(crate) async fn open_file(path: std::path::PathBuf, key: Key, iv: Iv) -> Result<Self> {
-        Self::open_source(DataSource::File(path), key, iv, None).await
+    pub(crate) async fn open_file(
+        path: std::path::PathBuf,
+        runtime: tokio::runtime::Handle,
+        key: Key,
+        iv: Iv,
+    ) -> Result<Self> {
+        Self::open_source(DataSource::File { path, runtime }, key, iv, None).await
     }
 
     async fn open_source(source: DataSource, key: Key, iv: Iv, size: Option<u64>) -> Result<Self> {
@@ -235,7 +244,14 @@ impl EncryptedMediaReader {
         let (library, media_id) = match &self.source {
             DataSource::Server { library, media_id } => (library, media_id),
             #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
-            DataSource::File(path) => return read_file_range(path, range).await,
+            DataSource::File { path, runtime } => {
+                let path = path.clone();
+                return (runtime.spawn_blocking(move || read_file_range(&path, range)))
+                    .await
+                    .map_err(|error| Error::Storage {
+                        message: format!("cannot read the downloaded file: {error}"),
+                    })?;
+            }
         };
         let request = Request::get(library.media_path(media_id)).header("Range", range.header());
         let response = library.client().request(request).await?;
@@ -255,13 +271,13 @@ impl EncryptedMediaReader {
 
 /// A range of a file holding encrypted data, and the file's size.
 #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
-async fn read_file_range(path: &std::path::Path, range: DataRange) -> Result<(Vec<u8>, u64)> {
-    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+fn read_file_range(path: &std::path::Path, range: DataRange) -> Result<(Vec<u8>, u64)> {
+    use std::io::{Read as _, Seek as _};
     let storage = |error: std::io::Error| Error::Storage {
         message: format!("cannot read the downloaded file: {error}"),
     };
-    let mut file = tokio::fs::File::open(path).await.map_err(storage)?;
-    let total = file.metadata().await.map_err(storage)?.len();
+    let mut file = std::fs::File::open(path).map_err(storage)?;
+    let total = file.metadata().map_err(storage)?.len();
     let (start, end) = match range {
         DataRange::Bytes(start, end) => (start, end.min(total.saturating_sub(1))),
         DataRange::Suffix(count) => (total.saturating_sub(count), total.saturating_sub(1)),
@@ -270,10 +286,9 @@ async fn read_file_range(path: &std::path::Path, range: DataRange) -> Result<(Ve
         return Ok((Vec::new(), total));
     }
     file.seek(std::io::SeekFrom::Start(start))
-        .await
         .map_err(storage)?;
     let mut bytes = vec![0; (end - start + 1) as usize];
-    file.read_exact(&mut bytes).await.map_err(storage)?;
+    file.read_exact(&mut bytes).map_err(storage)?;
     Ok((bytes, total))
 }
 
@@ -430,9 +445,14 @@ mod tests {
         for size in [1usize, 16, 17, 1000] {
             let plain: Vec<u8> = (0..size).map(|i| (i * 7 % 251) as u8).collect();
             std::fs::write(&path, encrypted_data(&key, &iv, &plain)).unwrap();
-            let reader = super::EncryptedMediaReader::open_file(path.clone(), key, iv)
-                .await
-                .unwrap();
+            let reader = super::EncryptedMediaReader::open_file(
+                path.clone(),
+                tokio::runtime::Handle::current(),
+                key,
+                iv,
+            )
+            .await
+            .unwrap();
             assert_eq!(reader.len(), size as u64);
             assert_eq!(reader.read_at(0, size).await.unwrap(), plain);
             let middle = reader.read_at(size as u64 / 2, 20).await.unwrap();

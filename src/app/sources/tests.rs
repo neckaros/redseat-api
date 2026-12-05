@@ -336,3 +336,76 @@ fn links_a_pack_to_its_episode() {
     let movie = pack_for(&pack, &Playable::Movie("film".into()));
     assert_eq!(movie.infos.unwrap().movie.as_deref(), Some("film"));
 }
+
+#[tokio::test]
+async fn picks_a_file_the_server_lists_only_once_processed() {
+    use std::sync::Arc;
+
+    use rs_plugin_common_interfaces::request::RsRequestStatus;
+
+    use super::add_request;
+    use crate::client::{ClientOptions, RedseatClient};
+    use crate::cloud::ServerToken;
+    use crate::library::LibraryApi;
+    use crate::test_support::FakeTransport;
+    use crate::transport::Body;
+    use crate::types::media::Media;
+
+    let fake = FakeTransport::new(|request| {
+        let Some(Body::Json(body)) = &request.body else {
+            panic!("a JSON body");
+        };
+        let mut sent: RsRequest = serde_json::from_value(body.clone()).unwrap();
+        Ok(match request.path.as_str() {
+            "/libraries/lib/plugins/requests/permanent" => {
+                sent.permanent = true;
+                FakeTransport::json(serde_json::to_value(&sent).unwrap())
+            }
+            // Listed only once processed; the chosen file gives the final link.
+            "/libraries/lib/plugins/requests/process" => {
+                match sent.selected_file {
+                    None => {
+                        sent.status = RsRequestStatus::NeedFileSelection;
+                        sent.files = Some(vec![file("sample.txt", 10), file("Film.mkv", 9000)]);
+                    }
+                    Some(_) => sent.status = RsRequestStatus::FinalPublic,
+                }
+                FakeTransport::json(serde_json::to_value(&sent).unwrap())
+            }
+            "/libraries/lib/movies/film/search" => {
+                assert_eq!(sent.selected_file.as_deref(), Some("Film.mkv"));
+                assert_eq!(sent.status, RsRequestStatus::FinalPublic);
+                FakeTransport::json(
+                    serde_json::to_value(Media {
+                        id: "m1".into(),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                )
+            }
+            path => panic!("unexpected {path}"),
+        })
+    });
+    let client = RedseatClient::new(ClientOptions::new(Arc::clone(&fake) as _));
+    client.set_token(ServerToken {
+        token: "t".into(),
+        expires: i64::MAX,
+    });
+    let library = serde_json::from_value(serde_json::json!({
+        "id": "lib", "name": "Films", "source": "PathProvider", "type": "movies"
+    }))
+    .unwrap();
+    let api = LibraryApi::new(client, library);
+    let request = RsRequest {
+        status: RsRequestStatus::Unprocessed,
+        ..request("Film.torrent")
+    };
+    let action = add_request(&api, request, &Playable::Movie("film".into()))
+        .await
+        .unwrap();
+    assert_eq!(action, SourceAction::Added);
+    let processed = (fake.requests().iter())
+        .filter(|r| r.path.ends_with("/process"))
+        .count();
+    assert_eq!(processed, 2);
+}

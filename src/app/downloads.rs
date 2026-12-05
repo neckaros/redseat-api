@@ -298,6 +298,8 @@ struct Shared {
     last_progress: Mutex<Option<Instant>>,
     /// Follows the copy's connection.
     follow: Mutex<Option<AbortHandle>>,
+    /// Held from a snapshot of the state to its file, so writers never mix.
+    saving: Mutex<()>,
 }
 
 impl Drop for Shared {
@@ -523,6 +525,7 @@ impl Downloads {
                 }),
                 last_progress: Mutex::new(None),
                 follow: Mutex::new(None),
+                saving: Mutex::new(()),
             }),
         };
         downloads.save_offline();
@@ -745,7 +748,18 @@ impl Downloads {
             return Ok(None);
         };
         let path = self.files_dir().join(&record.file);
-        let len = tokio::fs::metadata(&path).await.map(|m| m.len()).ok();
+        // On the runtime: the player may await this on its own executor.
+        let len = {
+            let path = path.clone();
+            (self
+                .shared
+                .runtime
+                .spawn_blocking(move || std::fs::metadata(path)))
+            .await
+            .ok()
+            .and_then(|metadata| metadata.ok())
+            .map(|metadata| metadata.len())
+        };
         if len.is_none() || len != record.total {
             self.set_status(&id, Stored::Missing, |_| {});
             return Ok(None);
@@ -756,7 +770,8 @@ impl Downloads {
         let key = (self.shared.copy.mirror())
             .library_key(library)
             .ok_or(Error::PassphraseRequired)?;
-        let reader = EncryptedMediaReader::open_file(path, key, decode_iv(&iv)?).await?;
+        let runtime = self.shared.runtime.clone();
+        let reader = EncryptedMediaReader::open_file(path, runtime, key, decode_iv(&iv)?).await?;
         Ok(Some(OfflineSource::Encrypted(reader)))
     }
 
@@ -1091,6 +1106,7 @@ impl Downloads {
     }
 
     fn save_offline(&self) {
+        let _saving = lock(&self.shared.saving);
         let records: Vec<OfflineRecord> = (lock(&self.shared.state).offline.iter())
             .map(|kept| kept.record.clone())
             .collect();
@@ -1098,6 +1114,7 @@ impl Downloads {
     }
 
     fn save_copies(&self) {
+        let _saving = lock(&self.shared.saving);
         let copies: Vec<SavedCopy> = (lock(&self.shared.state).copies.iter())
             .filter(|copy| copy.task.is_none())
             .map(Copy::saved)

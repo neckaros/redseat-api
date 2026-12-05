@@ -577,6 +577,7 @@ impl Mirror {
     }
 
     /// The key of an encrypted library, once its passphrase is set.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn library_key(&self, library: &str) -> Option<Key> {
         self.inner.lock().keys.get(library).copied()
     }

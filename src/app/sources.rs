@@ -1141,14 +1141,20 @@ async fn add_request(
         api.add_request(&resolved, None).await?;
         return Ok(SourceAction::Preparing);
     }
-    if needs_file(&resolved) {
-        let files = resolved.files.clone().unwrap_or_default();
-        match best_file(&files, target) {
-            Some(file) => resolved.selected_file = Some(file),
-            None => return Ok(SourceAction::ChooseFile(sort_files(&files, target))),
+    // Processing may list the files only then: a file is picked, and processed again.
+    for pass in 0..2 {
+        if needs_file(&resolved) {
+            let files = resolved.files.clone().unwrap_or_default();
+            match best_file(&files, target) {
+                Some(file) => resolved.selected_file = Some(file),
+                None => return Ok(SourceAction::ChooseFile(sort_files(&files, target))),
+            }
+        } else if pass > 0 {
+            break;
         }
-    }
-    if resolved.status == RsRequestStatus::Unprocessed || awaits_chosen(&resolved) {
+        if resolved.status != RsRequestStatus::Unprocessed && !awaits_chosen(&resolved) {
+            break;
+        }
         let chosen = resolved.selected_file.clone();
         resolved = api.process_request(&resolved).await?;
         if resolved.selected_file.is_none() {
@@ -1158,12 +1164,12 @@ async fn add_request(
             api.add_request(&resolved, None).await?;
             return Ok(SourceAction::Preparing);
         }
-        if awaits_chosen(&resolved) {
-            return Err(Error::malformed(
-                "The server could not use the chosen file. Try another source.",
-                None,
-            ));
-        }
+    }
+    if needs_file(&resolved) || awaits_chosen(&resolved) {
+        return Err(Error::malformed(
+            "The server could not use the chosen file. Try another source.",
+            None,
+        ));
     }
     let _: Media = match target {
         Playable::Movie(movie) => api.add_searched_movie_media(movie, &resolved).await?,
