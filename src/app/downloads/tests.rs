@@ -330,3 +330,30 @@ async fn paused_and_resumed_at_once_the_file_stays_whole() {
     };
     assert!(std::fs::read(&path).unwrap() == file, "the file is whole");
 }
+
+#[tokio::test]
+async fn a_file_that_cannot_be_removed_stays_listed() {
+    let file = bytes(3000);
+    let setup = Setup::new(file).await;
+    let downloads = setup.downloads().await;
+    let media = setup.media().await;
+    let id = OfflineId::new("photos", "m3");
+    downloads.keep_offline("photos", &media, &film());
+    available(&downloads, &id).await;
+
+    // A folder in its place cannot be removed as a file.
+    let path = (setup.folder().join("files")).join(file_name("photos", &media, false));
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("inside"), b"x").unwrap();
+    assert!(downloads.remove(&id).await.is_err());
+    assert!(
+        downloads.offline_file("photos", "m3").is_some(),
+        "still listed"
+    );
+
+    // Once it can be, removed.
+    std::fs::remove_dir_all(&path).unwrap();
+    downloads.remove(&id).await.unwrap();
+    assert!(downloads.offline_files().is_empty());
+}

@@ -296,6 +296,27 @@ fn picks_the_episodes_file_or_a_movies_main_video() {
 }
 
 #[test]
+fn an_episodes_subtitle_alone_is_not_picked() {
+    let files = vec![file("Show.S01E02.srt", 50), file("episode.mkv", 10)];
+    let episode = Playable::Episode {
+        serie: "s".into(),
+        season: 1,
+        number: 2,
+    };
+    assert_eq!(best_file(&files, &episode), None);
+    let sorted: Vec<(String, bool)> = (sort_files(&files, &episode).into_iter())
+        .map(|f| (f.name, f.matches))
+        .collect();
+    assert_eq!(
+        sorted,
+        [
+            ("episode.mkv".to_owned(), false),
+            ("Show.S01E02.srt".to_owned(), false),
+        ]
+    );
+}
+
+#[test]
 fn reads_episodes_from_file_names() {
     let episode = |name: &str| file_episode(&file(name, 1));
     assert_eq!(episode("Show.S01E02.mkv"), Some((1, 2)));

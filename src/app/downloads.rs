@@ -650,26 +650,29 @@ impl Downloads {
     }
 
     /// Removes a file kept offline, or stops its download: the file is deleted. The
-    /// media stays in the library.
+    /// media stays in the library. A file that cannot be deleted stays listed (its
+    /// download paused), to remove again.
     pub async fn remove(&self, id: &OfflineId) -> Result<()> {
-        let removed = {
+        let file = {
             let mut state = lock(&self.shared.state);
-            let Some(ix) = state.offline.iter().position(|k| &k.record.id() == id) else {
+            let Some(kept) = state.offline.iter_mut().find(|k| &k.record.id() == id) else {
                 return Ok(());
             };
-            let mut kept = state.offline.remove(ix);
             if let Some(task) = kept.task.take() {
                 task.abort();
             }
-            kept.record
+            if kept.record.status == Stored::Queued {
+                kept.record.status = Stored::Paused;
+            }
+            kept.record.file.clone()
         };
         self.save_offline();
         self.changed();
         self.pump();
         // Once its writer stopped, else a write would come after the removal.
-        let _writing = self.writer(&removed.file).lock_owned().await;
+        let _writing = self.writer(&file).lock_owned().await;
         // On the runtime: the app may await this on its own executor.
-        let path = self.files_dir().join(&removed.file);
+        let path = self.files_dir().join(&file);
         (self
             .shared
             .runtime
@@ -677,7 +680,20 @@ impl Downloads {
         .await
         .map_err(|error| Error::Storage {
             message: format!("cannot remove the file: {error}"),
-        })?
+        })??;
+        {
+            let mut state = lock(&self.shared.state);
+            if let Some(ix) = state.offline.iter().position(|k| &k.record.id() == id) {
+                // Resumed meanwhile: stopped for good.
+                if let Some(task) = state.offline.remove(ix).task {
+                    task.abort();
+                }
+            }
+        }
+        self.save_offline();
+        self.changed();
+        self.pump();
+        Ok(())
     }
 
     /// Removes every file kept offline of a library, as [`Self::remove`].

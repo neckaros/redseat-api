@@ -153,7 +153,7 @@ pub struct SourceFile {
     pub name: String,
     /// "1.4 GB · 1080p"
     pub details: String,
-    /// It is the episode's.
+    /// It is the episode's video.
     pub matches: bool,
 }
 
@@ -1002,14 +1002,17 @@ fn is_video_file(file: &RsRequestFiles) -> bool {
     }
 }
 
-/// The files of a source, the episode's first, then videos by size.
+/// The files of a source, the episode's video first, then videos by size.
 pub fn sort_files(files: &[RsRequestFiles], target: &Playable) -> Vec<SourceFile> {
     let episode = match target {
         Playable::Episode { season, number, .. } => Some((*season, *number)),
         Playable::Movie(_) => None,
     };
     let mut files: Vec<(usize, &RsRequestFiles, bool)> = (files.iter().enumerate())
-        .map(|(ix, file)| (ix, file, episode.is_some() && file_episode(file) == episode))
+        .map(|(ix, file)| {
+            let matches = episode.is_some() && file_episode(file) == episode && is_video_file(file);
+            (ix, file, matches)
+        })
         .collect();
     files.sort_by_key(|(ix, file, matches)| {
         (
@@ -1040,7 +1043,7 @@ pub fn sort_files(files: &[RsRequestFiles], target: &Playable) -> Vec<SourceFile
         .collect()
 }
 
-/// The file to use without asking: the episode's, or a movie's main video.
+/// The file to use without asking: the episode's video, or a movie's main video.
 fn best_file(files: &[RsRequestFiles], target: &Playable) -> Option<String> {
     let sorted = sort_files(files, target);
     let first = sorted.first()?;
