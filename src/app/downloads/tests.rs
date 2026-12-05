@@ -643,8 +643,8 @@ async fn native_transfer_resumes_from_offset() {
     );
     assert_eq!(std::fs::read(&part).unwrap(), file);
     assert_eq!(
-        setup.fake.ranges.lock().unwrap().as_slice(),
-        ["bytes=1000-"]
+        setup.fake.ranges.lock().unwrap().last().map(String::as_str),
+        Some("bytes=1000-")
     );
 }
 
@@ -766,13 +766,7 @@ async fn native_stale_reports_after_pause_and_resume_are_ignored() {
     downloads
         .transfer_ended(&id, job1.run, TransferOutcome::Completed)
         .await;
-    assert!(
-        downloads
-            .refresh_transfer(&id, job1.run)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(!downloads.refresh_transfer(&id, job1.run).await.unwrap());
     let paused = downloads.offline_file("photos", "m3").unwrap();
     assert_eq!(paused.state, OfflineState::Paused);
     assert_eq!((paused.received, paused.total), (0, None));
@@ -848,11 +842,13 @@ async fn native_401_gives_a_fresh_job_with_new_token_and_offset() {
     let refused = setup.fake.request(request_for(&job1)).await.unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::Unauthorized);
 
-    let job2 = downloads
-        .refresh_transfer(&job1.id, job1.run)
-        .await
-        .unwrap()
-        .expect("fresh job");
+    assert!(
+        downloads
+            .refresh_transfer(&job1.id, job1.run)
+            .await
+            .unwrap()
+    );
+    let job2 = next_start(&transfers, &mut seen).await;
     assert_eq!(job2.source.token, "srv-t2");
     assert!(job2.run > job1.run);
     assert_eq!(job2.offset, 500);
@@ -1141,6 +1137,98 @@ async fn native_concurrent_pause_never_delivers_cancel_before_start() {
     }
     downloads.pause(&id);
     // Let the ordered transfer dispatcher drain every queued event.
+    drop(downloads);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let mut started = std::collections::HashSet::new();
+    for event in transfers.lock().unwrap().iter() {
+        match event {
+            TransferEvent::Start(job) => {
+                assert!(
+                    started.insert(job.run),
+                    "duplicate start for run {}",
+                    job.run
+                );
+            }
+            TransferEvent::Cancel { run, .. } => {
+                assert!(
+                    started.contains(run),
+                    "Cancel arrived before Start for run {run}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_file_finished_without_progress_becomes_available_on_reopen() {
+    let file = bytes(3000);
+    let setup = Setup::new(file.clone()).await;
+    let media = setup.media().await;
+    let id = OfflineId::new("photos", "m3");
+    let path = {
+        let (downloads, transfers) = setup.native_downloads().await;
+        let mut seen = 0;
+        downloads.keep_offline("photos", &media, &film());
+        // App closes before any `transferred` call persisted `total`.
+        next_start(&transfers, &mut seen).await.path
+    };
+    // OS finished writing the whole file while the app was closed.
+    std::fs::write(&path, &file).unwrap();
+
+    let (downloads, transfers) = setup.native_downloads().await;
+    assert_eq!(downloads.offline_file("photos", "m3").unwrap().total, None);
+    downloads.reconcile_transfers(&[]);
+    available(&downloads, &id).await;
+    assert!(transfers.lock().unwrap().is_empty());
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().total,
+        Some(3000)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_refresh_and_pause_never_delivers_cancel_before_start() {
+    let setup = Setup::new(bytes(2000)).await;
+    let source = Arc::new(CountingSource {
+        calls: AtomicUsize::new(0),
+    });
+    let fake = Arc::clone(&setup.fake);
+    let token_source = Arc::clone(&source);
+    setup.copy.connect(async move {
+        let client =
+            RedseatClient::new(ClientOptions::new(fake).with_token_source("srv", token_source));
+        Ok::<_, Error>(ServerApi::new(client))
+    });
+    until("reconnected with source", async || {
+        setup
+            .copy
+            .api()
+            .is_some_and(|api| api.client().server_id() == Some("srv"))
+    })
+    .await;
+
+    let (downloads, transfers) = setup.native_downloads().await;
+    let media = setup.media().await;
+    let id = OfflineId::new("photos", "m3");
+    let mut seen = 0;
+    downloads.keep_offline("photos", &media, &film());
+    let mut current = next_start(&transfers, &mut seen).await;
+
+    for _ in 0..20 {
+        let refreshing = downloads.clone();
+        let pausing = downloads.clone();
+        let id_r = id.clone();
+        let id_p = id.clone();
+        let run = current.run;
+        let h1 = tokio::spawn(async move { refreshing.refresh_transfer(&id_r, run).await });
+        let h2 = tokio::spawn(async move { pausing.pause(&id_p) });
+        let _ = h1.await.unwrap();
+        h2.await.unwrap();
+        downloads.resume(&id);
+        current = next_start(&transfers, &mut seen).await;
+    }
+    downloads.pause(&id);
     drop(downloads);
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 

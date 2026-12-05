@@ -1436,15 +1436,16 @@ impl Downloads {
         self.offline_ended(id, run, outcome, true);
     }
 
-    /// Renews the server token and builds a fresh [`TransferJob`] for a running
-    /// native transfer whose token expired or was refused with 401.
+    /// Renews the server token and queues a fresh [`TransferJob`] on `on_transfer`
+    /// for a running native transfer whose token expired or was refused with 401.
     ///
-    /// Reads the current byte offset on disk and advances [`TransferJob::run`], so
-    /// any late callback from the superseded run is ignored. Returns `Ok(None)` if
-    /// `id` is no longer running `run` (for example after a pause, removal or a
-    /// concurrent refresh). Does not emit [`TransferEvent::Start`]: start the
-    /// returned job directly.
-    pub async fn refresh_transfer(&self, id: &OfflineId, run: u64) -> Result<Option<TransferJob>> {
+    /// Reads the current byte offset on disk, advances [`TransferJob::run`], and
+    /// enqueues [`TransferEvent::Start`] atomically with activating the new run so a
+    /// concurrent [`Self::pause`] or [`Self::remove`] cannot deliver
+    /// [`TransferEvent::Cancel`] ahead of it. Returns `Ok(true)` if a fresh job was
+    /// emitted, or `Ok(false)` if `id` is no longer running `run` (for example after
+    /// a pause, removal or a concurrent refresh).
+    pub async fn refresh_transfer(&self, id: &OfflineId, run: u64) -> Result<bool> {
         let info = {
             let state = lock(&self.shared.state);
             (state.offline.iter())
@@ -1459,7 +1460,7 @@ impl Downloads {
                 })
         };
         let Some((library, media, file, total)) = info else {
-            return Ok(None);
+            return Ok(false);
         };
         let api = (self.shared.copy.mirror())
             .library_api(&library)
@@ -1477,14 +1478,14 @@ impl Downloads {
                 len
             }
         };
-        let job = {
+        {
             let mut state = lock(&self.shared.state);
             let Some(ix) = state
                 .offline
                 .iter()
                 .position(|k| &k.record.id() == id && k.is_native_run(run))
             else {
-                return Ok(None);
+                return Ok(false);
             };
             state.next_run += 1;
             let next_run = state.next_run;
@@ -1501,10 +1502,13 @@ impl Downloads {
             kept.record.transfer_run = Some(next_run);
             kept.record.last_run = kept.record.last_run.max(next_run);
             kept.active = Some(Active::Native(job.clone()));
-            job
-        };
+            // Enqueue Start while holding `state` so a concurrent pause or remove
+            // cannot enqueue Cancel ahead of it.
+            self.shared.tell_transfer(TransferEvent::Start(job));
+        }
         self.save_offline();
-        Ok(Some(job))
+        self.changed();
+        Ok(true)
     }
 
     // --- The queue
@@ -1837,16 +1841,20 @@ async fn prepare_transfer(
         }
     };
     let mut new_total = None;
-    if offset > 0 && record.total == Some(offset) {
+    if offset > 0 && record.total.is_none_or(|total| offset == total) {
         let remote = remote_len(api, &record.media).await?;
         if remote == offset {
             return Ok(Prepared::AlreadyComplete(offset));
         }
-        let writing = Arc::new(writer.lock_owned().await);
-        truncate(&runtime, &path, &writing).await?;
-        offset = 0;
-        received.store(0, Ordering::Relaxed);
         new_total = Some(remote);
+        // Keep a partial file whose size was not yet known; truncate if it outgrew
+        // the server's file or the server's file changed size since `record.total`.
+        if offset > remote || record.total.is_some() {
+            let writing = Arc::new(Arc::clone(&writer).lock_owned().await);
+            truncate(&runtime, &path, &writing).await?;
+            offset = 0;
+            received.store(0, Ordering::Relaxed);
+        }
     }
     let source = api
         .media_url(&record.media, &MediaFileQuery::default())
