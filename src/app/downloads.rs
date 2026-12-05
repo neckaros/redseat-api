@@ -28,6 +28,7 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt as _;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::AbortHandle;
 
 use super::ServerCopy;
@@ -300,6 +302,9 @@ struct Shared {
     follow: Mutex<Option<AbortHandle>>,
     /// Held from a snapshot of the state to its file, so writers never mix.
     saving: Mutex<()>,
+    /// Per file in `files/`, held by the download writing it until its last write is
+    /// on disk, aborted or not: the next one goes on from the end of that.
+    writers: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
 }
 
 impl Drop for Shared {
@@ -328,6 +333,8 @@ struct State {
     /// Newest first.
     copies: Vec<Copy>,
     next_copy: u64,
+    /// Numbers each download started, so an old one never ends a newer one.
+    next_run: u64,
 }
 
 struct Kept {
@@ -336,6 +343,8 @@ struct Kept {
     received: Arc<AtomicU64>,
     /// While it downloads.
     task: Option<AbortHandle>,
+    /// The run of `task`.
+    run: u64,
 }
 
 impl Kept {
@@ -496,6 +505,7 @@ impl Downloads {
                 record,
                 received: Arc::new(AtomicU64::new(len)),
                 task: None,
+                run: 0,
             });
         }
         let next_copy = copies.iter().map(|c| c.id + 1).max().unwrap_or(0);
@@ -522,10 +532,12 @@ impl Downloads {
                     offline,
                     copies,
                     next_copy,
+                    next_run: 0,
                 }),
                 last_progress: Mutex::new(None),
                 follow: Mutex::new(None),
                 saving: Mutex::new(()),
+                writers: Mutex::default(),
             }),
         };
         downloads.save_offline();
@@ -587,6 +599,7 @@ impl Downloads {
                     },
                     received: Arc::new(AtomicU64::new(0)),
                     task: None,
+                    run: 0,
                 });
             }
         }
@@ -653,6 +666,8 @@ impl Downloads {
         self.save_offline();
         self.changed();
         self.pump();
+        // Once its writer stopped, else a write would come after the removal.
+        let _writing = self.writer(&removed.file).lock_owned().await;
         // On the runtime: the app may await this on its own executor.
         let path = self.files_dir().join(&removed.file);
         (self
@@ -1011,7 +1026,8 @@ impl Downloads {
     fn pump(&self) {
         let mut started = Vec::new();
         {
-            let mut state = lock(&self.shared.state);
+            let mut guard = lock(&self.shared.state);
+            let state = &mut *guard;
             let running = state.offline.iter().filter(|k| k.task.is_some()).count();
             let mut free = CONCURRENT.saturating_sub(running);
             for kept in &mut state.offline {
@@ -1028,9 +1044,13 @@ impl Downloads {
                 let record = kept.record.clone();
                 let received = kept.received.clone();
                 let path = self.files_dir().join(&record.file);
+                let writer = self.writer(&record.file);
+                state.next_run += 1;
+                let run = state.next_run;
                 let task = self.shared.runtime.spawn(async move {
                     let id = record.id();
-                    let result = fetch_to_file(&api, &record.media, &path, &received, &weak, {
+                    let file = (&api, record.media.as_str(), path.as_path(), writer);
+                    let result = fetch_to_file(file, &received, &weak, {
                         let weak = weak.clone();
                         let id = id.clone();
                         move |total| {
@@ -1041,10 +1061,11 @@ impl Downloads {
                     })
                     .await;
                     if let Some(shared) = weak.upgrade() {
-                        Downloads { shared }.offline_ended(&id, result);
+                        Downloads { shared }.offline_ended(&id, run, result);
                     }
                 });
                 kept.task = Some(task.abort_handle());
+                kept.run = run;
                 started.push(());
                 free -= 1;
             }
@@ -1070,10 +1091,18 @@ impl Downloads {
         }
     }
 
-    fn offline_ended(&self, id: &OfflineId, result: Result<()>) {
-        let available = result.is_ok();
+    /// Ends the download `run` of a kept file, unless it was stopped (paused,
+    /// removed) or another one started since.
+    fn offline_ended(&self, id: &OfflineId, run: u64, result: Result<()>) {
         let connected = self.shared.copy.api().is_some();
-        self.set_status(id, Stored::Queued, |kept| {
+        {
+            let mut state = lock(&self.shared.state);
+            let Some(kept) = state.offline.iter_mut().find(|k| &k.record.id() == id) else {
+                return;
+            };
+            if kept.task.is_none() || kept.run != run {
+                return;
+            }
             kept.task = None;
             kept.record.status = match &result {
                 Ok(()) => Stored::Completed,
@@ -1081,8 +1110,10 @@ impl Downloads {
                 Err(_) if !connected => Stored::Queued,
                 Err(error) => Stored::Failed(error.to_string()),
             };
-        });
-        if available {
+        }
+        self.save_offline();
+        self.changed();
+        if result.is_ok() {
             (self.shared.listener)(DownloadsEvent::Available(id.clone()));
         }
         self.pump();
@@ -1106,6 +1137,12 @@ impl Downloads {
 
     fn files_dir(&self) -> PathBuf {
         self.shared.dir.join("files")
+    }
+
+    /// The writer lock of a file in `files/` (see [`Shared::writers`]).
+    fn writer(&self, file: &str) -> Arc<AsyncMutex<()>> {
+        let mut writers = lock(&self.shared.writers);
+        Arc::clone(writers.entry(file.to_owned()).or_default())
     }
 
     fn changed(&self) {
@@ -1174,28 +1211,40 @@ fn file_name(library: &str, media: &Media, encrypted: bool) -> String {
     format!("{}.{}.{extension}", safe(library), safe(&media.id))
 }
 
+/// The media `.1` of the library `.0` to download to the file `.2`, with that
+/// file's writer lock (see [`Shared::writers`]).
+type FileToFetch<'a> = (&'a LibraryApi, &'a str, &'a Path, Arc<AsyncMutex<()>>);
+
 /// Downloads a media's file (its data part in an encrypted library, as the server
-/// serves it by ranges) to `path`, going on from what `path` already holds.
+/// serves it by ranges) to a file, going on from what the file already holds.
 /// `received` follows the bytes on disk; `on_total` hears the size once known.
+///
+/// Holds the file's writer lock until its last write is on disk, even once aborted:
+/// each write runs on the blocking pool with the lock and the file.
 async fn fetch_to_file(
-    api: &LibraryApi,
-    media: &str,
-    path: &Path,
+    (api, media, path, writer): FileToFetch<'_>,
     received: &AtomicU64,
     shared: &Weak<Shared>,
     on_total: impl Fn(u64),
 ) -> Result<()> {
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .await
+    let writing = Arc::new(writer.lock_owned().await);
+    let runtime = tokio::runtime::Handle::current();
+    let opened = {
+        let path = path.to_owned();
+        runtime.spawn_blocking(move || {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?;
+            let len = file.metadata()?.len();
+            Ok::<_, std::io::Error>((Arc::new(file), len))
+        })
+    };
+    let (file, mut offset) = (opened.await)
+        .map_err(|error| Error::Storage {
+            message: format!("cannot write the file: {error}"),
+        })?
         .map_err(storage("cannot write the file"))?;
-    let mut offset = file
-        .metadata()
-        .await
-        .map_err(storage("cannot write the file"))?
-        .len();
     received.store(offset, Ordering::Relaxed);
     loop {
         let range = format!("bytes={}-{}", offset, offset + CHUNK - 1);
@@ -1233,20 +1282,36 @@ async fn fetch_to_file(
         if response.body.is_empty() && offset < total {
             return Err(Error::malformed("the server sent an empty part", None));
         }
-        file.write_all(&response.body)
-            .await
-            .map_err(storage("cannot write the file"))?;
-        offset += response.body.len() as u64;
+        let len = response.body.len() as u64;
+        write_part(&runtime, &file, &writing, response.body).await?;
+        offset += len;
         received.store(offset, Ordering::Relaxed);
         progressed(shared);
         if offset >= total {
             break;
         }
     }
-    file.flush()
-        .await
-        .map_err(storage("cannot write the file"))?;
     Ok(())
+}
+
+/// Appends `bytes` to `file` on the blocking pool, holding `writing` until done.
+async fn write_part(
+    runtime: &tokio::runtime::Handle,
+    file: &Arc<std::fs::File>,
+    writing: &Arc<OwnedMutexGuard<()>>,
+    bytes: Vec<u8>,
+) -> Result<()> {
+    use std::io::Write as _;
+    let (file, writing) = (Arc::clone(file), Arc::clone(writing));
+    let written = runtime.spawn_blocking(move || {
+        let _writing = writing;
+        (&*file).write_all(&bytes)
+    });
+    (written.await)
+        .map_err(|error| Error::Storage {
+            message: format!("cannot write the file: {error}"),
+        })?
+        .map_err(storage("cannot write the file"))
 }
 
 /// The total of a `Content-Range: bytes a-b/total` header.
@@ -1287,7 +1352,8 @@ async fn save_media(
             }
             file.flush().await.map_err(storage("cannot write the file"))
         } else {
-            fetch_to_file(api, &media.id, &part.path, received, shared, |_| {}).await
+            let file = (api, media.id.as_str(), part.path.as_path(), Arc::default());
+            fetch_to_file(file, received, shared, |_| {}).await
         }
     }
     .await;

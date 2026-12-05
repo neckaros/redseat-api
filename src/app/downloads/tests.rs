@@ -303,3 +303,30 @@ async fn a_copy_that_cannot_start_says_so() {
             .all(|c| matches!(c.state, CopyState::Failed(_)))
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paused_and_resumed_at_once_the_file_stays_whole() {
+    let file = bytes(4 * CHUNK as usize + 1000);
+    let setup = Setup::new(file.clone()).await;
+    let downloads = setup.downloads().await;
+    let media = setup.media().await;
+    let id = OfflineId::new("photos", "m3");
+    downloads.keep_offline("photos", &media, &film());
+    // Each time a part lands, while its write may still run.
+    let mut seen = 0;
+    while let Some(kept) = downloads.offline_file("photos", "m3")
+        && kept.state != OfflineState::Available
+    {
+        if kept.received != seen {
+            seen = kept.received;
+            downloads.pause(&id);
+            downloads.resume(&id);
+        }
+        tokio::task::yield_now().await;
+    }
+    available(&downloads, &id).await;
+    let Some(OfflineSource::File(path)) = downloads.source("photos", "m3").await.unwrap() else {
+        panic!("a plain file");
+    };
+    assert!(std::fs::read(&path).unwrap() == file, "the file is whole");
+}
