@@ -14,6 +14,10 @@
 //!   errors.
 //! - [`tracks`]: a video's audio and subtitle tracks: their labels and the ones to
 //!   play first.
+//! - [`downloads`] (native): files kept offline to play without the server, and
+//!   copies saved where the user chose.
+//! - [`sources`]: a movie's or an episode's files found online by the server's
+//!   plugins: grouped, ranked, played or added to the library.
 //!
 //! The state is read, not pushed: an app reads what it shows, and reads it again when
 //! a [`Change`] says it changed. That fits every UI: an Exact source observes a topic,
@@ -27,11 +31,15 @@
 #[cfg(feature = "mirror")]
 pub mod catalog;
 pub mod details;
+#[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
+pub mod downloads;
 pub mod filter;
 #[cfg(feature = "mirror")]
 mod reveal;
 #[cfg(feature = "mirror")]
 mod server;
+#[cfg(feature = "mirror")]
+pub mod sources;
 pub mod text;
 mod tokens;
 pub mod tracks;

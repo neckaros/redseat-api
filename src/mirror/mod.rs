@@ -576,6 +576,11 @@ impl Mirror {
         Ok(())
     }
 
+    /// The key of an encrypted library, once its passphrase is set.
+    pub(crate) fn library_key(&self, library: &str) -> Option<Key> {
+        self.inner.lock().keys.get(library).copied()
+    }
+
     /// Whether the passphrase of a library is set.
     pub fn has_passphrase(&self, library: &str) -> bool {
         self.inner.lock().keys.contains_key(library)

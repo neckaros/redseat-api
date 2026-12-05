@@ -1,0 +1,252 @@
+//! Downloads against the mirror's fake server.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use super::{
+    CHUNK, CopyState, Downloads, DownloadsEvent, OfflineId, OfflineSource, OfflineState, file_name,
+};
+use crate::Error;
+use crate::app::ServerCopy;
+use crate::app::catalog::Playable;
+use crate::mirror::MirrorOptions;
+use crate::mirror::tests::{FakeServer, TempDir, sample_library, server_api, until};
+use crate::types::media::Media;
+
+/// A file of `len` bytes that tells its bytes apart.
+fn bytes(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8).collect()
+}
+
+struct Setup {
+    dir: TempDir,
+    fake: Arc<FakeServer>,
+    copy: ServerCopy,
+    events: Arc<Mutex<Vec<DownloadsEvent>>>,
+}
+
+impl Setup {
+    /// A copy of the sample library, synced, its media `m3` (of the movie `film`)
+    /// served as `file`.
+    async fn new(file: Vec<u8>) -> Setup {
+        let dir = TempDir::new();
+        let fake = FakeServer::new(vec![sample_library("photos")]);
+        fake.files.lock().unwrap().insert("m3".into(), file);
+        let copy = ServerCopy::open(MirrorOptions::new(dir.0.join("mirror.db")), |_: &_| {})
+            .await
+            .unwrap();
+        let setup = Setup {
+            dir,
+            fake,
+            copy,
+            events: Arc::default(),
+        };
+        setup.connect();
+        until("synced", async || {
+            setup.copy.media("photos", "m3").await.unwrap().is_some()
+        })
+        .await;
+        setup
+    }
+
+    fn connect(&self) {
+        let fake = Arc::clone(&self.fake);
+        self.copy
+            .connect(async move { Ok::<_, Error>(server_api(fake)) });
+    }
+
+    async fn downloads(&self) -> Downloads {
+        let events = Arc::clone(&self.events);
+        Downloads::open(self.copy.clone(), self.folder(), move |event| {
+            events.lock().unwrap().push(event)
+        })
+        .await
+        .unwrap()
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.dir.0.join("downloads")
+    }
+
+    async fn media(&self) -> Media {
+        self.copy.media("photos", "m3").await.unwrap().unwrap().item
+    }
+}
+
+fn film() -> Playable {
+    Playable::Movie("film".into())
+}
+
+async fn available(downloads: &Downloads, id: &OfflineId) {
+    until("available", async || {
+        downloads
+            .offline_file(&id.library, &id.media)
+            .is_some_and(|f| f.state == OfflineState::Available)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn keeps_a_file_offline_by_ranges_and_plays_it() {
+    let file = bytes(2 * CHUNK as usize + 1000);
+    let setup = Setup::new(file.clone()).await;
+    let downloads = setup.downloads().await;
+    let media = setup.media().await;
+    downloads.keep_offline("photos", &media, &film());
+    let id = OfflineId::new("photos", "m3");
+    available(&downloads, &id).await;
+
+    let kept = downloads.offline_file("photos", "m3").unwrap();
+    assert_eq!(kept.total, Some(file.len() as u64));
+    assert_eq!(kept.received, file.len() as u64);
+    assert_eq!(kept.status(), "16 MB · Available offline");
+    assert_eq!(downloads.offline_files_of("photos", &film()), vec![kept]);
+    // Three ranges of a chunk each.
+    assert_eq!(setup.fake.ranges.lock().unwrap().len(), 3);
+    let events = setup.events.lock().unwrap().clone();
+    assert!(events.contains(&DownloadsEvent::Available(id.clone())));
+
+    let Some(OfflineSource::File(path)) = downloads.source("photos", "m3").await.unwrap() else {
+        panic!("a plain file");
+    };
+    assert_eq!(std::fs::read(&path).unwrap(), file);
+
+    let page = downloads.page().await.unwrap();
+    assert_eq!(page.available.len(), 1);
+    let row = &page.available[0];
+    assert_eq!(
+        (row.title.as_str(), row.file_name.as_str()),
+        ("Film", "m3.jpg")
+    );
+    assert!(row.movie.is_some());
+    assert_eq!(page.summary.as_deref(), Some("1 movie · 16 MB"));
+
+    // Removed: its file is gone, the media stays in the library.
+    downloads.remove(&id).await.unwrap();
+    assert!(!path.exists());
+    assert!(downloads.offline_files().is_empty());
+    assert!(downloads.source("photos", "m3").await.unwrap().is_none());
+    assert!(setup.copy.media("photos", "m3").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn waits_for_the_server_then_goes_on_where_it_stopped() {
+    let file = bytes(CHUNK as usize + 500);
+    let setup = Setup::new(file.clone()).await;
+    setup.copy.disconnect();
+    let media = setup.media().await;
+    {
+        let downloads = setup.downloads().await;
+        downloads.keep_offline("photos", &media, &film());
+        let kept = downloads.offline_file("photos", "m3").unwrap();
+        assert_eq!(kept.state, OfflineState::Queued);
+        assert_eq!(kept.status(), "Waiting to download");
+    }
+    // The app closed with part of the file written.
+    let part = setup
+        .folder()
+        .join("files")
+        .join(file_name("photos", &media, false));
+    std::fs::write(&part, &file[..1000]).unwrap();
+
+    let downloads = setup.downloads().await;
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().received,
+        1000
+    );
+    setup.connect();
+    available(&downloads, &OfflineId::new("photos", "m3")).await;
+    assert_eq!(std::fs::read(&part).unwrap(), file);
+    let ranges = setup.fake.ranges.lock().unwrap().clone();
+    assert_eq!(ranges[0], format!("bytes=1000-{}", 1000 + CHUNK - 1));
+}
+
+#[tokio::test]
+async fn a_paused_download_resumes_and_a_missing_file_says_so() {
+    let file = bytes(3000);
+    let setup = Setup::new(file.clone()).await;
+    let media = setup.media().await;
+    let id = OfflineId::new("photos", "m3");
+    setup.copy.disconnect();
+    let downloads = setup.downloads().await;
+    downloads.keep_offline("photos", &media, &film());
+    downloads.pause(&id);
+    let paused = downloads.offline_file("photos", "m3").unwrap();
+    assert_eq!(
+        (paused.status(), paused.state),
+        ("Paused".into(), OfflineState::Paused)
+    );
+    // Paused, the connection does not start it.
+    setup.connect();
+    until("connected", async || setup.copy.api().is_some()).await;
+    assert_eq!(
+        downloads.offline_file("photos", "m3").unwrap().state,
+        OfflineState::Paused
+    );
+    downloads.resume(&id);
+    available(&downloads, &id).await;
+
+    // Its file removed behind the app's back: missing, and kept again on demand.
+    let path = (setup.folder().join("files")).join(file_name("photos", &media, false));
+    std::fs::remove_file(&path).unwrap();
+    assert!(downloads.source("photos", "m3").await.unwrap().is_none());
+    let missing = downloads.offline_file("photos", "m3").unwrap();
+    assert_eq!(missing.state, OfflineState::Missing);
+    assert_eq!(missing.status(), "File missing · Download again");
+    let page = downloads.page().await.unwrap();
+    assert_eq!((page.attention.len(), page.available.len()), (1, 0));
+    downloads.keep_offline("photos", &media, &film());
+    available(&downloads, &id).await;
+    assert_eq!(std::fs::read(&path).unwrap(), file);
+}
+
+#[tokio::test]
+async fn saves_a_copy_where_the_user_chose() {
+    let file = bytes(5000);
+    let setup = Setup::new(file.clone()).await;
+    let downloads = setup.downloads().await;
+    let media = setup.media().await;
+    let target = setup.dir.0.join("Saved film.jpg");
+    std::fs::write(&target, b"replaced once saved").unwrap();
+    let id = downloads
+        .save_copy("photos", &media, target.clone())
+        .unwrap();
+    until("saved", async || {
+        downloads
+            .copies()
+            .first()
+            .is_some_and(|c| c.state == CopyState::Saved)
+    })
+    .await;
+    assert_eq!(std::fs::read(&target).unwrap(), file);
+    // No partial file left.
+    let leftovers: Vec<_> = std::fs::read_dir(&setup.dir.0)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+        .collect();
+    assert!(leftovers.is_empty());
+    let copy = downloads.copies()[0].clone();
+    assert_eq!(
+        (copy.id, copy.received, copy.status()),
+        (id, 5000, "4.9 KB".into())
+    );
+    let ended = setup
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|event| matches!(event, DownloadsEvent::CopyEnded(ended) if ended.id == id));
+    assert!(ended);
+
+    // Kept between runs, and forgotten on demand.
+    drop(downloads);
+    let downloads = setup.downloads().await;
+    assert_eq!(downloads.copies().len(), 1);
+    downloads.clear_copies();
+    assert!(downloads.copies().is_empty());
+
+    // Offline, a copy cannot start.
+    setup.copy.disconnect();
+    assert!(downloads.save_copy("photos", &media, target).is_err());
+}

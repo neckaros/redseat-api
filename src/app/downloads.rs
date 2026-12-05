@@ -1,0 +1,1362 @@
+//! Files of a server downloaded to this device, in two kinds:
+//!
+//! - **Kept offline**: a movie's or an episode's file the app downloads to its own
+//!   folder, to play without the server ([`Downloads::keep_offline`]). The app tracks
+//!   them: their progress, pause and resume, removal, and the source a player reads
+//!   ([`Downloads::source`]). A file of an encrypted library stays encrypted on disk,
+//!   as the server serves it, and is decrypted as it plays, with the library's key.
+//! - **Saved copies**: a media's file saved where the user chose
+//!   ([`Downloads::save_copy`]), decrypted in an encrypted library; once saved, it is
+//!   the user's. The last [`COPIES_KEPT`] are listed, saved or failed.
+//!
+//! One [`Downloads`] per server copy, in a folder of the copy's ([`Downloads::open`]):
+//! `offline.json` (the files kept), `copies.json` (the saved copies listed) and
+//! `files/`. Files come by ranges of [`CHUNK`] bytes, so a download goes on where it
+//! stopped (a pause, the app closing, the connection lost) and never holds a file in
+//! memory. At most [`CONCURRENT`] files kept offline download at once; the others
+//! wait in line. Those waiting for the server start when it is reached again.
+//!
+//! The app reads the state ([`Downloads::offline_files`], [`Downloads::page`],
+//! [`Downloads::copies`]) and reads it again when the listener given to
+//! [`Downloads::open`] is called: on every change, and every [`PROGRESS_EVERY`] at
+//! most while files download.
+//!
+//! Names are never written to disk: a kept file records its library, media and title
+//! ids, and the page reads their names from the copy (decrypted once the library is
+//! unlocked).
+
+#[cfg(test)]
+mod tests;
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt as _;
+use tokio::task::AbortHandle;
+
+use super::ServerCopy;
+use super::catalog::{Playable, episode_label};
+use super::text;
+use crate::client::now_ms;
+use crate::encrypted::EncryptedMediaReader;
+use crate::error::{Error, Result};
+use crate::library::{LibraryApi, decode_iv};
+use crate::mirror::MirrorEvent;
+use crate::transport::Request;
+use crate::types::episode::Episode;
+use crate::types::media::Media;
+use crate::types::movie::Movie;
+use crate::types::serie::Serie;
+
+/// Bytes asked from the server at once.
+pub const CHUNK: u64 = 8 * 1024 * 1024;
+/// Files kept offline that download at the same time.
+pub const CONCURRENT: usize = 2;
+/// The listener is called at most this often for progress alone.
+pub const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+/// Saved copies listed, newest first.
+pub const COPIES_KEPT: usize = 50;
+/// Partial file names tried beside one chosen file.
+const PART_ATTEMPTS: u32 = 100;
+
+/// What the listener hears.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DownloadsEvent {
+    /// The state changed, or files moved on: read it again.
+    Changed,
+    /// A file kept offline is complete.
+    Available(OfflineId),
+    /// A saved copy ended, saved or failed ([`SavedCopy::state`]).
+    CopyEnded(SavedCopy),
+}
+
+/// What the app gives to hear the changes. Called on the runtime's threads.
+pub trait OnDownloads: Fn(DownloadsEvent) + Send + Sync + 'static {}
+impl<F: Fn(DownloadsEvent) + Send + Sync + 'static> OnDownloads for F {}
+
+/// A file kept offline: a media of a library.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct OfflineId {
+    pub library: String,
+    pub media: String,
+}
+
+impl OfflineId {
+    pub fn new(library: &str, media: &str) -> OfflineId {
+        OfflineId {
+            library: library.to_owned(),
+            media: media.to_owned(),
+        }
+    }
+}
+
+/// Where a file kept offline is in its life.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OfflineState {
+    /// In line: for a free slot, or for the server.
+    Queued,
+    Downloading,
+    /// Stopped by the user; [`Downloads::resume`] goes on where it stopped.
+    Paused,
+    /// Complete: it plays without the server.
+    Available,
+    /// It was complete, but its file is gone or shorter: download it again.
+    Missing,
+    /// The download stopped on an error; [`Downloads::resume`] tries again.
+    Failed(String),
+}
+
+/// A file kept offline, as it is now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OfflineFile {
+    pub id: OfflineId,
+    /// The movie or episode it is a file of.
+    pub target: Playable,
+    pub state: OfflineState,
+    /// Bytes on disk.
+    pub received: u64,
+    /// The file's size, once the server gave it.
+    pub total: Option<u64>,
+    /// When it was asked for, Unix milliseconds.
+    pub added: i64,
+}
+
+impl OfflineFile {
+    /// From 0 to 1, once the size is known.
+    pub fn progress(&self) -> Option<f32> {
+        let total = self.total.filter(|total| *total > 0)?;
+        Some((self.received as f64 / total as f64).min(1.) as f32)
+    }
+
+    /// Whether it is on its way: in line, downloading or paused.
+    pub fn in_progress(&self) -> bool {
+        matches!(
+            self.state,
+            OfflineState::Queued | OfflineState::Downloading | OfflineState::Paused
+        )
+    }
+
+    /// "1.4 GB · Available offline", "Downloading · 42%", "Waiting to download",
+    /// "Paused · 42%", "File missing · Download again", or the failure.
+    pub fn status(&self) -> String {
+        let percent = || {
+            self.progress()
+                .map(|progress| format!("{}%", (progress * 100.).floor() as u32))
+        };
+        match &self.state {
+            OfflineState::Available => {
+                format!("{} · Available offline", text::bytes(self.received))
+            }
+            OfflineState::Downloading => match percent() {
+                Some(percent) => format!("Downloading · {percent}"),
+                None => "Downloading…".to_owned(),
+            },
+            OfflineState::Queued => "Waiting to download".to_owned(),
+            OfflineState::Paused => match percent() {
+                Some(percent) => format!("Paused · {percent}"),
+                None => "Paused".to_owned(),
+            },
+            OfflineState::Missing => "File missing · Download again".to_owned(),
+            OfflineState::Failed(error) => format!("Download failed: {error}"),
+        }
+    }
+}
+
+/// A file kept offline as the Downloads screen shows it, with its title read from the
+/// copy.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OfflineRow {
+    pub file: OfflineFile,
+    /// The movie's name, or the show's.
+    pub title: String,
+    /// "2019", or "S1, E2 · Pilot".
+    pub subtitle: String,
+    /// The media's file name.
+    pub file_name: String,
+    /// What the row shows of its state: [`OfflineFile::status`].
+    pub status: String,
+    /// The movie, for its poster; `None` for an episode or when the copy lost it.
+    pub movie: Option<Movie>,
+    /// The show and the episode, for the show's poster and the episode's still.
+    pub serie: Option<Serie>,
+    pub episode: Option<Episode>,
+}
+
+/// The Downloads screen.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DownloadsPage {
+    /// Queued, downloading and paused, oldest first.
+    pub downloading: Vec<OfflineRow>,
+    /// Failed or missing.
+    pub attention: Vec<OfflineRow>,
+    /// Ready to play offline, newest first.
+    pub available: Vec<OfflineRow>,
+    /// The saved copies, newest first.
+    pub copies: Vec<SavedCopy>,
+    /// Bytes of the files kept offline on disk.
+    pub used: u64,
+    /// "2 movies · 5 episodes · 12 GB", or `None` when nothing is kept.
+    pub summary: Option<String>,
+}
+
+impl DownloadsPage {
+    pub fn is_empty(&self) -> bool {
+        self.downloading.is_empty()
+            && self.attention.is_empty()
+            && self.available.is_empty()
+            && self.copies.is_empty()
+    }
+}
+
+/// Where a saved copy is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CopyState {
+    Saving,
+    Saved,
+    Failed(String),
+}
+
+/// A media's file saved where the user chose.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedCopy {
+    /// Unique among this server's copies.
+    pub id: u64,
+    pub media: String,
+    /// The media's name.
+    pub name: String,
+    pub path: PathBuf,
+    pub state: CopyState,
+    /// Bytes written.
+    pub received: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    /// When it ended, Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<i64>,
+}
+
+impl SavedCopy {
+    /// From 0 to 1, once the size is known.
+    pub fn progress(&self) -> Option<f32> {
+        let total = self.total.filter(|total| *total > 0)?;
+        Some((self.received as f64 / total as f64).min(1.) as f32)
+    }
+
+    /// "Saving · 42%", "1.4 GB", or the failure.
+    pub fn status(&self) -> String {
+        match &self.state {
+            CopyState::Saving => match self.progress() {
+                Some(progress) => format!("Saving · {}%", (progress * 100.).floor() as u32),
+                None => "Saving…".to_owned(),
+            },
+            CopyState::Saved => text::bytes(self.received),
+            CopyState::Failed(error) => format!("Failed: {error}"),
+        }
+    }
+}
+
+/// What a player reads to play a file kept offline.
+// One per video played: its size does not matter.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum OfflineSource {
+    /// A plain file.
+    File(PathBuf),
+    /// An encrypted library's file, decrypted as it is read.
+    Encrypted(EncryptedMediaReader),
+}
+
+/// The files of a server downloaded to this device. A cheap handle: clones share
+/// them. Dropping the last one stops the downloads; those kept offline go on at the
+/// next [`Downloads::open`].
+#[derive(Clone)]
+pub struct Downloads {
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for Downloads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Downloads")
+            .field("dir", &self.shared.dir)
+            .finish_non_exhaustive()
+    }
+}
+
+struct Shared {
+    copy: ServerCopy,
+    dir: PathBuf,
+    runtime: tokio::runtime::Handle,
+    listener: Box<dyn Fn(DownloadsEvent) + Send + Sync>,
+    state: Mutex<State>,
+    /// When the listener last heard of progress alone.
+    last_progress: Mutex<Option<Instant>>,
+    /// Follows the copy's connection.
+    follow: Mutex<Option<AbortHandle>>,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if let Some(follow) = lock(&self.follow).take() {
+            follow.abort();
+        }
+        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for kept in &mut state.offline {
+            if let Some(task) = kept.task.take() {
+                task.abort();
+            }
+        }
+        for copy in &mut state.copies {
+            if let Some(task) = copy.task.take() {
+                task.abort();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    /// In the order asked.
+    offline: Vec<Kept>,
+    /// Newest first.
+    copies: Vec<Copy>,
+    next_copy: u64,
+}
+
+struct Kept {
+    record: OfflineRecord,
+    /// Bytes on disk, counted as they are written.
+    received: Arc<AtomicU64>,
+    /// While it downloads.
+    task: Option<AbortHandle>,
+}
+
+impl Kept {
+    fn file(&self) -> OfflineFile {
+        let state = match &self.record.status {
+            Stored::Queued if self.task.is_some() => OfflineState::Downloading,
+            Stored::Queued => OfflineState::Queued,
+            Stored::Paused => OfflineState::Paused,
+            Stored::Completed => OfflineState::Available,
+            Stored::Missing => OfflineState::Missing,
+            Stored::Failed(error) => OfflineState::Failed(error.clone()),
+        };
+        OfflineFile {
+            id: self.record.id(),
+            target: self.record.target.playable(),
+            state,
+            received: self.received.load(Ordering::Relaxed),
+            total: self.record.total,
+            added: self.record.added,
+        }
+    }
+}
+
+struct Copy {
+    copy: SavedCopy,
+    received: Arc<AtomicU64>,
+    task: Option<AbortHandle>,
+}
+
+impl Copy {
+    fn saved(&self) -> SavedCopy {
+        SavedCopy {
+            received: self.received.load(Ordering::Relaxed),
+            ..self.copy.clone()
+        }
+    }
+}
+
+/// A file kept offline, as `offline.json` keeps it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OfflineRecord {
+    library: String,
+    media: String,
+    target: Target,
+    /// Its file in `files/`.
+    file: String,
+    /// The media's IV, in an encrypted library: the file stays encrypted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    iv: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    total: Option<u64>,
+    status: Stored,
+    added: i64,
+}
+
+impl OfflineRecord {
+    fn id(&self) -> OfflineId {
+        OfflineId::new(&self.library, &self.media)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Stored {
+    /// To download, or downloading while its task runs.
+    Queued,
+    Paused,
+    Completed,
+    Missing,
+    Failed(String),
+}
+
+/// [`Playable`], as stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Target {
+    Movie(String),
+    Episode {
+        serie: String,
+        season: u32,
+        number: u32,
+    },
+}
+
+impl Target {
+    fn of(playable: &Playable) -> Target {
+        match playable {
+            Playable::Movie(movie) => Target::Movie(movie.clone()),
+            Playable::Episode {
+                serie,
+                season,
+                number,
+            } => Target::Episode {
+                serie: serie.clone(),
+                season: *season,
+                number: *number,
+            },
+        }
+    }
+
+    fn playable(&self) -> Playable {
+        match self {
+            Target::Movie(movie) => Playable::Movie(movie.clone()),
+            Target::Episode {
+                serie,
+                season,
+                number,
+            } => Playable::Episode {
+                serie: serie.clone(),
+                season: *season,
+                number: *number,
+            },
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn storage(what: &str) -> impl Fn(std::io::Error) -> Error + '_ {
+    move |error| Error::Storage {
+        message: format!("{what}: {error}"),
+    }
+}
+
+fn offline_error() -> Error {
+    Error::Network {
+        message: "Not connected to the server.".to_owned(),
+        path: None,
+    }
+}
+
+impl Downloads {
+    /// The downloads of `copy`'s server, kept in `dir` (give each server its own,
+    /// beside its copy). Those that were downloading go on once the server is reached.
+    /// `listener` hears every change. Call it on a tokio runtime: the downloads run
+    /// there.
+    pub async fn open(copy: ServerCopy, dir: PathBuf, listener: impl OnDownloads) -> Result<Self> {
+        tokio::fs::create_dir_all(dir.join("files"))
+            .await
+            .map_err(storage("cannot create the downloads folder"))?;
+        let records: Vec<OfflineRecord> = read_json(&dir.join("offline.json")).await;
+        let copies: Vec<SavedCopy> = read_json(&dir.join("copies.json")).await;
+        let mut offline = Vec::with_capacity(records.len());
+        for mut record in records {
+            let len = tokio::fs::metadata(dir.join("files").join(&record.file))
+                .await
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            if record.status == Stored::Completed && record.total.is_some_and(|t| t != len) {
+                record.status = Stored::Missing;
+            } else if record.status == Stored::Missing && record.total == Some(len) {
+                record.status = Stored::Completed;
+            }
+            offline.push(Kept {
+                record,
+                received: Arc::new(AtomicU64::new(len)),
+                task: None,
+            });
+        }
+        let next_copy = copies.iter().map(|c| c.id + 1).max().unwrap_or(0);
+        let copies = (copies.into_iter())
+            .map(|mut copy| {
+                // A copy saving when the app closed did not end.
+                if copy.state == CopyState::Saving {
+                    copy.state = CopyState::Failed("The app closed before it was saved.".into());
+                }
+                Copy {
+                    received: Arc::new(AtomicU64::new(copy.received)),
+                    copy,
+                    task: None,
+                }
+            })
+            .collect();
+        let downloads = Downloads {
+            shared: Arc::new(Shared {
+                copy,
+                dir,
+                runtime: tokio::runtime::Handle::current(),
+                listener: Box::new(listener),
+                state: Mutex::new(State {
+                    offline,
+                    copies,
+                    next_copy,
+                }),
+                last_progress: Mutex::new(None),
+                follow: Mutex::new(None),
+            }),
+        };
+        downloads.save_offline();
+        downloads.save_copies();
+        downloads.follow_connection();
+        downloads.pump();
+        Ok(downloads)
+    }
+
+    /// Starts the queued downloads each time the copy connects.
+    fn follow_connection(&self) {
+        let mut events = self.shared.copy.mirror().subscribe();
+        let weak = Arc::downgrade(&self.shared);
+        let task = self.shared.runtime.spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(MirrorEvent::Connection(_))
+                    | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        match weak.upgrade() {
+                            Some(shared) => Downloads { shared }.pump(),
+                            None => return,
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
+        *lock(&self.shared.follow) = Some(task.abort_handle());
+    }
+
+    // --- Kept offline
+
+    /// Downloads a file of a movie or an episode (`target`) to play it without the
+    /// server. Already kept, it is left as it is (a failed or missing one starts
+    /// again). It waits in line for a free slot and for the server.
+    pub fn keep_offline(&self, library: &str, media: &Media, target: &Playable) {
+        let id = OfflineId::new(library, &media.id);
+        {
+            let mut state = lock(&self.shared.state);
+            if let Some(kept) = state.offline.iter_mut().find(|k| k.record.id() == id) {
+                if matches!(kept.record.status, Stored::Failed(_) | Stored::Missing) {
+                    kept.record.status = Stored::Queued;
+                } else {
+                    return;
+                }
+            } else {
+                let encrypted = media.iv.is_some();
+                state.offline.push(Kept {
+                    record: OfflineRecord {
+                        library: library.to_owned(),
+                        media: media.id.clone(),
+                        target: Target::of(target),
+                        file: file_name(library, media, encrypted),
+                        iv: media.iv.clone(),
+                        total: None,
+                        status: Stored::Queued,
+                        added: now_ms(),
+                    },
+                    received: Arc::new(AtomicU64::new(0)),
+                    task: None,
+                });
+            }
+        }
+        self.save_offline();
+        self.changed();
+        self.pump();
+    }
+
+    /// Stops a download where it is; [`Self::resume`] goes on from there.
+    pub fn pause(&self, id: &OfflineId) {
+        {
+            let mut state = lock(&self.shared.state);
+            let Some(kept) = state.offline.iter_mut().find(|k| &k.record.id() == id) else {
+                return;
+            };
+            if kept.record.status != Stored::Queued {
+                return;
+            }
+            if let Some(task) = kept.task.take() {
+                task.abort();
+            }
+            kept.record.status = Stored::Paused;
+        }
+        self.save_offline();
+        self.changed();
+        self.pump();
+    }
+
+    /// Goes on with a paused download, or tries a failed or missing one again.
+    pub fn resume(&self, id: &OfflineId) {
+        {
+            let mut state = lock(&self.shared.state);
+            let Some(kept) = state.offline.iter_mut().find(|k| &k.record.id() == id) else {
+                return;
+            };
+            if matches!(
+                kept.record.status,
+                Stored::Paused | Stored::Failed(_) | Stored::Missing
+            ) {
+                kept.record.status = Stored::Queued;
+            } else {
+                return;
+            }
+        }
+        self.save_offline();
+        self.changed();
+        self.pump();
+    }
+
+    /// Removes a file kept offline, or stops its download: the file is deleted. The
+    /// media stays in the library.
+    pub async fn remove(&self, id: &OfflineId) -> Result<()> {
+        let removed = {
+            let mut state = lock(&self.shared.state);
+            let Some(ix) = state.offline.iter().position(|k| &k.record.id() == id) else {
+                return Ok(());
+            };
+            let mut kept = state.offline.remove(ix);
+            if let Some(task) = kept.task.take() {
+                task.abort();
+            }
+            kept.record
+        };
+        self.save_offline();
+        self.changed();
+        self.pump();
+        remove_file(&self.files_dir().join(&removed.file)).await
+    }
+
+    /// Removes every file kept offline of a library, as [`Self::remove`].
+    pub async fn remove_library(&self, library: &str) -> Result<()> {
+        let ids: Vec<OfflineId> = (lock(&self.shared.state).offline.iter())
+            .filter(|kept| kept.record.library == library)
+            .map(|kept| kept.record.id())
+            .collect();
+        for id in ids {
+            self.remove(&id).await?;
+        }
+        Ok(())
+    }
+
+    /// Every file kept offline, in the order asked.
+    pub fn offline_files(&self) -> Vec<OfflineFile> {
+        (lock(&self.shared.state).offline.iter())
+            .map(Kept::file)
+            .collect()
+    }
+
+    /// A media's file kept offline.
+    pub fn offline_file(&self, library: &str, media: &str) -> Option<OfflineFile> {
+        let state = lock(&self.shared.state);
+        (state.offline.iter())
+            .find(|kept| kept.record.library == library && kept.record.media == media)
+            .map(Kept::file)
+    }
+
+    /// The files kept offline of a movie or an episode.
+    pub fn offline_files_of(&self, library: &str, target: &Playable) -> Vec<OfflineFile> {
+        let target = Target::of(target);
+        let state = lock(&self.shared.state);
+        (state.offline.iter())
+            .filter(|kept| kept.record.library == library && kept.record.target == target)
+            .map(Kept::file)
+            .collect()
+    }
+
+    /// Whether files download now or wait in line.
+    pub fn busy(&self) -> bool {
+        let state = lock(&self.shared.state);
+        state
+            .offline
+            .iter()
+            .any(|kept| kept.record.status == Stored::Queued)
+            || state.copies.iter().any(|copy| copy.task.is_some())
+    }
+
+    /// How many files are on their way (kept offline or saved copies), and their
+    /// share already written, from 0 to 1, when every size is known.
+    pub fn activity(&self) -> (usize, Option<f32>) {
+        let state = lock(&self.shared.state);
+        let mut count = 0;
+        let mut sizes = Some((0u64, 0u64));
+        let mut add = |received: u64, total: Option<u64>| {
+            count += 1;
+            sizes = match (sizes, total) {
+                (Some((r, t)), Some(total)) => Some((r + received, t + total)),
+                _ => None,
+            };
+        };
+        for kept in &state.offline {
+            if kept.record.status == Stored::Queued {
+                add(kept.received.load(Ordering::Relaxed), kept.record.total);
+            }
+        }
+        for copy in &state.copies {
+            if copy.task.is_some() {
+                add(copy.received.load(Ordering::Relaxed), copy.copy.total);
+            }
+        }
+        let progress = sizes
+            .filter(|(_, total)| *total > 0)
+            .map(|(received, total)| (received as f64 / total as f64).min(1.) as f32);
+        (count, progress)
+    }
+
+    /// What a player reads to play a media's file kept offline: `None` until it is
+    /// complete. An encrypted library's needs its passphrase set on the copy
+    /// ([`Error::PassphraseRequired`] otherwise). A file found missing or short is
+    /// marked [`OfflineState::Missing`] and gives `None`.
+    pub async fn source(&self, library: &str, media: &str) -> Result<Option<OfflineSource>> {
+        let id = OfflineId::new(library, media);
+        let record = {
+            let state = lock(&self.shared.state);
+            (state.offline.iter())
+                .find(|kept| kept.record.id() == id && kept.record.status == Stored::Completed)
+                .map(|kept| kept.record.clone())
+        };
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        let path = self.files_dir().join(&record.file);
+        let len = tokio::fs::metadata(&path).await.map(|m| m.len()).ok();
+        if len.is_none() || len != record.total {
+            self.set_status(&id, Stored::Missing, |_| {});
+            return Ok(None);
+        }
+        let Some(iv) = record.iv else {
+            return Ok(Some(OfflineSource::File(path)));
+        };
+        let key = (self.shared.copy.mirror())
+            .library_key(library)
+            .ok_or(Error::PassphraseRequired)?;
+        let reader = EncryptedMediaReader::open_file(path, key, decode_iv(&iv)?).await?;
+        Ok(Some(OfflineSource::Encrypted(reader)))
+    }
+
+    /// The Downloads screen: the files kept offline by state, with their titles read
+    /// from the copy, and the saved copies.
+    pub async fn page(&self) -> Result<DownloadsPage> {
+        let files = self.offline_files();
+        let mut page = DownloadsPage {
+            copies: self.copies(),
+            ..Default::default()
+        };
+        let (mut movies, mut episodes) = (0, 0);
+        for file in files {
+            let row = self.row(file).await?;
+            match row.file.state {
+                OfflineState::Available => {
+                    page.used += row.file.received;
+                    match row.file.target {
+                        Playable::Movie(_) => movies += 1,
+                        Playable::Episode { .. } => episodes += 1,
+                    }
+                    page.available.push(row);
+                }
+                OfflineState::Missing | OfflineState::Failed(_) => {
+                    page.used += row.file.received;
+                    page.attention.push(row)
+                }
+                _ => {
+                    page.used += row.file.received;
+                    page.downloading.push(row)
+                }
+            }
+        }
+        page.available.reverse();
+        let mut parts = Vec::new();
+        match movies {
+            0 => {}
+            1 => parts.push("1 movie".to_owned()),
+            n => parts.push(format!("{n} movies")),
+        }
+        match episodes {
+            0 => {}
+            1 => parts.push("1 episode".to_owned()),
+            n => parts.push(format!("{n} episodes")),
+        }
+        if page.used > 0 {
+            parts.push(text::bytes(page.used));
+        }
+        page.summary = (!parts.is_empty()).then(|| parts.join(" · "));
+        Ok(page)
+    }
+
+    async fn row(&self, file: OfflineFile) -> Result<OfflineRow> {
+        let copy = &self.shared.copy;
+        let library = &file.id.library.clone();
+        let file_name = (copy.media(library, &file.id.media).await?)
+            .map(|media| media.item.name)
+            .unwrap_or_default();
+        let mut row = OfflineRow {
+            status: file.status(),
+            title: String::new(),
+            subtitle: String::new(),
+            file_name,
+            movie: None,
+            serie: None,
+            episode: None,
+            file,
+        };
+        match &row.file.target {
+            Playable::Movie(id) => {
+                if let Some(movie) = copy.movie(library, id).await? {
+                    row.title = movie.item.name.clone();
+                    row.subtitle = (movie.item.year)
+                        .map(|year| year.to_string())
+                        .unwrap_or_default();
+                    row.movie = Some(movie.item);
+                }
+            }
+            Playable::Episode {
+                serie,
+                season,
+                number,
+            } => {
+                if let Some(found) = copy.serie(library, serie).await? {
+                    row.title = found.item.name.clone();
+                    row.serie = Some(found.item);
+                }
+                let id = format!("{serie}x{season}x{number}");
+                let label = format!("S{season}, E{number}");
+                row.subtitle = label;
+                if let Some(episode) = copy.episode(library, &id).await? {
+                    row.subtitle = match episode.name.as_deref().filter(|n| !n.is_empty()) {
+                        Some(name) => format!("{} · {name}", episode_label(&episode)),
+                        None => episode_label(&episode),
+                    };
+                    row.episode = Some(episode);
+                }
+            }
+        }
+        if row.title.is_empty() {
+            row.title = row.file_name.clone();
+        }
+        Ok(row)
+    }
+
+    // --- Saved copies
+
+    /// Saves a media's file to `path`, replacing what is there, decrypted in an
+    /// encrypted library (set its passphrase first). It goes to a partial file of its
+    /// own beside `path` (`<name>.part`, `<name>.1.part`...), which takes its place
+    /// once complete: a failure or a cancel never leaves a truncated file, nor removes
+    /// the file it was to replace. Returns its id.
+    pub fn save_copy(&self, library: &str, media: &Media, path: PathBuf) -> Result<u64> {
+        let api = (self.shared.copy.mirror())
+            .library_api(library)
+            .ok_or_else(offline_error)?;
+        let received = Arc::new(AtomicU64::new(0));
+        let id = {
+            let mut state = lock(&self.shared.state);
+            let id = state.next_copy;
+            state.next_copy += 1;
+            id
+        };
+        let weak = Arc::downgrade(&self.shared);
+        let task = {
+            let (media, path, received) = (media.clone(), path.clone(), received.clone());
+            self.shared.runtime.spawn(async move {
+                let result = save_media(&api, &media, &path, &received, &weak).await;
+                if let Some(shared) = weak.upgrade() {
+                    Downloads { shared }.copy_ended(id, result);
+                }
+            })
+        };
+        {
+            let mut state = lock(&self.shared.state);
+            state.copies.insert(
+                0,
+                Copy {
+                    copy: SavedCopy {
+                        id,
+                        media: media.id.clone(),
+                        name: media.name.clone(),
+                        path,
+                        state: CopyState::Saving,
+                        received: 0,
+                        total: media.size,
+                        finished: None,
+                    },
+                    received,
+                    task: Some(task.abort_handle()),
+                },
+            );
+        }
+        self.changed();
+        Ok(id)
+    }
+
+    /// Stops a copy being saved, removing its partial file, and forgets it.
+    pub fn cancel_copy(&self, id: u64) {
+        {
+            let mut state = lock(&self.shared.state);
+            let Some(ix) = state.copies.iter().position(|c| c.copy.id == id) else {
+                return;
+            };
+            let mut copy = state.copies.remove(ix);
+            if let Some(task) = copy.task.take() {
+                task.abort();
+            }
+        }
+        self.save_copies();
+        self.changed();
+    }
+
+    /// Forgets the copies that ended (their files stay).
+    pub fn clear_copies(&self) {
+        lock(&self.shared.state)
+            .copies
+            .retain(|copy| copy.task.is_some());
+        self.save_copies();
+        self.changed();
+    }
+
+    /// The saved copies, newest first: being saved, saved or failed.
+    pub fn copies(&self) -> Vec<SavedCopy> {
+        (lock(&self.shared.state).copies.iter())
+            .map(Copy::saved)
+            .collect()
+    }
+
+    /// Whether a media's file is being saved somewhere.
+    pub fn is_saving(&self, media: &str) -> bool {
+        (lock(&self.shared.state).copies.iter())
+            .any(|copy| copy.task.is_some() && copy.copy.media == media)
+    }
+
+    fn copy_ended(&self, id: u64, result: Result<()>) {
+        let ended = {
+            let mut state = lock(&self.shared.state);
+            let Some(copy) = state.copies.iter_mut().find(|c| c.copy.id == id) else {
+                return;
+            };
+            copy.task = None;
+            copy.copy.received = copy.received.load(Ordering::Relaxed);
+            copy.copy.finished = Some(now_ms());
+            copy.copy.state = match result {
+                Ok(()) => CopyState::Saved,
+                Err(error) => CopyState::Failed(error.to_string()),
+            };
+            let ended = copy.copy.clone();
+            // Only ended copies count against the limit.
+            let mut ended_seen = 0;
+            state.copies.retain(|copy| {
+                if copy.task.is_some() {
+                    return true;
+                }
+                ended_seen += 1;
+                ended_seen <= COPIES_KEPT
+            });
+            ended
+        };
+        self.save_copies();
+        (self.shared.listener)(DownloadsEvent::CopyEnded(ended));
+        self.changed();
+    }
+
+    // --- The queue
+
+    /// Starts queued downloads while slots are free and the server is reached.
+    fn pump(&self) {
+        let mut started = Vec::new();
+        {
+            let mut state = lock(&self.shared.state);
+            let running = state.offline.iter().filter(|k| k.task.is_some()).count();
+            let mut free = CONCURRENT.saturating_sub(running);
+            for kept in &mut state.offline {
+                if free == 0 {
+                    break;
+                }
+                if kept.record.status != Stored::Queued || kept.task.is_some() {
+                    continue;
+                }
+                let Some(api) = self.shared.copy.mirror().library_api(&kept.record.library) else {
+                    continue;
+                };
+                let weak = Arc::downgrade(&self.shared);
+                let record = kept.record.clone();
+                let received = kept.received.clone();
+                let path = self.files_dir().join(&record.file);
+                let task = self.shared.runtime.spawn(async move {
+                    let id = record.id();
+                    let result = fetch_to_file(&api, &record.media, &path, &received, &weak, {
+                        let weak = weak.clone();
+                        let id = id.clone();
+                        move |total| {
+                            if let Some(shared) = weak.upgrade() {
+                                Downloads { shared }.set_total(&id, total);
+                            }
+                        }
+                    })
+                    .await;
+                    if let Some(shared) = weak.upgrade() {
+                        Downloads { shared }.offline_ended(&id, result);
+                    }
+                });
+                kept.task = Some(task.abort_handle());
+                started.push(());
+                free -= 1;
+            }
+        }
+        if !started.is_empty() {
+            self.changed();
+        }
+    }
+
+    fn set_total(&self, id: &OfflineId, total: u64) {
+        let changed = {
+            let mut state = lock(&self.shared.state);
+            match state.offline.iter_mut().find(|k| &k.record.id() == id) {
+                Some(kept) if kept.record.total != Some(total) => {
+                    kept.record.total = Some(total);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.save_offline();
+        }
+    }
+
+    fn offline_ended(&self, id: &OfflineId, result: Result<()>) {
+        let available = result.is_ok();
+        let connected = self.shared.copy.api().is_some();
+        self.set_status(id, Stored::Queued, |kept| {
+            kept.task = None;
+            kept.record.status = match &result {
+                Ok(()) => Stored::Completed,
+                // Lost with the connection: it goes on once the server is back.
+                Err(_) if !connected => Stored::Queued,
+                Err(error) => Stored::Failed(error.to_string()),
+            };
+        });
+        if available {
+            (self.shared.listener)(DownloadsEvent::Available(id.clone()));
+        }
+        self.pump();
+    }
+
+    /// Sets a kept file's status, then lets `change` change it further.
+    fn set_status(&self, id: &OfflineId, status: Stored, change: impl FnOnce(&mut Kept)) {
+        {
+            let mut state = lock(&self.shared.state);
+            let Some(kept) = state.offline.iter_mut().find(|k| &k.record.id() == id) else {
+                return;
+            };
+            kept.record.status = status;
+            change(kept);
+        }
+        self.save_offline();
+        self.changed();
+    }
+
+    // --- Storage and listener
+
+    fn files_dir(&self) -> PathBuf {
+        self.shared.dir.join("files")
+    }
+
+    fn changed(&self) {
+        *lock(&self.shared.last_progress) = Some(Instant::now());
+        (self.shared.listener)(DownloadsEvent::Changed);
+    }
+
+    fn save_offline(&self) {
+        let records: Vec<OfflineRecord> = (lock(&self.shared.state).offline.iter())
+            .map(|kept| kept.record.clone())
+            .collect();
+        write_json(&self.shared.dir.join("offline.json"), &records);
+    }
+
+    fn save_copies(&self) {
+        let copies: Vec<SavedCopy> = (lock(&self.shared.state).copies.iter())
+            .filter(|copy| copy.task.is_none())
+            .map(Copy::saved)
+            .collect();
+        write_json(&self.shared.dir.join("copies.json"), &copies);
+    }
+}
+
+/// Tells the listener of progress, at most every [`PROGRESS_EVERY`].
+fn progressed(shared: &Weak<Shared>) {
+    let Some(shared) = shared.upgrade() else {
+        return;
+    };
+    {
+        let mut last = lock(&shared.last_progress);
+        if last.is_some_and(|last| last.elapsed() < PROGRESS_EVERY) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    (shared.listener)(DownloadsEvent::Changed);
+}
+
+/// The name of a kept file in `files/`: the library and media ids, made safe, with
+/// the extension of its name; an encrypted one's is `.enc` (its name is secret and
+/// its bytes are not the plain file's).
+fn file_name(library: &str, media: &Media, encrypted: bool) -> String {
+    let safe = |text: &str| -> String {
+        text.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let extension = if encrypted {
+        "enc".to_owned()
+    } else {
+        Path::new(&media.name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(safe)
+            .filter(|e| !e.is_empty() && e.len() <= 8)
+            .unwrap_or_else(|| "bin".to_owned())
+    };
+    format!("{}.{}.{extension}", safe(library), safe(&media.id))
+}
+
+/// Downloads a media's file (its data part in an encrypted library, as the server
+/// serves it by ranges) to `path`, going on from what `path` already holds.
+/// `received` follows the bytes on disk; `on_total` hears the size once known.
+async fn fetch_to_file(
+    api: &LibraryApi,
+    media: &str,
+    path: &Path,
+    received: &AtomicU64,
+    shared: &Weak<Shared>,
+    on_total: impl Fn(u64),
+) -> Result<()> {
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .await
+        .map_err(storage("cannot write the file"))?;
+    let mut offset = file
+        .metadata()
+        .await
+        .map_err(storage("cannot write the file"))?
+        .len();
+    received.store(offset, Ordering::Relaxed);
+    loop {
+        let range = format!("bytes={}-{}", offset, offset + CHUNK - 1);
+        let request = Request::get(api.media_path(media)).header("Range", range);
+        let response = match api.client().request(request).await {
+            // Asked past the end: the file was already complete.
+            Err(Error::Transport {
+                status: Some(416), ..
+            }) if offset > 0 => {
+                on_total(offset);
+                return Ok(());
+            }
+            other => other?,
+        };
+        let total = match response.status {
+            206 => content_range_total(response.header("content-range")).ok_or_else(|| {
+                Error::malformed("a part of the file came without its size", None)
+            })?,
+            // No range support: the whole file, only from its start.
+            200 if offset == 0 => response.body.len() as u64,
+            200 => {
+                return Err(Error::malformed(
+                    "the server cannot send parts of this file: it needs an update",
+                    None,
+                ));
+            }
+            status => {
+                return Err(Error::malformed(
+                    format!("unexpected answer {status} to a part of the file"),
+                    None,
+                ));
+            }
+        };
+        on_total(total);
+        if response.body.is_empty() && offset < total {
+            return Err(Error::malformed("the server sent an empty part", None));
+        }
+        file.write_all(&response.body)
+            .await
+            .map_err(storage("cannot write the file"))?;
+        offset += response.body.len() as u64;
+        received.store(offset, Ordering::Relaxed);
+        progressed(shared);
+        if offset >= total {
+            break;
+        }
+    }
+    file.flush()
+        .await
+        .map_err(storage("cannot write the file"))?;
+    Ok(())
+}
+
+/// The total of a `Content-Range: bytes a-b/total` header.
+fn content_range_total(header: Option<&str>) -> Option<u64> {
+    header?.rsplit('/').next()?.trim().parse().ok()
+}
+
+/// Saves a media's file to `path` through a partial file of its own (see
+/// [`Downloads::save_copy`]).
+async fn save_media(
+    api: &LibraryApi,
+    media: &Media,
+    path: &Path,
+    received: &AtomicU64,
+    shared: &Weak<Shared>,
+) -> Result<()> {
+    let part = create_part(path).await?;
+    let written = async {
+        if api.is_encrypted() {
+            let reader = api.open_encrypted_media(media).await?;
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(&part.path)
+                .await
+                .map_err(storage("cannot write the file"))?;
+            let mut offset = 0;
+            while offset < reader.len() {
+                let chunk = reader.read_at(offset, CHUNK as usize).await?;
+                if chunk.is_empty() {
+                    break;
+                }
+                file.write_all(&chunk)
+                    .await
+                    .map_err(storage("cannot write the file"))?;
+                offset += chunk.len() as u64;
+                received.store(offset, Ordering::Relaxed);
+                progressed(shared);
+            }
+            file.flush().await.map_err(storage("cannot write the file"))
+        } else {
+            fetch_to_file(api, &media.id, &part.path, received, shared, |_| {}).await
+        }
+    }
+    .await;
+    written?;
+    part.finish(path).await
+}
+
+/// A partial file, removed when dropped unless [`Part::finish`]ed.
+struct Part {
+    path: PathBuf,
+    done: bool,
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl Part {
+    /// Moves it in place of `path`.
+    async fn finish(mut self, path: &Path) -> Result<()> {
+        tokio::fs::rename(&self.path, path)
+            .await
+            .map_err(storage("cannot save the file"))?;
+        self.done = true;
+        Ok(())
+    }
+}
+
+/// The partial file of `path` at `attempt`: `photo.jpg` downloads to `photo.jpg.part`,
+/// then `photo.jpg.1.part`...
+fn part_path(path: &Path, attempt: u32) -> PathBuf {
+    let mut name = path.file_name().map(OsString::from).unwrap_or_default();
+    if attempt > 0 {
+        name.push(format!(".{attempt}"));
+    }
+    name.push(".part");
+    path.with_file_name(name)
+}
+
+/// Creates a partial file of its own beside `path`, never an existing one.
+async fn create_part(path: &Path) -> Result<Part> {
+    for attempt in 0..PART_ATTEMPTS {
+        let candidate = part_path(path, attempt);
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+            .await
+        {
+            Ok(_) => {
+                return Ok(Part {
+                    path: candidate,
+                    done: false,
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(storage("cannot create the file")(error)),
+        }
+    }
+    Err(Error::Storage {
+        message: "too many partial files beside this one".to_owned(),
+    })
+}
+
+async fn remove_file(path: &Path) -> Result<()> {
+    match tokio::fs::remove_file(path).await {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(storage("cannot remove the file")(error))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A missing or unreadable file gives the default.
+async fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+    tokio::fs::read(path)
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Written through a temporary file, so a crash never leaves half of it.
+fn write_json<T: Serialize>(path: &Path, value: &T) {
+    let write = || -> std::io::Result<()> {
+        let json = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
+        let temp = path.with_extension("json.tmp");
+        std::fs::write(&temp, json)?;
+        std::fs::rename(&temp, path)
+    };
+    // The state stays right in memory; the next write tries again.
+    let _ = write();
+}

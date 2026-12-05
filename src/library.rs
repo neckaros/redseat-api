@@ -205,7 +205,7 @@ fn multipart_file(data: &[u8]) -> Body {
     }
 }
 
-fn decode_iv(iv: &str) -> Result<Iv> {
+pub(crate) fn decode_iv(iv: &str) -> Result<Iv> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(iv)
         .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(iv))
