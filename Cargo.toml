@@ -70,3 +70,11 @@ multer = "3.1"
 [[example]]
 name = "sign_in"
 required-features = ["http", "desktop-auth"]
+
+# Debug builds keep file:line in backtraces, not full variable info, and dependencies
+# carry none: each build kept in target/ is several times smaller.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
