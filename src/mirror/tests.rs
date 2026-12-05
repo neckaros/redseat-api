@@ -77,6 +77,8 @@ pub(crate) struct FakeServer {
     /// The next requests of the user's changes (every method but GET) fail in turn
     /// with these statuses; 0 is a lost connection, 200 goes through.
     pub(crate) action_errors: Mutex<VecDeque<u16>>,
+    /// Changes (every method but GET) of this path wait on `gate`, then are answered.
+    held: Mutex<Option<String>>,
 }
 
 /// See [`FakeServer::plugins`].
@@ -547,6 +549,12 @@ impl Transport for FakeServer {
                     br#"{"message": "refused"}"#,
                 ),
             });
+        }
+        let held = self.held.lock().unwrap().clone();
+        if request.method != crate::transport::Method::Get
+            && held.as_deref() == Some(request.path.as_str())
+        {
+            let _open = self.gate.lock().await;
         }
         let late = self.late.lock().unwrap().clone();
         if request.method == crate::transport::Method::Get
@@ -3082,6 +3090,44 @@ async fn a_refused_progress_is_discarded_back_to_the_servers_latest() {
     mirror.discard(refused).await.unwrap();
     let film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
     assert_eq!(film.progress, Some(30));
+}
+
+#[tokio::test]
+async fn a_deletion_queued_while_a_rename_goes_keeps_the_rename() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    // The rename waits for the server; the deletion comes meanwhile.
+    *setup.fake.held.lock().unwrap() = Some("/libraries/lib/medias".into());
+    let gate = setup.fake.gate.lock().await;
+    let rename = Action::MediaRename {
+        media: "m2".into(),
+        name: "x".into(),
+    };
+    mirror.queue(lib(), vec![rename]).await.unwrap();
+    until("the rename is sent", async || {
+        mirror.actions(None)[0].status == ActionStatus::Sending
+    })
+    .await;
+    setup.fake.action_errors.lock().unwrap().extend([403]);
+    mirror.remove_medias(lib(), &["m2".into()]).await.unwrap();
+    // A sync brings the media before the rename: what discarding the deletion puts back.
+    setup
+        .fake
+        .edit("lib", |l| l.medias[1]["modified"] = json!(1000));
+    sync_again(mirror, "lib").await;
+    drop(gate);
+    until("the deletion is refused", async || {
+        mirror.pending(None).failed == 1 && mirror.actions(None).len() == 1
+    })
+    .await;
+
+    let refused = mirror.actions(None)[0].id;
+    mirror.discard(refused).await.unwrap();
+    let m2 = mirror.media(lib(), "m2").await.unwrap().unwrap();
+    assert_eq!(m2.item.name, "x");
 }
 
 #[tokio::test]

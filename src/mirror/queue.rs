@@ -136,6 +136,19 @@ impl Queue {
         changed
     }
 
+    /// The media a deletion waiting in `library` keeps, to put back if discarded.
+    pub(super) fn deleted_media(&self, library: &str, media: &str) -> Option<MediaItem> {
+        let state = self.lock();
+        let action = state.actions.iter().find(|a| {
+            a.library == library
+                && matches!(&a.action, Action::MediaDelete { media: id } if id == media)
+        })?;
+        match action.undo.as_ref().and_then(Undo::from_json)? {
+            Undo::Media { media } => Some(*media),
+            _ => None,
+        }
+    }
+
     /// Takes out of an item read from the copy what the actions waiting on it did, the
     /// newest first, but those `sent` (the server has them): for the copy's values
     /// that stand in for the server's in what it sent (relations an event or an answer
@@ -970,9 +983,13 @@ impl Inner {
                 .map(|media| (media.item.id.clone(), media))
                 .collect();
                 // The answer has no relations: the copy's, without what the actions
-                // still waiting did.
+                // still waiting did. A media whose deletion was queued meanwhile is not
+                // in the copy: the deletion's media stands in, and `rebase` makes the
+                // answer what discarding the deletion puts back.
                 for answer in answers {
-                    let Some(mut media) = stored.get(&answer.id).cloned() else {
+                    let media = (stored.get(&answer.id).cloned())
+                        .or_else(|| self.queue.deleted_media(library, &answer.id));
+                    let Some(mut media) = media else {
                         continue;
                     };
                     (self.queue).undo_waiting(library, SyncKind::Medias, &answer.id, ids, |undo| {
