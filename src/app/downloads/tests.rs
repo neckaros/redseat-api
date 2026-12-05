@@ -427,7 +427,7 @@ async fn a_download_cut_by_the_network_goes_on_by_itself() {
     let media = setup.media().await;
     let id = OfflineId::new("photos", "m3");
     // Its first part lost, the copy still connected.
-    (setup.fake.failing_files).store(1, std::sync::atomic::Ordering::SeqCst);
+    *setup.fake.failing_files.lock().unwrap() = 1;
     downloads.keep_offline("photos", &media, &film());
     available(&downloads, &id).await;
     let path = (setup.folder().join("files")).join(file_name("photos", &media, false));

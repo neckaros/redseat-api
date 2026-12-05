@@ -61,7 +61,7 @@ pub(crate) struct FakeServer {
     /// The ranges of files asked, in order.
     pub(crate) ranges: Mutex<Vec<String>>,
     /// The next file requests that fail as a lost network would.
-    pub(crate) failing_files: std::sync::atomic::AtomicUsize,
+    pub(crate) failing_files: Mutex<usize>,
 }
 
 fn param<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
@@ -196,10 +196,13 @@ impl FakeServer {
         let [_, _, "medias", id] = path[..] else {
             return None;
         };
-        use std::sync::atomic::Ordering::SeqCst;
-        let failing = &self.failing_files;
-        let fail = |n: usize| n.checked_sub(1);
-        if failing.fetch_update(SeqCst, SeqCst, fail).is_ok() {
+        let failing = {
+            let mut failing = self.failing_files.lock().unwrap();
+            let fails = *failing > 0;
+            *failing = failing.saturating_sub(1);
+            fails
+        };
+        if failing {
             return Some(Err(crate::Error::Network {
                 message: "connection lost".to_owned(),
                 path: Some(request.path.clone()),
