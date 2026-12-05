@@ -64,6 +64,8 @@ pub(crate) struct FakeServer {
     pub(crate) failing_files: Mutex<usize>,
     /// File requests carrying this bearer token are refused with 401.
     pub(crate) rejected_token: Mutex<Option<String>>,
+    /// File requests wait on `gate` while this is true.
+    pub(crate) gate_files: std::sync::atomic::AtomicBool,
 }
 
 fn param<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
@@ -429,6 +431,11 @@ impl Transport for FakeServer {
             let answer = self.answer(&request);
             let _open = self.gate.lock().await;
             return answer;
+        }
+        if self.gate_files.load(std::sync::atomic::Ordering::SeqCst)
+            && request.path.contains("/medias/")
+        {
+            let _open = self.gate.lock().await;
         }
         if let Some(response) = self.serve_file(&request) {
             return response;

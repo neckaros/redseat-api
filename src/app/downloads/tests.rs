@@ -691,8 +691,14 @@ async fn native_pause_and_remove_cancel_the_job_and_free_the_slot() {
     downloads.keep_offline("photos", &m3, &film());
 
     let mut seen = 0;
-    let job1 = next_start(&transfers, &mut seen).await;
-    let job2 = next_start(&transfers, &mut seen).await;
+    let first = next_start(&transfers, &mut seen).await;
+    let second = next_start(&transfers, &mut seen).await;
+    // Both m1 and m2 start concurrently (CONCURRENT == 2), in either prep order.
+    let (job1, job2) = if first.id == OfflineId::new("photos", "m1") {
+        (first, second)
+    } else {
+        (second, first)
+    };
     assert_eq!(job1.id, OfflineId::new("photos", "m1"));
     assert_eq!(job2.id, OfflineId::new("photos", "m2"));
     assert_eq!(downloads.pending_transfers().len(), 2);
@@ -1427,4 +1433,143 @@ async fn native_refresh_detects_file_already_completed_on_disk() {
             .contains(&DownloadsEvent::Available(id.clone()))
     })
     .await;
+}
+
+#[tokio::test]
+async fn native_persists_run_before_publishing_start() {
+    let setup = Setup::new(bytes(3000)).await;
+    let source = Arc::new(CountingSource {
+        calls: AtomicUsize::new(0),
+    });
+    let fake = Arc::clone(&setup.fake);
+    let token_source = Arc::clone(&source);
+    setup.copy.connect(async move {
+        let client =
+            RedseatClient::new(ClientOptions::new(fake).with_token_source("srv", token_source));
+        Ok::<_, Error>(ServerApi::new(client))
+    });
+    until("reconnected with source", async || {
+        setup
+            .copy
+            .api()
+            .is_some_and(|api| api.client().server_id() == Some("srv"))
+    })
+    .await;
+
+    let offline_json = setup.folder().join("offline.json");
+    let seen_runs = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen_runs);
+    let transfers: Arc<Mutex<Vec<TransferEvent>>> = Arc::default();
+    let captured = Arc::clone(&transfers);
+    let downloads = Downloads::open_native(
+        setup.copy.clone(),
+        setup.folder(),
+        |_| {},
+        move |ev| {
+            if let TransferEvent::Start(job) = &ev {
+                // Read offline.json immediately as Start arrives: transferRun must
+                // already be persisted on disk.
+                let text = std::fs::read_to_string(&offline_json).unwrap();
+                let list: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+                let persisted = list
+                    .iter()
+                    .find(|r| r["media"] == job.id.media)
+                    .and_then(|r| r["transferRun"].as_u64());
+                recorded.lock().unwrap().push((job.run, persisted));
+            }
+            captured.lock().unwrap().push(ev);
+        },
+    )
+    .await
+    .unwrap();
+
+    let media = setup.media().await;
+    let mut seen = 0;
+    downloads.keep_offline("photos", &media, &film());
+    let job1 = next_start(&transfers, &mut seen).await;
+    assert!(
+        downloads
+            .refresh_transfer(&job1.id, job1.run)
+            .await
+            .unwrap()
+    );
+    let job2 = next_start(&transfers, &mut seen).await;
+
+    assert_eq!(
+        *seen_runs.lock().unwrap(),
+        vec![(job1.run, Some(job1.run)), (job2.run, Some(job2.run))]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_superseded_refresh_does_not_truncate_resumed_file() {
+    let setup = Setup::new(bytes(3000)).await;
+    let source = Arc::new(CountingSource {
+        calls: AtomicUsize::new(0),
+    });
+    let fake = Arc::clone(&setup.fake);
+    let token_source = Arc::clone(&source);
+    setup.copy.connect(async move {
+        let client =
+            RedseatClient::new(ClientOptions::new(fake).with_token_source("srv", token_source));
+        Ok::<_, Error>(ServerApi::new(client))
+    });
+    until("reconnected with source", async || {
+        setup
+            .copy
+            .api()
+            .is_some_and(|api| api.client().server_id() == Some("srv"))
+    })
+    .await;
+
+    let (downloads, transfers) = setup.native_downloads().await;
+    let media = setup.media().await;
+    let id = OfflineId::new("photos", "m3");
+    let mut seen = 0;
+    downloads.keep_offline("photos", &media, &film());
+    let job1 = next_start(&transfers, &mut seen).await;
+
+    // File has 3000 bytes on disk while the server's file shrank to 2000 bytes,
+    // so `settled_offset` will want to truncate after `remote_len`.
+    std::fs::write(&job1.path, bytes(3000)).unwrap();
+    setup
+        .fake
+        .files
+        .lock()
+        .unwrap()
+        .insert("m3".into(), bytes(2000));
+
+    // Gate file requests so `refresh_transfer` suspends inside `remote_len`.
+    let gate_guard = setup.fake.gate.lock().await;
+    setup.fake.gate_files.store(true, Ordering::SeqCst);
+
+    let refreshing = downloads.clone();
+    let refresh_id = id.clone();
+    let refresh_task =
+        tokio::spawn(async move { refreshing.refresh_transfer(&refresh_id, job1.run).await });
+
+    // Wait until refresh_transfer has cancelled job1 and entered remote_len.
+    until("job1 cancelled by refresh", async || {
+        transfers.lock().unwrap().contains(&TransferEvent::Cancel {
+            id: id.clone(),
+            run: job1.run,
+        })
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    // Pause, ungate file requests for the resumed run, resume, and write new bytes.
+    downloads.pause(&id);
+    std::fs::write(&job1.path, b"new-resumed-data").unwrap();
+    setup.fake.gate_files.store(false, Ordering::SeqCst);
+    downloads.resume(&id);
+    let job2 = next_start(&transfers, &mut seen).await;
+    assert_eq!(job2.offset, b"new-resumed-data".len() as u64);
+
+    // Release the gate so the superseded refresh wakes from `remote_len`.
+    drop(gate_guard);
+    assert!(!refresh_task.await.unwrap().unwrap());
+
+    // The superseded refresh must NOT have truncated the resumed file.
+    assert_eq!(std::fs::read(&job2.path).unwrap(), b"new-resumed-data");
 }
