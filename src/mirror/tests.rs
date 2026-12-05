@@ -3054,6 +3054,37 @@ async fn a_live_event_without_relations_keeps_a_waiting_tags_undo() {
 }
 
 #[tokio::test]
+async fn a_refused_progress_is_discarded_back_to_the_servers_latest() {
+    let setup = setup(vec![catalog_library("movies")], |_| {}).await;
+    let mirror = &setup.mirror;
+    setup
+        .fake
+        .edit("lib", |l| l.movies[0]["progress"] = json!(10));
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    setup.fake.action_errors.lock().unwrap().extend([403]);
+    mirror.set_movie_progress(lib(), "film", 50).await.unwrap();
+    until("the progress is refused", async || {
+        mirror.pending(None).failed == 1
+    })
+    .await;
+    // Another device saves 30: the refresh reads it, the user's 50 stays while it
+    // waits, and the copy's film is the same as before.
+    setup
+        .fake
+        .edit("lib", |l| l.movies[0]["progress"] = json!(30));
+    mirror.refresh_viewing("lib").await.unwrap();
+    let film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
+    assert_eq!(film.progress, Some(50));
+
+    let refused = mirror.actions(None)[0].id;
+    mirror.discard(refused).await.unwrap();
+    let film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
+    assert_eq!(film.progress, Some(30));
+}
+
+#[tokio::test]
 async fn an_items_changes_reach_the_server_in_order() {
     let setup = setup(vec![sample_library("lib")], |_| {}).await;
     let mirror = &setup.mirror;

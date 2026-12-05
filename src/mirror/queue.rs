@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use super::actions::{
     Action, ActionCounts, ActionStatus, MAX_ATTEMPTS, QueuedAction, RebasedUndo, Undo, rebase,
 };
-use super::store::{Changes, Removal, SyncKind, Written};
+use super::store::{Changes, Removal, SyncKind};
 use super::{Inner, MAX_RETRY_DELAY, Mirror, MirrorEvent, RETRY_DELAY};
 use crate::client::now_ms;
 use crate::error::{Error, ErrorKind, Result};
@@ -111,18 +111,21 @@ impl Queue {
         (changed, rebased.undos)
     }
 
-    /// Keeps the undo found by [`Queue::rebase`] of the actions whose item the copy took
-    /// (`written`): discarding one puts back what the server last sent. Returns the
-    /// actions changed, to store.
-    pub(super) fn accept(&self, written: &Written, undos: Vec<RebasedUndo>) -> Vec<QueuedAction> {
+    /// Keeps the undo found by [`Queue::rebase`] of the actions whose item the server
+    /// sent is `current` ([`Inner::current`]): discarding one puts back what the
+    /// server last sent. Returns the actions changed, to store.
+    pub(super) fn accept(
+        &self,
+        current: &HashSet<(SyncKind, String)>,
+        undos: Vec<RebasedUndo>,
+    ) -> Vec<QueuedAction> {
         let mut state = self.lock();
         let mut changed = Vec::new();
         for (id, kind, item, undo) in undos {
-            let taken = written
-                .get(&kind)
-                .is_some_and(|ids| ids.added.contains(&item) || ids.updated.contains(&item));
-            let action = state.actions.iter_mut().find(|a| a.id == id);
-            if let (true, Some(action)) = (taken, action) {
+            if !current.contains(&(kind, item)) {
+                continue;
+            }
+            if let Some(action) = state.actions.iter_mut().find(|a| a.id == id) {
                 let undo = undo.to_json();
                 if action.undo != undo {
                     action.undo = undo;
@@ -982,11 +985,12 @@ impl Inner {
                 }
             }
             let (mut changed, undos) = self.queue.rebase(library, &mut changes, ids);
+            let current = self.current(library, &changes, &undos).await?;
+            changed.extend(self.queue.accept(&current, undos));
             let generation = self.generation(library).await?;
             let written = (self.store)
                 .remove_actions(library, generation, ids.to_vec(), changes)
                 .await?;
-            changed.extend(self.queue.accept(&written, undos));
             if !changed.is_empty() {
                 self.store.update_actions(changed).await?;
             }

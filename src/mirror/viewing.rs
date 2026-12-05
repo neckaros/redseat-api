@@ -6,12 +6,12 @@
 //! them reads them again from the server when it opens ([`Mirror::refresh_viewing`]),
 //! and what this app changes is written to the copy at once.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use serde::de::DeserializeOwned;
 
-use super::actions::{Action, Undo};
+use super::actions::{Action, RebasedUndo, Undo};
 use super::store::{Changes, FileLinks, SyncKind, Written};
 use super::sync::{PAGE_OVERLAP, fetch_page};
 use super::{Inner, Mirror, PAGE_SIZE, not_connected};
@@ -120,15 +120,65 @@ impl Inner {
         mut changes: Changes,
     ) -> Result<()> {
         let (mut changed, undos) = self.queue.rebase(library, &mut changes, &[]);
+        let current = self.current(library, &changes, &undos).await?;
+        changed.extend(self.queue.accept(&current, undos));
         let mut written = Written::default();
         if !changes.is_empty() {
             written = self.store.apply(library, generation, changes).await?;
-            changed.extend(self.queue.accept(&written, undos));
         }
         if !changed.is_empty() {
             self.store.update_actions(changed).await?;
         }
         self.told(library, written).await
+    }
+
+    /// The items of `undos` that `changes` has not older than the copy's (or the copy
+    /// lacks): what the server sent for them is its current value, even when the copy
+    /// keeps its own item because it is the same once the actions are made again.
+    pub(super) async fn current(
+        &self,
+        library: &str,
+        changes: &Changes,
+        undos: &[RebasedUndo],
+    ) -> Result<HashSet<(SyncKind, String)>> {
+        let mut sent: HashMap<(SyncKind, String), i64> = HashMap::new();
+        for media in &changes.medias {
+            sent.insert(
+                (SyncKind::Medias, media.item.id.clone()),
+                media.item.modified.unwrap_or(0),
+            );
+        }
+        for movie in &changes.movies {
+            let modified = i64::try_from(movie.item.modified).unwrap_or(i64::MAX);
+            sent.insert((SyncKind::Movies, movie.item.id.clone()), modified);
+        }
+        for episode in &changes.episodes {
+            let modified = i64::try_from(episode.modified).unwrap_or(i64::MAX);
+            sent.insert((SyncKind::Episodes, episode.id()), modified);
+        }
+        let mut wanted: HashMap<SyncKind, Vec<String>> = HashMap::new();
+        for (_, kind, item, _) in undos {
+            if sent.contains_key(&(*kind, item.clone())) {
+                wanted.entry(*kind).or_default().push(item.clone());
+            }
+        }
+        let mut stored: HashMap<(SyncKind, String), i64> = HashMap::new();
+        for (kind, ids) in wanted {
+            for value in self.store.items_by_id(library, kind, ids).await? {
+                let modified = value["modified"].as_i64().unwrap_or(0);
+                let id = match kind {
+                    SyncKind::Episodes => serde_json::from_value::<Episode>(value)
+                        .map(|e| e.id())
+                        .unwrap_or_default(),
+                    _ => value["id"].as_str().unwrap_or_default().to_owned(),
+                };
+                stored.insert((kind, id), modified);
+            }
+        }
+        Ok((sent.into_iter())
+            .filter(|(key, modified)| stored.get(key).is_none_or(|kept| modified >= kept))
+            .map(|(key, _)| key)
+            .collect())
     }
 
     async fn keep_viewing(&self, library: &str, changes: &mut Changes) -> Result<()> {
