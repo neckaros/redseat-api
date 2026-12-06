@@ -71,6 +71,78 @@ pub fn bytes(bytes: u64) -> String {
     }
 }
 
+/// A bit rate in bits per second, 1000-based as rates go: "12.4 Mb/s", "850 kb/s".
+pub fn bitrate(bits_per_second: u64) -> String {
+    const UNITS: [&str; 3] = ["kb/s", "Mb/s", "Gb/s"];
+    if bits_per_second < 1000 {
+        return format!("{bits_per_second} b/s");
+    }
+    let mut value = bits_per_second as f64 / 1000.;
+    let mut unit = 0;
+    while value >= 1000. && unit < UNITS.len() - 1 {
+        value /= 1000.;
+        unit += 1;
+    }
+    if value < 100. {
+        format!("{} {}", decimals(value, 1), UNITS[unit])
+    } else {
+        format!("{value:.0} {}", UNITS[unit])
+    }
+}
+
+/// A number with at most `places` decimals, without trailing zeros: 29.97, 25, 1.8.
+pub fn decimals(value: f64, places: usize) -> String {
+    let text = format!("{value:.places$}");
+    if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.').to_owned()
+    } else {
+        text
+    }
+}
+
+/// A video codec's name as players show it: "H.264", "HEVC", "AV1"; else upper case.
+pub fn video_codec(codec: &str) -> String {
+    let codec = codec.trim().to_ascii_lowercase();
+    match codec.as_str() {
+        "h264" | "avc" | "avc1" => "H.264".to_owned(),
+        "hevc" | "h265" | "hvc1" | "hev1" => "HEVC".to_owned(),
+        "av1" | "av01" => "AV1".to_owned(),
+        "vp8" => "VP8".to_owned(),
+        "vp9" | "vp09" => "VP9".to_owned(),
+        "mpeg4" => "MPEG-4".to_owned(),
+        "mpeg2video" => "MPEG-2".to_owned(),
+        "prores" => "ProRes".to_owned(),
+        other => other.to_uppercase(),
+    }
+}
+
+/// A photo's exposure: "26 mm · ƒ/1.8 · 1/120 s · ISO 100", the parts it has. A shutter
+/// speed gets " s" unless it ends with one.
+pub fn exposure(
+    focal: Option<u64>,
+    f_number: Option<f64>,
+    shutter: Option<&str>,
+    iso: Option<u64>,
+) -> Option<String> {
+    let shutter = shutter.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+        if s.ends_with('s') {
+            s.to_owned()
+        } else {
+            format!("{s} s")
+        }
+    });
+    let parts: Vec<String> = [
+        focal.filter(|f| *f > 0).map(|f| format!("{f} mm")),
+        (f_number.filter(|f| *f > 0.)).map(|f| format!("ƒ/{}", decimals(f, 1))),
+        shutter,
+        iso.filter(|i| *i > 0).map(|i| format!("ISO {i}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 /// An avatar's initials: the first letter of the first two words of `name`, upper case.
 pub fn initials(name: &str) -> String {
     name.split_whitespace()
@@ -166,6 +238,27 @@ mod tests {
         assert_eq!(bytes(1536), "1.5 KB");
         assert_eq!(bytes(25 * 1024 * 1024), "25 MB");
         assert_eq!(bytes(3_500_000), "3.3 MB");
+    }
+
+    #[test]
+    fn rates_and_exposures_read_like_a_camera() {
+        assert_eq!(bitrate(12_400_000), "12.4 Mb/s");
+        assert_eq!(bitrate(850_000), "850 kb/s");
+        assert_eq!(bitrate(8_000_000), "8 Mb/s");
+        assert_eq!(bitrate(999), "999 b/s");
+        assert_eq!(decimals(29.97002997, 2), "29.97");
+        assert_eq!(decimals(25., 2), "25");
+        assert_eq!(video_codec("h264"), "H.264");
+        assert_eq!(video_codec("mjpeg"), "MJPEG");
+        assert_eq!(
+            exposure(Some(26), Some(1.8), Some("1/120"), Some(100)).unwrap(),
+            "26 mm · ƒ/1.8 · 1/120 s · ISO 100"
+        );
+        assert_eq!(
+            exposure(None, Some(2.), Some("2s"), None).unwrap(),
+            "ƒ/2 · 2s"
+        );
+        assert_eq!(exposure(None, None, Some(" "), None), None);
     }
 
     #[test]

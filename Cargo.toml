@@ -1,6 +1,6 @@
 [package]
 name = "redseat-api"
-version = "0.17.0"
+version = "0.18.0"
 edition = "2024"
 rust-version = "1.90"
 description = "Rust client for Redseat media servers"
@@ -34,7 +34,7 @@ app = []
 
 [dependencies]
 # Shared with the server, so client and server compile against the same types and crypto.
-rs-plugin-common-interfaces = "0.48.0"
+rs-plugin-common-interfaces = "0.49.0"
 redseat-crypto = { version = "0.2.2", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -66,6 +66,7 @@ web-time = { version = "1.1", optional = true }
 tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs"] }
 # The multipart parser of the server (through axum), to check the bodies of image uploads.
 multer = "3.1"
+
 
 [[example]]
 name = "sign_in"

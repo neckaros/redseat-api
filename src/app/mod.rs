@@ -8,7 +8,9 @@
 //!   tags, where its files are, and the user's changes (offline too, through the
 //!   copy's action queue: what waits, what failed, retry and discard).
 //! - [`TokenStore`]: the cloud session token between runs.
-//! - [`details`]: a media's details as label and value rows.
+//! - [`details`]: a media's details panel: its info rows, dates, place, relations as
+//!   chips, what its "Add" field offers, its faces, what the user may change, and the
+//!   queue actions of its chips.
 //! - [`filter`]: a grid's order and filters as the user sets them, their tokens'
 //!   wording, and the query they make.
 //! - [`text`]: what the screens say: durations, sizes, the sync's progress, cloud

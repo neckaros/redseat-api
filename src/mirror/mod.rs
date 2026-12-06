@@ -809,12 +809,15 @@ impl Mirror {
         kind: ImageType,
         size: Option<ImageSize>,
     ) -> Result<Option<Vec<u8>>> {
+        let person = matches!(item, ItemImage::Person(_));
         let options = ImageRequestOptions {
             size: size.clone(),
-            kind: Some(kind.clone()),
+            // A person has one portrait, the server's without a kind: asked as a
+            // poster, an older server reads another file, which may be a stale one.
+            kind: (!person).then(|| kind.clone()),
             // Another image of a series or a movie stands in for a missing one, as in
             // the other apps; a person without a portrait shows initials instead.
-            defaulting: !matches!(item, ItemImage::Person(_)),
+            defaulting: !person,
         };
         let mut version = item.version();
         if let ItemImage::Episode(episode) = &item {
@@ -891,7 +894,9 @@ impl ItemImage<'_> {
     /// the server gives another (`defaulting`), so a new one of any may change it.
     fn version(&self) -> String {
         match self {
-            ItemImage::Person(person) => person.posterv.to_string(),
+            // `.1`: asked without a kind since; one cached before was asked as a
+            // poster, and may be a stale file the server kept beside the portrait.
+            ItemImage::Person(person) => format!("{}.1", person.posterv),
             ItemImage::Serie(serie) => {
                 format!("{}.{}.{}", serie.posterv, serie.backgroundv, serie.cardv)
             }

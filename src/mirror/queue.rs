@@ -990,7 +990,10 @@ impl Inner {
                     Error::transport(format!("cannot send a {} action", action.name()))
                 })?;
                 if let Some(name) = update.name.take() {
-                    update.name = Some(self.name_to_send(api, name)?);
+                    update.name = Some(self.text_to_send(api, name)?);
+                }
+                if let Some(description) = update.description.take() {
+                    update.description = Some(self.text_to_send(api, description)?);
                 }
                 return api.update_medias(&medias(), &update).await;
             }
@@ -998,9 +1001,9 @@ impl Inner {
         Ok(Vec::new())
     }
 
-    /// A name as the server keeps it: encrypted with the library's text key in an
-    /// encrypted library.
-    fn name_to_send(&self, api: &LibraryApi, name: String) -> Result<String> {
+    /// A name or a description as the server keeps it: encrypted with the library's
+    /// text key in an encrypted library.
+    fn text_to_send(&self, api: &LibraryApi, name: String) -> Result<String> {
         if !api.is_encrypted() {
             return Ok(name);
         }

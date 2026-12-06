@@ -56,6 +56,28 @@ pub enum Action {
     /// encrypted when sent.
     #[serde(rename = "media.rename")]
     MediaRename { media: String, name: String },
+    /// Changes a media's description. In an encrypted library it is kept as typed and
+    /// encrypted when sent, like a name.
+    #[serde(rename = "media.description")]
+    MediaDescription { media: String, description: String },
+    /// Changes when a media was made (a photo taken), in Unix ms.
+    #[serde(rename = "media.created")]
+    MediaCreated { media: String, created: i64 },
+    /// Changes where a media was made, in degrees.
+    #[serde(rename = "media.location")]
+    MediaLocation { media: String, lat: f64, long: f64 },
+    /// Makes a media a file of a movie (it has one movie at most).
+    #[serde(rename = "media.movie")]
+    MediaMovie { media: String, movie: String },
+    /// Takes a media from its movie, if it is this one (servers with `removeMovie`).
+    #[serde(rename = "media.removeMovie")]
+    MediaRemoveMovie { media: String, movie: String },
+    /// Makes a media a file of a book (it has one book at most).
+    #[serde(rename = "media.book")]
+    MediaBook { media: String, book: String },
+    /// Takes a media from its book, if it is this one (servers with `removeBook`).
+    #[serde(rename = "media.removeBook")]
+    MediaRemoveBook { media: String, book: String },
     /// The user's rating, 0 to 10.
     #[serde(rename = "media.rating")]
     MediaRating { media: String, rating: u16 },
@@ -142,6 +164,15 @@ fn episode_id(serie: &str, season: u32, number: u32) -> String {
     format!("{serie}x{season}x{number}")
 }
 
+/// Takes a media's movie or book if it is `id`, and gives what it was.
+fn take_if_has(ids: &mut Option<Vec<String>>, id: &str) -> Option<Vec<String>> {
+    let had = ids.clone();
+    if had.as_ref().is_some_and(|ids| ids.iter().any(|i| i == id)) {
+        *ids = None;
+    }
+    had
+}
+
 fn plural(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
@@ -158,6 +189,13 @@ impl Action {
             Action::MediaAddSeries { .. } => "media.addSeries",
             Action::MediaRemoveSeries { .. } => "media.removeSeries",
             Action::MediaRename { .. } => "media.rename",
+            Action::MediaDescription { .. } => "media.description",
+            Action::MediaCreated { .. } => "media.created",
+            Action::MediaLocation { .. } => "media.location",
+            Action::MediaMovie { .. } => "media.movie",
+            Action::MediaRemoveMovie { .. } => "media.removeMovie",
+            Action::MediaBook { .. } => "media.book",
+            Action::MediaRemoveBook { .. } => "media.removeBook",
             Action::MediaRating { .. } => "media.rating",
             Action::MediaProgress { .. } => "media.progress",
             Action::MovieWatched { .. } => "movie.watched",
@@ -179,6 +217,13 @@ impl Action {
             | Action::MediaAddSeries { media, .. }
             | Action::MediaRemoveSeries { media, .. }
             | Action::MediaRename { media, .. }
+            | Action::MediaDescription { media, .. }
+            | Action::MediaCreated { media, .. }
+            | Action::MediaLocation { media, .. }
+            | Action::MediaMovie { media, .. }
+            | Action::MediaRemoveMovie { media, .. }
+            | Action::MediaBook { media, .. }
+            | Action::MediaRemoveBook { media, .. }
             | Action::MediaRating { media, .. }
             | Action::MediaProgress { media, .. } => (SyncKind::Medias, media.clone()),
             Action::MovieWatched { movie, .. } | Action::MovieProgress { movie, .. } => {
@@ -224,6 +269,13 @@ impl Action {
                 plural(series.len(), "album", "albums")
             ),
             Action::MediaRename { .. } => "Rename media".to_owned(),
+            Action::MediaDescription { .. } => "Change media description".to_owned(),
+            Action::MediaCreated { .. } => "Change media date".to_owned(),
+            Action::MediaLocation { .. } => "Change media location".to_owned(),
+            Action::MediaMovie { .. } => "Set media movie".to_owned(),
+            Action::MediaRemoveMovie { .. } => "Remove media from its movie".to_owned(),
+            Action::MediaBook { .. } => "Set media book".to_owned(),
+            Action::MediaRemoveBook { .. } => "Remove media from its book".to_owned(),
             Action::MediaRating { rating, .. } => format!("Rate media {rating}/10"),
             Action::MediaProgress { .. } => "Update media progress".to_owned(),
             Action::MovieWatched { date, .. } => if date.is_some() {
@@ -244,8 +296,9 @@ impl Action {
     }
 
     /// Whether queuing `self` removes `older`, not sent yet: a newer value of the same
-    /// field of the same item, or anything on a media `self` deletes. Additions and
-    /// removals of relations are kept, in order.
+    /// field of the same item (setting or removing a media's movie, or its book, are
+    /// one field), or anything on a media `self` deletes. Additions and removals of
+    /// relations are kept, in order.
     pub fn replaces(&self, older: &Action) -> bool {
         if self.target() != older.target() {
             return false;
@@ -253,13 +306,30 @@ impl Action {
         match self {
             Action::MediaDelete { .. } => true,
             Action::MediaRename { .. }
+            | Action::MediaDescription { .. }
+            | Action::MediaCreated { .. }
+            | Action::MediaLocation { .. }
+            | Action::MediaMovie { .. }
+            | Action::MediaRemoveMovie { .. }
+            | Action::MediaBook { .. }
+            | Action::MediaRemoveBook { .. }
             | Action::MediaRating { .. }
             | Action::MediaProgress { .. }
             | Action::MovieWatched { .. }
             | Action::MovieProgress { .. }
             | Action::EpisodeWatched { .. }
-            | Action::EpisodeProgress { .. } => self.name() == older.name(),
+            | Action::EpisodeProgress { .. } => self.field() == older.field(),
             _ => false,
+        }
+    }
+
+    /// The field it sets: its [`Self::name`], a removal of a movie or a book naming
+    /// the setting of it.
+    fn field(&self) -> &'static str {
+        match self {
+            Action::MediaRemoveMovie { .. } => "media.movie",
+            Action::MediaRemoveBook { .. } => "media.book",
+            _ => self.name(),
         }
     }
 
@@ -308,6 +378,36 @@ impl Action {
                 name: Some(name.clone()),
                 ..Default::default()
             },
+            Action::MediaDescription { description, .. } => MediaForUpdate {
+                description: Some(description.clone()),
+                ..Default::default()
+            },
+            Action::MediaCreated { created, .. } => MediaForUpdate {
+                created: Some(*created),
+                ..Default::default()
+            },
+            // The server also reads `gps` ("lat, long"), into the same two fields.
+            Action::MediaLocation { lat, long, .. } => MediaForUpdate {
+                lat: Some(*lat),
+                long: Some(*long),
+                ..Default::default()
+            },
+            Action::MediaMovie { movie, .. } => MediaForUpdate {
+                movie: Some(movie.clone()),
+                ..Default::default()
+            },
+            Action::MediaRemoveMovie { movie, .. } => MediaForUpdate {
+                remove_movie: Some(movie.clone()),
+                ..Default::default()
+            },
+            Action::MediaBook { book, .. } => MediaForUpdate {
+                book: Some(book.clone()),
+                ..Default::default()
+            },
+            Action::MediaRemoveBook { book, .. } => MediaForUpdate {
+                remove_book: Some(book.clone()),
+                ..Default::default()
+            },
             Action::MediaRating { rating, .. } => MediaForUpdate {
                 rating: Some(*rating),
                 ..Default::default()
@@ -324,6 +424,32 @@ impl Action {
         let mut undo = match self {
             Action::MediaRename { name, .. } => {
                 Undo::Name(std::mem::replace(&mut media.item.name, name.clone()))
+            }
+            Action::MediaDescription { description, .. } => {
+                Undo::Description(media.item.description.replace(description.clone()))
+            }
+            Action::MediaCreated { created, .. } => {
+                Undo::Created(media.item.created.replace(*created))
+            }
+            Action::MediaLocation { lat, long, .. } => Undo::Location {
+                lat: media.item.lat.replace(*lat),
+                long: media.item.long.replace(*long),
+            },
+            Action::MediaMovie { movie, .. } => {
+                let relations = media.relations.get_or_insert_with(Default::default);
+                Undo::Movies(relations.movies.replace(vec![movie.clone()]))
+            }
+            Action::MediaRemoveMovie { movie, .. } => {
+                let relations = media.relations.get_or_insert_with(Default::default);
+                Undo::Movies(take_if_has(&mut relations.movies, movie))
+            }
+            Action::MediaBook { book, .. } => {
+                let relations = media.relations.get_or_insert_with(Default::default);
+                Undo::Books(relations.books.replace(vec![book.clone()]))
+            }
+            Action::MediaRemoveBook { book, .. } => {
+                let relations = media.relations.get_or_insert_with(Default::default);
+                Undo::Books(take_if_has(&mut relations.books, book))
             }
             Action::MediaRating { rating, .. } => {
                 Undo::Rating(media.item.rating.replace(f32::from(*rating)))
@@ -459,6 +585,14 @@ pub(super) enum Undo {
     },
     Relations(RelationsUndo),
     Name(String),
+    Description(Option<String>),
+    Created(Option<i64>),
+    Location {
+        lat: Option<f64>,
+        long: Option<f64>,
+    },
+    Movies(Option<Vec<String>>),
+    Books(Option<Vec<String>>),
     Rating(Option<f32>),
     MediaProgress(Option<usize>),
     Watched(Option<i64>),
@@ -493,6 +627,18 @@ impl Undo {
     pub(super) fn undo_media(self, media: &mut MediaItem) {
         match self {
             Undo::Name(name) => media.item.name = name,
+            Undo::Description(description) => media.item.description = description,
+            Undo::Created(created) => media.item.created = created,
+            Undo::Location { lat, long } => {
+                media.item.lat = lat;
+                media.item.long = long;
+            }
+            Undo::Movies(movies) => {
+                media.relations.get_or_insert_with(Default::default).movies = movies;
+            }
+            Undo::Books(books) => {
+                media.relations.get_or_insert_with(Default::default).books = books;
+            }
             Undo::Rating(rating) => media.item.rating = rating,
             Undo::MediaProgress(progress) => media.item.progress = progress,
             Undo::Relations(undo) => {
@@ -690,6 +836,27 @@ mod tests {
                 media: "m1".into(),
                 rating: 8,
             },
+            Action::MediaDescription {
+                media: "m1".into(),
+                description: "At the beach".into(),
+            },
+            Action::MediaCreated {
+                media: "m1".into(),
+                created: 1_700_000_000_000,
+            },
+            Action::MediaLocation {
+                media: "m1".into(),
+                lat: 48.8566,
+                long: 2.3522,
+            },
+            Action::MediaMovie {
+                media: "m1".into(),
+                movie: "film".into(),
+            },
+            Action::MediaBook {
+                media: "m1".into(),
+                book: "novel".into(),
+            },
             Action::MediaAddSeries {
                 media: "m1".into(),
                 series: vec![FileEpisode {
@@ -723,6 +890,44 @@ mod tests {
     }
 
     #[test]
+    fn removes_the_media_s_movie_or_book_only() {
+        let mut media = media("m1", &[]);
+        let relations = media.relations.get_or_insert_with(Default::default);
+        relations.movies = Some(vec!["film".into()]);
+        relations.books = Some(vec!["novel".into()]);
+        let before = media.clone();
+
+        // Another movie: nothing changes.
+        Action::MediaRemoveMovie {
+            media: "m1".into(),
+            movie: "other".into(),
+        }
+        .apply_media(&mut media);
+        assert_eq!(media, before);
+
+        let undo_movie = Action::MediaRemoveMovie {
+            media: "m1".into(),
+            movie: "film".into(),
+        }
+        .apply_media(&mut media)
+        .unwrap();
+        let undo_book = Action::MediaRemoveBook {
+            media: "m1".into(),
+            book: "novel".into(),
+        }
+        .apply_media(&mut media)
+        .unwrap();
+        let relations = media.relations.as_ref().unwrap();
+        assert_eq!((&relations.movies, &relations.books), (&None, &None));
+
+        Undo::from_json(&undo_book.to_json().unwrap())
+            .unwrap()
+            .undo_media(&mut media);
+        undo_movie.undo_media(&mut media);
+        assert_eq!(media, before);
+    }
+
+    #[test]
     fn adding_and_removing_tags_keeps_the_others() {
         let mut media = media("m1", &["a"]);
         Action::MediaAddTags {
@@ -753,6 +958,24 @@ mod tests {
             tags: vec![reference("a")],
         };
         assert!(rename("b").replaces(&rename("a")));
+        let movie = |movie: &str| Action::MediaMovie {
+            media: "m1".into(),
+            movie: movie.into(),
+        };
+        assert!(movie("b").replaces(&movie("a")));
+        assert!(!movie("b").replaces(&rename("a")));
+        // Setting and removing a movie are one field.
+        let no_movie = Action::MediaRemoveMovie {
+            media: "m1".into(),
+            movie: "a".into(),
+        };
+        assert!(no_movie.replaces(&movie("a")) && movie("b").replaces(&no_movie));
+        let place = Action::MediaLocation {
+            media: "m1".into(),
+            lat: 1.,
+            long: 2.,
+        };
+        assert!(place.replaces(&place) && !place.replaces(&movie("a")));
         assert!(!rename("b").replaces(&tags));
         assert!(!tags.replaces(&tags));
         let delete = Action::MediaDelete { media: "m1".into() };
