@@ -1002,9 +1002,10 @@ impl Inner {
     }
 
     /// A name or a description as the server keeps it: encrypted with the library's
-    /// text key in an encrypted library.
+    /// text key in an encrypted library. Empty text goes as it is: it hides nothing,
+    /// and read back it must stay empty (an encrypted empty text is not revealed).
     fn text_to_send(&self, api: &LibraryApi, name: String) -> Result<String> {
-        if !api.is_encrypted() {
+        if !api.is_encrypted() || name.is_empty() {
             return Ok(name);
         }
         let key =

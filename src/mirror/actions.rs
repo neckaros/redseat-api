@@ -296,9 +296,11 @@ impl Action {
     }
 
     /// Whether queuing `self` removes `older`, not sent yet: a newer value of the same
-    /// field of the same item (setting or removing a media's movie, or its book, are
-    /// one field), or anything on a media `self` deletes. Additions and removals of
-    /// relations are kept, in order.
+    /// field of the same item (setting a media's movie, or its book, replaces a removal
+    /// of it), or anything on a media `self` deletes. Additions and removals of
+    /// relations are kept, in order, and so is a removal of a movie or a book: it
+    /// applies only to the media's one, which a set waiting before it may be (set B,
+    /// then remove B: alone, the removal would leave the movie the server has).
     pub fn replaces(&self, older: &Action) -> bool {
         if self.target() != older.target() {
             return false;
@@ -310,9 +312,7 @@ impl Action {
             | Action::MediaCreated { .. }
             | Action::MediaLocation { .. }
             | Action::MediaMovie { .. }
-            | Action::MediaRemoveMovie { .. }
             | Action::MediaBook { .. }
-            | Action::MediaRemoveBook { .. }
             | Action::MediaRating { .. }
             | Action::MediaProgress { .. }
             | Action::MovieWatched { .. }
@@ -964,12 +964,14 @@ mod tests {
         };
         assert!(movie("b").replaces(&movie("a")));
         assert!(!movie("b").replaces(&rename("a")));
-        // Setting and removing a movie are one field.
+        // Setting a movie replaces its removal; a removal, applying to the media's
+        // movie only, waits after the set it may undo.
         let no_movie = Action::MediaRemoveMovie {
             media: "m1".into(),
             movie: "a".into(),
         };
-        assert!(no_movie.replaces(&movie("a")) && movie("b").replaces(&no_movie));
+        assert!(movie("b").replaces(&no_movie) && !no_movie.replaces(&movie("a")));
+        assert!(!no_movie.replaces(&no_movie));
         let place = Action::MediaLocation {
             media: "m1".into(),
             lat: 1.,

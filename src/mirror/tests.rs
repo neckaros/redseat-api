@@ -3665,4 +3665,15 @@ async fn an_encrypted_librarys_changes_wait_for_its_passphrase() {
             "At the beach"
         );
     });
+
+    // A description cleared goes empty, not encrypted: read back, it stays empty.
+    let clear = Action::MediaDescription {
+        media: "e1".into(),
+        description: String::new(),
+    };
+    mirror.queue(lib(), vec![clear]).await.unwrap();
+    sent(mirror).await;
+    setup.fake.edit("lib", |library| {
+        assert_eq!(library.medias[0]["description"], "");
+    });
 }
