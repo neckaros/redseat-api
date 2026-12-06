@@ -203,10 +203,13 @@ impl Inner {
         .map(|media| (media.item.id.clone(), media))
         .collect();
         for media in changes.medias.iter_mut().filter(|m| m.relations.is_none()) {
-            let Some(stored) = stored.get(&media.item.id) else {
+            // A media whose deletion waits: the deletion's media stands in.
+            let kept = (stored.get(&media.item.id).cloned())
+                .or_else(|| self.queue.deleted_media(library, &media.item.id));
+            let Some(kept) = kept else {
                 continue;
             };
-            media.relations = stored.relations.clone();
+            media.relations = kept.relations;
             let id = media.item.id.clone();
             (self.queue).undo_waiting(library, SyncKind::Medias, &id, &[], |undo| {
                 if matches!(undo, Undo::Relations(_)) {

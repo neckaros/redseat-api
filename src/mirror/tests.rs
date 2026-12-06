@@ -3131,6 +3131,48 @@ async fn a_deletion_queued_while_a_rename_goes_keeps_the_rename() {
 }
 
 #[tokio::test]
+async fn a_live_event_without_relations_keeps_a_waiting_deletions_relations() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    until("the event stream", async || setup.fake.has_event_stream()).await;
+
+    setup.fake.action_errors.lock().unwrap().extend([403]);
+    mirror.remove_medias(lib(), &["m1".into()]).await.unwrap();
+    until("the deletion is refused", async || {
+        mirror.pending(None).failed == 1
+    })
+    .await;
+
+    // Renamed on the server, told without relations; the catch-up sync waits.
+    *setup.fake.gated.lock().unwrap() = Some("lib".into());
+    let gate = setup.fake.gate.lock().await;
+    let mut renamed = media("m1", 1000, json!({}));
+    renamed["name"] = json!("renamed.jpg");
+    renamed.as_object_mut().unwrap().remove("relations");
+    setup.fake.send_event(
+        "medias",
+        "medias",
+        json!({"library": "lib", "medias": [{"action": "updated", "media": renamed}]}),
+    );
+    until("the deletion keeps the renamed media", async || {
+        let undo = mirror.actions(None)[0].undo.clone();
+        undo.is_some_and(|undo| undo.to_string().contains("renamed.jpg"))
+    })
+    .await;
+
+    let refused = mirror.actions(None)[0].id;
+    mirror.discard(refused).await.unwrap();
+    let m1 = mirror.media(lib(), "m1").await.unwrap().unwrap();
+    assert_eq!(
+        (m1.item.name.as_str(), tag_ids(&m1)),
+        ("renamed.jpg", vec!["animals".to_owned()])
+    );
+    drop(gate);
+}
+
+#[tokio::test]
 async fn an_items_changes_reach_the_server_in_order() {
     let setup = setup(vec![sample_library("lib")], |_| {}).await;
     let mirror = &setup.mirror;
