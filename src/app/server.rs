@@ -1169,6 +1169,8 @@ async fn follow(
                 libraries.entry(library).or_default();
             }
             Ok(MirrorEvent::Libraries | MirrorEvent::Connection(_)) => server = true,
+            // Not the copy's: `convert::Conversions` follows them.
+            Ok(MirrorEvent::Convert(_)) => continue,
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 lock(&names).forget(None);
                 // A sync may have been missed: every library brings a new revision.

@@ -29,6 +29,7 @@ use crate::types::media::{
 use crate::types::media_progress::RsMediaProgress;
 use crate::types::movie::{Movie, MovieForUpdate, MovieQuery};
 use crate::types::person::{PeopleQuery, Person, PersonForAdd, PersonForUpdate, PersonWithRoles};
+use crate::types::plugin_convert_queue::PluginConvertQueueItem;
 use crate::types::request_processing::RsRequestProcessing;
 use crate::types::serie::{Serie, SerieForUpdate, SerieQuery};
 use crate::types::tag::{Tag, TagForAdd, TagForUpdate, TagQuery};
@@ -37,6 +38,7 @@ use rs_plugin_common_interfaces::lookup::{
     RsLookupSerieFilter, RsLookupTagFilter, SearchResultGroup, SseLookupSearchEvent,
 };
 use rs_plugin_common_interfaces::request::{RsGroupDownload, RsRequest};
+use rs_plugin_common_interfaces::video::{VideoConvertPlugin, VideoConvertRequest};
 
 /// The results of a search that the server runs through several sources (plugins): one
 /// item per answer of a source, as it arrives. An item is an error for results that
@@ -527,6 +529,71 @@ impl LibraryApi {
         self.client
             .run(calls::refresh_media(self.id(), media_id))
             .await
+    }
+
+    /// Has the server make a new video from a media's (trimmed, framed, re-encoded,
+    /// with overlays...): `request` says how, and its `id` names the conversion in
+    /// the server's [`ServerEvent::ConvertProgress`](crate::ServerEvent) events. The
+    /// server's own converter (ffmpeg) runs it, or a video convert plugin
+    /// (`plugin_id`), whose job is listed by [`Self::video_convert_jobs`]. The new
+    /// video is added to the library when done. Needs the write role.
+    pub async fn convert_media(
+        &self,
+        media_id: &str,
+        request: &VideoConvertRequest,
+        plugin_id: Option<&str>,
+    ) -> Result<()> {
+        self.client
+            .run(calls::convert_media(
+                self.id(),
+                media_id,
+                request,
+                plugin_id,
+            )?)
+            .await
+    }
+
+    /// The conversions run by video convert plugins (queued, running and ended), as
+    /// the server keeps them. Conversions by the server's own converter are only told
+    /// by events.
+    pub async fn video_convert_jobs(&self) -> Result<Vec<PluginConvertQueueItem>> {
+        self.client.run(calls::video_convert_jobs(self.id())).await
+    }
+
+    /// Cancels a conversion under way, by its request's id: one waiting in the
+    /// server's queue leaves it, the one the server runs stops (its `convert_progress`
+    /// says `canceled`; one already past encoding ends anyway), a plugin's job is
+    /// removed. `NotFound` when the server has no such conversion, or is older than
+    /// the cancel. Needs the write role.
+    pub async fn cancel_convert(&self, id: &str) -> Result<()> {
+        self.client.run(calls::cancel_convert(self.id(), id)).await
+    }
+
+    /// The plugins that can convert this library's videos
+    /// ([`Self::convert_media`]'s `plugin_id`).
+    pub async fn video_convert_plugins(&self) -> Result<Vec<VideoConvertPlugin>> {
+        self.client
+            .run(calls::video_convert_plugins(self.id()))
+            .await
+    }
+
+    /// Removes a plugin's conversion from the server's list, cancelling it while it
+    /// runs. Needs the write role.
+    pub async fn remove_video_convert_job(&self, id: &str) -> Result<()> {
+        self.client
+            .run(calls::remove_video_convert_job(self.id(), id))
+            .await
+    }
+
+    /// The names of the library's watermarks, the images a conversion can put over a
+    /// video (`VideoOverlay::path`). `default` is the library's unnamed one.
+    pub async fn watermarks(&self) -> Result<Vec<String>> {
+        self.client.run(calls::watermarks(self.id())).await
+    }
+
+    /// A watermark's image, as the bytes of a PNG file.
+    pub async fn get_watermark(&self, name: &str) -> Result<Vec<u8>> {
+        self.client.run(calls::get_watermark(self.id(), name)).await
     }
 
     /// Sets the thumbnail of `media` to `image`, the bytes of an image file (JPEG, PNG,
@@ -1360,12 +1427,14 @@ pub mod calls {
     use crate::types::person::{
         PeopleQuery, Person, PersonForAdd, PersonForUpdate, PersonWithRoles,
     };
+    use crate::types::plugin_convert_queue::PluginConvertQueueItem;
     use crate::types::request_processing::RsRequestProcessing;
     use crate::types::serie::{Serie, SerieForUpdate, SerieQuery};
     use crate::types::tag::{Tag, TagForAdd, TagForUpdate, TagQuery};
     use crate::types::view_progress::ViewProgressLigh;
     use crate::types::watched::WatchedLight;
     use rs_plugin_common_interfaces::request::{RsGroupDownload, RsRequest};
+    use rs_plugin_common_interfaces::video::{VideoConvertPlugin, VideoConvertRequest};
 
     /// `GET <path>` of the library with the fields of `query` as parameters, read as
     /// JSON.
@@ -1588,6 +1657,57 @@ pub mod calls {
         Call::json(request).map(move |media: Option<MediaItem>| {
             media.ok_or_else(|| Error::from_status(404, Some(&path), b""))
         })
+    }
+
+    /// [`super::LibraryApi::convert_media`]. The server answers the request back; it
+    /// is not read.
+    pub fn convert_media(
+        library: &str,
+        media_id: &str,
+        request: &VideoConvertRequest,
+        plugin_id: Option<&str>,
+    ) -> Result<Call<()>> {
+        let mut path = format!("{}/convert", media_path(library, media_id));
+        if let Some(plugin) = plugin_id {
+            path = format!("{path}/plugin/{}", path_segment(plugin));
+        }
+        Ok(Call::empty(with_json(Request::post(path), request)?))
+    }
+
+    /// [`super::LibraryApi::video_convert_jobs`].
+    pub fn video_convert_jobs(library: &str) -> Call<Vec<PluginConvertQueueItem>> {
+        Call::json(Request::get(library_path(
+            library,
+            "/plugins/videoconvert/jobs",
+        )))
+    }
+
+    /// [`super::LibraryApi::cancel_convert`]. Its answer is not read.
+    pub fn cancel_convert(library: &str, id: &str) -> Call<()> {
+        let rest = format!("/medias/convert/{}", path_segment(id));
+        Call::empty(Request::delete(library_path(library, &rest)))
+    }
+
+    /// [`super::LibraryApi::video_convert_plugins`].
+    pub fn video_convert_plugins(library: &str) -> Call<Vec<VideoConvertPlugin>> {
+        Call::json(Request::get(library_path(library, "/plugins/videoconvert")))
+    }
+
+    /// [`super::LibraryApi::remove_video_convert_job`]. Its answer is not read.
+    pub fn remove_video_convert_job(library: &str, id: &str) -> Call<()> {
+        let rest = format!("/plugins/videoconvert/jobs/{}", path_segment(id));
+        Call::empty(Request::delete(library_path(library, &rest)))
+    }
+
+    /// [`super::LibraryApi::watermarks`].
+    pub fn watermarks(library: &str) -> Call<Vec<String>> {
+        Call::json(Request::get(library_path(library, "/watermarks")))
+    }
+
+    /// [`super::LibraryApi::get_watermark`].
+    pub fn get_watermark(library: &str, name: &str) -> Call<Vec<u8>> {
+        let rest = format!("/watermarks/{}", path_segment(name));
+        Call::bytes(Request::get(library_path(library, &rest)))
     }
 
     /// The upload of [`super::LibraryApi::update_media_image`], `image` sent as it is
@@ -2951,6 +3071,85 @@ mod tests {
             "/libraries/lib%201/people/faces/unassign",
             &[],
             Some(serde_json::json!({"faceIds": ["f1"]})),
+        );
+    }
+
+    #[tokio::test]
+    async fn converts_a_video_and_lists_jobs_and_watermarks() {
+        let fake = FakeTransport::new(|request| {
+            Ok(match request.path.as_str() {
+                "/libraries/lib%201/plugins/videoconvert/jobs" => {
+                    FakeTransport::json(serde_json::json!([{
+                        "id": "j1", "pluginId": "p1", "libraryId": "lib 1", "mediaId": "m1",
+                        "filename": "clip.mp4", "request": {"id": "j1", "format": "mp4"},
+                        "status": "processing", "pluginJobId": null, "progress": 0.5,
+                        "convertedId": null, "error": null, "requestedBy": null,
+                        "modified": 2, "added": 1
+                    }]))
+                }
+                "/libraries/lib%201/watermarks" => {
+                    FakeTransport::json(serde_json::json!(["default", "logo"]))
+                }
+                "/libraries/lib%201/plugins/videoconvert" => {
+                    FakeTransport::json(serde_json::json!([{
+                        "id": "p1", "name": "Cloud", "credential": null, "capabilities": null
+                    }]))
+                }
+                "/libraries/lib%201/watermarks/logo%201" => FakeTransport::bytes(b"png".to_vec()),
+                _ => FakeTransport::json(serde_json::Value::Null),
+            })
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        let request = VideoConvertRequest {
+            id: "c1".into(),
+            crf: Some(28),
+            ..Default::default()
+        };
+        api.convert_media("m 1", &request, None).await.unwrap();
+        api.convert_media("m 1", &request, Some("p 1"))
+            .await
+            .unwrap();
+        let jobs = api.video_convert_jobs().await.unwrap();
+        assert_eq!(jobs[0].progress, 0.5);
+        api.remove_video_convert_job("j 1").await.unwrap();
+        assert_eq!(api.watermarks().await.unwrap(), ["default", "logo"]);
+        assert_eq!(api.get_watermark("logo 1").await.unwrap(), b"png");
+        api.cancel_convert("c 1").await.unwrap();
+        let plugins = api.video_convert_plugins().await.unwrap();
+        assert_eq!(
+            (plugins[0].id.as_str(), plugins[0].name.as_str()),
+            ("p1", "Cloud")
+        );
+
+        let requests = fake.requests();
+        let body = serde_json::to_value(&request).unwrap();
+        assert_sent(
+            &requests[0],
+            Method::Post,
+            "/libraries/lib%201/medias/m%201/convert",
+            &[],
+            Some(body.clone()),
+        );
+        assert_sent(
+            &requests[1],
+            Method::Post,
+            "/libraries/lib%201/medias/m%201/convert/plugin/p%201",
+            &[],
+            Some(body),
+        );
+        assert_sent(
+            &requests[3],
+            Method::Delete,
+            "/libraries/lib%201/plugins/videoconvert/jobs/j%201",
+            &[],
+            None,
+        );
+        assert_sent(
+            &requests[6],
+            Method::Delete,
+            "/libraries/lib%201/medias/convert/c%201",
+            &[],
+            None,
         );
     }
 
