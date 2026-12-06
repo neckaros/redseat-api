@@ -128,18 +128,20 @@ impl Inner {
         let (mut changed, undos) = self.queue.rebase(library, &mut changes, &[]);
         let current = self.current(library, &changes, &undos).await?;
         changed.extend(self.queue.accept(&current, undos));
-        // An item the server removed: the actions waiting on it are moot, dropped
-        // with the write (discarding a deletion would bring back what is gone).
-        let gone = self.queue.gone(library, &changes);
-        changed.retain(|a| !gone.contains(&a.id));
+        let removals = changes.removed.clone();
         let mut written = Written::default();
+        if !changes.is_empty() {
+            written = self.store.apply(library, generation, changes).await?;
+        }
+        // An item the server removed: the actions waiting on it are moot, dropped
+        // (discarding a deletion would bring back what is gone).
+        let gone = self.queue.gone(library, &removals, &written);
         if !gone.is_empty() {
-            written = (self.store)
-                .remove_actions(library, generation, gone.clone(), changes)
+            (self.store)
+                .remove_actions(library, generation, gone.clone(), Changes::default())
                 .await?;
             self.queue.drop_actions(&gone);
-        } else if !changes.is_empty() {
-            written = self.store.apply(library, generation, changes).await?;
+            changed.retain(|a| !gone.contains(&a.id));
         }
         if !changed.is_empty() {
             self.store.update_actions(changed).await?;

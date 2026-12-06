@@ -3202,6 +3202,43 @@ async fn a_refused_deletion_of_a_media_deleted_elsewhere_is_dropped() {
 }
 
 #[tokio::test]
+async fn a_removal_older_than_the_item_keeps_its_waiting_changes() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    setup.fake.action_errors.lock().unwrap().extend([403]);
+    let rename = Action::MediaRename {
+        media: "m2".into(),
+        name: "x".into(),
+    };
+    mirror.queue(lib(), vec![rename]).await.unwrap();
+    until("the rename is refused", async || {
+        mirror.pending(None).failed == 1
+    })
+    .await;
+    // The deletions list has m2, deleted before it came back (modified 200).
+    setup.fake.edit("lib", |l| {
+        l.deleted
+            .push(RsDeleted::new(ElementType::Media, "m2".into(), 150));
+    });
+    sync_again(mirror, "lib").await;
+    assert!(mirror.media(lib(), "m2").await.unwrap().is_some());
+    assert_eq!(mirror.actions(None).len(), 1);
+
+    // Deleted after it: the rename is moot.
+    setup.fake.edit("lib", |l| {
+        l.medias.retain(|m| m["id"] != "m2");
+        l.deleted
+            .push(RsDeleted::new(ElementType::Media, "m2".into(), 5000));
+    });
+    sync_again(mirror, "lib").await;
+    assert!(mirror.media(lib(), "m2").await.unwrap().is_none());
+    assert!(mirror.actions(None).is_empty());
+}
+
+#[tokio::test]
 async fn an_items_changes_reach_the_server_in_order() {
     let setup = setup(vec![sample_library("lib")], |_| {}).await;
     let mirror = &setup.mirror;

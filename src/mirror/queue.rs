@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use super::actions::{
     Action, ActionCounts, ActionStatus, MAX_ATTEMPTS, QueuedAction, RebasedUndo, Undo, rebase,
 };
-use super::store::{Changes, Removal, SyncKind};
+use super::store::{Changes, Removal, SyncKind, Written};
 use super::{Inner, MAX_RETRY_DELAY, Mirror, MirrorEvent, RETRY_DELAY};
 use crate::client::now_ms;
 use crate::error::{Error, ErrorKind, Result};
@@ -136,20 +136,38 @@ impl Queue {
         changed
     }
 
-    /// The actions waiting in `library`, not being sent, on an item `changes` removes:
-    /// the server has removed it.
-    pub(super) fn gone(&self, library: &str, changes: &Changes) -> Vec<i64> {
-        if changes.removed.is_empty() {
+    /// The actions waiting in `library`, not being sent, on an item the server removed
+    /// (`removals`): the copy removed it (`written`), or it is a media whose deletion
+    /// waits and the removal is not older than the media the deletion keeps (the
+    /// store's rule: an item modified after a removal came back since, and stays).
+    pub(super) fn gone(&self, library: &str, removals: &[Removal], written: &Written) -> Vec<i64> {
+        if removals.is_empty() {
             return Vec::new();
         }
-        let removed: HashSet<(SyncKind, &str)> = (changes.removed.iter())
-            .map(|r| (r.kind, r.id.as_str()))
-            .collect();
-        (self.lock().actions.iter())
+        let state = self.lock();
+        (state.actions.iter())
             .filter(|a| a.library == library && a.status != ActionStatus::Sending)
             .filter(|a| {
                 let (kind, id) = a.action.target();
-                removed.contains(&(kind, id.as_str()))
+                let Some(removal) = removals.iter().find(|r| r.kind == kind && r.id == id) else {
+                    return false;
+                };
+                if written
+                    .get(&kind)
+                    .is_some_and(|ids| ids.removed.contains(&id))
+                {
+                    return true;
+                }
+                let kept = match &a.action {
+                    Action::MediaDelete { .. } => a.undo.as_ref().and_then(Undo::from_json),
+                    _ => None,
+                };
+                match kept {
+                    Some(Undo::Media { media }) => {
+                        (removal.date).is_none_or(|date| media.item.modified.unwrap_or(0) <= date)
+                    }
+                    _ => false,
+                }
             })
             .map(|a| a.id)
             .collect()
