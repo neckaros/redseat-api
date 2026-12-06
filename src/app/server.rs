@@ -742,6 +742,18 @@ impl ServerCopy {
         self.shared.mirror.count_medias(library, query).await
     }
 
+    /// Where media `id` is among a library's medias matching `query`, in its order, from
+    /// the copy: the position [`Self::medias`] reads it at, so a grid can open on it
+    /// without changing its order or filters. `None` when it does not match.
+    pub async fn position(
+        &self,
+        library: &str,
+        query: &MediaQuery,
+        id: &str,
+    ) -> Result<Option<u64>> {
+        self.shared.mirror.media_position(library, query, id).await
+    }
+
     /// One media of a library, from the copy: a cell an updated id names.
     pub async fn media(&self, library: &str, id: &str) -> Result<Option<MediaItem>> {
         let media = self.shared.mirror.media(library, id).await?;

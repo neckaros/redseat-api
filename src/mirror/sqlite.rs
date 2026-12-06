@@ -1033,6 +1033,30 @@ impl MirrorStore for SqliteStore {
         .await
     }
 
+    async fn media_position(
+        &self,
+        library: &str,
+        query: MediaQuery,
+        id: &str,
+    ) -> Result<Option<u64>> {
+        let (library, id) = (library.to_owned(), id.to_owned());
+        self.read(move |conn| {
+            // Numbered in the order the pages read them.
+            let (filter, mut values) = media_where(&library, &query, false);
+            values.push(SqlValue::Text(id));
+            let sql = format!(
+                "SELECT position FROM (SELECT m.id AS id, ROW_NUMBER() OVER ({}) - 1 AS position                  FROM medias m {filter}) WHERE id = ?",
+                media_order(&query)
+            );
+            let position: Option<i64> = conn
+                .prepare_cached(&sql)?
+                .query_row(params_from_iter(values), |row| row.get(0))
+                .optional()?;
+            Ok(position.map(|p| p.max(0) as u64))
+        })
+        .await
+    }
+
     async fn media(&self, library: &str, id: &str) -> Result<Option<MediaItem>> {
         let (library, id) = (library.to_owned(), id.to_owned());
         self.read(move |conn| {

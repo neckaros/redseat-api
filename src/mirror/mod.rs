@@ -691,6 +691,22 @@ impl Mirror {
         self.inner.store.count_medias(library, query).await
     }
 
+    /// Where media `id` is among the medias matching `query`, in its order (the position
+    /// [`Self::medias_at`] reads it at): `None` when it does not match.
+    pub async fn media_position(
+        &self,
+        library: &str,
+        query: &MediaQuery,
+        id: &str,
+    ) -> Result<Option<u64>> {
+        let query = MediaQuery {
+            page_key: None,
+            limit: None,
+            ..query.clone()
+        };
+        self.inner.store.media_position(library, query, id).await
+    }
+
     /// Whether a library's medias were synced in full once: until then, its first sync
     /// is still copying it.
     pub async fn synced_once(&self, library: &str) -> Result<bool> {
