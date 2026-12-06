@@ -23,7 +23,9 @@ use crate::types::episode::{Episode, EpisodeQuery};
 use crate::types::external_images::ImageType;
 use crate::types::image::{ImageRequestOptions, ImageSize};
 use crate::types::library::ServerLibraryForRead;
-use crate::types::media::{Media, MediaFileQuery, MediaForUpdate, MediaQuery, RsSort};
+use crate::types::media::{
+    DetectedFaceResult, FaceEmbedding, Media, MediaFileQuery, MediaForUpdate, MediaQuery, RsSort,
+};
 use crate::types::media_progress::RsMediaProgress;
 use crate::types::movie::{Movie, MovieForUpdate, MovieQuery};
 use crate::types::person::{PeopleQuery, Person, PersonForAdd, PersonForUpdate, PersonWithRoles};
@@ -471,6 +473,86 @@ impl LibraryApi {
             .await
     }
 
+    /// The faces found in a media, each with the person it was given to, if any.
+    pub async fn get_media_faces(&self, media_id: &str) -> Result<Vec<FaceEmbedding>> {
+        self.client
+            .run(calls::get_media_faces(self.id(), media_id))
+            .await
+    }
+
+    /// Detects a media's faces again: the server deletes those it had, detects them and
+    /// gives them to the people it recognizes. Answers the faces found, without their
+    /// person: read them with [`Self::get_media_faces`]. Needs the write role.
+    pub async fn detect_media_faces(&self, media_id: &str) -> Result<Vec<DetectedFaceResult>> {
+        self.client
+            .run(calls::detect_media_faces(self.id(), media_id))
+            .await
+    }
+
+    /// Gives faces to a person (taking them from the one they had). Needs the write
+    /// role.
+    pub async fn assign_faces(&self, face_ids: &[String], person_id: &str) -> Result<()> {
+        self.client
+            .run(calls::assign_faces(self.id(), face_ids, person_id)?)
+            .await
+    }
+
+    /// Takes faces from their person. Needs the write role.
+    pub async fn unassign_faces(&self, face_ids: &[String]) -> Result<()> {
+        self.client
+            .run(calls::unassign_faces(self.id(), face_ids)?)
+            .await
+    }
+
+    /// The image of a face (the part of its media around it), as the bytes of an image
+    /// file.
+    pub async fn get_face_image(&self, face_id: &str) -> Result<Vec<u8>> {
+        self.client
+            .run(calls::get_face_image(self.id(), face_id))
+            .await
+    }
+
+    /// Has the server's model tag a media (the web app's "AI tag"): the tags it finds
+    /// are added to the media as generated tags, with their confidence, and told by
+    /// events.
+    pub async fn predict_media_tags(&self, media_id: &str) -> Result<()> {
+        self.client
+            .run(calls::predict_media_tags(self.id(), media_id))
+            .await
+    }
+
+    /// Reads a media's file again (its size, dimensions, codecs, EXIF...) and processes
+    /// it again, then returns it.
+    pub async fn refresh_media(&self, media_id: &str) -> Result<MediaItem> {
+        self.client
+            .run(calls::refresh_media(self.id(), media_id))
+            .await
+    }
+
+    /// Sets the thumbnail of `media` to `image`, the bytes of an image file (JPEG, PNG,
+    /// WebP...): the server makes it 512 pixels wide. In an encrypted library it is
+    /// encrypted as the thumbnail its file embeds ([`Self::encrypt_thumb`]) and kept as
+    /// sent, so give one of a thumbnail's size (servers with the encrypted thumbnail
+    /// upload; an older one fails to read it).
+    pub async fn update_media_image(&self, media: &Media, image: &[u8]) -> Result<()> {
+        let image = self.encrypt_thumb(media, image)?;
+        self.client
+            .run(calls::update_media_image(self.id(), &media.id, &image))
+            .await
+    }
+
+    /// Encrypts a thumbnail of `media` as its file's is (the media's IV), for
+    /// [`Self::decrypt_thumb`]. Returns it unchanged when the library is not encrypted.
+    pub fn encrypt_thumb(&self, media: &Media, data: &[u8]) -> Result<Vec<u8>> {
+        if !self.is_encrypted() {
+            return Ok(data.to_vec());
+        }
+        let key = (*self.lock_key()).ok_or(Error::PassphraseRequired)?;
+        let iv = (media.iv.as_deref())
+            .ok_or_else(|| Error::malformed("encrypted media without IV", None))?;
+        Ok(redseat_crypto::encrypt_buffer(&key, &decode_iv(iv)?, data))
+    }
+
     /// Saves how far the user is in a media (a position in a video, a page of a
     /// book...). The server stores `progress` as given.
     pub async fn set_media_progress(
@@ -590,6 +672,14 @@ impl LibraryApi {
             .await
     }
 
+    /// Sets the portrait of a person to `image`, the bytes of an image file (JPEG,
+    /// PNG, WebP...): the server converts it.
+    pub async fn update_person_image(&self, person_id: &str, image: &[u8]) -> Result<()> {
+        self.client
+            .run(calls::update_person_image(self.id(), person_id, image))
+            .await
+    }
+
     /// The portrait of a person, as the bytes of an image file. The server has no
     /// other image for a person: it does not read `defaulting`.
     pub async fn get_person_image(
@@ -667,6 +757,20 @@ impl LibraryApi {
     ) -> Result<ItemWithRelations<Serie>> {
         self.client
             .run(calls::update_serie(self.id(), serie_id, update)?)
+            .await
+    }
+
+    /// Sets an image of a series (`kind`: its poster, background, card...) to `image`,
+    /// the bytes of an image file (JPEG, PNG, WebP...): the server converts it. A
+    /// `Custom` type is refused.
+    pub async fn update_serie_image(
+        &self,
+        serie_id: &str,
+        kind: ImageType,
+        image: &[u8],
+    ) -> Result<()> {
+        self.client
+            .run(calls::update_serie_image(self.id(), serie_id, kind, image)?)
             .await
     }
 
@@ -1245,8 +1349,12 @@ pub mod calls {
     use crate::types::channel::{Channel, ChannelQuery};
     use crate::types::deleted::{DeletedQuery, RsDeleted};
     use crate::types::episode::{Episode, EpisodeQuery};
+    use crate::types::external_images::ImageType;
     use crate::types::image::ImageRequestOptions;
-    use crate::types::media::{Media, MediaFileQuery, MediaForUpdate, MediaQuery};
+    use crate::types::media::{
+        DetectedFaceResult, FaceAssign, FaceEmbedding, FaceUnassign, Media, MediaFileQuery,
+        MediaForUpdate, MediaQuery,
+    };
     use crate::types::media_progress::RsMediaProgress;
     use crate::types::movie::{Movie, MovieForUpdate, MovieQuery};
     use crate::types::person::{
@@ -1421,6 +1529,76 @@ pub mod calls {
         Call::json(request)
     }
 
+    /// [`super::LibraryApi::get_media_faces`].
+    pub fn get_media_faces(library: &str, media_id: &str) -> Call<Vec<FaceEmbedding>> {
+        Call::json(Request::get(format!(
+            "{}/faces",
+            media_path(library, media_id)
+        )))
+    }
+
+    /// [`super::LibraryApi::detect_media_faces`]. A video can take minutes.
+    pub fn detect_media_faces(library: &str, media_id: &str) -> Call<Vec<DetectedFaceResult>> {
+        let mut request = Request::post(format!("{}/faces", media_path(library, media_id)));
+        request.timeout = Some(MEDIA_TIMEOUT);
+        Call::json(request)
+    }
+
+    /// [`super::LibraryApi::assign_faces`]. The server's answer (counts) is not read.
+    pub fn assign_faces(library: &str, face_ids: &[String], person_id: &str) -> Result<Call<()>> {
+        let body = FaceAssign {
+            face_ids: face_ids.to_vec(),
+            person_id: person_id.to_owned(),
+        };
+        let path = library_path(library, "/people/faces/assign");
+        Ok(Call::empty(with_json(Request::post(path), &body)?))
+    }
+
+    /// [`super::LibraryApi::unassign_faces`]. The server's answer (a count) is not read.
+    pub fn unassign_faces(library: &str, face_ids: &[String]) -> Result<Call<()>> {
+        let body = FaceUnassign {
+            face_ids: face_ids.to_vec(),
+        };
+        let path = library_path(library, "/people/faces/unassign");
+        Ok(Call::empty(with_json(Request::post(path), &body)?))
+    }
+
+    /// [`super::LibraryApi::get_face_image`].
+    pub fn get_face_image(library: &str, face_id: &str) -> Call<Vec<u8>> {
+        let rest = format!("/people/faces/{}/image", path_segment(face_id));
+        Call::bytes(Request::get(library_path(library, &rest)))
+    }
+
+    /// [`super::LibraryApi::predict_media_tags`]: with `tag=true`, the server adds the
+    /// tags it finds. Its answer (the predictions, a type of its own) is not read. A
+    /// video can take minutes.
+    pub fn predict_media_tags(library: &str, media_id: &str) -> Call<()> {
+        let path = format!("{}/predict", media_path(library, media_id));
+        let mut request = Request::get(path).query("tag", "true");
+        request.timeout = Some(MEDIA_TIMEOUT);
+        Call::empty(request)
+    }
+
+    /// [`super::LibraryApi::refresh_media`]. A media the server does not have is
+    /// [`Error::NotFound`].
+    pub fn refresh_media(library: &str, media_id: &str) -> Call<MediaItem> {
+        let path = format!("{}/metadata/refresh", media_path(library, media_id));
+        let mut request = Request::get(path.clone());
+        request.timeout = Some(MEDIA_TIMEOUT);
+        Call::json(request).map(move |media: Option<MediaItem>| {
+            media.ok_or_else(|| Error::from_status(404, Some(&path), b""))
+        })
+    }
+
+    /// The upload of [`super::LibraryApi::update_media_image`], `image` sent as it is
+    /// given: in an encrypted library, encrypted by the caller
+    /// ([`super::LibraryApi::encrypt_thumb`]).
+    pub fn update_media_image(library: &str, media_id: &str, image: &[u8]) -> Call<()> {
+        let mut request = Request::post(format!("{}/image", media_path(library, media_id)));
+        request.body = Some(multipart_file(image));
+        Call::empty(request)
+    }
+
     /// [`super::LibraryApi::remove_medias`].
     pub fn remove_medias(library: &str, media_ids: &[String]) -> Call<Vec<Media>> {
         let request = Request::delete(library_path(library, "/medias"))
@@ -1533,6 +1711,13 @@ pub mod calls {
         image(item_path(library, "people", person_id, "/image"), options)
     }
 
+    /// [`super::LibraryApi::update_person_image`].
+    pub fn update_person_image(library: &str, person_id: &str, image: &[u8]) -> Call<()> {
+        let mut request = Request::post(item_path(library, "people", person_id, "/image"));
+        request.body = Some(multipart_file(image));
+        Call::empty(request)
+    }
+
     /// [`super::LibraryApi::remove_person`].
     pub fn remove_person(library: &str, person_id: &str) -> Call<Person> {
         Call::json(Request::delete(item_path(library, "people", person_id, "")))
@@ -1606,6 +1791,23 @@ pub mod calls {
         options: &ImageRequestOptions,
     ) -> Result<Call<Vec<u8>>> {
         image(item_path(library, "series", serie_id, "/image"), options)
+    }
+
+    /// [`super::LibraryApi::update_serie_image`].
+    pub fn update_serie_image(
+        library: &str,
+        serie_id: &str,
+        kind: ImageType,
+        image: &[u8],
+    ) -> Result<Call<()>> {
+        let kind = match serde_json::to_value(&kind) {
+            Ok(Value::String(kind)) => kind,
+            _ => return Err(Error::transport("an image upload takes no custom type")),
+        };
+        let mut request =
+            Request::post(item_path(library, "series", serie_id, "/image")).query("type", kind);
+        request.body = Some(multipart_file(image));
+        Ok(Call::empty(request))
     }
 
     /// [`super::LibraryApi::get_episode_image`].
@@ -2631,6 +2833,160 @@ mod tests {
         assert!(request.query.is_empty());
         let body = request.body.as_ref().unwrap();
         assert_eq!(multipart_files(body).await, [image]);
+    }
+
+    #[tokio::test]
+    async fn uploads_media_person_and_serie_images_as_multipart() {
+        let (api, fake) = api_answering(serde_json::json!({"data": "ok"}));
+        let image = b"\xff\xd8 jpeg".to_vec();
+        let media = Media {
+            id: "m 1".into(),
+            ..Default::default()
+        };
+        api.update_media_image(&media, &image).await.unwrap();
+        api.update_person_image("p 1", &image).await.unwrap();
+        api.update_serie_image("s 1", ImageType::Background, &image)
+            .await
+            .unwrap();
+        let custom = ImageType::Custom("x".into());
+        assert!(api.update_serie_image("s 1", custom, &image).await.is_err());
+
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 3);
+        let sent: Vec<(&str, Vec<(String, String)>)> = (requests.iter())
+            .map(|r| (r.path.as_str(), r.query.clone()))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("/libraries/lib%201/medias/m%201/image", vec![]),
+                ("/libraries/lib%201/people/p%201/image", vec![]),
+                (
+                    "/libraries/lib%201/series/s%201/image",
+                    vec![("type".to_owned(), "background".to_owned())]
+                ),
+            ]
+        );
+        for request in &requests {
+            assert_eq!(request.method, Method::Post);
+            let body = request.body.as_ref().unwrap();
+            assert_eq!(multipart_files(body).await, std::slice::from_ref(&image));
+        }
+    }
+
+    #[tokio::test]
+    async fn encrypts_a_media_thumbnail_in_an_encrypted_library() {
+        let fake = FakeTransport::new(|_| Ok(FakeTransport::json(serde_json::json!({}))));
+        let api = LibraryApi::new(client(fake.clone()), library(true));
+        let iv = redseat_crypto::random_iv().unwrap();
+        let media = Media {
+            id: "m1".into(),
+            iv: Some(base64::engine::general_purpose::STANDARD.encode(iv)),
+            ..Default::default()
+        };
+        // Without the passphrase, nothing is sent.
+        let error = api.update_media_image(&media, b"jpeg").await.unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::PassphraseRequired);
+        assert!(fake.requests().is_empty());
+
+        // Sent encrypted with the media's IV, as its embedded thumbnail.
+        api.set_key(redseat_crypto::derive_key("secret"));
+        api.update_media_image(&media, b"jpeg").await.unwrap();
+        let body = fake.requests()[0].body.clone().unwrap();
+        let sent = multipart_files(&body).await.remove(0);
+        assert_ne!(sent, b"jpeg");
+        assert_eq!(api.decrypt_thumb(&media, &sent).unwrap(), b"jpeg");
+    }
+
+    #[tokio::test]
+    async fn reads_detects_and_assigns_faces() {
+        let fake = FakeTransport::new(|request| {
+            let lib = "/libraries/lib%201";
+            Ok(match (request.method, request.path.as_str()) {
+                (Method::Get, p) if p == format!("{lib}/medias/m%201/faces") => {
+                    FakeTransport::json(serde_json::json!([
+                        {"id": "f1", "embedding": [0.5], "mediaRef": "m 1", "confidence": 0.92,
+                         "bbox": {"x1": 0.0, "y1": 0.0, "x2": 1.0, "y2": 1.0},
+                         "pose": null, "personId": "p1"},
+                        {"id": "f2", "embedding": [], "mediaRef": "m 1", "bbox": null,
+                         "confidence": null, "pose": null, "personId": null}
+                    ]))
+                }
+                (Method::Post, p) if p == format!("{lib}/medias/m%201/faces") => {
+                    FakeTransport::json(serde_json::json!([
+                        {"faceId": "f3", "confidence": 0.8,
+                         "bbox": {"x1": 0.1, "y1": 0.2, "x2": 0.3, "y2": 0.4}}
+                    ]))
+                }
+                (Method::Get, p) if p == format!("{lib}/people/faces/f%201/image") => {
+                    FakeTransport::bytes(b"face".to_vec())
+                }
+                _ => FakeTransport::json(serde_json::json!({"status": "assigned", "count": 1})),
+            })
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        let faces = api.get_media_faces("m 1").await.unwrap();
+        assert_eq!(faces.len(), 2);
+        assert_eq!(faces[0].person_id.as_deref(), Some("p1"));
+        assert_eq!(faces[1].person_id, None);
+        let found = api.detect_media_faces("m 1").await.unwrap();
+        assert_eq!(found[0].face_id.as_deref(), Some("f3"));
+        assert_eq!(api.get_face_image("f 1").await.unwrap(), b"face");
+        let ids = ["f1".to_owned(), "f2".to_owned()];
+        api.assign_faces(&ids, "p 2").await.unwrap();
+        api.unassign_faces(&ids[..1]).await.unwrap();
+
+        let requests = fake.requests();
+        assert_eq!(requests[1].timeout, Some(MEDIA_TIMEOUT));
+        assert_sent(
+            &requests[3],
+            Method::Post,
+            "/libraries/lib%201/people/faces/assign",
+            &[],
+            Some(serde_json::json!({"faceIds": ["f1", "f2"], "personId": "p 2"})),
+        );
+        assert_sent(
+            &requests[4],
+            Method::Post,
+            "/libraries/lib%201/people/faces/unassign",
+            &[],
+            Some(serde_json::json!({"faceIds": ["f1"]})),
+        );
+    }
+
+    #[tokio::test]
+    async fn tags_and_refreshes_a_media() {
+        let fake = FakeTransport::new(|request| {
+            Ok(FakeTransport::json(match request.path.as_str() {
+                "/libraries/lib%201/medias/m%201/predict" => {
+                    serde_json::json!([{"probability": 0.9, "tag": {"name": "cat"}}])
+                }
+                "/libraries/lib%201/medias/m%201/metadata/refresh" => media_json("m 1", 5),
+                _ => serde_json::Value::Null,
+            }))
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        api.predict_media_tags("m 1").await.unwrap();
+        let media = api.refresh_media("m 1").await.unwrap();
+        assert_eq!(media.item.id, "m 1");
+        let gone = api.refresh_media("gone").await.unwrap_err();
+        assert_eq!(gone.kind(), crate::ErrorKind::NotFound);
+
+        let requests = fake.requests();
+        assert_sent(
+            &requests[0],
+            Method::Get,
+            "/libraries/lib%201/medias/m%201/predict",
+            &[("tag", "true")],
+            None,
+        );
+        assert_sent(
+            &requests[1],
+            Method::Get,
+            "/libraries/lib%201/medias/m%201/metadata/refresh",
+            &[],
+            None,
+        );
     }
 
     #[tokio::test]

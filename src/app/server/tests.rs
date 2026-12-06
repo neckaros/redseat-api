@@ -403,11 +403,13 @@ async fn names_are_read_once_until_the_library_changes() {
     assert!(Arc::ptr_eq(&names, &copy.names("photos").await.unwrap()));
     let medias = copy.medias("photos", &grid_query(), 0, 10).await.unwrap();
     let m1 = medias.iter().find(|m| m.item.id == "m1").unwrap();
-    let rows = super::super::details::details(m1, &names);
-    assert!(
-        rows.iter()
-            .any(|d| d.label == "People" && d.value == "Alice")
-    );
+    let details = super::super::details::MediaDetails::new(m1, &names);
+    assert_eq!(details.people[0].name, "Alice");
+    let m3 = medias.iter().find(|m| m.item.id == "m3").unwrap();
+    let details = super::super::details::MediaDetails::new(m3, &names);
+    assert_eq!(details.series[0].name, "Show");
+    assert_eq!(details.movie.unwrap().name, "Film");
+    assert_eq!(names.book("book"), Some("Book"));
 }
 
 #[test]
@@ -619,4 +621,52 @@ async fn a_change_of_the_users_is_told_as_a_change_of_its_library() {
         (changes.lock().unwrap().iter()).any(|c| c.library() == Some("photos"))
     })
     .await;
+}
+
+#[tokio::test]
+async fn creates_a_relation_on_the_server_when_connected() {
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, _) = open(&dir).await;
+    let offline = copy
+        .create_relation("photos", RelationKind::Person, "Zoe")
+        .await
+        .unwrap_err();
+    assert_eq!(offline.kind(), crate::ErrorKind::Network);
+
+    connect(&copy, &fake);
+    synced(&copy, "photos").await;
+    let person = copy
+        .create_relation("photos", RelationKind::Person, " Zoe ")
+        .await
+        .unwrap();
+    let tag = copy
+        .create_relation("photos", RelationKind::Tag, "dogs")
+        .await
+        .unwrap();
+    let movie = copy
+        .create_relation("photos", RelationKind::Movie, "Up")
+        .await
+        .unwrap();
+    assert_eq!(
+        (person.as_str(), tag.as_str(), movie.as_str()),
+        ("new-people-3", "new-tags-4", "new-movies-2")
+    );
+    let posts: Vec<(String, serde_json::Value)> = (fake.requests().into_iter())
+        .filter(|r| r.method == crate::transport::Method::Post)
+        .map(|r| {
+            let Some(crate::transport::Body::Json(body)) = r.body else {
+                panic!("no body");
+            };
+            (r.path, body)
+        })
+        .collect();
+    assert_eq!(posts[0].0, "/libraries/photos/people");
+    assert_eq!(posts[0].1["name"], "Zoe");
+    assert_eq!(posts[1].1["parent"], serde_json::Value::Null);
+    assert!(
+        copy.create_relation("photos", RelationKind::Book, " ")
+            .await
+            .is_err()
+    );
 }

@@ -536,7 +536,7 @@ impl Catalog {
                 name: self.people.get(id)?.name.clone(),
             })
         });
-        let choices: Vec<NamedRelation> = genres.chain(people).collect();
+        let choices: Vec<filter::Suggestible> = (genres.chain(people)).map(Into::into).collect();
         filter::suggestions(typed, &choices, picked, per_kind)
     }
 

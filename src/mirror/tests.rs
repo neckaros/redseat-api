@@ -444,6 +444,56 @@ impl FakeServer {
             };
             return Ok(json_response(answer));
         }
+        // A person, tag, series, movie or book created: kept with a new id.
+        if request.method == crate::transport::Method::Post
+            && let [kind @ ("people" | "tags" | "series" | "movies" | "books")] = &path[2..]
+        {
+            let Some(crate::transport::Body::Json(body)) = &request.body else {
+                panic!("no body in {request:?}");
+            };
+            let library = (state.libraries.iter_mut())
+                .find(|l| l.info["id"] == path[1])
+                .unwrap();
+            let name = body["name"].as_str().unwrap().to_owned();
+            let id = format!("new-{kind}-{}", name.len());
+            let (items, item) = match *kind {
+                "people" => (
+                    &mut library.people,
+                    to_value(Person {
+                        id: id.clone(),
+                        name,
+                        modified: 50,
+                        ..Default::default()
+                    }),
+                ),
+                "tags" => {
+                    let mut item = tag(&id, None, 50);
+                    item["name"] = json!(name);
+                    (&mut library.tags, item)
+                }
+                "series" => (&mut library.series, serie(&id, &name, 50)),
+                "movies" => (
+                    &mut library.movies,
+                    to_value(Movie {
+                        id: id.clone(),
+                        name,
+                        modified: 50,
+                        ..Default::default()
+                    }),
+                ),
+                _ => (
+                    &mut library.books,
+                    to_value(Book {
+                        id: id.clone(),
+                        name,
+                        modified: 50,
+                        ..Default::default()
+                    }),
+                ),
+            };
+            items.push(item.clone());
+            return Ok(json_response(item));
+        }
         let library = state
             .libraries
             .iter()
@@ -614,10 +664,25 @@ fn update_media(media: &mut Value, update: &crate::types::media::MediaForUpdate)
     if let Some(rating) = update.rating {
         media["rating"] = json!(rating);
     }
+    if let Some(description) = &update.description {
+        media["description"] = json!(description);
+    }
+    if let Some(created) = update.created {
+        media["created"] = json!(created);
+    }
+    if let (Some(lat), Some(long)) = (update.lat, update.long) {
+        (media["lat"], media["long"]) = (json!(lat), json!(long));
+    }
     if !media["relations"].is_object() {
         media["relations"] = json!({});
     }
     let relations = &mut media["relations"];
+    if let Some(movie) = &update.movie {
+        relations["movies"] = json!([movie]);
+    }
+    if let Some(book) = &update.book {
+        relations["books"] = json!([book]);
+    }
     let mut references = |field: &str,
                           add: &Option<Vec<crate::types::media::MediaItemReference>>,
                           remove: &Option<Vec<String>>| {
@@ -1846,6 +1911,14 @@ async fn caches_portraits_and_posters_and_asks_once_for_a_missing_one() {
         Some(vec![7u8; 5])
     );
     assert_eq!(image_requests(), 1);
+    // A person has one portrait: asked without a kind, as the web app does.
+    let asked = setup.fake.requests();
+    let asked = (asked.iter().find(|r| r.path.ends_with("/image"))).unwrap();
+    assert!(
+        !asked.query.iter().any(|(k, _)| k == "type"),
+        "{:?}",
+        asked.query
+    );
 
     // None on the server: asked once, never again for that version.
     let show = mirror.serie(lib(), "show").await.unwrap().unwrap().item;
@@ -2601,6 +2674,125 @@ async fn changes_made_offline_show_at_once_and_reach_the_server_once_connected()
     assert_eq!(m2.item.name, "Renamed");
     let m3 = mirror.media(lib(), "m3").await.unwrap().unwrap();
     assert_eq!(tag_ids(&m3), ["cats"]);
+}
+
+/// The details panel's changes of `m1`: description, date, place, movie and book.
+fn detail_changes(description: &str) -> Vec<Action> {
+    vec![
+        Action::MediaDescription {
+            media: "m1".into(),
+            description: description.into(),
+        },
+        Action::MediaCreated {
+            media: "m1".into(),
+            created: 1_700_000_000_000,
+        },
+        Action::MediaLocation {
+            media: "m1".into(),
+            lat: 48.8566,
+            long: 2.3522,
+        },
+        Action::MediaMovie {
+            media: "m1".into(),
+            movie: "film".into(),
+        },
+        Action::MediaBook {
+            media: "m1".into(),
+            book: "book".into(),
+        },
+    ]
+}
+
+#[tokio::test]
+async fn detail_changes_show_at_once_and_reach_the_server() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.disconnect();
+
+    mirror.queue(lib(), detail_changes("first")).await.unwrap();
+    // A newer description replaces the one waiting; the others stay.
+    mirror
+        .queue(lib(), detail_changes("At the beach"))
+        .await
+        .unwrap();
+    let names: Vec<&str> = (mirror.actions(None).iter())
+        .map(|a| a.action.name())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "media.description",
+            "media.created",
+            "media.location",
+            "media.movie",
+            "media.book"
+        ]
+    );
+    let described: Vec<String> = (mirror.actions(None).iter())
+        .map(|a| a.action.describe())
+        .collect();
+    assert_eq!(described[0], "Change media description");
+    let check = |m1: MediaItem| {
+        let relations = m1.relations.unwrap();
+        assert_eq!(m1.item.description.as_deref(), Some("At the beach"));
+        assert_eq!(m1.item.created, Some(1_700_000_000_000));
+        assert_eq!((m1.item.lat, m1.item.long), (Some(48.8566), Some(2.3522)));
+        assert_eq!(relations.movies, Some(vec!["film".to_owned()]));
+        assert_eq!(relations.books, Some(vec!["book".to_owned()]));
+        assert_eq!(relations.tags.unwrap()[0].id, "animals");
+    };
+    check(mirror.media(lib(), "m1").await.unwrap().unwrap());
+    let in_movie = MediaQuery {
+        movie: Some("film".into()),
+        ..Default::default()
+    };
+    let medias = mirror.medias(lib(), &in_movie).await.unwrap().medias;
+    assert!(ids(&medias).contains(&"m1"), "the copy's links follow");
+
+    setup.fake.clear_requests();
+    mirror.connect(server_api(setup.fake.clone()));
+    sent(mirror).await;
+    let bodies: Vec<Value> = (changes_sent(&setup.fake).into_iter())
+        .map(|(_, _, body)| body["update"].clone())
+        .collect();
+    assert_eq!(bodies[0]["description"], "At the beach");
+    assert_eq!(bodies[1]["created"], 1_700_000_000_000_i64);
+    assert_eq!(
+        (&bodies[2]["lat"], &bodies[2]["long"]),
+        (&json!(48.8566), &json!(2.3522))
+    );
+    assert_eq!(bodies[3]["movie"], "film");
+    assert_eq!(bodies[4]["book"], "book");
+    setup.fake.edit("lib", |library| {
+        assert_eq!(library.medias[0]["description"], "At the beach");
+        assert_eq!(library.medias[0]["relations"]["movies"], json!(["film"]));
+    });
+    mirror.wait_idle().await;
+    sync_again(mirror, "lib").await;
+    check(mirror.media(lib(), "m1").await.unwrap().unwrap());
+}
+
+#[tokio::test]
+async fn discarding_detail_changes_puts_the_media_back() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.disconnect();
+    let before = mirror.media(lib(), "m1").await.unwrap().unwrap();
+
+    mirror.queue(lib(), detail_changes("a")).await.unwrap();
+    mirror.queue(lib(), detail_changes("b")).await.unwrap();
+    for action in mirror.actions(None) {
+        mirror.discard(action.id).await.unwrap();
+    }
+    assert_eq!(mirror.pending(None).total(), 0);
+    let after = mirror.media(lib(), "m1").await.unwrap().unwrap();
+    assert_eq!(after.item, before.item);
+    let relations = after.relations.unwrap();
+    assert_eq!((relations.movies, relations.books), (None, None));
 }
 
 #[tokio::test]
@@ -3445,12 +3637,16 @@ async fn an_encrypted_librarys_changes_wait_for_its_passphrase() {
         media: "e1".into(),
         name: "Holidays".into(),
     };
-    mirror.queue(lib(), vec![rename]).await.unwrap();
+    let describe = Action::MediaDescription {
+        media: "e1".into(),
+        description: "At the beach".into(),
+    };
+    mirror.queue(lib(), vec![rename, describe]).await.unwrap();
     // Kept as typed in the copy meanwhile.
     let e1 = mirror.media(lib(), "e1").await.unwrap().unwrap();
     assert_eq!(e1.item.name, "Holidays");
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(mirror.pending(None).pending, 1, "waits for the passphrase");
+    assert_eq!(mirror.pending(None).pending, 2, "waits for the passphrase");
     assert!(changes_sent(&setup.fake).is_empty());
 
     mirror.set_passphrase(lib(), "secret").await.unwrap();
@@ -3463,5 +3659,21 @@ async fn an_encrypted_librarys_changes_wait_for_its_passphrase() {
             redseat_crypto::decrypt_text(&text_key, stored).unwrap(),
             "Holidays"
         );
+        let stored = library.medias[0]["description"].as_str().unwrap();
+        assert_eq!(
+            redseat_crypto::decrypt_text(&text_key, stored).unwrap(),
+            "At the beach"
+        );
+    });
+
+    // A description cleared goes empty, not encrypted: read back, it stays empty.
+    let clear = Action::MediaDescription {
+        media: "e1".into(),
+        description: String::new(),
+    };
+    mirror.queue(lib(), vec![clear]).await.unwrap();
+    sent(mirror).await;
+    setup.fake.edit("lib", |library| {
+        assert_eq!(library.medias[0]["description"], "");
     });
 }

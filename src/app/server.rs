@@ -10,7 +10,7 @@ use std::time::Duration;
 use futures_util::future::{AbortHandle, Either, abortable, select};
 use tokio::sync::{Notify, broadcast};
 
-use super::details::Names;
+use super::details::{Names, RelationKind};
 use super::reveal::Reveal;
 use super::text;
 use crate::client::AuthorizedUrl;
@@ -28,9 +28,9 @@ use crate::types::episode::Episode;
 use crate::types::library::{LibraryType, ServerLibraryForRead};
 use crate::types::media::{MediaFileQuery, MediaQuery, RsSort, SqlOrder};
 use crate::types::movie::Movie;
-use crate::types::person::Person;
+use crate::types::person::{Person, PersonForAdd};
 use crate::types::serie::Serie;
-use crate::types::tag::Tag;
+use crate::types::tag::{Tag, TagForAdd};
 
 /// Changes arriving within this of the first are announced together (a sync's pages):
 /// a screen reads a library again at most about four times a second.
@@ -293,6 +293,11 @@ impl Held {
         self.syncing = true;
         self.marks += 1;
     }
+}
+
+/// The items of a list read with their relations.
+fn items<T>(list: Vec<ItemWithRelations<T>>) -> Vec<T> {
+    list.into_iter().map(|i| i.item).collect()
 }
 
 /// The names read per library, until it changes. `generation` counts the changes, so a
@@ -895,9 +900,9 @@ impl ServerCopy {
         self.shared.mirror.discard_failed(library).await
     }
 
-    /// The names of a library's people and tags, from the copy, kept until the library
-    /// changes or is unlocked (its passphrase set: they come decrypted). A failure is
-    /// not kept: the next call reads them again.
+    /// The names of a library's people, tags, series, movies and books, from the copy,
+    /// kept until one of them changes or the library is unlocked (its passphrase set:
+    /// they come decrypted). A failure is not kept: the next call reads them again.
     pub async fn names(&self, library: &str) -> Result<Arc<Names>> {
         let unlocked = self.shared.mirror.text_key(library).is_some();
         let generation = {
@@ -909,9 +914,89 @@ impl ServerCopy {
         };
         let people = self.people(library).await?;
         let tags = self.tags(library).await?;
-        let names = Arc::new(Names::new(people, tags));
+        let series = items(self.series(library).await?);
+        let movies = items(self.movies(library).await?);
+        let books = items(self.books(library).await?);
+        let names = Arc::new(Names::new(people, tags, series, movies, books));
         lock(&self.shared.names).keep(library, generation, unlocked, &names);
         Ok(names)
+    }
+
+    /// Creates a person, a tag (at the root), a series, a movie or a book named `name`
+    /// on the server (the details panel's "Add" field, when nothing has that name: see
+    /// [`super::details::can_create`]) and returns its id; then queue
+    /// [`super::details::add_action`] to link it. Online only: an
+    /// [`ErrorKind::Network`](crate::ErrorKind::Network) error while the server cannot
+    /// be reached. In an encrypted library the name is encrypted with the library's
+    /// text key, as the web app does ([`Error::PassphraseRequired`] while locked). The
+    /// copy gets the item from the server's event, or the next sync.
+    pub async fn create_relation(
+        &self,
+        library: &str,
+        kind: RelationKind,
+        name: &str,
+    ) -> Result<String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::transport(format!("a {} needs a name", kind.name())));
+        }
+        let api = (self.shared.mirror.library_api(library)).ok_or_else(|| Error::Network {
+            message: format!("Connect to the server to create a {}.", kind.name()),
+            path: None,
+        })?;
+        let name = if api.is_encrypted() {
+            let key = (self.shared.mirror.text_key(library)).ok_or(Error::PassphraseRequired)?;
+            redseat_crypto::encrypt_text(&key, name)?
+        } else {
+            name.to_owned()
+        };
+        let id = match kind {
+            RelationKind::Person => {
+                let person = PersonForAdd {
+                    name,
+                    ..Default::default()
+                };
+                api.create_person(&person).await?.id
+            }
+            RelationKind::Tag => {
+                let tag = TagForAdd {
+                    name,
+                    ..Default::default()
+                };
+                api.create_tag(&tag).await?.id
+            }
+            RelationKind::Serie => {
+                let serie = ItemWithRelations {
+                    item: Serie {
+                        name,
+                        ..Default::default()
+                    },
+                    relations: None,
+                };
+                api.create_serie(&serie).await?.item.id
+            }
+            RelationKind::Movie => {
+                let movie = ItemWithRelations {
+                    item: Movie {
+                        name,
+                        ..Default::default()
+                    },
+                    relations: None,
+                };
+                api.create_movie(&movie).await?.item.id
+            }
+            RelationKind::Book => {
+                let book = ItemWithRelations {
+                    item: Book {
+                        name,
+                        ..Default::default()
+                    },
+                    relations: None,
+                };
+                api.create_book(&book, false, false, false).await?.item.id
+            }
+        };
+        Ok(id)
     }
 
     /// `value` with the names of an encrypted library decrypted, once its passphrase is
@@ -1051,8 +1136,14 @@ async fn follow(
         };
         match event {
             Ok(MirrorEvent::Changed { library, changes }) => {
-                if changes.contains_key(&SyncKind::People) || changes.contains_key(&SyncKind::Tags)
-                {
+                let named = [
+                    SyncKind::People,
+                    SyncKind::Tags,
+                    SyncKind::Series,
+                    SyncKind::Movies,
+                    SyncKind::Books,
+                ];
+                if named.iter().any(|kind| changes.contains_key(kind)) {
                     lock(&names).forget(Some(&library));
                 }
                 let items = libraries.entry(library).or_default();

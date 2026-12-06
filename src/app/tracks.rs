@@ -472,7 +472,7 @@ fn informative_title<'a>(details: &'a TrackDetails, language: Option<&str>) -> O
 }
 
 /// A codec's name: Dolby's and DTS' names for theirs, else short names.
-fn codec_name(codec: &str) -> Option<String> {
+pub(super) fn codec_name(codec: &str) -> Option<String> {
     let codec = codec.trim().to_ascii_lowercase();
     let codec = codec.strip_prefix("audio/").unwrap_or(&codec);
     let codec = (codec.strip_prefix("x-"))
