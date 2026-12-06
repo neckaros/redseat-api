@@ -27,7 +27,7 @@ use crate::types::serie::Serie;
 use crate::types::tag::Tag;
 use rs_plugin_common_interfaces::url::RsLink;
 
-use super::filter::{fold, match_rank};
+use super::filter::{Candidate, Found, best, fold, words_rank};
 use super::text;
 
 /// A library's items of one kind, sorted by name (without case or accents), with an
@@ -151,11 +151,11 @@ impl Names {
     /// name matches, ranked like [`add_choices`], `limit` at most. Nothing typed: the
     /// first `limit` people by name.
     pub fn person_choices(&self, typed: &str, limit: usize) -> Vec<AddChoice> {
-        let people =
-            (self.people.list.iter()).map(|p| Candidate::new(&p.id, &p.name, p.alt.as_ref()));
+        let people = (self.people.list.iter())
+            .map(|p| (p.id.as_str(), Candidate::new(&p.name, p.alt.as_ref())));
         if typed.trim().is_empty() {
             return (people.take(limit))
-                .map(|p| choice(RelationKind::Person, p.id, p.name, None))
+                .map(|(id, p)| choice(RelationKind::Person, id, p.name, None))
                 .collect();
         }
         ranked(RelationKind::Person, people, typed, limit)
@@ -591,75 +591,33 @@ fn choice(kind: RelationKind, id: &str, name: &str, detail: Option<String>) -> A
     }
 }
 
-/// An item the "Add" field may offer: its id, name, other names and, for a tag, its
-/// path.
-struct Candidate<'a> {
-    id: &'a str,
-    name: &'a str,
-    alt: &'a [String],
-    path: Option<&'a str>,
-}
-
-impl<'a> Candidate<'a> {
-    fn new(id: &'a str, name: &'a str, alt: Option<&'a Vec<String>>) -> Self {
-        Candidate {
-            id,
-            name,
-            alt: alt.map_or(&[], Vec::as_slice),
-            path: None,
-        }
-    }
-}
-
-/// How well the words typed find an item, the lower the better (the web app's
-/// search): each word must be in its name or another name ([`match_rank`]: at the
-/// start, at a word's start, inside), else in its path (a tag's folders: worse); its
-/// worst word gives the rank. `None` when a word is in none.
-fn words_rank(words: &[&str], candidate: &Candidate) -> Option<u8> {
-    let path = candidate.path.map(fold);
-    let mut worst = 0;
-    for word in words {
-        let in_names = (std::iter::once(candidate.name)
-            .chain(candidate.alt.iter().map(String::as_str)))
-        .filter_map(|name| match_rank(name, word))
-        .min();
-        let rank = match in_names {
-            Some(rank) => rank,
-            None if path.as_ref().is_some_and(|p| p.contains(&fold(word))) => 3,
-            None => return None,
-        };
-        worst = worst.max(rank);
-    }
-    Some(worst)
-}
-
 /// The items that the words of `typed` find ([`words_rank`]), the best first, then by
 /// name, `limit` at most.
 fn ranked<'a>(
     kind: RelationKind,
-    items: impl Iterator<Item = Candidate<'a>>,
+    items: impl Iterator<Item = (&'a str, Candidate<'a>)>,
     typed: &str,
     limit: usize,
 ) -> Vec<AddChoice> {
     let words: Vec<&str> = typed.split_whitespace().collect();
-    let mut found: Vec<(u8, String, AddChoice)> = items
-        .filter_map(|candidate| {
+    let found = items
+        .filter_map(|(id, candidate)| {
             let rank = words_rank(&words, &candidate)?;
             let detail = (candidate.path)
                 .filter(|p| !p.is_empty() && *p != "/")
                 .map(str::to_owned);
-            let name = candidate.name;
-            Some((rank, fold(name), choice(kind, candidate.id, name, detail)))
+            let item = choice(kind, id, candidate.name, detail);
+            Some(Found::new(&candidate, rank, item))
         })
         .collect();
-    found.sort_by(|a, b| (a.0, &a.1, &a.2.name).cmp(&(b.0, &b.1, &b.2.name)));
-    found.into_iter().take(limit).map(|f| f.2).collect()
+    best(found, limit)
 }
 
 /// What the "Add" field offers for `typed` (the web app's `DetailAutocomplete`): the
 /// people, tags, series, movies and books that the words typed find ([`words_rank`]:
 /// each in a name or another name, or a tag's path, without case or accents: "cloth
-/// sk" finds the tag "skirt" in "/cloth/"), `per_kind` of each, in that kind order, the best match first. What
+/// sk" finds the tag "skirt" in "/cloth"), `per_kind` of each, in that kind order
+/// ([`best`]: the best first, tags then by their full path). What
 /// the media has is left out, except its tags below 100 % (adding one validates it).
 /// Generated tags only with `generated` (the generated tags shown). Nothing typed:
 /// nothing.
@@ -702,7 +660,7 @@ pub fn add_choices(
         RelationKind::Person,
         (names.people.list.iter())
             .filter(|p| !people.contains(&p.id.as_str()))
-            .map(|p| Candidate::new(&p.id, &p.name, p.alt.as_ref())),
+            .map(|p| (p.id.as_str(), Candidate::new(&p.name, p.alt.as_ref()))),
         typed,
         per_kind,
     ));
@@ -710,9 +668,12 @@ pub fn add_choices(
         RelationKind::Tag,
         (names.tags.list.iter())
             .filter(|t| (generated || !t.generated) && !tags.contains(&t.id.as_str()))
-            .map(|t| Candidate {
-                path: Some(&t.path),
-                ..Candidate::new(&t.id, &t.name, t.alt.as_ref())
+            .map(|t| {
+                let candidate = Candidate {
+                    path: Some(&t.path),
+                    ..Candidate::new(&t.name, t.alt.as_ref())
+                };
+                (t.id.as_str(), candidate)
             }),
         typed,
         per_kind,
@@ -721,7 +682,7 @@ pub fn add_choices(
         RelationKind::Serie,
         (names.series.list.iter())
             .filter(|s| !series.contains(&s.id.as_str()))
-            .map(|s| Candidate::new(&s.id, &s.name, s.alt.as_ref())),
+            .map(|s| (s.id.as_str(), Candidate::new(&s.name, s.alt.as_ref()))),
         typed,
         per_kind,
     ));
@@ -729,7 +690,7 @@ pub fn add_choices(
         RelationKind::Movie,
         (names.movies.list.iter())
             .filter(|m| !movies.contains(&m.id))
-            .map(|m| Candidate::new(&m.id, &m.name, None)),
+            .map(|m| (m.id.as_str(), Candidate::new(&m.name, None))),
         typed,
         per_kind,
     ));
@@ -737,7 +698,7 @@ pub fn add_choices(
         RelationKind::Book,
         (names.books.list.iter())
             .filter(|b| !books.contains(&b.id))
-            .map(|b| Candidate::new(&b.id, &b.name, None)),
+            .map(|b| (b.id.as_str(), Candidate::new(&b.name, None))),
         typed,
         per_kind,
     ));

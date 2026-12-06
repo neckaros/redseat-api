@@ -1,8 +1,9 @@
 //! What a library's grid shows: its order ([`Sorting`]) and its filters
 //! ([`MediaFilter`]), as a user sets them, turned into a [`MediaQuery`] by
 //! [`MediaFilter::query`], and the wording of their tokens ([`MediaFilter::tokens`]).
-//! A search field offers people, tags and series as the user types ([`suggestions`],
-//! matched by [`match_rank`] without case or accents).
+//! A search field offers people, tags and series as the user types ([`suggestions`]:
+//! each word typed in a name, another name or a tag's folders, without case or
+//! accents; the details' Add field searches the same way).
 //!
 //! An app keeps these values and draws their controls; it never builds a query itself.
 //! Ranges here are inclusive and in the user's units (megabytes, minutes, local days,
@@ -225,40 +226,139 @@ pub fn match_rank(name: &str, typed: &str) -> Option<u8> {
         .min()
 }
 
+/// An item a search field may offer ([`suggestions`]), with its other names and, for a
+/// tag, its path: the words typed are looked for in them too.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Suggestible {
+    pub named: NamedRelation,
+    pub alt: Vec<String>,
+    /// A tag's folders: "/cloth".
+    pub path: Option<String>,
+}
+
+impl From<NamedRelation> for Suggestible {
+    fn from(named: NamedRelation) -> Self {
+        Suggestible {
+            named,
+            alt: Vec::new(),
+            path: None,
+        }
+    }
+}
+
 /// What a search field offers for what was typed: the people, tags and series among
-/// `choices` whose name matches ([`match_rank`]), `per_kind` of each at most, people
-/// first, then tags, then series, the best match first in each (then by name). The
-/// ones already `picked` are left out.
+/// `choices` that the words typed find ([`words_rank`]: "cloth sk" finds the tag
+/// "skirt" in "/cloth"), `per_kind` of each at most ([`best`]), people first, then
+/// tags, then series. The ones already `picked` are left out.
 pub fn suggestions(
     typed: &str,
-    choices: &[NamedRelation],
+    choices: &[Suggestible],
     picked: &[NamedRelation],
     per_kind: usize,
 ) -> Vec<NamedRelation> {
-    let mut found: Vec<(&NamedRelation, u8, String)> = (choices.iter())
-        .filter(|choice| !picked.iter().any(|p| p.relation == choice.relation))
-        .filter_map(|choice| {
-            let rank = match_rank(&choice.name, typed)?;
-            Some((choice, rank, fold(&choice.name)))
-        })
-        .collect();
+    let words: Vec<&str> = typed.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
     let kind = |relation: &Relation| match relation {
         Relation::Person(_) => 0,
         Relation::Tag(_) => 1,
         Relation::Serie(_) => 2,
     };
-    found.sort_by(|(a, rank_a, name_a), (b, rank_b, name_b)| {
-        (kind(&a.relation), rank_a, name_a).cmp(&(kind(&b.relation), rank_b, name_b))
-    });
-    let mut taken = [0; 3];
-    (found.into_iter())
-        .filter(|(choice, _, _)| {
-            let count = &mut taken[kind(&choice.relation)];
-            *count += 1;
-            *count <= per_kind
-        })
-        .map(|(choice, _, _)| choice.clone())
-        .collect()
+    let mut shown = Vec::new();
+    for wanted in 0..3 {
+        let found = (choices.iter())
+            .filter(|choice| kind(&choice.named.relation) == wanted)
+            .filter(|choice| !picked.iter().any(|p| p.relation == choice.named.relation))
+            .filter_map(|choice| {
+                let candidate = Candidate {
+                    name: &choice.named.name,
+                    alt: &choice.alt,
+                    path: choice.path.as_deref(),
+                };
+                let rank = words_rank(&words, &candidate)?;
+                Some(Found::new(&candidate, rank, choice.named.clone()))
+            })
+            .collect();
+        shown.extend(best(found, per_kind));
+    }
+    shown
+}
+
+/// An item searched: its name, its other names and, for a tag, its path.
+pub(crate) struct Candidate<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) alt: &'a [String],
+    pub(crate) path: Option<&'a str>,
+}
+
+impl<'a> Candidate<'a> {
+    pub(crate) fn new(name: &'a str, alt: Option<&'a Vec<String>>) -> Self {
+        Candidate {
+            name,
+            alt: alt.map_or(&[], Vec::as_slice),
+            path: None,
+        }
+    }
+}
+
+/// How well the words typed find an item, the lower the better (the web app's
+/// search): each word must be in its name or another name ([`match_rank`]: at the
+/// start, at a word's start, inside), else in its path (a tag's folders: worse); its
+/// worst word gives the rank. `None` when a word is in none.
+pub(crate) fn words_rank(words: &[&str], candidate: &Candidate) -> Option<u8> {
+    let path = candidate.path.map(fold);
+    let mut worst = 0;
+    for word in words {
+        let in_names = (std::iter::once(candidate.name)
+            .chain(candidate.alt.iter().map(String::as_str)))
+        .filter_map(|name| match_rank(name, word))
+        .min();
+        let rank = match in_names {
+            Some(rank) => rank,
+            None if path.as_ref().is_some_and(|p| p.contains(&fold(word))) => 3,
+            None => return None,
+        };
+        worst = worst.max(rank);
+    }
+    Some(worst)
+}
+
+/// An item found ([`best`]): how well, its name, a tag's full path.
+pub(crate) struct Found<T> {
+    rank: u8,
+    name: String,
+    full_path: Option<String>,
+    item: T,
+}
+
+impl<T> Found<T> {
+    pub(crate) fn new(candidate: &Candidate, rank: u8, item: T) -> Self {
+        Found {
+            rank,
+            name: fold(candidate.name),
+            // The web app's order of tags: their folders, then their name.
+            full_path: (candidate.path).map(|path| {
+                fold(&format!(
+                    "{}/{}",
+                    path.trim_end_matches('/'),
+                    candidate.name
+                ))
+            }),
+            item,
+        }
+    }
+}
+
+/// The `limit` best of the items of one kind found: the best match first, then by
+/// name. Tags are then shown by their full path, so the tags of a folder stay
+/// together (the web app's order); the others stay best first.
+pub(crate) fn best<T>(mut found: Vec<Found<T>>, limit: usize) -> Vec<T> {
+    found.sort_by(|a, b| (a.rank, &a.name).cmp(&(b.rank, &b.name)));
+    found.truncate(limit);
+    // Only tags have one: the others keep their order.
+    found.sort_by(|a, b| a.full_path.cmp(&b.full_path));
+    found.into_iter().map(|found| found.item).collect()
 }
 
 /// Local days, both included; either end may be open.
@@ -518,8 +618,8 @@ mod tests {
 
     use super::{
         Bounds, DEFAULT_TAG_CONFIDENCE, DayRange, KindFilter, MAX_RATING, MediaFilter,
-        NamedRelation, Relation, SortKey, Sorting, Token, fold, match_rank, suggestions,
-        utc_day_start,
+        NamedRelation, Relation, SortKey, Sorting, Suggestible, Token, fold, match_rank,
+        suggestions, utc_day_start,
     };
     use crate::types::media::{FileType, RsSort, SqlOrder};
 
@@ -697,7 +797,7 @@ mod tests {
 
     #[test]
     fn suggestions_go_by_kind_then_match() {
-        let choices = [
+        let choices: Vec<Suggestible> = [
             named(Relation::Serie("s1".into()), "Arnold's trip"),
             named(Relation::Tag("t1".into()), "Barnyard"),
             named(Relation::Person("p1".into()), "Barnabé"),
@@ -705,7 +805,10 @@ mod tests {
             named(Relation::Person("p3".into()), "Arnaud"),
             named(Relation::Person("p4".into()), "Alice"),
             named(Relation::Tag("t2".into()), "Arnhem"),
-        ];
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
         let names = |found: Vec<NamedRelation>| -> Vec<String> {
             found.into_iter().map(|n| n.name).collect()
         };
@@ -733,6 +836,50 @@ mod tests {
             ]
         );
         assert!(suggestions("", &choices, &[], 5).is_empty());
+    }
+
+    #[test]
+    fn tags_are_found_by_their_folders_and_shown_by_full_path() {
+        let tag = |id: &str, name: &str, path: &str| Suggestible {
+            path: Some(path.into()),
+            ..named(Relation::Tag(id.into()), name).into()
+        };
+        let choices = [
+            tag("t1", "skirt", "/cloth"),
+            tag("t2", "skate", "/sport"),
+            tag("t3", "shirt", "/cloth"),
+            tag("t4", "sky", "/"),
+            Suggestible {
+                alt: vec!["Skipper".into()],
+                ..named(Relation::Person("p1".into()), "Bob").into()
+            },
+        ];
+        let names = |found: Vec<NamedRelation>| -> Vec<String> {
+            found.into_iter().map(|n| n.name).collect()
+        };
+        // The words in any order, each in the name, another name or the folders.
+        for typed in ["skirt cloth", "cloth skirt", "cloth sk"] {
+            assert_eq!(
+                names(suggestions(typed, &choices, &[], 5)),
+                ["skirt"],
+                "{typed}"
+            );
+        }
+        assert_eq!(
+            names(suggestions("cloth", &choices, &[], 5)),
+            ["shirt", "skirt"]
+        );
+        // The best ones taken, then the tags by full path: "/cloth/skirt",
+        // "/sky", "/sport/skate".
+        assert_eq!(
+            names(suggestions("sk", &choices, &[], 5)),
+            ["Bob", "skirt", "sky", "skate"]
+        );
+        // Two at most: the best two by name ("skate", "skirt"), then by full path.
+        assert_eq!(
+            names(suggestions("sk", &choices, &[], 2)),
+            ["Bob", "skirt", "skate"]
+        );
     }
 
     #[test]
