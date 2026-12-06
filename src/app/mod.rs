@@ -13,8 +13,10 @@
 //!   queue actions of its chips.
 //! - [`filter`]: a grid's order and filters as the user sets them, their tokens'
 //!   wording, and the query they make.
-//! - [`text`]: what the screens say: durations, sizes, the sync's progress, cloud
-//!   errors.
+//! - [`overview`]: a server's Overview in its settings: what the user is on it, how
+//!   this device reaches it, the addresses it reports, and leaving or deleting it.
+//! - [`text`]: what the screens say: durations, sizes, times ago, the sync's
+//!   progress, cloud errors.
 //! - [`tracks`]: a video's audio and subtitle tracks: their labels and the ones to
 //!   play first.
 //! - [`downloads`] (native): files kept offline to play without the server (in-process
@@ -42,6 +44,7 @@ pub mod details;
 #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
 pub mod downloads;
 pub mod filter;
+pub mod overview;
 #[cfg(feature = "mirror")]
 mod reveal;
 #[cfg(feature = "mirror")]

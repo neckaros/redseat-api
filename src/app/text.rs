@@ -39,6 +39,23 @@ pub fn day(millis: i64) -> String {
     }
 }
 
+/// How long before `now` `millis` was (both Unix milliseconds): "just now",
+/// "5 minutes ago", "3 hours ago", "2 days ago", then the day: "Mar 3, 2021".
+pub fn ago(millis: i64, now: i64) -> String {
+    let seconds = now.saturating_sub(millis).max(0) / 1000;
+    let count = |n: i64, unit: &str| match n {
+        1 => format!("1 {unit} ago"),
+        n => format!("{n} {unit}s ago"),
+    };
+    match seconds {
+        0..60 => "just now".to_owned(),
+        60..3_600 => count(seconds / 60, "minute"),
+        3_600..86_400 => count(seconds / 3_600, "hour"),
+        86_400..604_800 => count(seconds / 86_400, "day"),
+        _ => day(millis),
+    }
+}
+
 /// A count with thousands separators: "12,345".
 pub fn thousands(count: u64) -> String {
     let digits = count.to_string();
@@ -224,6 +241,18 @@ mod tests {
     use super::*;
     #[cfg(feature = "mirror")]
     use crate::mirror::{ConnectionState, SyncProgress};
+
+    #[test]
+    fn times_ago_read_in_the_largest_unit() {
+        let now = 1_700_000_000_000;
+        assert_eq!(ago(now - 20_000, now), "just now");
+        assert_eq!(ago(now + 5_000, now), "just now");
+        assert_eq!(ago(now - 60_000, now), "1 minute ago");
+        assert_eq!(ago(now - 5 * 60_000, now), "5 minutes ago");
+        assert_eq!(ago(now - 3 * 3_600_000, now), "3 hours ago");
+        assert_eq!(ago(now - 2 * 86_400_000, now), "2 days ago");
+        assert_eq!(ago(1_614_729_600_000, now), "Mar 3, 2021");
+    }
 
     #[test]
     fn durations_read_as_a_clock() {

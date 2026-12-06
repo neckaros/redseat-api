@@ -186,6 +186,27 @@ pub fn server_candidates(server: &CloudServer, preferred: Option<&str>) -> Vec<D
     candidates
 }
 
+/// Which of `server`'s addresses `base_url` is: the kind of the candidate it is, or,
+/// for the server's own URL (the fallback when none answers), its custom domain.
+/// `None` for an address the cloud does not list.
+pub fn candidate_kind(server: &CloudServer, base_url: &str) -> Option<CandidateKind> {
+    // `:443` and a trailing slash change nothing.
+    let normal = |url: &str| {
+        let url = url.trim_end_matches('/');
+        url.strip_suffix(":443").unwrap_or(url).to_owned()
+    };
+    let base = normal(base_url);
+    if let Some(candidate) = server_candidates(server, None)
+        .into_iter()
+        .find(|c| normal(&c.url) == base)
+    {
+        return Some(candidate.kind);
+    }
+    let own = (!server.url.is_empty()).then(|| domain_candidate(&server.url, server.port));
+    own.filter(|own| normal(&own.url) == base)
+        .map(|_| CandidateKind::Domain)
+}
+
 /// Probe timing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProbeOptions {
@@ -340,6 +361,47 @@ mod tests {
     }
 
     #[test]
+    fn tells_which_address_a_base_url_is() {
+        let server = CloudServer {
+            id: "srv".into(),
+            name: None,
+            url: "media.example.org".into(),
+            port: Some(8443),
+            local: None,
+            direct: Some(direct()),
+            domain: None,
+            member: Some(true),
+            uid: None,
+        };
+        let kind = |url| candidate_kind(&server, url);
+        assert_eq!(
+            kind("https://192-168-1-10.abc.redseat.direct:8443/"),
+            Some(CandidateKind::Lan)
+        );
+        assert_eq!(
+            kind("https://203-0-113-5.abc.redseat.direct:8443"),
+            Some(CandidateKind::Ipv4)
+        );
+        // The server's own URL, reached when no candidate answers.
+        assert_eq!(
+            kind("https://media.example.org:8443"),
+            Some(CandidateKind::Domain)
+        );
+        assert_eq!(kind("https://elsewhere.example.org"), None);
+
+        let on_443 = CloudServer {
+            port: None,
+            direct: None,
+            domain: Some("media.example.org".into()),
+            ..server.clone()
+        };
+        assert_eq!(
+            candidate_kind(&on_443, "https://media.example.org:443"),
+            Some(CandidateKind::Domain)
+        );
+    }
+
+    #[test]
     fn adds_the_domain_and_puts_the_preferred_url_first() {
         let server = CloudServer {
             id: "srv".into(),
@@ -350,6 +412,7 @@ mod tests {
             direct: Some(direct()),
             domain: Some("media.example.org".into()),
             member: Some(true),
+            uid: None,
         };
         let candidates = server_candidates(&server, Some("https://media.example.org"));
         assert_eq!(candidates.len(), 4);

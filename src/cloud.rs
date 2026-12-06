@@ -88,6 +88,17 @@ pub struct CloudServer {
     pub domain: Option<String>,
     /// Owner or member. `Some(false)`: the server is only saved in the list.
     pub member: Option<bool>,
+    /// The id of the user who registered it. The cloud gives it only to that user.
+    #[serde(default)]
+    pub uid: Option<String>,
+}
+
+impl CloudServer {
+    /// Whether `user_id` registered the server: only they may delete it
+    /// ([`CloudClient::delete_server`]).
+    pub fn owned_by(&self, user_id: &str) -> bool {
+        self.uid.as_deref().is_some_and(|uid| uid == user_id)
+    }
 }
 
 /// A token for one server, signed by the cloud (TS `IToken`).
@@ -201,6 +212,20 @@ impl CloudClient {
             .await
     }
 
+    /// Takes `server_id` out of the user's servers: a member leaves it, a saved one is
+    /// forgotten. The server itself stays registered.
+    pub async fn remove_saved_server(&self, server_id: &str, session_token: &str) -> Result<()> {
+        self.run(calls::remove_saved_server(server_id, session_token))
+            .await
+    }
+
+    /// Unregisters `server_id` from the cloud, for every user it is shared with. Only
+    /// its owner may ([`CloudServer::owned_by`]); the media on the server stays.
+    pub async fn delete_server(&self, server_id: &str, session_token: &str) -> Result<()> {
+        self.run(calls::delete_server(server_id, session_token))
+            .await
+    }
+
     /// Runs `call` (one of [`calls`]): sends its request to the cloud and reads the
     /// answer.
     pub async fn run<T>(&self, call: Call<T>) -> Result<T> {
@@ -279,6 +304,18 @@ pub mod calls {
     pub fn fetch_server_token(server_id: &str, session_token: &str) -> Call<ServerToken> {
         let path = format!("/servers/{}/token", path_segment(server_id));
         Call::json(Request::get(path).bearer(session_token))
+    }
+
+    /// [`super::CloudClient::remove_saved_server`].
+    pub fn remove_saved_server(server_id: &str, session_token: &str) -> Call<()> {
+        let path = format!("/servers/{}/saved", path_segment(server_id));
+        Call::empty(Request::delete(path).bearer(session_token))
+    }
+
+    /// [`super::CloudClient::delete_server`].
+    pub fn delete_server(server_id: &str, session_token: &str) -> Call<()> {
+        let path = format!("/api/servers/{}", path_segment(server_id));
+        Call::empty(Request::delete(path).bearer(session_token))
     }
 }
 
@@ -411,6 +448,8 @@ mod tests {
         let cloud = CloudClient::new(fake);
         let servers = cloud.list_servers("sess").await.unwrap();
         assert_eq!(servers[0].id, "srv1");
+        assert!(servers[0].owned_by("x"));
+        assert!(!servers[0].owned_by("someone"));
         let direct = servers[0].direct.as_ref().unwrap();
         assert_eq!(direct.addresses.lan, vec!["192.168.1.10"]);
         assert_eq!(direct.addresses.ipv4, None);
@@ -422,6 +461,29 @@ mod tests {
                 token: "jwt".into(),
                 expires: 123
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn leaves_and_deletes_servers() {
+        let fake = FakeTransport::new(|_| {
+            Ok(FakeTransport::json(
+                serde_json::json!({"status": "OK", "id": "a b"}),
+            ))
+        });
+        let cloud = CloudClient::new(fake.clone());
+        cloud.remove_saved_server("a b", "sess").await.unwrap();
+        cloud.delete_server("a b", "sess").await.unwrap();
+
+        let requests = fake.requests();
+        assert_eq!(requests[0].method, Method::Delete);
+        assert_eq!(requests[0].path, "/servers/a%20b/saved");
+        assert_eq!(requests[1].method, Method::Delete);
+        assert_eq!(requests[1].path, "/api/servers/a%20b");
+        assert!(
+            requests[1]
+                .headers
+                .contains(&("Authorization".into(), "Bearer sess".into()))
         );
     }
 
