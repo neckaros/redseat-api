@@ -77,10 +77,11 @@ use crate::library::{LibraryApi, MediaItem, MediaPage, decrypt_media_data};
 use crate::server::ServerApi;
 use crate::types::ItemWithRelations;
 use crate::types::book::Book;
+use crate::types::embedding::EmbeddingProgressMessage;
 use crate::types::episode::Episode;
 use crate::types::external_images::ImageType;
 use crate::types::image::{ImageRequestOptions, ImageSize};
-use crate::types::library::ServerLibraryForRead;
+use crate::types::library::{LibraryStatusMessage, ServerLibraryForRead};
 use crate::types::media::{ConvertMessage, Media, MediaQuery};
 use crate::types::movie::Movie;
 use crate::types::person::Person;
@@ -210,6 +211,13 @@ pub enum MirrorEvent {
     /// told it: the copy keeps nothing of it. See
     /// [`app::convert`](crate::app::convert) (feature `app`).
     Convert(Box<ConvertMessage>),
+    /// A `library-status` message of the server (a library being deleted, its files
+    /// encrypted again, a refresh under way), as told: the copy keeps nothing of it.
+    /// See [`app::library_settings`](crate::app::library_settings) (feature `app`).
+    LibraryStatus(LibraryStatusMessage),
+    /// A background embedding pass moved on, as the server told it: the copy keeps
+    /// nothing of it.
+    EmbeddingProgress(EmbeddingProgressMessage),
 }
 
 /// The state of a mirror, at once.
@@ -1384,6 +1392,12 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
                                 // Not the copy's: handed to whoever follows them.
                                 Ok(ServerEvent::ConvertProgress(message)) => {
                                     inner.emit(MirrorEvent::Convert(Box::new(message)));
+                                }
+                                Ok(ServerEvent::LibraryStatus(message)) => {
+                                    inner.emit(MirrorEvent::LibraryStatus(message));
+                                }
+                                Ok(ServerEvent::EmbeddingProgress(message)) => {
+                                    inner.emit(MirrorEvent::EmbeddingProgress(message));
                                 }
                                 Ok(event) => {
                                     let _ = inner.apply_event(event).await;

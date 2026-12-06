@@ -15,6 +15,9 @@
 //!   wording, and the query they make.
 //! - [`overview`]: a server's Overview in its settings: what the user is on it, how
 //!   this device reaches it, the addresses it reports, and leaving or deleting it.
+//! - [`library_settings`]: a library's page in a server's settings: its fields and
+//!   the change they make, maintenance, media embeddings, password protection,
+//!   stats, deleting it, and a new library.
 //! - [`text`]: what the screens say: durations, sizes, times ago, the sync's
 //!   progress, cloud errors.
 //! - [`tracks`]: a video's audio and subtitle tracks: their labels and the ones to
@@ -44,6 +47,7 @@ pub mod details;
 #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
 pub mod downloads;
 pub mod filter;
+pub mod library_settings;
 pub mod overview;
 #[cfg(feature = "mirror")]
 mod reveal;

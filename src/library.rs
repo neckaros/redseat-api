@@ -19,10 +19,14 @@ use crate::types::ItemWithRelations;
 use crate::types::book::{Book, BookForUpdate, BookQuery};
 use crate::types::channel::{Channel, ChannelQuery};
 use crate::types::deleted::{DeletedQuery, RsDeleted};
+use crate::types::embedding::{MediaEmbeddingProcessResult, MediaEmbeddingStatus};
 use crate::types::episode::{Episode, EpisodeQuery};
 use crate::types::external_images::ImageType;
 use crate::types::image::{ImageRequestOptions, ImageSize};
-use crate::types::library::ServerLibraryForRead;
+use crate::types::library::{
+    LibraryEncryptionStatus, ServerLibraryForRead, ServerLibraryForUpdate,
+};
+use crate::types::library_stats::LibraryStats;
 use crate::types::media::{
     DetectedFaceResult, FaceEmbedding, Media, MediaFileQuery, MediaForUpdate, MediaQuery, RsSort,
 };
@@ -567,6 +571,94 @@ impl LibraryApi {
     /// the cancel. Needs the write role.
     pub async fn cancel_convert(&self, id: &str) -> Result<()> {
         self.client.run(calls::cancel_convert(self.id(), id)).await
+    }
+
+    /// Changes the library and returns it as it is now: only what `update` sets
+    /// changes, `settings` merged into the stored ones. The password changes through
+    /// [`Self::set_password`]. Needs the admin role on the library.
+    pub async fn update(&self, update: &ServerLibraryForUpdate) -> Result<ServerLibraryForRead> {
+        self.client
+            .run(calls::update_library(self.id(), update)?)
+            .await
+    }
+
+    /// Asks the server to delete the library: it answers at once and reports its
+    /// progress in `library-status` events (`delete-started`...`delete-completed`).
+    /// With `delete_media`, the library's files are deleted too. Needs the server's
+    /// admin role.
+    pub async fn remove(&self, delete_media: bool) -> Result<()> {
+        self.client
+            .run(calls::remove_library(self.id(), delete_media))
+            .await
+    }
+
+    /// Where the library's password protection stands. Needs the admin role.
+    pub async fn encryption(&self) -> Result<LibraryEncryptionStatus> {
+        self.client.run(calls::library_encryption(self.id())).await
+    }
+
+    /// Protects the files the server stores for the library with `password`, or
+    /// changes it: the files are encrypted again in the background, and cannot be
+    /// read meanwhile (`library-status` events `encryption-*`). Needs the admin role.
+    pub async fn set_password(&self, password: &str) -> Result<LibraryEncryptionStatus> {
+        self.client
+            .run(calls::set_library_password(self.id(), password)?)
+            .await
+    }
+
+    /// Removes the password: the files are decrypted again in the background.
+    pub async fn remove_password(&self) -> Result<LibraryEncryptionStatus> {
+        self.client
+            .run(calls::remove_library_password(self.id()))
+            .await
+    }
+
+    /// Reads the library's files again in the background: new files are added, their
+    /// metadata refreshed (an IPTV library reads its playlist again).
+    pub async fn refresh(&self) -> Result<()> {
+        self.client.run(calls::refresh_library(self.id())).await
+    }
+
+    /// Moves the files of the library's folder that no media uses to the server's
+    /// trash, and clears its temporary files. Answers the files moved, with their
+    /// size in bytes. Needs the admin role.
+    pub async fn clean(&self) -> Result<Vec<(String, u64)>> {
+        self.client.run(calls::clean_library(self.id())).await
+    }
+
+    /// Starts the face scan of the library's medias, at once.
+    pub async fn scan_faces(&self) -> Result<()> {
+        self.client.run(calls::scan_library_faces(self.id())).await
+    }
+
+    /// What the library holds and what is left to process. Needs the admin role.
+    pub async fn stats(&self) -> Result<LibraryStats> {
+        self.client.run(calls::library_stats(self.id())).await
+    }
+
+    /// Where the media embeddings (semantic search) of the library stand.
+    pub async fn embeddings(&self) -> Result<MediaEmbeddingStatus> {
+        self.client.run(calls::embeddings_status(self.id())).await
+    }
+
+    /// Starts an embedding pass now (with `retry_failed`, over the medias given up on
+    /// too). Refused while embeddings are off or paused, and for an encrypted (`crypt`)
+    /// library. Needs the admin role.
+    pub async fn process_embeddings(
+        &self,
+        retry_failed: bool,
+    ) -> Result<MediaEmbeddingProcessResult> {
+        self.client
+            .run(calls::process_embeddings(self.id(), retry_failed))
+            .await
+    }
+
+    /// Pauses the library's embeddings, or resumes them: kept by the server, across
+    /// restarts. Needs the admin role.
+    pub async fn set_embeddings_paused(&self, paused: bool) -> Result<MediaEmbeddingStatus> {
+        self.client
+            .run(calls::set_embeddings_paused(self.id(), paused))
+            .await
     }
 
     /// The plugins that can convert this library's videos
@@ -1410,14 +1502,21 @@ pub mod calls {
     };
     use crate::call::Call;
     use crate::error::{Error, Result};
+    use crate::transport::Method;
     use crate::transport::Request;
     use crate::types::ItemWithRelations;
     use crate::types::book::{Book, BookForUpdate, BookQuery};
     use crate::types::channel::{Channel, ChannelQuery};
     use crate::types::deleted::{DeletedQuery, RsDeleted};
+    use crate::types::embedding::{MediaEmbeddingProcessResult, MediaEmbeddingStatus};
     use crate::types::episode::{Episode, EpisodeQuery};
     use crate::types::external_images::ImageType;
     use crate::types::image::ImageRequestOptions;
+    use crate::types::library::{
+        LibraryEncryptionRequest, LibraryEncryptionStatus, ServerLibraryForRead,
+        ServerLibraryForUpdate,
+    };
+    use crate::types::library_stats::LibraryStats;
     use crate::types::media::{
         DetectedFaceResult, FaceAssign, FaceEmbedding, FaceUnassign, Media, MediaFileQuery,
         MediaForUpdate, MediaQuery,
@@ -1686,6 +1785,95 @@ pub mod calls {
     pub fn cancel_convert(library: &str, id: &str) -> Call<()> {
         let rest = format!("/medias/convert/{}", path_segment(id));
         Call::empty(Request::delete(library_path(library, &rest)))
+    }
+
+    /// [`super::LibraryApi::update`].
+    pub fn update_library(
+        library: &str,
+        update: &ServerLibraryForUpdate,
+    ) -> Result<Call<ServerLibraryForRead>> {
+        Ok(Call::json(with_json(
+            Request::patch(library_path(library, "")),
+            update,
+        )?))
+    }
+
+    /// [`super::LibraryApi::remove`]. Its answer is not read.
+    pub fn remove_library(library: &str, delete_media: bool) -> Call<()> {
+        let request = Request::delete(library_path(library, ""))
+            .query("deleteMediaContent", delete_media.to_string());
+        Call::empty(request)
+    }
+
+    /// [`super::LibraryApi::encryption`].
+    pub fn library_encryption(library: &str) -> Call<LibraryEncryptionStatus> {
+        Call::json(Request::get(library_path(library, "/encryption")))
+    }
+
+    /// [`super::LibraryApi::set_password`].
+    pub fn set_library_password(
+        library: &str,
+        password: &str,
+    ) -> Result<Call<LibraryEncryptionStatus>> {
+        let body = LibraryEncryptionRequest {
+            password: password.to_owned(),
+        };
+        let request = Request::new(Method::Put, library_path(library, "/encryption"));
+        Ok(Call::json(with_json(request, &body)?))
+    }
+
+    /// [`super::LibraryApi::remove_password`].
+    pub fn remove_library_password(library: &str) -> Call<LibraryEncryptionStatus> {
+        Call::json(Request::delete(library_path(library, "/encryption")))
+    }
+
+    /// [`super::LibraryApi::refresh`]. Its answer is not read.
+    pub fn refresh_library(library: &str) -> Call<()> {
+        Call::empty(Request::get(library_path(library, "/refresh")))
+    }
+
+    /// [`super::LibraryApi::clean`].
+    pub fn clean_library(library: &str) -> Call<Vec<(String, u64)>> {
+        Call::json(Request::get(library_path(library, "/clean")))
+    }
+
+    /// [`super::LibraryApi::scan_faces`]. Its answer is not read.
+    pub fn scan_library_faces(library: &str) -> Call<()> {
+        let request = Request::post(library_path(library, "/people/tasks/face-recognition"))
+            .json(serde_json::json!({}));
+        Call::empty(request)
+    }
+
+    /// [`super::LibraryApi::stats`].
+    pub fn library_stats(library: &str) -> Call<LibraryStats> {
+        Call::json(Request::get(library_path(library, "/stats")))
+    }
+
+    /// [`super::LibraryApi::embeddings`].
+    pub fn embeddings_status(library: &str) -> Call<MediaEmbeddingStatus> {
+        Call::json(Request::get(library_path(
+            library,
+            "/medias/embeddings/status",
+        )))
+    }
+
+    /// [`super::LibraryApi::process_embeddings`].
+    pub fn process_embeddings(
+        library: &str,
+        retry_failed: bool,
+    ) -> Call<MediaEmbeddingProcessResult> {
+        let mut request = Request::post(library_path(library, "/medias/embeddings/process"));
+        if retry_failed {
+            request = request.query("retryFailed", "true");
+        }
+        Call::json(request)
+    }
+
+    /// [`super::LibraryApi::set_embeddings_paused`].
+    pub fn set_embeddings_paused(library: &str, paused: bool) -> Call<MediaEmbeddingStatus> {
+        let action = if paused { "pause" } else { "resume" };
+        let rest = format!("/medias/embeddings/{action}");
+        Call::json(Request::post(library_path(library, &rest)))
     }
 
     /// [`super::LibraryApi::video_convert_plugins`].
@@ -4109,5 +4297,117 @@ mod tests {
         let body = person_json("p1", "Ann").to_string();
         let person = call.parse(answer(200, body.as_bytes())).unwrap();
         assert_eq!(person.unwrap().name, "Ann");
+    }
+
+    #[tokio::test]
+    async fn manages_a_library() {
+        let fake = FakeTransport::new(|request| {
+            Ok(match request.path.as_str() {
+                "/libraries/lib%201" if request.method == Method::Patch => {
+                    FakeTransport::json(serde_json::json!({
+                        "id": "lib 1", "name": "Family", "source": "PathProvider",
+                        "type": "photos", "passwordProtected": false, "hidden": false
+                    }))
+                }
+                "/libraries/lib%201/encryption" => FakeTransport::json(serde_json::json!({
+                    "phase": "running", "processedItems": 0, "totalItems": 4,
+                    "passwordProtected": false, "targetPasswordProtected": true
+                })),
+                "/libraries/lib%201/clean" => {
+                    FakeTransport::json(serde_json::json!([["/photos/old.jpg", 120]]))
+                }
+                "/libraries/lib%201/medias/embeddings/process" => {
+                    FakeTransport::json(serde_json::json!({
+                        "status": "alreadyRunning", "message": "next pass"
+                    }))
+                }
+                "/libraries/lib%201/medias/embeddings/pause" => {
+                    FakeTransport::json(serde_json::json!({
+                        "embedder": "e", "dimension": 8, "searchDimension": 8, "enabled": true,
+                        "paused": true, "model": "loaded", "running": false,
+                        "total": 3, "embedded": 1, "pending": 2, "failed": 0
+                    }))
+                }
+                _ => FakeTransport::json(serde_json::json!({"started": true})),
+            })
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        let update = ServerLibraryForUpdate {
+            name: Some("Family".into()),
+            ..Default::default()
+        };
+        assert_eq!(api.update(&update).await.unwrap().name, "Family");
+        api.remove(true).await.unwrap();
+        let status = api.set_password("pw").await.unwrap();
+        assert_eq!(status.target_password_protected, Some(true));
+        api.remove_password().await.unwrap();
+        api.refresh().await.unwrap();
+        assert_eq!(
+            api.clean().await.unwrap(),
+            [("/photos/old.jpg".to_owned(), 120)]
+        );
+        api.scan_faces().await.unwrap();
+        let started = api.process_embeddings(true).await.unwrap();
+        assert_eq!(
+            started.status,
+            crate::types::embedding::MediaEmbeddingProcessStatus::AlreadyRunning
+        );
+        assert!(api.set_embeddings_paused(true).await.unwrap().paused);
+
+        let requests = fake.requests();
+        let sent = |i: usize, method, path: &str, query: &[(&str, &str)], body| {
+            assert_sent(&requests[i], method, path, query, body)
+        };
+        sent(
+            0,
+            Method::Patch,
+            "/libraries/lib%201",
+            &[],
+            Some(serde_json::json!({"name": "Family"})),
+        );
+        sent(
+            1,
+            Method::Delete,
+            "/libraries/lib%201",
+            &[("deleteMediaContent", "true")],
+            None,
+        );
+        sent(
+            2,
+            Method::Put,
+            "/libraries/lib%201/encryption",
+            &[],
+            Some(serde_json::json!({"password": "pw"})),
+        );
+        sent(
+            3,
+            Method::Delete,
+            "/libraries/lib%201/encryption",
+            &[],
+            None,
+        );
+        sent(4, Method::Get, "/libraries/lib%201/refresh", &[], None);
+        sent(5, Method::Get, "/libraries/lib%201/clean", &[], None);
+        sent(
+            6,
+            Method::Post,
+            "/libraries/lib%201/people/tasks/face-recognition",
+            &[],
+            Some(serde_json::json!({})),
+        );
+        sent(
+            7,
+            Method::Post,
+            "/libraries/lib%201/medias/embeddings/process",
+            &[("retryFailed", "true")],
+            None,
+        );
+        sent(
+            8,
+            Method::Post,
+            "/libraries/lib%201/medias/embeddings/pause",
+            &[],
+            None,
+        );
     }
 }

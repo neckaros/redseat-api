@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::client::RedseatClient;
 use crate::error::Result;
 use crate::library::LibraryApi;
-use crate::types::library::ServerLibraryForRead;
+use crate::types::library::{ServerLibraryForAdd, ServerLibraryForRead};
 use crate::types::watched::Watched;
 
 /// Calls on a whole server.
@@ -28,6 +28,16 @@ impl ServerApi {
     /// `settings` and `root` for libraries the user does not administer.
     pub async fn get_libraries(&self) -> Result<Vec<ServerLibraryForRead>> {
         self.client.run(calls::get_libraries()).await
+    }
+
+    /// One library, as the user sees it.
+    pub async fn get_library(&self, library: &str) -> Result<ServerLibraryForRead> {
+        self.client.run(calls::get_library(library)).await
+    }
+
+    /// Creates a library and returns it. Needs the server's admin role.
+    pub async fn add_library(&self, library: &ServerLibraryForAdd) -> Result<ServerLibraryForRead> {
+        self.client.run(calls::add_library(library)?).await
     }
 
     /// Checks that the server answers, within `timeout` when given (else the
@@ -66,13 +76,30 @@ pub mod calls {
     use std::time::Duration;
 
     use crate::call::Call;
+    use crate::error::{Error, Result};
+    use crate::library::path_segment;
     use crate::transport::Request;
-    use crate::types::library::ServerLibraryForRead;
+    use crate::types::library::{ServerLibraryForAdd, ServerLibraryForRead};
     use crate::types::watched::Watched;
 
     /// [`super::ServerApi::get_libraries`].
     pub fn get_libraries() -> Call<Vec<ServerLibraryForRead>> {
         Call::json(Request::get("/libraries"))
+    }
+
+    /// [`super::ServerApi::get_library`].
+    pub fn get_library(library: &str) -> Call<ServerLibraryForRead> {
+        Call::json(Request::get(format!(
+            "/libraries/{}",
+            path_segment(library)
+        )))
+    }
+
+    /// [`super::ServerApi::add_library`].
+    pub fn add_library(library: &ServerLibraryForAdd) -> Result<Call<ServerLibraryForRead>> {
+        let body = serde_json::to_value(library)
+            .map_err(|e| Error::transport(format!("invalid request body: {e}")))?;
+        Ok(Call::json(Request::post("/libraries").json(body)))
     }
 
     /// [`super::ServerApi::ping`].
