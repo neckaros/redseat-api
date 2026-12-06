@@ -459,6 +459,18 @@ impl LibraryApi {
             .await
     }
 
+    /// Changes several medias alike and returns those changed: an id the library does
+    /// not have is skipped (servers with redseat_rust #85).
+    pub async fn update_medias(
+        &self,
+        media_ids: &[String],
+        update: &MediaForUpdate,
+    ) -> Result<Vec<Media>> {
+        self.client
+            .run(calls::update_medias(self.id(), media_ids, update)?)
+            .await
+    }
+
     /// Saves how far the user is in a media (a position in a video, a page of a
     /// book...). The server stores `progress` as given.
     pub async fn set_media_progress(
@@ -1383,6 +1395,19 @@ pub mod calls {
     ) -> Result<Call<Media>> {
         let request = Request::patch(media_path(library, media_id));
         Ok(Call::json(with_json(request, update)?))
+    }
+
+    /// [`super::LibraryApi::update_medias`].
+    pub fn update_medias(
+        library: &str,
+        media_ids: &[String],
+        update: &MediaForUpdate,
+    ) -> Result<Call<Vec<Media>>> {
+        let update = serde_json::to_value(update)
+            .map_err(|e| Error::transport(format!("invalid request body: {e}")))?;
+        let request = Request::patch(library_path(library, "/medias"))
+            .json(serde_json::json!({ "ids": media_ids, "update": update }));
+        Ok(Call::json(request))
     }
 
     /// [`super::LibraryApi::set_media_progress`].
@@ -2650,6 +2675,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(removed.len(), 1);
+        let updated = api
+            .update_medias(&["m 1".to_owned(), "gone".to_owned()], &update)
+            .await
+            .unwrap();
+        assert_eq!(updated.len(), 1);
 
         let requests = fake.requests();
         let one = "/libraries/lib%201/medias/m%201";
@@ -2688,6 +2718,13 @@ mod tests {
             &[],
             Some(serde_json::json!({"ids": ["m 1", "gone"]})),
         );
+        assert_eq!(requests[7].method, Method::Patch);
+        assert_eq!(requests[7].path, "/libraries/lib%201/medias");
+        let Some(Body::Json(sent)) = &requests[7].body else {
+            panic!("no JSON body");
+        };
+        assert_eq!(sent["ids"], serde_json::json!(["m 1", "gone"]));
+        assert_eq!(sent["update"]["rating"], 8);
     }
 
     #[tokio::test]

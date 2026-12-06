@@ -1,25 +1,27 @@
 //! What the user watched and where they stopped: the per-user fields of movies and
-//! episodes (`watched`, `progress`, `progress_modified`).
+//! episodes (`watched`, `progress`, `progress_modified`), and a media's `progress`.
 //!
 //! The server keeps them per user, and changing them does not change an item's
 //! `modified`: a sync from a watermark never brings them again. So a screen that shows
 //! them reads them again from the server when it opens ([`Mirror::refresh_viewing`]),
 //! and what this app changes is written to the copy at once.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use serde::de::DeserializeOwned;
 
-use super::store::{Changes, FileLinks, SyncKind};
+use super::actions::{Action, RebasedUndo, Undo};
+use super::store::{Changes, FileLinks, SyncKind, Written};
 use super::sync::{PAGE_OVERLAP, fetch_page};
-use super::{Inner, Mirror, PAGE_SIZE, not_connected};
+use super::{Inner, Mirror, MirrorEvent, PAGE_SIZE, not_connected};
 use crate::client::now_ms;
 use crate::error::{Error, Result};
-use crate::library::LibraryApi;
+use crate::library::MediaItem;
 use crate::types::ItemWithRelations;
 use crate::types::episode::Episode;
 use crate::types::library::LibraryType;
+use crate::types::media::Media;
 use crate::types::movie::Movie;
 
 /// Pages read at most by [`Mirror::refresh_viewing`]: a server that ignores `offset`
@@ -34,12 +36,15 @@ const MAX_PAGE_READS: usize = 3;
 /// old value. So what is written from a page read since `started` checks, under
 /// `write` (which the changes' own writes to the copy take too), that no change
 /// started since nor is under way: else a refresh reads the page again, and a sync or
-/// an event keeps the stored watched and progress ([`Inner::write_fetched`]).
+/// an event keeps the stored watched and progress, a media's progress too
+/// ([`Inner::write_fetched`]). A
+/// deletion of medias the server did counts as a change started too: a page read
+/// before it leaves them out (`Queue::drop_deleted`).
 #[derive(Default)]
 pub(super) struct ViewingWrites {
     /// Changes under way, and changes started so far.
     counts: Mutex<(usize, u64)>,
-    write: tokio::sync::Mutex<()>,
+    pub(super) write: tokio::sync::Mutex<()>,
 }
 
 impl ViewingWrites {
@@ -63,7 +68,7 @@ impl ViewingWrites {
     }
 
     /// A change starts; it ends when the guard drops, done or failed.
-    fn begin(&self) -> Pending<'_> {
+    pub(super) fn begin(&self) -> Pending<'_> {
         let mut counts = self.counts();
         counts.0 += 1;
         counts.1 += 1;
@@ -72,7 +77,7 @@ impl ViewingWrites {
 }
 
 /// A change of the user's under way.
-struct Pending<'a> {
+pub(super) struct Pending<'a> {
     writes: &'a ViewingWrites,
 }
 
@@ -85,7 +90,8 @@ impl Drop for Pending<'_> {
 
 impl Inner {
     /// Writes a page of a sync or an event read from the server since `started`
-    /// ([`ViewingWrites::started`]). If a change of the user's started since, or is
+    /// ([`ViewingWrites::started`]); the medias `relations_kept` keep the copy's
+    /// relations (sent without them). If a change of the user's started since, or is
     /// under way, its movies and episodes keep the stored watched and progress: the
     /// page may be older than the change.
     pub(super) async fn write_fetched(
@@ -94,15 +100,168 @@ impl Inner {
         generation: i64,
         mut changes: Changes,
         started: u64,
+        relations_kept: Vec<String>,
     ) -> Result<()> {
         let _write = self.viewing.write.lock().await;
+        if !relations_kept.is_empty() {
+            self.keep_relations(library, &mut changes, relations_kept)
+                .await?;
+        }
         if !self.viewing.quiet_since(started) {
             self.keep_viewing(library, &mut changes).await?;
         }
-        self.write(library, generation, changes).await
+        // Nor does it undo a change of the user's not sent yet, or bring back a media
+        // deleted since.
+        self.queue.drop_deleted(library, &mut changes, started);
+        self.write_rebased(library, generation, changes).await
+    }
+
+    /// Writes what the server sent with the actions waiting applied again
+    /// ([`super::queue::Queue::rebase`]), and keeps their undo against it where the
+    /// copy took it. Under the copy's write lock.
+    pub(super) async fn write_rebased(
+        &self,
+        library: &str,
+        generation: i64,
+        mut changes: Changes,
+    ) -> Result<()> {
+        let (mut changed, undos) = self.queue.rebase(library, &mut changes, &[]);
+        let current = self.current(library, &changes, &undos).await?;
+        changed.extend(self.queue.accept(&current, undos));
+        let removals = changes.removed.clone();
+        let mut written = Written::default();
+        if !changes.is_empty() {
+            written = self.store.apply(library, generation, changes).await?;
+        }
+        // An item the server removed: the actions waiting on it are moot, dropped
+        // (discarding a deletion would bring back what is gone).
+        let gone = self.queue.gone(library, &removals, &written);
+        if !gone.is_empty() {
+            (self.store)
+                .remove_actions(library, generation, gone.clone(), Changes::default())
+                .await?;
+            self.queue.drop_actions(&gone);
+            changed.retain(|a| !gone.contains(&a.id));
+        }
+        if !changed.is_empty() {
+            self.store.update_actions(changed).await?;
+        }
+        self.told(library, written).await?;
+        if !gone.is_empty() {
+            self.emit(MirrorEvent::Actions {
+                library: library.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The items of `undos` that `changes` has not older than the copy's (or the copy
+    /// lacks): what the server sent for them is its current value, even when the copy
+    /// keeps its own item because it is the same once the actions are made again.
+    pub(super) async fn current(
+        &self,
+        library: &str,
+        changes: &Changes,
+        undos: &[RebasedUndo],
+    ) -> Result<HashSet<(SyncKind, String)>> {
+        let mut sent: HashMap<(SyncKind, String), i64> = HashMap::new();
+        for media in &changes.medias {
+            sent.insert(
+                (SyncKind::Medias, media.item.id.clone()),
+                media.item.modified.unwrap_or(0),
+            );
+        }
+        for movie in &changes.movies {
+            let modified = i64::try_from(movie.item.modified).unwrap_or(i64::MAX);
+            sent.insert((SyncKind::Movies, movie.item.id.clone()), modified);
+        }
+        for episode in &changes.episodes {
+            let modified = i64::try_from(episode.modified).unwrap_or(i64::MAX);
+            sent.insert((SyncKind::Episodes, episode.id()), modified);
+        }
+        let mut wanted: HashMap<SyncKind, Vec<String>> = HashMap::new();
+        for (_, kind, item, _) in undos {
+            if sent.contains_key(&(*kind, item.clone())) {
+                wanted.entry(*kind).or_default().push(item.clone());
+            }
+        }
+        let mut stored: HashMap<(SyncKind, String), i64> = HashMap::new();
+        for (kind, ids) in wanted {
+            for value in self.store.items_by_id(library, kind, ids).await? {
+                let modified = value["modified"].as_i64().unwrap_or(0);
+                let id = match kind {
+                    SyncKind::Episodes => serde_json::from_value::<Episode>(value)
+                        .map(|e| e.id())
+                        .unwrap_or_default(),
+                    _ => value["id"].as_str().unwrap_or_default().to_owned(),
+                };
+                stored.insert((kind, id), modified);
+            }
+        }
+        Ok((sent.into_iter())
+            .filter(|(key, modified)| stored.get(key).is_none_or(|kept| modified >= kept))
+            .map(|(key, _)| key)
+            .collect())
+    }
+
+    /// Gives the medias `ids` (sent without their relations) the copy's relations,
+    /// without what the actions waiting did: `rebase` makes it again. Under the copy's
+    /// write lock, so the copy and the queue agree.
+    async fn keep_relations(
+        &self,
+        library: &str,
+        changes: &mut Changes,
+        ids: Vec<String>,
+    ) -> Result<()> {
+        let stored: HashMap<String, MediaItem> = (self
+            .stored::<MediaItem>(library, SyncKind::Medias, ids)
+            .await?
+            .into_iter())
+        .map(|media| (media.item.id.clone(), media))
+        .collect();
+        for media in changes.medias.iter_mut().filter(|m| m.relations.is_none()) {
+            // A media whose deletion waits: the deletion's media stands in.
+            let kept = (stored.get(&media.item.id).cloned())
+                .or_else(|| self.queue.deleted_media(library, &media.item.id));
+            let Some(kept) = kept else {
+                continue;
+            };
+            media.relations = kept.relations;
+            let id = media.item.id.clone();
+            (self.queue).undo_waiting(library, SyncKind::Medias, &id, &[], |undo| {
+                if matches!(undo, Undo::Relations(_)) {
+                    undo.undo_media(media)
+                }
+            });
+        }
+        Ok(())
     }
 
     async fn keep_viewing(&self, library: &str, changes: &mut Changes) -> Result<()> {
+        if !changes.medias.is_empty() {
+            let ids = changes.medias.iter().map(|m| m.item.id.clone()).collect();
+            let stored: HashMap<String, Media> = (self
+                .stored::<MediaItem>(library, SyncKind::Medias, ids)
+                .await?
+                .into_iter())
+            .map(|media| (media.item.id.clone(), media.item))
+            .collect();
+            for media in &mut changes.medias {
+                if let Some(stored) = stored.get(&media.item.id) {
+                    media.item.progress = stored.progress;
+                }
+            }
+            // The copy's progress without the actions waiting: `rebase` makes them
+            // again. The page's other fields are the server's.
+            for media in &mut changes.medias {
+                let id = media.item.id.clone();
+                (self.queue).undo_waiting(library, SyncKind::Medias, &id, &[], |undo| {
+                    if matches!(undo, Undo::MediaProgress(_)) {
+                        undo.undo_media(media)
+                    }
+                });
+            }
+        }
         if !changes.movies.is_empty() {
             let ids = changes.movies.iter().map(|m| m.item.id.clone()).collect();
             let stored: HashMap<String, Movie> = (self
@@ -117,6 +276,10 @@ impl Inner {
                     movie.item.progress = stored.progress;
                     movie.item.progress_modified = stored.progress_modified;
                 }
+                let id = movie.item.id.clone();
+                (self.queue).undo_waiting(library, SyncKind::Movies, &id, &[], |undo| {
+                    undo.undo_movie(&mut movie.item)
+                });
             }
         }
         if !changes.episodes.is_empty() {
@@ -133,12 +296,16 @@ impl Inner {
                     episode.progress = stored.progress;
                     episode.progress_modified = stored.progress_modified;
                 }
+                let id = episode.id();
+                (self.queue).undo_waiting(library, SyncKind::Episodes, &id, &[], |undo| {
+                    undo.undo_episode(episode)
+                });
             }
         }
         Ok(())
     }
 
-    async fn stored<T: DeserializeOwned>(
+    pub(super) async fn stored<T: DeserializeOwned>(
         &self,
         library: &str,
         kind: SyncKind,
@@ -174,7 +341,7 @@ impl Mirror {
             _ => return Ok(()),
         };
         let api = self.inner.api(library).ok_or_else(not_connected)?;
-        let generation = self.generation(library).await?;
+        let generation = self.inner.generation(library).await?;
         let mut offset: u32 = 0;
         let mut first: Option<String> = None;
         let viewing = &self.inner.viewing;
@@ -201,7 +368,8 @@ impl Mirror {
             let len = page.len;
             if written.is_some() {
                 // Only what differs is written and told: the same item is left alone.
-                self.inner.write(library, generation, page.changes).await?;
+                // A change of the user's not sent yet stays.
+                (self.inner.write_rebased(library, generation, page.changes)).await?;
             }
             drop(written);
             if len < PAGE_SIZE as usize {
@@ -212,129 +380,71 @@ impl Mirror {
         Ok(())
     }
 
-    /// Marks a movie watched now, or not watched, on the server then in the copy.
+    /// Marks a movie watched now, or not watched: in the copy at once, on the server
+    /// when it can be reached ([`Mirror::queue`]).
     pub async fn set_movie_watched(&self, library: &str, movie: &str, watched: bool) -> Result<()> {
-        let _pending = self.inner.viewing.begin();
-        let date = watched.then(now_ms);
-        self.connected(library)?
-            .set_movie_watched(movie, date.unwrap_or(0))
-            .await?;
-        self.patch_movie(library, movie, |movie| movie.watched = date)
-            .await
+        let action = Action::MovieWatched {
+            movie: movie.to_owned(),
+            date: watched.then(now_ms),
+        };
+        self.queue(library, vec![action]).await
     }
 
-    /// Saves where the user stopped in a movie (milliseconds), on the server then in
-    /// the copy.
+    /// Saves where the user stopped in a movie (milliseconds): in the copy at once, on
+    /// the server when it can be reached.
     pub async fn set_movie_progress(
         &self,
         library: &str,
         movie: &str,
         progress: u64,
     ) -> Result<()> {
-        let _pending = self.inner.viewing.begin();
-        self.connected(library)?
-            .set_movie_progress(movie, progress)
-            .await?;
-        self.patch_movie(library, movie, |movie| {
-            movie.progress = Some(progress);
-            movie.progress_modified = Some(now_ms().max(0) as u64);
-        })
-        .await
+        let action = Action::MovieProgress {
+            movie: movie.to_owned(),
+            progress,
+        };
+        self.queue(library, vec![action]).await
     }
 
-    /// Marks an episode watched now, or not watched, on the server then in the copy.
+    /// Marks an episode watched now, or not watched: in the copy at once, on the
+    /// server when it can be reached.
     pub async fn set_episode_watched(
         &self,
         library: &str,
         episode: &Episode,
         watched: bool,
     ) -> Result<()> {
-        let _pending = self.inner.viewing.begin();
-        let date = watched.then(now_ms);
-        let Episode {
-            serie,
-            season,
-            number,
-            ..
-        } = episode;
-        self.connected(library)?
-            .set_episode_watched(serie, *season, *number, date.unwrap_or(0))
-            .await?;
-        self.patch_episode(library, &episode.id(), |episode| episode.watched = date)
-            .await
+        let action = Action::EpisodeWatched {
+            serie: episode.serie.clone(),
+            season: episode.season,
+            number: episode.number,
+            date: watched.then(now_ms),
+        };
+        self.queue(library, vec![action]).await
     }
 
-    /// Saves where the user stopped in an episode (milliseconds), on the server then
-    /// in the copy.
+    /// Saves where the user stopped in an episode (milliseconds): in the copy at once,
+    /// on the server when it can be reached.
     pub async fn set_episode_progress(
         &self,
         library: &str,
         episode: &Episode,
         progress: u64,
     ) -> Result<()> {
-        let _pending = self.inner.viewing.begin();
-        let Episode {
-            serie,
-            season,
-            number,
-            ..
-        } = episode;
-        self.connected(library)?
-            .set_episode_progress(serie, *season, *number, progress)
-            .await?;
-        self.patch_episode(library, &episode.id(), |episode| {
-            episode.progress = Some(progress);
-            episode.progress_modified = Some(now_ms().max(0) as u64);
-        })
-        .await
+        let action = Action::EpisodeProgress {
+            serie: episode.serie.clone(),
+            season: episode.season,
+            number: episode.number,
+            progress,
+        };
+        self.queue(library, vec![action]).await
     }
+}
 
-    /// The library's connection, or the error saying there is none.
-    fn connected(&self, library: &str) -> Result<LibraryApi> {
-        self.inner.api(library).ok_or_else(not_connected)
-    }
-
+impl Inner {
     /// The generation the library's rows are stamped with: a full sync running now
     /// keeps what is written with it.
-    async fn generation(&self, library: &str) -> Result<i64> {
-        let state = self.inner.store.sync_state(library).await?;
+    pub(super) async fn generation(&self, library: &str) -> Result<i64> {
+        let state = self.store.sync_state(library).await?;
         Ok(state.map_or(0, |state| state.generation))
-    }
-
-    /// Changes a stored movie: read, changed and written under the viewing lock, so
-    /// neither a refresh page nor another change of the user's comes in between.
-    async fn patch_movie(
-        &self,
-        library: &str,
-        movie: &str,
-        patch: impl FnOnce(&mut Movie),
-    ) -> Result<()> {
-        let _write = self.inner.viewing.write.lock().await;
-        if let Some(mut stored) = self.movie(library, movie).await? {
-            patch(&mut stored.item);
-            let generation = self.generation(library).await?;
-            (self.inner)
-                .write(library, generation, Changes::movie(stored))
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// Changes a stored episode, like [`Self::patch_movie`].
-    async fn patch_episode(
-        &self,
-        library: &str,
-        id: &str,
-        patch: impl FnOnce(&mut Episode),
-    ) -> Result<()> {
-        let _write = self.inner.viewing.write.lock().await;
-        if let Some(mut stored) = self.episode(library, id).await? {
-            patch(&mut stored);
-            let generation = self.generation(library).await?;
-            (self.inner)
-                .write(library, generation, Changes::episode(stored))
-                .await?;
-        }
-        Ok(())
     }
 }

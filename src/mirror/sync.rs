@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::store::{Changes, ItemIds, Removal, SyncKind, SyncState, ThumbRecord};
+use super::store::{Changes, ItemIds, Removal, SyncKind, SyncState, ThumbRecord, Written};
 use super::{Inner, LibrarySyncState, MirrorEvent, OVERLAP_MS, PAGE_SIZE, SyncProgress};
 use crate::client::now_ms;
 use crate::error::{Error, Result};
@@ -258,17 +258,8 @@ impl Inner {
         );
     }
 
-    /// Writes changes, removes the thumbnails of removed medias, and tells.
-    pub(super) async fn write(
-        &self,
-        library: &str,
-        generation: i64,
-        changes: Changes,
-    ) -> Result<()> {
-        if changes.is_empty() {
-            return Ok(());
-        }
-        let written = self.store.apply(library, generation, changes).await?;
+    /// Tells what a write changed, after removing the thumbnails of removed medias.
+    pub(super) async fn told(&self, library: &str, written: Written) -> Result<()> {
         if written.is_empty() {
             // Only stamps: the copy already had these or newer.
             return Ok(());
@@ -391,7 +382,8 @@ impl Inner {
                 fetched += fresh as u64;
                 let len = page.len;
                 previous = page.ids.first().cloned().zip(page.ids.last().cloned());
-                (self.write_fetched(library, state.generation, page.changes, started)).await?;
+                (self.write_fetched(library, state.generation, page.changes, started, Vec::new()))
+                    .await?;
                 if len < PAGE_SIZE as usize {
                     break 'scan max;
                 }
@@ -436,6 +428,8 @@ impl Inner {
                 page_key: page_key.clone(),
                 ..Default::default()
             };
+            // Noted before the page is read, like the other kinds' (`write_fetched`).
+            let started = self.viewing.started();
             let medias = api.get_medias(&query).await?;
             let Some(last) = medias.last() else {
                 break;
@@ -455,15 +449,11 @@ impl Inner {
                     .unwrap_or(0),
             );
             fetched += medias.len() as u64;
-            self.write(
-                library,
-                state.generation,
-                Changes {
-                    medias,
-                    ..Default::default()
-                },
-            )
-            .await?;
+            let changes = Changes {
+                medias,
+                ..Default::default()
+            };
+            (self.write_fetched(library, state.generation, changes, started, Vec::new())).await?;
             if full {
                 state.media_resume = Some(next.clone());
             } else {
@@ -508,6 +498,7 @@ impl Inner {
 
         // A live media update that left its relations out: synced again, to read them.
         let mut catch_up = false;
+        let mut relations_kept = Vec::new();
         let (library, changes) = match event {
             ServerEvent::Library(LibrarySocketMessage { action, library }) => {
                 return if action == ElementAction::Deleted {
@@ -525,17 +516,14 @@ impl Inner {
                 );
                 let mut medias = Vec::with_capacity(kept.len());
                 for change in kept {
-                    let mut media = change.media;
+                    let media = change.media;
                     // From the server's database, no relations means none. But some
                     // events (the server's update of several medias) leave them out,
-                    // even ones the update added: the stored ones stay, and a sync of
-                    // the library reads the real ones back.
+                    // even ones the update added: the stored ones stay
+                    // (`write_fetched`), and a sync of the library reads the real ones
+                    // back.
                     if media.relations.is_none() {
-                        if let Some(stored) =
-                            self.store.media(&message.library, &media.item.id).await?
-                        {
-                            media.relations = stored.relations;
-                        }
+                        relations_kept.push(media.item.id.clone());
                         catch_up = true;
                     }
                     medias.push(media);
@@ -656,7 +644,7 @@ impl Inner {
             .sync_state(&library)
             .await?
             .map_or(0, |state| state.generation);
-        (self.write_fetched(&library, generation, changes, started)).await?;
+        (self.write_fetched(&library, generation, changes, started, relations_kept)).await?;
         if catch_up {
             self.enqueue(&library, false);
         }

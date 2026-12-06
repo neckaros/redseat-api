@@ -5,7 +5,8 @@
 //!   connection in the background, the libraries in the sidebar's order, a library as
 //!   its grid shows it ([`LibraryView`]: its count, held still while it syncs, and the
 //!   sync's progress), its medias in the grid's order, the names of its people and
-//!   tags, and where its files are.
+//!   tags, where its files are, and the user's changes (offline too, through the
+//!   copy's action queue: what waits, what failed, retry and discard).
 //! - [`TokenStore`]: the cloud session token between runs.
 //! - [`details`]: a media's details as label and value rows.
 //! - [`filter`]: a grid's order and filters as the user sets them, their tokens'
@@ -46,7 +47,10 @@ mod tokens;
 pub mod tracks;
 
 #[cfg(feature = "mirror")]
-pub use crate::mirror::{ItemIds, ItemImage, Related, RelatedEpisode, SyncKind};
+pub use crate::mirror::{
+    Action, ActionCounts, ActionStatus, ItemIds, ItemImage, QueuedAction, Related, RelatedEpisode,
+    SyncKind,
+};
 #[cfg(feature = "mirror")]
 pub use server::{
     BIG_SYNC, BURST, Change, FIRST_WAIT, Ids, LibraryView, MAX_IDS, OnChange, Reach, ServerCopy,

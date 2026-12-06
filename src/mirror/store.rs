@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::actions::QueuedAction;
 use crate::error::Result;
 use crate::library::MediaItem;
 use crate::types::ItemWithRelations;
@@ -299,6 +300,34 @@ pub trait MirrorStore: crate::transport::MaybeSend {
     async fn count(&self, library: &str, kind: SyncKind) -> Result<u64>;
     /// What the medias of a library are the files of (their movies and episodes).
     async fn file_links(&self, library: &str) -> Result<FileLinks>;
+
+    /// The queued actions of every library, in queue order (by id). An action this
+    /// crate cannot read (written by a newer one) is left out.
+    async fn actions(&self) -> Result<Vec<QueuedAction>>;
+    /// Queues actions of one library: inserts `actions` in order, each given a new id
+    /// larger than any before (returned in the same order; their own `id` is ignored),
+    /// removes the actions `replaced`, and writes `changes` as [`Self::apply`] does, in
+    /// one transaction. A [`QueuedAction`] stored as `Sending` reads back as `Pending`.
+    /// Fails when the library is not stored.
+    async fn queue_actions(
+        &self,
+        library: &str,
+        generation: i64,
+        actions: Vec<QueuedAction>,
+        replaced: Vec<i64>,
+        changes: Changes,
+    ) -> Result<(Vec<i64>, Written)>;
+    /// Saves the status, attempts, last attempt, error and undo of actions.
+    async fn update_actions(&self, actions: Vec<QueuedAction>) -> Result<()>;
+    /// Removes actions (sent, or discarded) and writes `changes` as [`Self::apply`]
+    /// does (the server's answer, or what discarding puts back), in one transaction.
+    async fn remove_actions(
+        &self,
+        library: &str,
+        generation: i64,
+        ids: Vec<i64>,
+        changes: Changes,
+    ) -> Result<Written>;
 
     /// A cached thumbnail, marked as just used.
     async fn thumb(&self, library: &str, media: &str) -> Result<Option<ThumbRecord>>;
