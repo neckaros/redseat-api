@@ -136,6 +136,30 @@ impl Queue {
         changed
     }
 
+    /// The actions waiting in `library`, not being sent, on an item `changes` removes:
+    /// the server has removed it.
+    pub(super) fn gone(&self, library: &str, changes: &Changes) -> Vec<i64> {
+        if changes.removed.is_empty() {
+            return Vec::new();
+        }
+        let removed: HashSet<(SyncKind, &str)> = (changes.removed.iter())
+            .map(|r| (r.kind, r.id.as_str()))
+            .collect();
+        (self.lock().actions.iter())
+            .filter(|a| a.library == library && a.status != ActionStatus::Sending)
+            .filter(|a| {
+                let (kind, id) = a.action.target();
+                removed.contains(&(kind, id.as_str()))
+            })
+            .map(|a| a.id)
+            .collect()
+    }
+
+    /// Forgets actions the store removed.
+    pub(super) fn drop_actions(&self, ids: &[i64]) {
+        self.lock().actions.retain(|a| !ids.contains(&a.id));
+    }
+
     /// The media a deletion waiting in `library` keeps, to put back if discarded.
     pub(super) fn deleted_media(&self, library: &str, media: &str) -> Option<MediaItem> {
         let state = self.lock();

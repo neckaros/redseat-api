@@ -3173,6 +3173,35 @@ async fn a_live_event_without_relations_keeps_a_waiting_deletions_relations() {
 }
 
 #[tokio::test]
+async fn a_refused_deletion_of_a_media_deleted_elsewhere_is_dropped() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    until("the event stream", async || setup.fake.has_event_stream()).await;
+
+    setup.fake.action_errors.lock().unwrap().extend([403]);
+    mirror.remove_medias(lib(), &["m1".into()]).await.unwrap();
+    until("the deletion is refused", async || {
+        mirror.pending(None).failed == 1
+    })
+    .await;
+    // Another device deletes it: nothing is left to discard.
+    setup.fake.send_event(
+        "medias",
+        "medias",
+        json!({"library": "lib", "medias": [
+            {"action": "deleted", "media": media("m1", 1000, json!({}))}
+        ]}),
+    );
+    until("the deletion is dropped", async || {
+        mirror.actions(None).is_empty()
+    })
+    .await;
+    assert!(mirror.media(lib(), "m1").await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn an_items_changes_reach_the_server_in_order() {
     let setup = setup(vec![sample_library("lib")], |_| {}).await;
     let mirror = &setup.mirror;
