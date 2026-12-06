@@ -387,6 +387,7 @@ mod tests {
             direct: None,
             domain: None,
             member: None,
+            uid: None,
         };
         let url = resolve_server_url(&server, &ConnectOptions::default())
             .await
