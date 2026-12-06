@@ -1764,6 +1764,15 @@ async fn reads_pages_sorts_and_filters_locally() {
     };
     let window = mirror.medias_at(lib(), &by_name, 3, 2).await.unwrap();
     assert_eq!(ids(&window), ["p21", "p20"]);
+    // Where a media is: the position it is read at.
+    let position = |query: MediaQuery, id: &'static str| async move {
+        mirror.media_position(lib(), &query, id).await.unwrap()
+    };
+    assert_eq!(position(by_name.clone(), "p21").await, Some(3));
+    assert_eq!(position(by_name.clone(), "p20").await, Some(4));
+    assert_eq!(position(MediaQuery::default(), "p21").await, Some(0));
+    assert_eq!(position(MediaQuery::default(), "m1").await, Some(24));
+    assert_eq!(position(MediaQuery::default(), "missing").await, None);
 
     // Filters.
     let count =
@@ -1793,6 +1802,9 @@ async fn reads_pages_sorts_and_filters_locally() {
         ids(&mirror.medias(lib(), &confident).await.unwrap().medias),
         ["m1"]
     );
+    // One the filters leave out has no position.
+    assert_eq!(position(confident.clone(), "m1").await, Some(0));
+    assert_eq!(position(confident.clone(), "m2").await, None);
     assert_eq!(
         count(MediaQuery {
             people: vec!["alice".into()],

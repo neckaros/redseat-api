@@ -279,6 +279,14 @@ pub trait MirrorStore: crate::transport::MaybeSend {
     ) -> Result<Vec<MediaItem>>;
     /// The number of medias matching `query` (without its page key and limit).
     async fn count_medias(&self, library: &str, query: MediaQuery) -> Result<u64>;
+    /// Where media `id` is among the medias matching `query` (without its page key and
+    /// limit), in its order: `None` when it does not match.
+    async fn media_position(
+        &self,
+        library: &str,
+        query: MediaQuery,
+        id: &str,
+    ) -> Result<Option<u64>>;
     async fn media(&self, library: &str, id: &str) -> Result<Option<MediaItem>>;
     /// The items of a kind other than medias, as JSON of their shared type. Episodes
     /// only of `serie` when given.
