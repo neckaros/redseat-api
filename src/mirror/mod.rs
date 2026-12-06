@@ -72,6 +72,7 @@ pub use thumbs::ThumbStore;
 use crate::client::EventOptions;
 use crate::crypto::Key;
 use crate::error::{Error, Result};
+use crate::events::ServerEvent;
 use crate::library::{LibraryApi, MediaItem, MediaPage, decrypt_media_data};
 use crate::server::ServerApi;
 use crate::types::ItemWithRelations;
@@ -80,7 +81,7 @@ use crate::types::episode::Episode;
 use crate::types::external_images::ImageType;
 use crate::types::image::{ImageRequestOptions, ImageSize};
 use crate::types::library::ServerLibraryForRead;
-use crate::types::media::{Media, MediaQuery};
+use crate::types::media::{ConvertMessage, Media, MediaQuery};
 use crate::types::movie::Movie;
 use crate::types::person::Person;
 use crate::types::serie::Serie;
@@ -183,7 +184,7 @@ pub struct SyncProgress {
 }
 
 /// What happened in a mirror. Get them with [`Mirror::subscribe`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum MirrorEvent {
     /// The library list changed.
     Libraries,
@@ -205,6 +206,10 @@ pub enum MirrorEvent {
     Actions {
         library: String,
     },
+    /// A video conversion moved on (queued, progress, done, failed), as the server
+    /// told it: the copy keeps nothing of it. See
+    /// [`app::convert`](crate::app::convert) (feature `app`).
+    Convert(Box<ConvertMessage>),
 }
 
 /// The state of a mirror, at once.
@@ -1359,8 +1364,15 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
                             }
                             // An unreadable event is skipped; the next catch-up brings
                             // its change.
-                            if let Ok(event) = item {
-                                let _ = inner.apply_event(event).await;
+                            match item {
+                                // Not the copy's: handed to whoever follows them.
+                                Ok(ServerEvent::ConvertProgress(message)) => {
+                                    inner.emit(MirrorEvent::Convert(Box::new(message)));
+                                }
+                                Ok(event) => {
+                                    let _ = inner.apply_event(event).await;
+                                }
+                                Err(_) => {}
                             }
                         }
                         inner.set_connection(ConnectionState::Offline(

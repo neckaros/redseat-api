@@ -22,6 +22,9 @@
 //! - [`sources`]: a movie's or an episode's files found online by the server's
 //!   plugins: grouped, ranked, played or added to the library, or the best one that
 //!   works played or added (Play Best, Add Best).
+//! - [`convert`]: video conversions: the editor's fields, their checks and the
+//!   request they make, the grid's one-click qualities, saved presets, and (with
+//!   `mirror`) the server's conversions as they go.
 //!
 //! The state is read, not pushed: an app reads what it shows, and reads it again when
 //! a [`Change`] says it changed. That fits every UI: an Exact source observes a topic,
@@ -34,6 +37,7 @@
 
 #[cfg(feature = "mirror")]
 pub mod catalog;
+pub mod convert;
 pub mod details;
 #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
 pub mod downloads;
