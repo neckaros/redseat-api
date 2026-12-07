@@ -1,6 +1,6 @@
 [package]
 name = "redseat-api"
-version = "0.21.0"
+version = "0.21.1"
 edition = "2024"
 rust-version = "1.90"
 description = "Rust client for Redseat media servers"
@@ -44,7 +44,9 @@ futures-util = { version = "0.3.31", default-features = false, features = ["std"
 thiserror = "2"
 time = { version = "0.3.41", default-features = false, features = ["std", "parsing"] }
 url = "2.5"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "charset", "system-proxy", "stream"], optional = true }
+# `gzip` and `zstd`: JSON answers come compressed from servers that compress them. On wasm
+# reqwest leaves them out, the browser decompresses.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "charset", "system-proxy", "stream", "gzip", "zstd"], optional = true }
 # On every target: the mirror's channels and locks. The native features are below.
 tokio = { version = "1.47", default-features = false, features = ["sync"], optional = true }
 
@@ -66,6 +68,9 @@ web-time = { version = "1.1", optional = true }
 tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs"] }
 # The multipart parser of the server (through axum), to check the bodies of image uploads.
 multer = "3.1"
+# To compress an answer of the local test server.
+flate2 = "1"
+zstd = "0.14"
 
 
 [[example]]

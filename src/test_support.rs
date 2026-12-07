@@ -74,7 +74,7 @@ impl FakeTransport {
 /// request it received (head and body).
 #[cfg(feature = "http")]
 pub async fn serve_http(
-    response: &'static str,
+    response: impl AsRef<[u8]> + Send + Sync + 'static,
 ) -> (
     std::net::SocketAddr,
     tokio::sync::mpsc::UnboundedReceiver<String>,
@@ -86,9 +86,11 @@ pub async fn serve_http(
         .expect("bind");
     let address = listener.local_addr().expect("address");
     let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let response = std::sync::Arc::new(response);
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
             let sender = sender.clone();
+            let response = response.clone();
             tokio::spawn(async move {
                 let mut buffer = vec![0u8; 8192];
                 let mut request = Vec::new();
@@ -110,7 +112,7 @@ pub async fn serve_http(
                     }
                 }
                 let _ = sender.send(String::from_utf8_lossy(&request).into_owned());
-                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.write_all((*response).as_ref()).await;
                 let _ = socket.shutdown().await;
             });
         }

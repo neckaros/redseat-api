@@ -342,6 +342,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reads_compressed_json_answers() {
+        use std::io::Write;
+
+        let json = format!("[{}]", vec!["{\"id\":\"media\"}"; 100].join(","));
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(json.as_bytes()).unwrap();
+        let gzip = gzip.finish().unwrap();
+        let zstd = zstd::encode_all(json.as_bytes(), 0).unwrap();
+        for (encoding, body) in [("gzip", gzip), ("zstd", zstd)] {
+            let mut answer = format!(
+                "HTTP/1.1 200 OK
+content-type: application/json
+content-encoding: {encoding}
+content-length: {}
+connection: close
+
+",
+                body.len()
+            )
+            .into_bytes();
+            answer.extend_from_slice(&body);
+            let (address, mut heads) = serve(answer).await;
+            let transport = HttpTransport::new(&format!("http://{address}")).unwrap();
+            let response = transport
+                .request(Request::get("/libraries/x/medias"))
+                .await
+                .unwrap();
+            let medias: Vec<serde_json::Value> = response.json().unwrap();
+            assert_eq!(medias.len(), 100, "{encoding}");
+            assert_eq!(medias[0]["id"], "media");
+            let head = heads.recv().await.unwrap().to_lowercase();
+            let accepted = head
+                .lines()
+                .find_map(|l| l.strip_prefix("accept-encoding:"))
+                .unwrap();
+            assert!(
+                accepted.contains("gzip") && accepted.contains("zstd"),
+                "{accepted}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn streams_server_events() {
         let (address, mut heads) = serve(
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\nevent: heartbeat\ndata: {}\n\nevent: medias\ndata: {\"medias\":{\"library\":\"l\",\"medias\":[]}}\n\nevent: tags\ndata: {}",
