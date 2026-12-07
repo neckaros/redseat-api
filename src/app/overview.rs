@@ -189,12 +189,12 @@ impl Removal {
         }
     }
 
-    /// The button that asks first: "Delete Server…".
+    /// The button that asks first: "Delete server…".
     pub fn button(self) -> &'static str {
         match self {
-            Removal::Delete => "Delete Server…",
-            Removal::Leave => "Leave Server…",
-            Removal::Remove => "Remove Server…",
+            Removal::Delete => "Delete server…",
+            Removal::Leave => "Leave server…",
+            Removal::Remove => "Remove server…",
         }
     }
 

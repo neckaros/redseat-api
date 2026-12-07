@@ -3689,3 +3689,34 @@ async fn an_encrypted_librarys_changes_wait_for_its_passphrase() {
         assert_eq!(library.medias[0]["description"], "");
     });
 }
+
+#[tokio::test]
+async fn hands_on_library_status_and_embedding_progress() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let mut events = mirror.subscribe();
+
+    setup.fake.send_event(
+        "library-status",
+        "libraryStatus",
+        json!({"library": "lib", "message": "encryption-running"}),
+    );
+    setup.fake.send_event(
+        "embedding_progress",
+        "embeddingProgress",
+        json!({"library": "lib", "state": "running", "embedder": "e",
+            "processed": 1, "embedded": 1, "total": 2}),
+    );
+    let (mut status, mut progress) = (None, None);
+    while status.is_none() || progress.is_none() {
+        match events.recv().await.unwrap() {
+            MirrorEvent::LibraryStatus(message) => status = Some(message),
+            MirrorEvent::EmbeddingProgress(message) => progress = Some(message),
+            _ => {}
+        }
+    }
+    assert_eq!(status.unwrap().message, "encryption-running");
+    assert_eq!(progress.unwrap().processed, 1);
+}
