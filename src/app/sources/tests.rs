@@ -6,10 +6,10 @@ use rs_plugin_common_interfaces::request::{RsGroupDownload, RsRequest, RsRequest
 use rs_plugin_common_interfaces::video::{RsAudio, RsResolution};
 
 use super::{
-    AudioTier, SourceAction, SourcesView, VideoTier, apply, audio_tiers, best_file, display_name,
-    file_episode, pack_for, sort_files, source_label, video_tier,
+    AudioTier, PreviewKind, SourceAction, SourcesView, VideoTier, apply, audio_tiers, best_file,
+    display_name, file_episode, pack_for, preview_kind, sort_files, source_label, video_tier,
 };
-use crate::app::catalog::Playable;
+use crate::app::sources::SourceTarget;
 
 fn request(filename: &str) -> RsRequest {
     RsRequest {
@@ -265,7 +265,7 @@ fn picks_the_episodes_file_or_a_movies_main_video() {
             ..file("cover.jpg", 100)
         },
     ];
-    let episode = |number| Playable::Episode {
+    let episode = |number| SourceTarget::Episode {
         serie: "s".into(),
         season: 1,
         number,
@@ -275,7 +275,7 @@ fn picks_the_episodes_file_or_a_movies_main_video() {
         Some("Show.S01E02.mkv")
     );
     assert_eq!(best_file(&files, &episode(3)), None);
-    let movie = Playable::Movie("m".into());
+    let movie = SourceTarget::Movie("m".into());
     assert_eq!(
         best_file(&files, &movie).as_deref(),
         Some("Show.S01E01.mkv")
@@ -298,7 +298,7 @@ fn picks_the_episodes_file_or_a_movies_main_video() {
 #[test]
 fn an_episodes_subtitle_alone_is_not_picked() {
     let files = vec![file("Show.S01E02.srt", 50), file("episode.mkv", 10)];
-    let episode = Playable::Episode {
+    let episode = SourceTarget::Episode {
         serie: "s".into(),
         season: 1,
         number: 2,
@@ -339,7 +339,7 @@ fn links_a_pack_to_its_episode() {
         requests: vec![request("a.mkv"), request("b.mkv")],
         ..Default::default()
     };
-    let target = Playable::Episode {
+    let target = SourceTarget::Episode {
         serie: "show".into(),
         season: 1,
         number: 2,
@@ -354,7 +354,7 @@ fn links_a_pack_to_its_episode() {
     // Linked once, however often.
     let again = pack_for(&linked, &target);
     assert_eq!(again.infos.unwrap().add_series.unwrap().len(), 1);
-    let movie = pack_for(&pack, &Playable::Movie("film".into()));
+    let movie = pack_for(&pack, &SourceTarget::Movie("film".into()));
     assert_eq!(movie.infos.unwrap().movie.as_deref(), Some("film"));
 }
 
@@ -421,7 +421,7 @@ async fn picks_a_file_the_server_lists_only_once_processed() {
         status: RsRequestStatus::Unprocessed,
         ..request("Film.torrent")
     };
-    let action = add_request(&api, request, &Playable::Movie("film".into()))
+    let action = add_request(&api, request, &SourceTarget::Movie("film".into()))
         .await
         .unwrap();
     assert_eq!(action, SourceAction::Added);
@@ -449,12 +449,17 @@ async fn the_listener_hears_on_the_runtime_whoever_calls() {
     let sources = {
         let (heard, outside) = (Arc::clone(&heard), Arc::clone(&outside));
         std::thread::spawn(move || {
-            let sources = Sources::new(copy, "photos", Playable::Movie("film".into()), move || {
-                *heard.lock().unwrap() += 1;
-                if tokio::runtime::Handle::try_current().is_err() {
-                    *outside.lock().unwrap() += 1;
-                }
-            });
+            let sources = Sources::new(
+                copy,
+                "photos",
+                SourceTarget::Movie("film".into()),
+                move || {
+                    *heard.lock().unwrap() += 1;
+                    if tokio::runtime::Handle::try_current().is_err() {
+                        *outside.lock().unwrap() += 1;
+                    }
+                },
+            );
             sources.search_again();
             sources
         })
@@ -519,12 +524,12 @@ async fn a_source_prepared_first_names_the_title_it_joins() {
         serde_json::from_value(body["request"].clone()).unwrap()
     };
 
-    let movie = Playable::Movie("film".into());
+    let movie = SourceTarget::Movie("film".into());
     let action = add_request(&api, request("Film.torrent"), &movie).await;
     assert_eq!(action.unwrap(), SourceAction::Preparing);
     assert_eq!(sent_to_prepare().movie.as_deref(), Some("film"));
 
-    let episode = Playable::Episode {
+    let episode = SourceTarget::Episode {
         serie: "show".into(),
         season: 1,
         number: 2,
@@ -548,8 +553,8 @@ mod best {
 
     use super::{event, file, request};
     use crate::app::ServerCopy;
-    use crate::app::catalog::Playable;
-    use crate::app::sources::{BestAction, BestRun, SourceAction, Sources};
+    use crate::app::sources::SourceTarget;
+    use crate::app::sources::{BestAction, BestRun, SourceAction, SourcePlay, Sources};
     use crate::mirror::MirrorOptions;
     use crate::mirror::tests::{FakeServer, TempDir, sample_library, server_api, until};
     use crate::transport::{Body, Request, Response};
@@ -575,7 +580,8 @@ mod best {
                 };
                 // `/requests/add` wraps the request.
                 let sent = body.get("request").unwrap_or(body);
-                let sent = serde_json::from_value(sent.clone()).ok()?;
+                // Not a request (a download's group): an empty one.
+                let sent = serde_json::from_value(sent.clone()).unwrap_or_default();
                 let answer = routes(request, sent)?;
                 Some(answer.map(|value| Response {
                     status: 200,
@@ -613,7 +619,7 @@ mod best {
                 .collect();
         }
 
-        fn sources(&self, target: Playable) -> Sources {
+        fn sources(&self, target: SourceTarget) -> Sources {
             Sources::new(self.copy.clone(), "photos", target, || {})
         }
 
@@ -645,8 +651,8 @@ mod best {
         sources.view().best_run
     }
 
-    fn film() -> Playable {
-        Playable::Movie("film".into())
+    fn film() -> SourceTarget {
+        SourceTarget::Movie("film".into())
     }
 
     fn failed(request: &Request) -> Option<Result<Value>> {
@@ -737,7 +743,7 @@ mod best {
                 &["Show.S01E01.mkv", "Show.S01E02.mkv"],
             ),
         ]);
-        let episode = Playable::Episode {
+        let episode = SourceTarget::Episode {
             serie: "show".into(),
             season: 1,
             number: 2,
@@ -983,4 +989,146 @@ mod best {
         playing.abort();
         until("idle", async || sources.view().best_run == BestRun::Idle).await;
     }
+
+    #[tokio::test]
+    async fn a_book_s_file_is_added_to_the_book_not_played() {
+        let setup = Setup::new(|request, mut sent| {
+            let path = request.path.as_str();
+            if path.ends_with("/plugins/requests/permanent") {
+                sent.permanent = true;
+                sent.status = RsRequestStatus::FinalPublic;
+                return Some(Ok(serde_json::to_value(sent).unwrap()));
+            }
+            if path == "/libraries/photos/medias/download" {
+                let media = Media {
+                    id: "added".into(),
+                    ..Default::default()
+                };
+                return Some(Ok(serde_json::to_value(vec![media]).unwrap()));
+            }
+            None
+        })
+        .await;
+        setup.finds(vec![RsRequest {
+            files: Some(vec![
+                file("cover.jpg", 900),
+                file("Book.epub", 100),
+                file("Book.cbz", 500),
+            ]),
+            ..request("Book pack")
+        }]);
+        let target = SourceTarget::Book("book".into());
+        assert!(!target.plays());
+        let sources = setup.sources(target);
+        searched(&sources).await;
+        let key = sources.view().ranked()[0].key.clone();
+        let action = || sources.view().result(&key).unwrap().action.clone();
+
+        // Play asks to add it, without asking the server.
+        assert_eq!(sources.play(&key, None).await.unwrap(), SourcePlay::NotYet);
+        assert_eq!(action(), SourceAction::AddToWatch);
+        assert!(setup.sent("/process").is_empty());
+
+        // Added: its largest book file, joined to the book.
+        sources.add(&key, None);
+        until("added", async || action() == SourceAction::Added).await;
+        let downloads: Vec<Value> = (setup.fake.requests().iter())
+            .filter(|r| r.path.ends_with("/medias/download"))
+            .map(|r| match &r.body {
+                Some(Body::Json(body)) => body.clone(),
+                _ => panic!("a JSON body"),
+            })
+            .collect();
+        assert_eq!(downloads.len(), 1);
+        let sent = &downloads[0];
+        assert_eq!(sent["infos"]["book"], "book");
+        assert_eq!(sent["requests"][0]["selectedFile"], "Book.cbz");
+        assert_eq!(sent["requests"][0]["book"]["id"], "book");
+    }
+}
+
+#[test]
+fn a_book_picks_its_largest_book_file() {
+    let files = vec![
+        file("cover.jpg", 900),
+        file("Book.epub", 100),
+        file("Book.pdf", 500),
+    ];
+    let book = SourceTarget::Book("b".into());
+    assert_eq!(best_file(&files, &book).as_deref(), Some("Book.pdf"));
+    let sorted: Vec<(String, bool)> = (sort_files(&files, &book).into_iter())
+        .map(|f| (f.name, f.matches))
+        .collect();
+    assert_eq!(
+        sorted,
+        [
+            ("Book.pdf".to_owned(), true),
+            ("Book.epub".to_owned(), true),
+            ("cover.jpg".to_owned(), false),
+        ]
+    );
+    assert_eq!(best_file(&[file("cover.jpg", 1)], &book), None);
+    let pack = RsGroupDownload {
+        group: true,
+        requests: vec![request("1.jpg"), request("2.jpg")],
+        ..Default::default()
+    };
+    let linked = pack_for(&pack, &book);
+    assert_eq!(linked.infos.unwrap().book.as_deref(), Some("b"));
+    assert!((linked.requests.iter()).all(|r| r.book.as_ref().map(|b| b.id.as_str()) == Some("b")));
+}
+
+#[test]
+fn a_pack_of_pages_and_a_video_can_be_previewed_not_a_book_s_file() {
+    use rs_plugin_common_interfaces::RsFileType;
+
+    assert_eq!(preview_kind(&request("p1.JPG")), Some(PreviewKind::Image));
+    assert_eq!(preview_kind(&request("film.mkv")), Some(PreviewKind::Video));
+    assert_eq!(preview_kind(&request("book.epub")), None);
+    let typed = RsRequest {
+        kind: Some(RsFileType::Video),
+        ..request("stream")
+    };
+    assert_eq!(preview_kind(&typed), Some(PreviewKind::Video));
+    let by_mime = RsRequest {
+        mime: Some("image/webp".into()),
+        ..request("page")
+    };
+    assert_eq!(preview_kind(&by_mime), Some(PreviewKind::Image));
+    let archive = RsRequest {
+        kind: Some(RsFileType::Archive),
+        ..request("pages.jpg")
+    };
+    assert_eq!(preview_kind(&archive), None, "its type wins");
+
+    let mut view = SourcesView::default();
+    let pages = RsGroupDownload {
+        group: true,
+        group_filename: Some("Chapter 1".into()),
+        requests: vec![request("p1.jpg"), request("notes.txt"), request("p2.jpg")],
+        ..Default::default()
+    };
+    let mut found = event("s", vec![request("film.mkv"), request("book.epub")], None);
+    found.downloads.push(pages);
+    apply(&mut view, found);
+    let results = &view.groups[0].results;
+    let previews = |name: &str| -> Vec<(String, PreviewKind)> {
+        let result = results.iter().find(|r| r.name == name).unwrap();
+        (result.previews().into_iter())
+            .map(|p| (p.name, p.kind))
+            .collect()
+    };
+    assert_eq!(
+        previews("Chapter 1"),
+        [
+            ("p1.jpg".to_owned(), PreviewKind::Image),
+            ("p2.jpg".to_owned(), PreviewKind::Image)
+        ],
+        "the pages, in order"
+    );
+    assert_eq!(
+        previews("film.mkv"),
+        [("film.mkv".to_owned(), PreviewKind::Video)]
+    );
+    assert!(previews("book.epub").is_empty());
 }

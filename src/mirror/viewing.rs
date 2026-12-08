@@ -91,8 +91,8 @@ impl Drop for Pending<'_> {
 
 impl Inner {
     /// Writes a page of a sync or an event read from the server since `started`
-    /// ([`ViewingWrites::started`]); the medias `relations_kept` keep the copy's
-    /// relations (sent without them). If a change of the user's started since, or is
+    /// ([`ViewingWrites::started`]); the medias and books `relations_kept` keep the
+    /// copy's relations (sent without them). If a change of the user's started since, or is
     /// under way, its movies and episodes keep the stored watched and progress (its books the stored
     /// watched): the
     /// page may be older than the change.
@@ -102,7 +102,7 @@ impl Inner {
         generation: i64,
         mut changes: Changes,
         started: u64,
-        relations_kept: Vec<String>,
+        relations_kept: Vec<(SyncKind, String)>,
     ) -> Result<()> {
         let _write = self.viewing.write.lock().await;
         if !relations_kept.is_empty() {
@@ -217,10 +217,40 @@ impl Inner {
         &self,
         library: &str,
         changes: &mut Changes,
-        ids: Vec<String>,
+        kept: Vec<(SyncKind, String)>,
     ) -> Result<()> {
+        let ids = |wanted: SyncKind| -> Vec<String> {
+            (kept.iter())
+                .filter(|(kind, _)| *kind == wanted)
+                .map(|(_, id)| id.clone())
+                .collect()
+        };
+        let (medias, books) = (ids(SyncKind::Medias), ids(SyncKind::Books));
+        if !books.is_empty() {
+            let stored: HashMap<String, ItemWithRelations<Book>> = (self
+                .stored::<ItemWithRelations<Book>>(library, SyncKind::Books, books)
+                .await?
+                .into_iter())
+            .map(|book| (book.item.id.clone(), book))
+            .collect();
+            for book in changes.books.iter_mut().filter(|b| b.relations.is_none()) {
+                let Some(stored) = stored.get(&book.item.id) else {
+                    continue;
+                };
+                book.relations = stored.relations.clone();
+                let id = book.item.id.clone();
+                (self.queue).undo_waiting(library, SyncKind::Books, &id, &[], |undo| {
+                    if matches!(undo, Undo::Relations(_)) {
+                        undo.undo_book(book)
+                    }
+                });
+            }
+        }
+        if medias.is_empty() {
+            return Ok(());
+        }
         let stored: HashMap<String, MediaItem> = (self
-            .stored::<MediaItem>(library, SyncKind::Medias, ids)
+            .stored::<MediaItem>(library, SyncKind::Medias, medias)
             .await?
             .into_iter())
         .map(|media| (media.item.id.clone(), media))
@@ -320,9 +350,13 @@ impl Inner {
                 if let Some(stored) = stored.get(&book.item.id) {
                     book.item.watched = stored.watched;
                 }
+                // Only what was copied from the copy: the rest is the server's, its
+                // relations kept apart (`keep_relations`).
                 let id = book.item.id.clone();
                 (self.queue).undo_waiting(library, SyncKind::Books, &id, &[], |undo| {
-                    undo.undo_book(&mut book.item)
+                    if matches!(undo, Undo::Watched(_)) {
+                        undo.undo_book(book)
+                    }
                 });
             }
         }

@@ -13,7 +13,7 @@ use crate::cloud::ServerToken;
 use crate::transport::{EventRequest, RawEvent, RawEventStream, Request, Response, Transport};
 use crate::types::deleted::RsDeleted;
 use crate::types::element_type::ElementType;
-use crate::types::media::{FileType, RsSort, SqlOrder};
+use crate::types::media::{FileType, MediaItemReference, RsSort, SqlOrder};
 use crate::types::{book::Book, episode::Episode, movie::Movie, person::Person, serie::Serie};
 
 #[derive(Default, Clone)]
@@ -25,7 +25,7 @@ pub(crate) struct FakeLibrary {
     series: Vec<Value>,
     movies: Vec<Value>,
     episodes: Vec<Value>,
-    books: Vec<Value>,
+    pub(crate) books: Vec<Value>,
     deleted: Vec<RsDeleted>,
     thumbs: HashMap<String, Vec<u8>>,
 }
@@ -444,6 +444,50 @@ impl FakeServer {
                 other => panic!("unexpected request {other:?}"),
             };
             return Ok(json_response(answer));
+        }
+        // A book's update (`PATCH /books/:id`), as the server applies it: answered
+        // with its relations. An empty series takes it out of its series.
+        if request.method == crate::transport::Method::Patch
+            && let ["books", id] = &path[2..]
+        {
+            let Some(crate::transport::Body::Json(body)) = &request.body else {
+                panic!("no body in {request:?}");
+            };
+            let update: crate::types::book::BookForUpdate =
+                serde_json::from_value(body.clone()).unwrap();
+            let library = (state.libraries.iter_mut())
+                .find(|l| l.info["id"] == path[1])
+                .unwrap();
+            let next = library.books.iter().map(modified).max().unwrap_or(0) + 1;
+            let book = (library.books.iter_mut())
+                .find(|b| item_id(b) == *id)
+                .ok_or_else(|| crate::Error::from_status(404, Some(&request.path), b""))?;
+            match update.serie_ref.as_deref() {
+                Some("") => {
+                    for field in ["serieRef", "volume", "chapter"] {
+                        book.as_object_mut().unwrap().remove(field);
+                    }
+                }
+                Some(serie) => {
+                    book["serieRef"] = json!(serie);
+                    if let Some(volume) = update.volume {
+                        book["volume"] = json!(volume);
+                    }
+                }
+                None => {}
+            }
+            update_media(
+                book,
+                &crate::types::media::MediaForUpdate {
+                    add_tags: update.add_tags.clone(),
+                    remove_tags: update.remove_tags.clone(),
+                    add_people: update.add_people.clone(),
+                    remove_people: update.remove_people.clone(),
+                    ..Default::default()
+                },
+            );
+            book["modified"] = json!(next);
+            return Ok(json_response(book.clone()));
         }
         // A person, tag, series, movie or book created: kept with a new id.
         if request.method == crate::transport::Method::Post
@@ -2415,6 +2459,137 @@ async fn a_book_marked_read_goes_to_the_server_then_the_copy() {
 }
 
 #[tokio::test]
+async fn a_book_s_tags_people_and_series_change_in_the_copy_then_on_the_server() {
+    let setup = setup(vec![catalog_library("books")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let reference = |id: &str| MediaItemReference {
+        id: id.into(),
+        conf: None,
+    };
+    let book = "book".to_owned();
+    let ids = |list: &Option<Vec<MediaItemReference>>| -> Vec<String> {
+        list.iter().flatten().map(|r| r.id.clone()).collect()
+    };
+
+    mirror
+        .queue(
+            lib(),
+            vec![
+                Action::BookAddTags {
+                    book: book.clone(),
+                    tags: vec![reference("cats"), reference("dogs")],
+                },
+                Action::BookAddPeople {
+                    book: book.clone(),
+                    people: vec![reference("alice")],
+                },
+                Action::BookSerie {
+                    book: book.clone(),
+                    serie: Some("show".into()),
+                    volume: Some(2.0),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    // In the copy at once.
+    let copy = mirror.book(lib(), "book").await.unwrap().unwrap();
+    let relations = copy.relations.clone().unwrap();
+    assert_eq!(ids(&relations.tags), ["cats", "dogs"]);
+    assert_eq!(ids(&relations.people), ["alice"]);
+    assert_eq!(copy.item.serie_ref.as_deref(), Some("show"));
+    assert_eq!(copy.item.volume, Some(2.0));
+    // Then on the server, one update each.
+    until("the changes are sent", async || {
+        mirror.pending(None).total() == 0
+    })
+    .await;
+    setup.fake.edit("lib", |library| {
+        let stored = &library.books[0];
+        assert_eq!(stored["serieRef"], "show");
+        assert_eq!(stored["volume"], 2.0);
+        assert_eq!(stored["relations"]["tags"].as_array().unwrap().len(), 2);
+        assert_eq!(stored["relations"]["people"][0]["id"], "alice");
+    });
+    // The server's answer is in the copy, with its date: a sync page read before the
+    // change cannot undo it once its action is gone.
+    let mut answered = 0;
+    setup.fake.edit("lib", |library| {
+        answered = library.books[0]["modified"].as_u64().unwrap();
+    });
+    let copy = mirror.book(lib(), "book").await.unwrap().unwrap();
+    assert_eq!(copy.item.modified, answered, "the answer written");
+    assert_eq!(ids(&copy.relations.unwrap().tags), ["cats", "dogs"]);
+
+    // The server's event after an update has no relations: the copy keeps its own,
+    // with a change of the user's still waiting made again.
+    *setup.fake.held.lock().unwrap() = Some("/libraries/lib/books/book".into());
+    let gate = setup.fake.gate.lock().await;
+    mirror
+        .queue(
+            lib(),
+            vec![Action::BookRemoveTags {
+                book: book.clone(),
+                tags: vec!["dogs".into()],
+            }],
+        )
+        .await
+        .unwrap();
+    until("the removal is sent", async || {
+        mirror.actions(None)[0].status == ActionStatus::Sending
+    })
+    .await;
+    let mut renamed = setup.fake.state.lock().unwrap().libraries[0].books[0].clone();
+    renamed.as_object_mut().unwrap().remove("relations");
+    renamed["name"] = json!("Book renamed");
+    renamed["modified"] = json!(1000);
+    setup.fake.send_event(
+        "books",
+        "books",
+        json!({"library": "lib", "books": [{"action": "updated", "book": renamed}]}),
+    );
+    until("the renamed book", async || {
+        let book = mirror.book(lib(), "book").await.unwrap().unwrap();
+        book.item.name == "Book renamed"
+    })
+    .await;
+    let copy = mirror.book(lib(), "book").await.unwrap().unwrap();
+    let relations = copy.relations.clone().unwrap();
+    assert_eq!(ids(&relations.people), ["alice"], "kept");
+    assert_eq!(
+        ids(&relations.tags),
+        ["cats"],
+        "the removal waiting made again"
+    );
+    drop(gate);
+    until("the removal is done", async || {
+        mirror.pending(None).total() == 0
+    })
+    .await;
+    let copy = mirror.book(lib(), "book").await.unwrap().unwrap();
+    assert_eq!(ids(&copy.relations.unwrap().tags), ["cats"]);
+
+    // Out of its series offline, discarded: back in it.
+    mirror.disconnect();
+    let leave = Action::BookSerie {
+        book: book.clone(),
+        serie: None,
+        volume: None,
+    };
+    assert_eq!(leave.describe(), "Remove book from its series");
+    mirror.queue(lib(), vec![leave]).await.unwrap();
+    let copy = mirror.book(lib(), "book").await.unwrap().unwrap().item;
+    assert_eq!((copy.serie_ref, copy.volume), (None, None));
+    let action = mirror.actions(None).pop().unwrap();
+    mirror.discard(action.id).await.unwrap();
+    let copy = mirror.book(lib(), "book").await.unwrap().unwrap().item;
+    assert_eq!(copy.serie_ref.as_deref(), Some("show"), "put back");
+    assert_eq!(copy.volume, Some(2.0));
+}
+
+#[tokio::test]
 async fn a_write_never_lowers_a_rows_generation() {
     let setup = setup(vec![catalog_library("movies")], |_| {}).await;
     let mirror = &setup.mirror;
@@ -3838,4 +4013,62 @@ async fn hands_on_library_status_and_embedding_progress() {
     }
     assert_eq!(status.unwrap().message, "encryption-running");
     assert_eq!(progress.unwrap().processed, 1);
+}
+
+#[test]
+fn a_book_s_series_set_after_its_removal_does_not_replace_it() {
+    let serie = |serie: Option<&str>, volume: Option<f64>| Action::BookSerie {
+        book: "book".into(),
+        serie: serie.map(Into::into),
+        volume,
+    };
+    // Removed, then set to B: both sent (B alone would leave the old volume).
+    assert!(!serie(Some("b"), None).replaces(&serie(None, None)));
+    assert!(!serie(Some("b"), Some(1.)).replaces(&serie(None, None)));
+    // Set with a volume, then without: the volume set stays.
+    assert!(!serie(Some("b"), None).replaces(&serie(Some("a"), Some(3.))));
+    // What changes all the older one did replaces it.
+    assert!(serie(None, None).replaces(&serie(Some("a"), Some(3.))));
+    assert!(serie(Some("b"), Some(1.)).replaces(&serie(Some("a"), Some(3.))));
+    assert!(serie(Some("b"), None).replaces(&serie(Some("a"), None)));
+}
+
+#[test]
+fn a_person_removed_from_a_book_comes_back_with_their_credit() {
+    let alice = crate::types::person::PersonWithRoles {
+        person: Person {
+            id: "alice".into(),
+            name: "Alice".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut book = ItemWithRelations {
+        item: Book {
+            id: "book".into(),
+            ..Default::default()
+        },
+        relations: Some(crate::types::Relations {
+            people_details: Some(vec![alice.clone()]),
+            ..Default::default()
+        }),
+    };
+    let remove = Action::BookRemovePeople {
+        book: "book".into(),
+        people: vec!["alice".into()],
+    };
+    let undo = remove.apply_book(&mut book).unwrap();
+    assert!(
+        book.relations
+            .as_ref()
+            .unwrap()
+            .people_details
+            .as_ref()
+            .unwrap()
+            .is_empty()
+    );
+    // Kept with the action, then put back when it is discarded.
+    let undo = actions::Undo::from_json(&undo.to_json().unwrap()).unwrap();
+    undo.undo_book(&mut book);
+    assert_eq!(book.relations.unwrap().people_details.unwrap(), [alice]);
 }

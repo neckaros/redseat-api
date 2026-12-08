@@ -9,10 +9,12 @@ use serde::{Deserialize, Serialize};
 
 use super::store::{Changes, SyncKind};
 use crate::library::MediaItem;
-use crate::types::book::Book;
+use crate::types::book::{Book, BookForUpdate};
 use crate::types::episode::Episode;
 use crate::types::media::{FileEpisode, MediaForUpdate, MediaItemReference};
 use crate::types::movie::Movie;
+use crate::types::person::PersonWithRoles;
+use crate::types::{ItemWithRelations, Relations};
 
 /// A change of the user's, applied to the copy at once and sent to the server when it
 /// can be reached ([`crate::Mirror::queue`]). Its JSON names (`type`) are the phone
@@ -108,6 +110,30 @@ pub enum Action {
     /// Read at `date` (Unix ms), or not read (`None`).
     #[serde(rename = "book.watched")]
     BookWatched { book: String, date: Option<i64> },
+    #[serde(rename = "book.addTags")]
+    BookAddTags {
+        book: String,
+        tags: Vec<MediaItemReference>,
+    },
+    /// Tag ids.
+    #[serde(rename = "book.removeTags")]
+    BookRemoveTags { book: String, tags: Vec<String> },
+    #[serde(rename = "book.addPeople")]
+    BookAddPeople {
+        book: String,
+        people: Vec<MediaItemReference>,
+    },
+    /// Person ids.
+    #[serde(rename = "book.removePeople")]
+    BookRemovePeople { book: String, people: Vec<String> },
+    /// Puts a book in a series, at `volume` (`None` keeps its volume), or takes it out
+    /// of its series (`serie` `None`: its volume and chapter go too).
+    #[serde(rename = "book.serie")]
+    BookSerie {
+        book: String,
+        serie: Option<String>,
+        volume: Option<f64>,
+    },
 }
 
 /// Where an action stands.
@@ -207,6 +233,11 @@ impl Action {
             Action::EpisodeWatched { .. } => "episode.watched",
             Action::EpisodeProgress { .. } => "episode.progress",
             Action::BookWatched { .. } => "book.watched",
+            Action::BookAddTags { .. } => "book.addTags",
+            Action::BookRemoveTags { .. } => "book.removeTags",
+            Action::BookAddPeople { .. } => "book.addPeople",
+            Action::BookRemovePeople { .. } => "book.removePeople",
+            Action::BookSerie { .. } => "book.serie",
         }
     }
 
@@ -246,7 +277,12 @@ impl Action {
                 number,
                 ..
             } => (SyncKind::Episodes, episode_id(serie, *season, *number)),
-            Action::BookWatched { book, .. } => (SyncKind::Books, book.clone()),
+            Action::BookWatched { book, .. }
+            | Action::BookAddTags { book, .. }
+            | Action::BookRemoveTags { book, .. }
+            | Action::BookAddPeople { book, .. }
+            | Action::BookRemovePeople { book, .. }
+            | Action::BookSerie { book, .. } => (SyncKind::Books, book.clone()),
         }
     }
 
@@ -304,6 +340,25 @@ impl Action {
                 "Mark book as unread"
             }
             .to_owned(),
+            Action::BookAddTags { tags, .. } => {
+                format!("Add {} to book", plural(tags.len(), "tag", "tags"))
+            }
+            Action::BookRemoveTags { tags, .. } => {
+                format!("Remove {} from book", plural(tags.len(), "tag", "tags"))
+            }
+            Action::BookAddPeople { people, .. } => {
+                format!("Add {} to book", plural(people.len(), "person", "people"))
+            }
+            Action::BookRemovePeople { people, .. } => format!(
+                "Remove {} from book",
+                plural(people.len(), "person", "people")
+            ),
+            Action::BookSerie { serie, .. } => if serie.is_some() {
+                "Set book series"
+            } else {
+                "Remove book from its series"
+            }
+            .to_owned(),
         }
     }
 
@@ -312,12 +367,27 @@ impl Action {
     /// of it), or anything on a media `self` deletes. Additions and removals of
     /// relations are kept, in order, and so is a removal of a movie or a book: it
     /// applies only to the media's one, which a set waiting before it may be (set B,
-    /// then remove B: alone, the removal would leave the movie the server has).
+    /// then remove B: alone, the removal would leave the movie the server has). A
+    /// book's series replaces an older one only when it changes all it did
+    /// ([`book_serie_replaces`]).
     pub fn replaces(&self, older: &Action) -> bool {
         if self.target() != older.target() {
             return false;
         }
         match self {
+            Action::BookSerie { serie, volume, .. } => match older {
+                Action::BookSerie {
+                    serie: older_serie,
+                    volume: older_volume,
+                    ..
+                } => book_serie_replaces(
+                    serie.is_some(),
+                    volume.is_some(),
+                    older_serie.is_some(),
+                    older_volume.is_some(),
+                ),
+                _ => false,
+            },
             Action::MediaDelete { .. } => true,
             Action::MediaRename { .. }
             | Action::MediaDescription { .. }
@@ -431,6 +501,36 @@ impl Action {
         Some(update)
     }
 
+    /// The change of a book sent with the server's update of a book (`PATCH`). `None`
+    /// for the actions sent otherwise. Leaving a series is sent as an empty one.
+    pub(super) fn book_update(&self) -> Option<BookForUpdate> {
+        let update = match self {
+            Action::BookAddTags { tags, .. } => BookForUpdate {
+                add_tags: Some(tags.clone()),
+                ..Default::default()
+            },
+            Action::BookRemoveTags { tags, .. } => BookForUpdate {
+                remove_tags: Some(tags.clone()),
+                ..Default::default()
+            },
+            Action::BookAddPeople { people, .. } => BookForUpdate {
+                add_people: Some(people.clone()),
+                ..Default::default()
+            },
+            Action::BookRemovePeople { people, .. } => BookForUpdate {
+                remove_people: Some(people.clone()),
+                ..Default::default()
+            },
+            Action::BookSerie { serie, volume, .. } => BookForUpdate {
+                serie_ref: Some(serie.clone().unwrap_or_default()),
+                volume: *volume,
+                ..Default::default()
+            },
+            _ => return None,
+        };
+        Some(update)
+    }
+
     /// Changes a media as the action does, and says how to undo it. Changing again
     /// what is already changed changes nothing: the server's version may have it.
     pub(super) fn apply_media(&self, media: &mut MediaItem) -> Option<Undo> {
@@ -481,19 +581,8 @@ impl Action {
         };
         if let Undo::Relations(undo) = &mut undo {
             let relations = media.relations.get_or_insert_with(Default::default);
+            self.change_references(relations, undo);
             match self {
-                Action::MediaAddTags { tags, .. } => {
-                    undo.remove_tags = add_references(&mut relations.tags, tags);
-                }
-                Action::MediaRemoveTags { tags, .. } => {
-                    undo.add_tags = remove_references(&mut relations.tags, tags);
-                }
-                Action::MediaAddPeople { people, .. } => {
-                    undo.remove_people = add_references(&mut relations.people, people);
-                }
-                Action::MediaRemovePeople { people, .. } => {
-                    undo.add_people = remove_references(&mut relations.people, people);
-                }
                 Action::MediaAddSeries { series, .. } => {
                     let list = relations.series.get_or_insert_with(Vec::new);
                     for serie in series {
@@ -516,6 +605,34 @@ impl Action {
         Some(undo)
     }
 
+    /// Adds or removes the tags or people of a media's or a book's relations, and
+    /// notes in `undo` what it really did.
+    fn change_references(&self, relations: &mut Relations, undo: &mut RelationsUndo) {
+        match self {
+            Action::MediaAddTags { tags, .. } | Action::BookAddTags { tags, .. } => {
+                undo.remove_tags = add_references(&mut relations.tags, tags);
+            }
+            Action::MediaRemoveTags { tags, .. } | Action::BookRemoveTags { tags, .. } => {
+                undo.add_tags = remove_references(&mut relations.tags, tags);
+            }
+            Action::MediaAddPeople { people, .. } | Action::BookAddPeople { people, .. } => {
+                undo.remove_people = add_references(&mut relations.people, people);
+            }
+            Action::MediaRemovePeople { people, .. } | Action::BookRemovePeople { people, .. } => {
+                undo.add_people = remove_references(&mut relations.people, people);
+                // A book's credits name its people too (with their roles): kept to put
+                // back.
+                if let Some(credits) = relations.people_details.as_mut() {
+                    let (removed, kept) = (std::mem::take(credits).into_iter())
+                        .partition(|credit| people.contains(&credit.person.id));
+                    *credits = kept;
+                    undo.add_credits = removed;
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Changes a movie as the action does (at `at`, Unix ms: the progress's date), and
     /// says how to undo it.
     pub(super) fn apply_movie(&self, movie: &mut Movie, at: i64) -> Option<Undo> {
@@ -531,11 +648,38 @@ impl Action {
         }
     }
 
-    /// Changes a book as the action does, like [`Self::apply_movie`].
-    pub(super) fn apply_book(&self, book: &mut Book) -> Option<Undo> {
+    /// Changes a book as the action does, like [`Self::apply_movie`]. Its series is
+    /// the book's own field (`serie_ref`, the copy's relations follow it at the next
+    /// read from the server).
+    pub(super) fn apply_book(&self, book: &mut ItemWithRelations<Book>) -> Option<Undo> {
         match self {
-            Action::BookWatched { date, .. } => {
-                Some(Undo::Watched(std::mem::replace(&mut book.watched, *date)))
+            Action::BookWatched { date, .. } => Some(Undo::Watched(std::mem::replace(
+                &mut book.item.watched,
+                *date,
+            ))),
+            Action::BookSerie { serie, volume, .. } => {
+                let undo = Undo::Serie {
+                    serie: book.item.serie_ref.clone(),
+                    volume: book.item.volume,
+                    chapter: book.item.chapter,
+                };
+                book.item.serie_ref = serie.clone();
+                if serie.is_none() {
+                    book.item.volume = None;
+                    book.item.chapter = None;
+                } else if volume.is_some() {
+                    book.item.volume = *volume;
+                }
+                Some(undo)
+            }
+            Action::BookAddTags { .. }
+            | Action::BookRemoveTags { .. }
+            | Action::BookAddPeople { .. }
+            | Action::BookRemovePeople { .. } => {
+                let mut undo = RelationsUndo::default();
+                let relations = book.relations.get_or_insert_with(Default::default);
+                self.change_references(relations, &mut undo);
+                Some(Undo::Relations(undo))
             }
             _ => None,
         }
@@ -624,6 +768,12 @@ pub(super) enum Undo {
         progress: Option<u64>,
         modified: Option<u64>,
     },
+    /// A book's series and its place in it.
+    Serie {
+        serie: Option<String>,
+        volume: Option<f64>,
+        chapter: Option<f64>,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -635,6 +785,41 @@ pub(super) struct RelationsUndo {
     remove_people: Vec<String>,
     add_series: Vec<FileEpisode>,
     remove_series: Vec<FileEpisode>,
+    /// A book's credits removed with their people.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    add_credits: Vec<PersonWithRoles>,
+}
+
+/// Whether a book's series action (setting one, with a volume or not, or removing it)
+/// replaces an older one waiting: only when it changes all the older one did. A
+/// removal clears everything; a series set keeps the volume without one, and never
+/// clears the chapter, so it does not replace a removal (removed, then set to B: B
+/// alone would leave the old volume and chapter on the server) nor a set volume.
+fn book_serie_replaces(
+    sets: bool,
+    with_volume: bool,
+    older_sets: bool,
+    older_volume: bool,
+) -> bool {
+    !sets || (older_sets && (with_volume || !older_volume))
+}
+
+impl RelationsUndo {
+    /// Puts back the tags and people.
+    fn undo_references(&self, relations: &mut Relations) {
+        add_references(&mut relations.tags, &self.add_tags);
+        remove_references(&mut relations.tags, &self.remove_tags);
+        add_references(&mut relations.people, &self.add_people);
+        remove_references(&mut relations.people, &self.remove_people);
+        if !self.add_credits.is_empty() {
+            let credits = relations.people_details.get_or_insert_with(Vec::new);
+            for credit in &self.add_credits {
+                if !credits.iter().any(|c| c.person.id == credit.person.id) {
+                    credits.push(credit.clone());
+                }
+            }
+        }
+    }
 }
 
 impl Undo {
@@ -667,10 +852,7 @@ impl Undo {
             Undo::MediaProgress(progress) => media.item.progress = progress,
             Undo::Relations(undo) => {
                 let relations = media.relations.get_or_insert_with(Default::default);
-                add_references(&mut relations.tags, &undo.add_tags);
-                remove_references(&mut relations.tags, &undo.remove_tags);
-                add_references(&mut relations.people, &undo.add_people);
-                remove_references(&mut relations.people, &undo.remove_people);
+                undo.undo_references(relations);
                 if !undo.add_series.is_empty() || !undo.remove_series.is_empty() {
                     let series = relations.series.get_or_insert_with(Vec::new);
                     for serie in undo.add_series {
@@ -696,9 +878,22 @@ impl Undo {
         }
     }
 
-    pub(super) fn undo_book(self, book: &mut Book) {
-        if let Undo::Watched(date) = self {
-            book.watched = date;
+    pub(super) fn undo_book(self, book: &mut ItemWithRelations<Book>) {
+        match self {
+            Undo::Watched(date) => book.item.watched = date,
+            Undo::Serie {
+                serie,
+                volume,
+                chapter,
+            } => {
+                book.item.serie_ref = serie;
+                book.item.volume = volume;
+                book.item.chapter = chapter;
+            }
+            Undo::Relations(undo) => {
+                undo.undo_references(book.relations.get_or_insert_with(Default::default));
+            }
+            _ => {}
         }
     }
 
@@ -768,7 +963,7 @@ pub(super) fn rebase<'a>(
                 .and_then(|episode| queued.action.apply_episode(episode, queued.created)),
             SyncKind::Books => (changes.books.iter_mut())
                 .find(|b| b.item.id == id)
-                .and_then(|book| queued.action.apply_book(&mut book.item)),
+                .and_then(|book| queued.action.apply_book(book)),
             _ => None,
         };
         if let Some(undo) = undo {

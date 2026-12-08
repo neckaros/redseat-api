@@ -27,7 +27,7 @@ use crate::error::Result;
 use crate::library::MediaItem;
 use crate::mirror::{BookFile, FileLinks};
 use crate::types::book::{Book, BookType};
-use crate::types::library::LibraryType;
+use crate::types::library::{LibraryRole, LibraryType, ServerLibraryForRead};
 use crate::types::media::{FileType, MediaQuery, RsSort, SqlOrder};
 use crate::types::person::{Person, PersonType};
 use crate::types::serie::{Serie, SerieType};
@@ -36,6 +36,7 @@ use crate::types::{ItemWithRelations, Relations};
 
 use super::ServerCopy;
 use super::catalog::{GENRE_SHELVES, SHELF_LIMIT, TitleSearch};
+use super::details::{Chip, RelationKind};
 use super::filter::{self, NamedRelation, Relation};
 use super::{text, tracks};
 
@@ -485,6 +486,35 @@ impl Bookshelf {
     }
 }
 
+/// What the user may do with a library's books, by their role in it (a library
+/// without roles is the server admin's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BookAccess {
+    /// Change a book: its people, tags and series (the server's admin role).
+    pub edit: bool,
+    /// Add books to the library (the write role).
+    pub add: bool,
+    /// Add books found in the sources ([`super::lookup`]): with `add`, not in an
+    /// encrypted library (their names would go in clear, and the server matches
+    /// people and tags by name).
+    pub lookup: bool,
+}
+
+pub fn book_access(library: &ServerLibraryForRead) -> BookAccess {
+    let (edit, add) = match &library.roles {
+        None => (true, true),
+        Some(roles) => (
+            roles.contains(&LibraryRole::Admin),
+            (roles.iter()).any(|r| matches!(r, LibraryRole::Admin | LibraryRole::Write)),
+        ),
+    };
+    BookAccess {
+        edit,
+        add,
+        lookup: add && !library.is_crypted(),
+    }
+}
+
 /// A book's page.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BookPage {
@@ -510,6 +540,9 @@ pub struct BookPage {
     pub facts: Vec<(String, String)>,
     /// Which way its pages turn, for an album read in the app.
     pub direction: ReadingDirection,
+    /// Its people, its series (its place in it as detail) and its tags, as chips the
+    /// user removes, with an "Add" field ([`super::details::book_add_choices`]).
+    pub chips: Vec<Chip>,
 }
 
 /// Which way a book's pages turn.
@@ -618,6 +651,7 @@ pub fn book_page(
     links: &FileLinks,
 ) -> BookPage {
     let entry = Entry::new(book.clone(), links);
+    let people_ids = person_ids(book.relations.as_ref());
     // The book and the others of its series, read as the shelf reads them.
     let serie_ref = entry.book.serie_ref.clone();
     let in_series: Vec<ItemWithRelations<Book>> = (others.into_iter())
@@ -691,7 +725,35 @@ pub fn book_page(
     );
     fact("ISBN", book.isbn13.clone());
     let direction = reading_direction(&book, series.as_ref().map(|s| &s.serie));
+    let chip = |kind: RelationKind, id: &str, name: Option<&str>, detail: Option<String>| Chip {
+        kind,
+        id: id.to_owned(),
+        name: name.unwrap_or(id).to_owned(),
+        detail,
+        season: None,
+        episode: None,
+    };
+    let mut chips: Vec<Chip> = (people_ids.iter())
+        .map(|id| {
+            let name = shelf.people.get(id).map(|p| p.name.as_str());
+            chip(RelationKind::Person, id, name, None)
+        })
+        .collect();
+    if let Some(serie) = &book.serie_ref {
+        let name = shelf.series.get(serie).map(|s| s.name.as_str());
+        chips.push(chip(
+            RelationKind::Serie,
+            serie,
+            name,
+            place_in_series(&book),
+        ));
+    }
+    chips.extend((entry.genres.iter()).map(|id| {
+        let name = shelf.genres.get(id).map(String::as_str);
+        chip(RelationKind::Tag, id, name, None)
+    }));
     BookPage {
+        chips,
         authors,
         series,
         meta: meta.join(" · "),
@@ -707,6 +769,19 @@ pub fn book_page(
         direction,
         book,
     }
+}
+
+/// Every person it names, its characters too, in the book's order.
+fn person_ids(relations: Option<&Relations>) -> Vec<String> {
+    let Some(relations) = relations else {
+        return Vec::new();
+    };
+    let detailed = (relations.people_details.iter().flatten()).map(|p| p.person.id.clone());
+    let referenced = (relations.people.iter().flatten()).map(|p| p.id.clone());
+    let mut seen = HashSet::new();
+    let mut ids: Vec<String> = detailed.chain(referenced).collect();
+    ids.retain(|id| seen.insert(id.clone()));
+    ids
 }
 
 /// Its authors' ids: the people it names, apart from its characters.

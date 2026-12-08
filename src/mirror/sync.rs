@@ -523,7 +523,7 @@ impl Inner {
                     // (`write_fetched`), and a sync of the library reads the real ones
                     // back.
                     if media.relations.is_none() {
-                        relations_kept.push(media.item.id.clone());
+                        relations_kept.push((SyncKind::Medias, media.item.id.clone()));
                         catch_up = true;
                     }
                     medias.push(media);
@@ -624,6 +624,14 @@ impl Inner {
                     |b| &b.action,
                     |b| b.book.item.id.clone(),
                 );
+                // An update of a book's (its tags, people...) leaves its relations out,
+                // like the server's update of several medias.
+                for change in &kept {
+                    if change.book.relations.is_none() {
+                        relations_kept.push((SyncKind::Books, change.book.item.id.clone()));
+                        catch_up = true;
+                    }
+                }
                 (
                     message.library,
                     Changes {

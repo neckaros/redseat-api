@@ -6,7 +6,8 @@
 //!
 //! The changes the panel makes go through the copy's action queue (offline too):
 //! [`add_action`], [`remove_action`] and [`paste_tags_action`] give the [`Action`] of a
-//! relation chip, and the panel builds the others itself (`MediaRename`,
+//! relation chip ([`book_add_choices`], [`book_add_action`] and [`book_remove_action`]
+//! for a book's page), and the panel builds the others itself (`MediaRename`,
 //! `MediaDescription`, `MediaCreated`, `MediaLocation`, `MediaRating`...). Faces, the
 //! "AI tag", a refresh and image uploads are calls on the server
 //! ([`crate::LibraryApi`]).
@@ -792,6 +793,103 @@ pub fn paste_tags_action(media: &str, tags: &[MediaItemReference]) -> Action {
     Action::MediaAddTags {
         media: media.to_owned(),
         tags: tags.to_vec(),
+    }
+}
+
+/// What a book's "Add" field offers for `typed`: the people, tags and series that the
+/// words typed find, like [`add_choices`], `per_kind` of each. What the book has
+/// (its `chips`) is left out; a series replaces the book's own.
+pub fn book_add_choices(
+    typed: &str,
+    names: &Names,
+    chips: &[Chip],
+    per_kind: usize,
+) -> Vec<AddChoice> {
+    if typed.trim().is_empty() || per_kind == 0 {
+        return Vec::new();
+    }
+    let has = |kind: RelationKind, id: &str| chips.iter().any(|c| c.kind == kind && c.id == id);
+    let mut choices = Vec::new();
+    choices.extend(ranked(
+        RelationKind::Person,
+        (names.people.list.iter())
+            .filter(|p| !has(RelationKind::Person, &p.id))
+            .map(|p| (p.id.as_str(), Candidate::new(&p.name, p.alt.as_ref()))),
+        typed,
+        per_kind,
+    ));
+    choices.extend(ranked(
+        RelationKind::Tag,
+        (names.tags.list.iter())
+            .filter(|t| !t.generated && !has(RelationKind::Tag, &t.id))
+            .map(|t| {
+                let candidate = Candidate {
+                    path: Some(&t.path),
+                    ..Candidate::new(&t.name, t.alt.as_ref())
+                };
+                (t.id.as_str(), candidate)
+            }),
+        typed,
+        per_kind,
+    ));
+    choices.extend(ranked(
+        RelationKind::Serie,
+        (names.series.list.iter())
+            .filter(|s| !has(RelationKind::Serie, &s.id))
+            .map(|s| (s.id.as_str(), Candidate::new(&s.name, s.alt.as_ref()))),
+        typed,
+        per_kind,
+    ));
+    choices
+}
+
+/// The queue action adding a person, a tag or a series to a book. A series replaces
+/// the book's own, the book keeping its volume. `None` for a movie or a book.
+#[cfg(feature = "mirror")]
+pub fn book_add_action(book: &str, kind: RelationKind, id: &str) -> Option<Action> {
+    let book = book.to_owned();
+    let reference = || MediaItemReference {
+        id: id.to_owned(),
+        conf: None,
+    };
+    match kind {
+        RelationKind::Person => Some(Action::BookAddPeople {
+            book,
+            people: vec![reference()],
+        }),
+        RelationKind::Tag => Some(Action::BookAddTags {
+            book,
+            tags: vec![reference()],
+        }),
+        RelationKind::Serie => Some(Action::BookSerie {
+            book,
+            serie: Some(id.to_owned()),
+            volume: None,
+        }),
+        RelationKind::Movie | RelationKind::Book => None,
+    }
+}
+
+/// The queue action removing a chip of a book: its series takes it out of the series.
+/// `None` for a movie or a book.
+#[cfg(feature = "mirror")]
+pub fn book_remove_action(book: &str, chip: &Chip) -> Option<Action> {
+    let book = book.to_owned();
+    match chip.kind {
+        RelationKind::Person => Some(Action::BookRemovePeople {
+            book,
+            people: vec![chip.id.clone()],
+        }),
+        RelationKind::Tag => Some(Action::BookRemoveTags {
+            book,
+            tags: vec![chip.id.clone()],
+        }),
+        RelationKind::Serie => Some(Action::BookSerie {
+            book,
+            serie: None,
+            volume: None,
+        }),
+        RelationKind::Movie | RelationKind::Book => None,
     }
 }
 
