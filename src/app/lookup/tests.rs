@@ -197,9 +197,16 @@ async fn finds_new_books_by_source_and_adds_one() {
     .await;
     assert!(!lookup.view().groups[0].has_more);
 
-    // Added with its people made, then opened: its new id.
+    // Added with its people made, then opened: its new id. The same book from
+    // another source (its ISBN), added meanwhile, waits for it: created once.
     let key = skyward.key.clone();
-    assert_eq!(lookup.add(&key).await.unwrap(), "new-book");
+    let same = (view.groups[1].results.iter())
+        .find(|result| result.title == "Skyward")
+        .map(|result| result.key.clone())
+        .unwrap();
+    let (added, same_added) = futures_util::future::join(lookup.add(&key), lookup.add(&same)).await;
+    assert_eq!(added.unwrap(), "new-book");
+    assert_eq!(same_added.unwrap(), "new-book");
     let book = copy.book("lib", "new-book").await.unwrap();
     assert!(book.is_some(), "in the copy once added");
     assert_eq!(

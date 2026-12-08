@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
+use tokio::sync::Notify;
 
 use super::ServerCopy;
 use super::books::book_type_label;
@@ -137,6 +138,8 @@ struct Shared {
     kind: LookupKind,
     listener: Arc<dyn Fn() + Send + Sync>,
     state: Mutex<State>,
+    /// Told when an add ends: an add of the same book waits for it.
+    added: Notify,
 }
 
 #[derive(Default)]
@@ -147,6 +150,8 @@ struct State {
     generation: u64,
     /// The external ids of the library's titles, by id, read at each search.
     owned: Vec<(String, HashSet<String>)>,
+    /// The external ids of the books being added.
+    adding: Vec<HashSet<String>>,
 }
 
 impl Shared {
@@ -202,6 +207,7 @@ impl Lookup {
                 kind,
                 listener: Arc::new(listener),
                 state: Mutex::default(),
+                added: Notify::new(),
             }),
         }
     }
@@ -350,23 +356,34 @@ impl Lookup {
     /// before, gives its id without adding it again. The result's
     /// [`LookupResult::add`] follows it.
     pub async fn add(&self, key: &str) -> Result<String> {
-        let (item, done) = {
-            let mut state = lock(&self.shared.state);
-            let Some(result) = state.view.result_mut(key) else {
-                return Err(Error::malformed("this result is gone", None));
-            };
-            let done = match (&result.existing, &result.add) {
-                (_, LookupAdd::Added(id)) | (Some(id), _) => Some(id.clone()),
-                _ => None,
-            };
-            if done.is_none() {
+        // The same book being added from another source: this one waits for it, then
+        // opens it (or adds it, if that add failed).
+        let (item, ids) = loop {
+            let ended = self.shared.added.notified();
+            // The lock ends before waiting.
+            let started = {
+                let mut state = lock(&self.shared.state);
+                let State { view, adding, .. } = &mut *state;
+                let Some(result) = view.result_mut(key) else {
+                    return Err(Error::malformed("this result is gone", None));
+                };
+                if let (_, LookupAdd::Added(id)) | (Some(id), _) = (&result.existing, &result.add) {
+                    return Ok(id.clone());
+                }
                 result.add = LookupAdd::Adding;
+                let ids = external_ids(&result.item.item);
+                let free = !adding.iter().any(|other| !other.is_disjoint(&ids));
+                if free {
+                    adding.push(ids.clone());
+                }
+                free.then(|| (result.item.clone(), ids))
+            };
+            if let Some(started) = started {
+                break started;
             }
-            (result.item.clone(), done)
+            self.shared.tell();
+            ended.await;
         };
-        if let Some(id) = done {
-            return Ok(id);
-        }
         self.shared.tell();
         let created = async {
             let api = self.shared.api()?;
@@ -401,10 +418,13 @@ impl Lookup {
             Err(error) => LookupAdd::Failed(error.to_string()),
         };
         let mut state = lock(&self.shared.state);
+        if let Some(ix) = state.adding.iter().position(|other| *other == ids) {
+            state.adding.swap_remove(ix);
+        }
         if let Ok(book) = &created {
             // The library has it now: the same book from another source, on this page
             // or the next ones, opens it instead of adding it again.
-            let mut ids = external_ids(&item.item);
+            let mut ids = ids;
             ids.extend(external_ids(&book.item));
             if !ids.is_empty() {
                 state.view.mark_existing(&book.item.id, &ids);
@@ -415,6 +435,7 @@ impl Lookup {
             result.add = outcome;
         }
         drop(state);
+        self.shared.added.notify_waiters();
         self.shared.tell();
         created.map(|book| book.item.id)
     }
