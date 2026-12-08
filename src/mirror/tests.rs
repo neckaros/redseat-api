@@ -2784,6 +2784,46 @@ async fn two_changes_of_one_title_at_once_both_stay() {
 }
 
 #[tokio::test]
+async fn a_full_repair_keeps_a_rating_not_sent_yet() {
+    use crate::types::element_type::ElementType;
+    let setup = setup(vec![catalog_library("movies")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    // A first rating of a show, held on its way to the server.
+    *setup.fake.held.lock().unwrap() = Some("/libraries/lib/series/show/rating".into());
+    let gate = setup.fake.gate.lock().await;
+    let action = Action::TitleRating {
+        kind: ElementType::Serie,
+        id: "show".to_owned(),
+        rating: 9,
+    };
+    mirror.queue(lib(), vec![action]).await.unwrap();
+
+    // A full repair: the server lists no rating of the show yet.
+    let conn = rusqlite::Connection::open(&setup.path).unwrap();
+    conn.execute("UPDATE sync_state SET state = 'not json'", [])
+        .unwrap();
+    drop(conn);
+    sync_again(mirror, "lib").await;
+    let rating = async || {
+        (mirror.title_rating(lib(), &ElementType::Serie, "show"))
+            .await
+            .unwrap()
+    };
+    assert_eq!(rating().await, Some(9.0), "kept while its action waits");
+
+    // Then sent.
+    drop(gate);
+    until("the rating is sent", async || {
+        mirror.pending(None).total() == 0
+    })
+    .await;
+    assert_eq!(rating().await, Some(9.0));
+}
+
+#[tokio::test]
 async fn a_title_s_rating_syncs_changes_at_once_and_goes_to_the_server() {
     use crate::types::element_type::ElementType;
     let mut library = catalog_library("movies");

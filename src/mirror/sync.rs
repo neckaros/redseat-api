@@ -341,6 +341,26 @@ impl Inner {
         Ok(())
     }
 
+    /// Stamps the ratings the actions waiting or failed make, so the sweep keeps them:
+    /// the server does not list a rating of a title it has none of yet.
+    async fn keep_unsent_ratings(&self, library: &str, generation: i64) -> Result<()> {
+        let keys = self.queue.rated(library);
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let _write = self.viewing.write.lock().await;
+        let ratings = (self.stored::<TitleRating>(library, SyncKind::Ratings, keys)).await?;
+        if !ratings.is_empty() {
+            // The same rows again: only stamped.
+            let changes = Changes {
+                ratings,
+                ..Default::default()
+            };
+            self.store.apply(library, generation, changes).await?;
+        }
+        Ok(())
+    }
+
     /// Syncs one library: every kind, then the deletions.
     pub(super) async fn sync_library(&self, api: &LibraryApi) -> Result<()> {
         let library = api.id();
@@ -427,6 +447,9 @@ impl Inner {
                 offset += len as u32 - PAGE_OVERLAP;
             }
         };
+        if full && kind == SyncKind::Ratings {
+            self.keep_unsent_ratings(library, state.generation).await?;
+        }
         if full && kind != SyncKind::Deleted {
             self.sweep(library, kind, state.generation).await?;
         }

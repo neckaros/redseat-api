@@ -218,6 +218,16 @@ impl Queue {
         }
     }
 
+    /// The ratings of `library` that actions waiting or failed make, by key.
+    pub(super) fn rated(&self, library: &str) -> Vec<String> {
+        let state = self.lock();
+        (state.actions.iter())
+            .filter(|a| a.library == library)
+            .filter(|a| matches!(a.action, Action::TitleRating { .. }))
+            .map(|a| a.action.target().1)
+            .collect()
+    }
+
     /// Drops from a page read from the server since `started` the medias it deleted
     /// for this app after: the page is older than the deletion.
     pub(super) fn drop_deleted(&self, library: &str, changes: &mut Changes, started: u64) {
