@@ -24,13 +24,15 @@ use futures_util::StreamExt as _;
 use tokio::sync::Notify;
 
 use super::ServerCopy;
-use super::books::book_type_label;
+use super::books::{BookPage, book_page, book_type_label};
 use super::sources::source_label;
 use crate::error::{Error, Result};
 use crate::library::LibraryApi;
+use crate::mirror::FileLinks;
 use crate::mirror::runtime::{Task, spawn};
 use crate::types::ItemWithRelations;
 use crate::types::book::Book;
+use crate::types::media::MediaItemReference;
 use crate::types::rs_ids::RsIds;
 use rs_plugin_common_interfaces::lookup::{
     RsLookupBook, RsLookupMatchType, RsLookupMetadataResult, RsLookupMetadataResultWrapper,
@@ -394,14 +396,8 @@ impl Lookup {
                     "Books found online can't be added to an encrypted library yet.",
                 ));
             }
-            // A search gives a summary of the book; its source, asked by its id, gives
-            // all of it (its type, tags and people), as the web app adds it. The
-            // server answers with the library's book when it has it already.
-            let full = match RsIds::is_id(&item.item.id) {
-                true => api.get_book(&item.item.id).await.ok(),
-                false => None,
-            };
-            let book = match full {
+            // The server answers with the library's book when it has it already.
+            let book = match whole(&api, &item).await {
                 Some(full) if !RsIds::is_id(&full.item.id) => full,
                 full => {
                     let book = full.map_or_else(|| item.clone(), |full| completed(full, &item));
@@ -440,6 +436,25 @@ impl Lookup {
         created.map(|book| book.item.id)
     }
 
+    /// A result's page before it is added, as the library's book page shows it (its
+    /// authors, series, tags, facts; no files): what its source gives of it, the one
+    /// [`Self::add`] adds. Its book's id is the source's (`ol:2`): the server searches
+    /// its files by it, which can be previewed, not added (they join a book).
+    pub async fn found_page(&self, key: &str) -> Result<BookPage> {
+        let item = {
+            let state = lock(&self.shared.state);
+            let result = (state.view.result(key))
+                .ok_or_else(|| Error::malformed("this result is gone", None))?;
+            result.item.clone()
+        };
+        let api = self.shared.api()?;
+        let book = match whole(&api, &item).await {
+            Some(full) => completed(full, &item),
+            None => item,
+        };
+        Ok(found_page(book))
+    }
+
     /// Waits until the copy has a book just created (the server's event, or the sync
     /// asked here, brings it), [`IN_COPY_WAIT`] at most: its page reads it there.
     async fn in_copy(&self, id: &str) {
@@ -458,6 +473,45 @@ impl Lookup {
 
 /// The book its source gave by id, with what only the search gave (a cover, its
 /// authors) when it lacks it.
+/// A result's whole book: a search gives a summary of it; its source, asked by its
+/// id, gives all of it (its type, tags and people), as the web app adds it. `None`
+/// when it cannot say.
+async fn whole(
+    api: &LibraryApi,
+    found: &ItemWithRelations<Book>,
+) -> Option<ItemWithRelations<Book>> {
+    match RsIds::is_id(&found.item.id) {
+        true => api.get_book(&found.item.id).await.ok(),
+        false => None,
+    }
+}
+
+/// The page of a book found: its relations hold its people, tags and series in
+/// full, which the page reads as the library's.
+fn found_page(mut book: ItemWithRelations<Book>) -> BookPage {
+    let relations = book.relations.get_or_insert_with(Default::default);
+    let tags = relations.tags_details.clone().unwrap_or_default();
+    if relations.tags.as_ref().is_none_or(Vec::is_empty) {
+        relations.tags = Some(
+            (tags.iter())
+                .map(|tag| MediaItemReference {
+                    id: tag.id.clone(),
+                    conf: None,
+                })
+                .collect(),
+        );
+    }
+    let series = relations.series_details.clone().unwrap_or_default();
+    let people = (relations.people_details.iter().flatten())
+        .map(|person| person.person.clone())
+        .collect();
+    if book.item.serie_ref.is_none() {
+        book.item.serie_ref = series.first().map(|serie| serie.id.clone());
+    }
+    let links = FileLinks::default();
+    book_page(book, Vec::new(), &tags, people, series, Vec::new(), &links)
+}
+
 fn completed(
     mut full: ItemWithRelations<Book>,
     found: &ItemWithRelations<Book>,

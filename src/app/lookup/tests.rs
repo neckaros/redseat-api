@@ -197,6 +197,34 @@ async fn finds_new_books_by_source_and_adds_one() {
     .await;
     assert!(!lookup.view().groups[0].has_more);
 
+    // Seen before it is added: its page as its source gives it, nothing created.
+    let page = lookup.found_page(&skyward.key).await.unwrap();
+    assert_eq!(
+        page.book.id, "ol:2",
+        "the source's id: its files are searched by it"
+    );
+    assert_eq!(page.book.name, "Skyward");
+    let authors: Vec<&str> = page.authors.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(authors, ["Brandon Sanderson"]);
+    assert!(
+        page.chips.iter().any(|chip| chip.name == "Space"),
+        "its tags: {:?}",
+        page.chips
+    );
+    assert!(
+        page.facts
+            .iter()
+            .any(|(label, value)| label == "Type" && value == "Manga"),
+        "{:?}",
+        page.facts
+    );
+    assert!(page.files.is_empty());
+    assert!(
+        !(fake.requests().iter())
+            .any(|r| r.method == Method::Post && r.path == "/libraries/lib/books"),
+        "not added"
+    );
+
     // Added with its people made, then opened: its new id. The same book from
     // another source (its ISBN), added meanwhile, waits for it: created once.
     let key = skyward.key.clone();
