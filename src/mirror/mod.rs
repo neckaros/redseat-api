@@ -62,7 +62,7 @@ pub use runtime::{BoxFuture, Runtime};
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 pub use sqlite::{SCHEMA_VERSION, SqliteStore};
 pub use store::{
-    Changes, EpisodeSpan, FileLinks, ItemIds, MirrorStore, Removal, SyncKind, SyncState,
+    BookFile, Changes, EpisodeSpan, FileLinks, ItemIds, MirrorStore, Removal, SyncKind, SyncState,
     ThumbRecord, Written,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -806,14 +806,14 @@ impl Mirror {
         }
     }
 
-    /// A small image of a person (their portrait), a series or a movie (its poster), or
-    /// an episode (its still), for a list or a picker: [`Self::artwork`] of its
+    /// A small image of a person (their portrait), a series, a movie or a book (its
+    /// poster), or an episode (its still), for a list or a picker: [`Self::artwork`] of its
     /// [`ImageType::Poster`] at [`ImageSize::Thumb`].
     pub async fn item_image(&self, library: &str, item: ItemImage<'_>) -> Result<Option<Vec<u8>>> {
         (self.artwork(library, item, ImageType::Poster, Some(ImageSize::Thumb))).await
     }
 
-    /// An image of an item: a person's portrait, a series' or a movie's poster,
+    /// An image of an item: a person's portrait, a book's cover, a series' or a movie's poster,
     /// background or card (a 16:9 image; the server gives the background without one),
     /// an episode's still (the series' card or background without one; an episode has
     /// only that one, whatever `kind`). From the disk cache, or fetched and cached with
@@ -870,6 +870,7 @@ impl Mirror {
                         }
                         ItemImage::Serie(serie) => api.get_serie_image(&serie.id, &options).await,
                         ItemImage::Movie(movie) => api.get_movie_image(&movie.id, &options).await,
+                        ItemImage::Book(book) => api.get_book_image(&book.id, &options).await,
                         ItemImage::Episode(episode) => {
                             let ImageRequestOptions { size, .. } = options;
                             // The server reads no kind for an episode: its still.
@@ -915,6 +916,8 @@ pub enum ItemImage<'a> {
     Movie(&'a Movie),
     /// An episode's still.
     Episode(&'a Episode),
+    /// A book's cover (its poster).
+    Book(&'a Book),
 }
 
 impl ItemImage<'_> {
@@ -934,6 +937,9 @@ impl ItemImage<'_> {
             }
             // No version of its own: a change of the episode may bring a new still.
             ItemImage::Episode(episode) => episode.modified.to_string(),
+            // No version of its own either: a cover uploaded alone shows once the book
+            // changes again (a metadata refresh brings both).
+            ItemImage::Book(book) => book.modified.to_string(),
         }
     }
 
@@ -945,6 +951,7 @@ impl ItemImage<'_> {
             ItemImage::Serie(serie) => format!("serie.{}", serie.id),
             ItemImage::Movie(movie) => format!("movie.{}", movie.id),
             ItemImage::Episode(episode) => format!("episode.{}", episode.id()),
+            ItemImage::Book(book) => format!("book.{}", book.id),
         };
         let size = match size {
             Some(size) => size.to_string(),

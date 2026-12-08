@@ -1,0 +1,381 @@
+//! The bookshelf's rules, on items built here.
+
+use std::collections::HashMap;
+
+use super::{BookShelfKind, BookSort, Bookshelf, ReadFilter, book_page, paragraphs};
+use crate::app::catalog::TitleSearch;
+use crate::app::filter::{NamedRelation, Relation};
+use crate::library::MediaItem;
+use crate::mirror::{BookFile, FileLinks};
+use crate::types::book::Book;
+use crate::types::media::{Media, MediaItemReference};
+use crate::types::person::{Person, PersonType, PersonWithRoles};
+use crate::types::serie::Serie;
+use crate::types::tag::Tag;
+use crate::types::{ItemWithRelations, Relations};
+
+fn book(id: &str, added: u64) -> Book {
+    Book {
+        id: id.into(),
+        name: format!("Book {id}"),
+        added,
+        modified: added,
+        ..Default::default()
+    }
+}
+
+/// A book by `authors`, with `tags`.
+fn by(book: Book, authors: &[&str], tags: &[&str]) -> ItemWithRelations<Book> {
+    let refs = |ids: &[&str]| {
+        Some(
+            (ids.iter())
+                .map(|id| MediaItemReference {
+                    id: (*id).into(),
+                    conf: None,
+                })
+                .collect(),
+        )
+    };
+    ItemWithRelations {
+        item: book,
+        relations: Some(Relations {
+            people: refs(authors),
+            tags: refs(tags),
+            ..Default::default()
+        }),
+    }
+}
+
+fn person(id: &str, name: &str) -> Person {
+    Person {
+        id: id.into(),
+        name: name.into(),
+        ..Default::default()
+    }
+}
+
+fn people() -> Vec<Person> {
+    vec![
+        person("sanderson", "Brandon Sanderson"),
+        person("butcher", "Jim Butcher"),
+        person("harry", "Harry Dresden"),
+    ]
+}
+
+fn serie(id: &str, name: &str) -> Serie {
+    serde_json::from_value(serde_json::json!({"id": id, "name": name})).unwrap()
+}
+
+fn tag(id: &str, name: &str) -> Tag {
+    serde_json::from_value(serde_json::json!({"id": id, "name": name, "modified": 0, "added": 0, "generated": false, "path": format!("/{name}")}))
+        .unwrap()
+}
+
+/// A file of a book: `(book, media, progress, pages, modified)`.
+type File<'a> = (&'a str, &'a str, Option<u64>, Option<u64>, i64);
+
+fn links(files: &[File]) -> FileLinks {
+    let mut books: HashMap<String, Vec<BookFile>> = HashMap::new();
+    for (book, media, progress, pages, modified) in files {
+        books.entry((*book).into()).or_default().push(BookFile {
+            media: (*media).into(),
+            progress: *progress,
+            pages: *pages,
+            modified: *modified,
+        });
+    }
+    FileLinks {
+        books,
+        ..Default::default()
+    }
+}
+
+fn shelf(books: Vec<ItemWithRelations<Book>>, links: &FileLinks) -> Bookshelf {
+    let tags = [tag("fantasy", "Fantasy"), tag("crime", "Crime")];
+    let series = vec![serie("cinder", "The Cinder Spires")];
+    Bookshelf::new(books, &tags, people(), series, links)
+}
+
+fn ids(tiles: &[super::BookTile]) -> Vec<&str> {
+    tiles.iter().map(|t| t.book.id.as_str()).collect()
+}
+
+fn shelf_ids(home: &super::BooksHome, kind: BookShelfKind) -> Vec<String> {
+    (home.shelves.iter())
+        .find(|shelf| shelf.kind == kind)
+        .map(|shelf| (shelf.tiles.iter()).map(|t| t.book.id.clone()).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn the_home_continues_the_books_being_read_the_last_read_first() {
+    let files = links(&[
+        ("a", "ma", Some(10), Some(100), 5),
+        ("b", "mb", Some(3), None, 9),
+        // At its last page: done reading, not continued.
+        ("c", "mc", Some(100), Some(100), 7),
+        // Never opened.
+        ("d", "md", None, Some(100), 8),
+    ]);
+    let mut read = book("e", 5);
+    read.watched = Some(1);
+    let books = vec![
+        plain(book("a", 1)),
+        plain(book("b", 2)),
+        plain(book("c", 3)),
+        plain(book("d", 4)),
+        plain(read),
+    ];
+    let home = shelf(books, &files).home();
+    assert_eq!(shelf_ids(&home, BookShelfKind::ContinueReading), ["b", "a"]);
+    let reading = &home.shelves[0].tiles;
+    assert_eq!(
+        reading[0].progress,
+        Some(super::STARTED),
+        "pages unknown: a sliver"
+    );
+    assert_eq!(reading[1].progress, Some(0.1));
+    assert_eq!(
+        shelf_ids(&home, BookShelfKind::RecentlyAdded),
+        ["e", "d", "c", "b", "a"]
+    );
+    assert_eq!(
+        shelf_ids(&home, BookShelfKind::Unread),
+        ["d", "c", "b", "a"]
+    );
+}
+
+#[test]
+fn unread_shows_once_something_is_read() {
+    let home = shelf(vec![plain(book("a", 1))], &FileLinks::default()).home();
+    assert!(shelf_ids(&home, BookShelfKind::Unread).is_empty());
+    assert_eq!(home.shelves.len(), 1, "recently added only");
+}
+
+#[test]
+fn a_series_shelf_has_its_books_in_order_with_their_place() {
+    let in_series = |id: &str, volume: Option<f64>, added: u64| {
+        let mut book = book(id, added);
+        book.serie_ref = Some("cinder".into());
+        book.volume = volume;
+        plain(book)
+    };
+    let books = vec![
+        in_series("two", Some(2.), 3),
+        in_series("one", Some(1.), 1),
+        in_series("novella", Some(1.5), 2),
+        in_series("loose", None, 4),
+    ];
+    let home = shelf(books, &FileLinks::default()).home();
+    let series = (home.shelves.iter())
+        .find(|s| s.kind == BookShelfKind::Series("cinder".into()))
+        .unwrap();
+    assert_eq!(series.heading, "The Cinder Spires");
+    assert_eq!(ids(&series.tiles), ["one", "novella", "two", "loose"]);
+    let places: Vec<&str> = (series.tiles.iter()).map(|t| t.subtitle.as_str()).collect();
+    assert_eq!(places, ["Book 1", "Book 1.5", "Book 2", ""]);
+
+    // One book is no series shelf.
+    let home = shelf(vec![in_series("one", Some(1.), 1)], &FileLinks::default()).home();
+    assert!(!(home.shelves.iter()).any(|s| matches!(s.kind, BookShelfKind::Series(_))));
+}
+
+#[test]
+fn a_genre_needs_three_books_for_a_shelf() {
+    let books = vec![
+        by(book("a", 1), &[], &["fantasy", "crime"]),
+        by(book("b", 2), &[], &["fantasy"]),
+        by(book("c", 3), &[], &["fantasy", "crime"]),
+    ];
+    let home = shelf(books, &FileLinks::default()).home();
+    assert_eq!(
+        shelf_ids(&home, BookShelfKind::Genre("fantasy".into())),
+        ["c", "b", "a"]
+    );
+    assert!(shelf_ids(&home, BookShelfKind::Genre("crime".into())).is_empty());
+}
+
+#[test]
+fn a_tile_names_the_authors_not_the_characters() {
+    let mut credited = by(book("a", 1), &[], &[]);
+    let relations = credited.relations.as_mut().unwrap();
+    relations.people_details = Some(vec![
+        PersonWithRoles {
+            person: person("butcher", "Jim Butcher"),
+            roles: Some(vec![PersonType::Author]),
+            ..Default::default()
+        },
+        PersonWithRoles {
+            person: person("harry", "Harry Dresden"),
+            roles: Some(vec![PersonType::Character]),
+            ..Default::default()
+        },
+    ]);
+    // A reference to a character is no author either.
+    relations.people = Some(vec![MediaItemReference {
+        id: "harry".into(),
+        conf: None,
+    }]);
+    let mut dated = book("b", 2);
+    dated.year = Some(2012);
+    let tiles = shelf(vec![credited, plain(dated)], &FileLinks::default())
+        .books(BookSort::Title, ReadFilter::All);
+    assert_eq!(tiles[0].subtitle, "Jim Butcher");
+    assert_eq!(tiles[1].subtitle, "2012", "no author: the year");
+}
+
+#[test]
+fn books_sort_by_author_with_each_series_in_order() {
+    let mut first = book("first", 1);
+    first.name = "Zeta".into();
+    first.serie_ref = Some("cinder".into());
+    first.volume = Some(1.);
+    let mut second = book("second", 2);
+    second.name = "Alpha".into();
+    second.serie_ref = Some("cinder".into());
+    second.volume = Some(2.);
+    let books = vec![
+        by(second, &["butcher"], &[]),
+        by(book("other", 3), &["sanderson"], &[]),
+        by(first, &["butcher"], &[]),
+        plain(book("anonymous", 4)),
+    ];
+    let shelf = shelf(books, &FileLinks::default());
+    assert_eq!(
+        ids(&shelf.books(BookSort::Author, ReadFilter::All)),
+        ["other", "first", "second", "anonymous"]
+    );
+    assert_eq!(
+        ids(&shelf.books(BookSort::Title, ReadFilter::All)),
+        ["second", "anonymous", "other", "first"]
+    );
+}
+
+#[test]
+fn books_filter_by_read_and_search_by_name_author_and_series() {
+    let mut read = book("read", 1);
+    read.watched = Some(1);
+    let mut in_series = book("serie", 2);
+    in_series.serie_ref = Some("cinder".into());
+    let books = vec![
+        by(read, &["butcher"], &["crime"]),
+        plain(in_series),
+        by(book("other", 3), &["sanderson"], &[]),
+    ];
+    let shelf = shelf(books, &FileLinks::default());
+    assert_eq!(
+        ids(&shelf.books(BookSort::Added, ReadFilter::Read)),
+        ["read"]
+    );
+    assert_eq!(
+        ids(&shelf.books(BookSort::Added, ReadFilter::Unread)),
+        ["other", "serie"]
+    );
+    let search = |text: &str, relations: Vec<Relation>| TitleSearch {
+        text: text.into(),
+        relations: (relations.into_iter())
+            .map(|relation| NamedRelation {
+                relation,
+                name: String::new(),
+            })
+            .collect(),
+    };
+    let found = |s: TitleSearch| -> Vec<String> {
+        (shelf.search(BookSort::Title, ReadFilter::All, &s).iter())
+            .map(|t| t.book.id.clone())
+            .collect()
+    };
+    assert_eq!(found(search("butch", vec![])), ["read"], "an author's name");
+    assert_eq!(found(search("book oth", vec![])), ["other"]);
+    assert!(found(search("nothing", vec![])).is_empty());
+    assert_eq!(
+        found(search("", vec![Relation::Serie("cinder".into())])),
+        ["serie"]
+    );
+    assert_eq!(
+        found(search("", vec![Relation::Tag("crime".into())])),
+        ["read"]
+    );
+    assert_eq!(
+        found(search("", vec![Relation::Person("sanderson".into())])),
+        ["other"]
+    );
+
+    let suggested = shelf.suggestions("c", &[], 5);
+    let names: Vec<&str> = suggested.iter().map(|s| s.name.as_str()).collect();
+    assert!(names.contains(&"Crime"), "{names:?}");
+    assert!(names.contains(&"The Cinder Spires"), "{names:?}");
+}
+
+#[test]
+fn a_books_page_has_its_series_its_reading_and_its_facts() {
+    let mut item = book("two", 2);
+    item.name = "The Olympian Affair".into();
+    item.serie_ref = Some("cinder".into());
+    item.volume = Some(2.);
+    item.year = Some(2023);
+    item.pages = Some(656);
+    item.lang = Some("en".into());
+    item.isbn13 = Some("9780593438541".into());
+    item.overview = Some("\"  First line\r\n  goes on.\r\n\r\n  Second.  \"".into());
+    item.params = Some(serde_json::json!({"epub": {"publisher": "Ace"}}));
+    let mut one = book("one", 1);
+    one.serie_ref = Some("cinder".into());
+    one.volume = Some(1.);
+    let others = vec![plain(one), plain(book("loose", 3))];
+    let file = MediaItem {
+        item: Media {
+            id: "m".into(),
+            name: "olympian.epub".into(),
+            mimetype: "application/epub+zip".into(),
+            size: Some(2_200_000),
+            ..Default::default()
+        },
+        relations: None,
+    };
+    let files = links(&[("two", "m", Some(42), Some(310), 1)]);
+    let page = book_page(
+        by(item, &["butcher"], &["fantasy"]),
+        others,
+        &[tag("fantasy", "Fantasy")],
+        people(),
+        vec![serie("cinder", "The Cinder Spires")],
+        vec![file],
+        &files,
+    );
+    assert_eq!(page.authors[0].name, "Jim Butcher");
+    let series = page.series.as_ref().unwrap();
+    assert_eq!(series.serie.name, "The Cinder Spires");
+    assert_eq!(series.place.as_deref(), Some("Book 2"));
+    assert_eq!(page.meta, "2023 · Fantasy · 656 pages");
+    assert_eq!(page.reading.as_deref(), Some("Page 42 of 310"));
+    assert_eq!(page.overview, ["First line goes on.", "Second."]);
+    assert_eq!(ids(&page.in_series), ["one", "two"]);
+    assert_eq!(page.files[0].details, "EPUB · 2.1 MB");
+    let facts: Vec<(&str, &str)> = (page.facts.iter())
+        .map(|(l, v)| (l.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(
+        facts,
+        [
+            ("Published", "2023"),
+            ("Publisher", "Ace"),
+            ("Pages", "656"),
+            ("Language", "English"),
+            ("ISBN", "9780593438541"),
+        ]
+    );
+}
+
+#[test]
+fn a_description_keeps_quotes_inside_it() {
+    assert_eq!(paragraphs("\"A\" and \"B\""), ["\"A\" and \"B\""]);
+    assert!(paragraphs("  ").is_empty());
+}
+
+fn plain(book: Book) -> ItemWithRelations<Book> {
+    ItemWithRelations {
+        item: book,
+        relations: None,
+    }
+}

@@ -371,6 +371,7 @@ impl FakeServer {
                 .unwrap();
             let (items, id) = match &path[2..] {
                 ["movies", id, _] => (&mut library.movies, (*id).to_owned()),
+                ["books", id, _] => (&mut library.books, (*id).to_owned()),
                 ["series", serie, "seasons", season, "episodes", number, _] => {
                     (&mut library.episodes, format!("{serie}x{season}x{number}"))
                 }
@@ -527,13 +528,13 @@ impl FakeServer {
                 json!({"count": medias(&library.medias, &query).len()})
             }
             [
-                kind @ ("medias" | "people" | "series" | "movies"),
+                kind @ ("medias" | "people" | "series" | "movies" | "books"),
                 id,
                 "image",
             ]
             | [kind @ "series", id, "seasons", _, "episodes", _, "image"] => {
                 // A portrait or a poster is in `thumbs` as `person.<id>` or `serie.<id>`,
-                // a movie's image as `movie.<id>.<type>`, an episode's still as
+                // a movie's image as `movie.<id>.<type>`, a book's cover as `book.<id>`, an episode's still as
                 // `episode.<serie>.<season>.<number>`.
                 let key = match (*kind, &path[2..]) {
                     ("series", [_, _, "seasons", season, _, number, _]) => {
@@ -541,6 +542,7 @@ impl FakeServer {
                     }
                     ("people", _) => format!("person.{id}"),
                     ("series", _) => format!("serie.{id}"),
+                    ("books", _) => format!("book.{id}"),
                     ("movies", _) => {
                         format!("movie.{id}.{}", param(request, "type").unwrap_or(""))
                     }
@@ -2327,6 +2329,89 @@ async fn file_links_say_which_movies_and_episodes_have_a_file() {
     assert!(links.movies.is_empty(), "only a photo: {:?}", links.movies);
     assert!(links.has_episode("show", 1, 1));
     assert!(!links.has_episode("show", 1, 2) && !links.has_episode("other", 1, 1));
+}
+
+#[tokio::test]
+async fn file_links_give_each_book_its_files_and_how_far_the_user_read() {
+    let mut library = catalog_library("books");
+    library
+        .medias
+        .push(media("m4", 400, json!({"books": ["book"]})));
+    library.medias[3]["progress"] = json!(42);
+    library.medias[3]["pages"] = json!(310);
+    library
+        .medias
+        .push(media("m5", 500, json!({"books": ["book"]})));
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let links = mirror.file_links(lib()).await.unwrap();
+    let mut files = links.books["book"].clone();
+    files.sort_by(|a, b| a.media.cmp(&b.media));
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert_eq!(
+        (files[0].media.as_str(), files[0].progress, files[0].pages),
+        ("m4", Some(42), Some(310))
+    );
+    assert_eq!((files[1].progress, files[1].pages), (None, None));
+    assert_eq!(links.books.len(), 1, "only books with a file");
+}
+
+#[tokio::test]
+async fn a_books_cover_is_cached_until_the_book_changes() {
+    let mut library = catalog_library("books");
+    library.thumbs.insert("book.book".into(), vec![7u8; 4]);
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let covers = || {
+        (setup.fake.requests().into_iter())
+            .filter(|r| r.path == "/libraries/lib/books/book/image")
+            .count()
+    };
+    let mut book = mirror.book(lib(), "book").await.unwrap().unwrap().item;
+    for _ in 0..2 {
+        let cover = mirror.item_image(lib(), ItemImage::Book(&book)).await;
+        assert_eq!(cover.unwrap(), Some(vec![7u8; 4]));
+    }
+    assert_eq!(covers(), 1, "cached");
+    book.modified += 1;
+    (mirror.item_image(lib(), ItemImage::Book(&book)).await).unwrap();
+    assert_eq!(covers(), 2, "a changed book is asked again");
+}
+
+#[tokio::test]
+async fn a_book_marked_read_goes_to_the_server_then_the_copy() {
+    let setup = setup(vec![catalog_library("books")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    mirror.set_book_watched(lib(), "book", true).await.unwrap();
+    let book = mirror.book(lib(), "book").await.unwrap().unwrap().item;
+    let date = book.watched.unwrap();
+    assert!(date > 0);
+    assert_eq!(book.modified, 10, "the item's own date stays");
+    until("the change is sent", async || {
+        mirror.pending(None).total() == 0
+    })
+    .await;
+    setup.fake.edit("lib", |library| {
+        assert_eq!(library.books[0]["watched"], date);
+    });
+
+    // Discarded while offline: the copy has it unread again.
+    mirror.disconnect();
+    mirror.set_book_watched(lib(), "book", false).await.unwrap();
+    let book = mirror.book(lib(), "book").await.unwrap().unwrap().item;
+    assert_eq!(book.watched, None);
+    let action = mirror.actions(None).pop().unwrap();
+    assert_eq!(action.action.describe(), "Mark book as unread");
+    mirror.discard(action.id).await.unwrap();
+    let book = mirror.book(lib(), "book").await.unwrap().unwrap().item;
+    assert_eq!(book.watched, Some(date), "put back");
 }
 
 #[tokio::test]

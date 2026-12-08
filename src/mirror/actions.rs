@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::store::{Changes, SyncKind};
 use crate::library::MediaItem;
+use crate::types::book::Book;
 use crate::types::episode::Episode;
 use crate::types::media::{FileEpisode, MediaForUpdate, MediaItemReference};
 use crate::types::movie::Movie;
@@ -104,6 +105,9 @@ pub enum Action {
         number: u32,
         progress: u64,
     },
+    /// Read at `date` (Unix ms), or not read (`None`).
+    #[serde(rename = "book.watched")]
+    BookWatched { book: String, date: Option<i64> },
 }
 
 /// Where an action stands.
@@ -202,6 +206,7 @@ impl Action {
             Action::MovieProgress { .. } => "movie.progress",
             Action::EpisodeWatched { .. } => "episode.watched",
             Action::EpisodeProgress { .. } => "episode.progress",
+            Action::BookWatched { .. } => "book.watched",
         }
     }
 
@@ -241,6 +246,7 @@ impl Action {
                 number,
                 ..
             } => (SyncKind::Episodes, episode_id(serie, *season, *number)),
+            Action::BookWatched { book, .. } => (SyncKind::Books, book.clone()),
         }
     }
 
@@ -292,6 +298,12 @@ impl Action {
             }
             .to_owned(),
             Action::EpisodeProgress { .. } => "Update episode progress".to_owned(),
+            Action::BookWatched { date, .. } => if date.is_some() {
+                "Mark book as read"
+            } else {
+                "Mark book as unread"
+            }
+            .to_owned(),
         }
     }
 
@@ -318,7 +330,8 @@ impl Action {
             | Action::MovieWatched { .. }
             | Action::MovieProgress { .. }
             | Action::EpisodeWatched { .. }
-            | Action::EpisodeProgress { .. } => self.field() == older.field(),
+            | Action::EpisodeProgress { .. }
+            | Action::BookWatched { .. } => self.field() == older.field(),
             _ => false,
         }
     }
@@ -333,8 +346,8 @@ impl Action {
         }
     }
 
-    /// Whether it changes what the user watched (a media's progress, a movie's or an
-    /// episode's per-user fields).
+    /// Whether it changes what the user watched (a media's progress, a movie's, an
+    /// episode's or a book's per-user fields).
     pub(super) fn is_viewing(&self) -> bool {
         matches!(
             self,
@@ -343,6 +356,7 @@ impl Action {
                 | Action::MovieProgress { .. }
                 | Action::EpisodeWatched { .. }
                 | Action::EpisodeProgress { .. }
+                | Action::BookWatched { .. }
         )
     }
 
@@ -517,6 +531,16 @@ impl Action {
         }
     }
 
+    /// Changes a book as the action does, like [`Self::apply_movie`].
+    pub(super) fn apply_book(&self, book: &mut Book) -> Option<Undo> {
+        match self {
+            Action::BookWatched { date, .. } => {
+                Some(Undo::Watched(std::mem::replace(&mut book.watched, *date)))
+            }
+            _ => None,
+        }
+    }
+
     /// Changes an episode as the action does, like [`Self::apply_movie`].
     pub(super) fn apply_episode(&self, episode: &mut Episode, at: i64) -> Option<Undo> {
         match self {
@@ -672,6 +696,12 @@ impl Undo {
         }
     }
 
+    pub(super) fn undo_book(self, book: &mut Book) {
+        if let Undo::Watched(date) = self {
+            book.watched = date;
+        }
+    }
+
     pub(super) fn undo_episode(self, episode: &mut Episode) {
         match self {
             Undo::Watched(date) => episode.watched = date,
@@ -736,6 +766,9 @@ pub(super) fn rebase<'a>(
             SyncKind::Episodes => (changes.episodes.iter_mut())
                 .find(|e| e.id() == id)
                 .and_then(|episode| queued.action.apply_episode(episode, queued.created)),
+            SyncKind::Books => (changes.books.iter_mut())
+                .find(|b| b.item.id == id)
+                .and_then(|book| queued.action.apply_book(&mut book.item)),
             _ => None,
         };
         if let Some(undo) = undo {

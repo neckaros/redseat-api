@@ -30,6 +30,7 @@ use crate::client::now_ms;
 use crate::error::{Error, ErrorKind, Result};
 use crate::library::{LibraryApi, MediaItem};
 use crate::types::ItemWithRelations;
+use crate::types::book::Book;
 use crate::types::episode::Episode;
 use crate::types::media::Media;
 use crate::types::movie::Movie;
@@ -277,6 +278,7 @@ struct Items {
     medias: HashMap<String, MediaItem>,
     movies: HashMap<String, ItemWithRelations<Movie>>,
     episodes: HashMap<String, Episode>,
+    books: HashMap<String, ItemWithRelations<Book>>,
     changed: HashSet<(SyncKind, String)>,
     removed: Vec<Removal>,
 }
@@ -304,6 +306,12 @@ impl Items {
                 SyncKind::Episodes => {
                     for episode in inner.stored::<Episode>(library, kind, ids).await? {
                         items.episodes.insert(episode.id(), episode);
+                    }
+                }
+                SyncKind::Books => {
+                    let books = inner.stored::<ItemWithRelations<Book>>(library, kind, ids);
+                    for book in books.await? {
+                        items.books.insert(book.item.id.clone(), book);
                     }
                 }
                 _ => {}
@@ -347,6 +355,7 @@ impl Items {
             SyncKind::Medias => action.apply_media(self.medias.get_mut(&id)?),
             SyncKind::Movies => action.apply_movie(&mut self.movies.get_mut(&id)?.item, at),
             SyncKind::Episodes => action.apply_episode(self.episodes.get_mut(&id)?, at),
+            SyncKind::Books => action.apply_book(&mut self.books.get_mut(&id)?.item),
             _ => None,
         };
         self.changed.insert((kind, id));
@@ -373,6 +382,10 @@ impl Items {
                 Some(episode) => undo.undo_episode(episode),
                 None => return,
             },
+            (SyncKind::Books, undo) => match self.books.get_mut(&id) {
+                Some(book) => undo.undo_book(&mut book.item),
+                None => return,
+            },
             _ => return,
         }
         self.changed.insert((kind, id));
@@ -383,6 +396,7 @@ impl Items {
             medias,
             movies,
             episodes,
+            books,
             changed,
             removed,
         } = self;
@@ -399,6 +413,10 @@ impl Items {
             episodes: (episodes.into_iter())
                 .filter(|(id, _)| changed(SyncKind::Episodes, id))
                 .map(|(_, episode)| episode)
+                .collect(),
+            books: (books.into_iter())
+                .filter(|(id, _)| changed(SyncKind::Books, id))
+                .map(|(_, book)| book)
                 .collect(),
             removed,
             ..Default::default()
@@ -984,6 +1002,9 @@ impl Inner {
                 progress,
             } => {
                 (api.set_episode_progress(serie, *season, *number, *progress)).await?;
+            }
+            Action::BookWatched { book, date } => {
+                api.set_book_watched(book, date.unwrap_or(0)).await?;
             }
             action => {
                 let mut update = action.media_update().ok_or_else(|| {

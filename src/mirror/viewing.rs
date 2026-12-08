@@ -179,6 +179,10 @@ impl Inner {
             let modified = i64::try_from(episode.modified).unwrap_or(i64::MAX);
             sent.insert((SyncKind::Episodes, episode.id()), modified);
         }
+        for book in &changes.books {
+            let modified = i64::try_from(book.item.modified).unwrap_or(i64::MAX);
+            sent.insert((SyncKind::Books, book.item.id.clone()), modified);
+        }
         let mut wanted: HashMap<SyncKind, Vec<String>> = HashMap::new();
         for (_, kind, item, _) in undos {
             if sent.contains_key(&(*kind, item.clone())) {
@@ -386,6 +390,16 @@ impl Mirror {
         let action = Action::MovieWatched {
             movie: movie.to_owned(),
             date: watched.then(now_ms),
+        };
+        self.queue(library, vec![action]).await
+    }
+
+    /// Marks a book read now, or not read: in the copy at once, on the server when it
+    /// can be reached ([`Mirror::queue`]).
+    pub async fn set_book_watched(&self, library: &str, book: &str, read: bool) -> Result<()> {
+        let action = Action::BookWatched {
+            book: book.to_owned(),
+            date: read.then(now_ms),
         };
         self.queue(library, vec![action]).await
     }

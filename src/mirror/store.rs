@@ -213,13 +213,28 @@ pub struct ThumbRecord {
     pub version: String,
 }
 
-/// What a library's medias are the files of: which movies and episodes can be played.
+/// What a library's medias are the files of: which movies and episodes can be played,
+/// and the files of each book.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileLinks {
     /// The movies with at least one media.
     pub movies: HashSet<String>,
     /// For each series, the episodes of its medias: one span per media and season.
     pub episodes: HashMap<String, Vec<EpisodeSpan>>,
+    /// For each book with a file, its files (any kind of media).
+    pub books: HashMap<String, Vec<BookFile>>,
+}
+
+/// A media that is a book's file, with how far the user read it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BookFile {
+    pub media: String,
+    /// Where the user stopped: a page, or a place the reader app chose.
+    pub progress: Option<u64>,
+    /// Its number of pages, when known.
+    pub pages: Option<u64>,
+    /// When the media last changed (Unix ms).
+    pub modified: i64,
 }
 
 /// The episodes of one media: `first` to `last` of `season` (one episode when equal).
