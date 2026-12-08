@@ -40,6 +40,7 @@ use crate::error::{Error, Result};
 use crate::library::LibraryApi;
 use crate::mirror::runtime::{Task, spawn};
 use crate::types::media::{FileEpisode, Media, MediaForUpdate};
+use rs_plugin_common_interfaces::RsFileType;
 use rs_plugin_common_interfaces::lookup::{RsLookupMatchType, SseLookupSearchEvent};
 use rs_plugin_common_interfaces::request::{
     RsGroupDownload, RsRequest, RsRequestFiles, RsRequestStatus,
@@ -225,6 +226,79 @@ pub struct SourceResult {
     pub action: SourceAction,
     download: RsGroupDownload,
     request: RsRequest,
+}
+
+/// What the viewer can show of a source found online ([`SourceResult::previews`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewKind {
+    Image,
+    Video,
+}
+
+/// A file of a source the viewer can show before it is added: a picture (its bytes
+/// through the server, [`Sources::preview_image`]), or a video (streamed,
+/// [`Sources::preview_url`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourcePreview {
+    /// Its address: unique among the result's previews.
+    pub id: String,
+    pub name: String,
+    pub kind: PreviewKind,
+    request: RsRequest,
+}
+
+impl SourceResult {
+    /// What the viewer can show of it, in order: the pictures and videos of a pack
+    /// (a book's pages, a gallery), or the result itself. Nothing for a book's file,
+    /// an archive, or a source of several files to choose from.
+    pub fn previews(&self) -> Vec<SourcePreview> {
+        let requests: Vec<&RsRequest> = if self.pack {
+            self.download.requests.iter().collect()
+        } else {
+            vec![&self.request]
+        };
+        requests.into_iter().filter_map(source_preview).collect()
+    }
+}
+
+fn source_preview(request: &RsRequest) -> Option<SourcePreview> {
+    if request.files.as_ref().is_some_and(|files| files.len() > 1) {
+        return None;
+    }
+    Some(SourcePreview {
+        id: request.url.clone(),
+        name: display_name(request),
+        kind: preview_kind(request)?,
+        request: request.clone(),
+    })
+}
+
+/// Whether a source is a picture or a video: its type, else its MIME type, else its
+/// name's extension.
+pub fn preview_kind(request: &RsRequest) -> Option<PreviewKind> {
+    match request.kind {
+        Some(RsFileType::Photo) => return Some(PreviewKind::Image),
+        Some(RsFileType::Video) => return Some(PreviewKind::Video),
+        Some(RsFileType::Other) | None => {}
+        Some(_) => return None,
+    }
+    if let Some(mime) = &request.mime {
+        if mime.starts_with("image/") {
+            return Some(PreviewKind::Image);
+        }
+        if mime.starts_with("video/") {
+            return Some(PreviewKind::Video);
+        }
+    }
+    let name = request.filename_or_extract_from_url()?.to_lowercase();
+    let extension = name.rsplit_once('.')?.1;
+    match extension {
+        "jpg" | "jpeg" | "png" | "webp" | "gif" | "avif" | "heic" | "bmp" => {
+            Some(PreviewKind::Image)
+        }
+        "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" => Some(PreviewKind::Video),
+        _ => None,
+    }
 }
 
 /// The results of one source.
@@ -693,6 +767,40 @@ impl Sources {
         };
         let task = spawn(self.shared.copy.runtime().as_ref(), Box::pin(future));
         lock(&self.shared.state).tasks.push(task);
+    }
+
+    /// A picture of a source, whole ([`PreviewKind::Image`]), through the server and
+    /// its plugins.
+    pub async fn preview_image(&self, preview: &SourcePreview) -> Result<Vec<u8>> {
+        self.api()?.process_request_bytes(&preview.request).await
+    }
+
+    /// A picture of a source, small: the source's thumbnail when it has one, else the
+    /// picture.
+    pub async fn preview_thumb(&self, preview: &SourcePreview) -> Result<Vec<u8>> {
+        let api = self.api()?;
+        if let Some(url) = &preview.request.thumbnail_url {
+            let thumb = RsRequest {
+                url: url.clone(),
+                mime: None,
+                filename: None,
+                ..preview.request.clone()
+            };
+            if let Ok(bytes) = api.process_request_bytes(&thumb).await {
+                return Ok(bytes);
+            }
+        }
+        api.process_request_bytes(&preview.request).await
+    }
+
+    /// The URL a player opens for a video of a source ([`PreviewKind::Video`]), even
+    /// for a title whose files are never played here (a book).
+    pub async fn preview_url(&self, preview: &SourcePreview) -> Result<String> {
+        let api = self.api()?;
+        match resolve_url(preview.request.clone(), &api, &self.shared.target).await? {
+            Playable_::Play(url) => Ok(url),
+            _ => Err(Error::malformed("This video can’t be previewed.", None)),
+        }
     }
 
     /// Puts a result back to Play and Add to Library (after a failure, or to leave
@@ -1518,6 +1626,15 @@ async fn resolve_playable(
     if !target.plays() {
         return Ok(Playable_::Add);
     }
+    resolve_url(request, api, target).await
+}
+
+/// [`resolve_playable`] whatever the title: a video previewed plays even for a book.
+async fn resolve_url(
+    request: RsRequest,
+    api: &LibraryApi,
+    target: &SourceTarget,
+) -> Result<Playable_> {
     let mut current = request;
     for pass in 0.. {
         let files = current.files.clone().unwrap_or_default();

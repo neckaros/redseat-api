@@ -6,8 +6,8 @@ use rs_plugin_common_interfaces::request::{RsGroupDownload, RsRequest, RsRequest
 use rs_plugin_common_interfaces::video::{RsAudio, RsResolution};
 
 use super::{
-    AudioTier, SourceAction, SourcesView, VideoTier, apply, audio_tiers, best_file, display_name,
-    file_episode, pack_for, sort_files, source_label, video_tier,
+    AudioTier, PreviewKind, SourceAction, SourcesView, VideoTier, apply, audio_tiers, best_file,
+    display_name, file_episode, pack_for, preview_kind, sort_files, source_label, video_tier,
 };
 use crate::app::sources::SourceTarget;
 
@@ -1076,4 +1076,59 @@ fn a_book_picks_its_largest_book_file() {
     let linked = pack_for(&pack, &book);
     assert_eq!(linked.infos.unwrap().book.as_deref(), Some("b"));
     assert!((linked.requests.iter()).all(|r| r.book.as_ref().map(|b| b.id.as_str()) == Some("b")));
+}
+
+#[test]
+fn a_pack_of_pages_and_a_video_can_be_previewed_not_a_book_s_file() {
+    use rs_plugin_common_interfaces::RsFileType;
+
+    assert_eq!(preview_kind(&request("p1.JPG")), Some(PreviewKind::Image));
+    assert_eq!(preview_kind(&request("film.mkv")), Some(PreviewKind::Video));
+    assert_eq!(preview_kind(&request("book.epub")), None);
+    let typed = RsRequest {
+        kind: Some(RsFileType::Video),
+        ..request("stream")
+    };
+    assert_eq!(preview_kind(&typed), Some(PreviewKind::Video));
+    let by_mime = RsRequest {
+        mime: Some("image/webp".into()),
+        ..request("page")
+    };
+    assert_eq!(preview_kind(&by_mime), Some(PreviewKind::Image));
+    let archive = RsRequest {
+        kind: Some(RsFileType::Archive),
+        ..request("pages.jpg")
+    };
+    assert_eq!(preview_kind(&archive), None, "its type wins");
+
+    let mut view = SourcesView::default();
+    let pages = RsGroupDownload {
+        group: true,
+        group_filename: Some("Chapter 1".into()),
+        requests: vec![request("p1.jpg"), request("notes.txt"), request("p2.jpg")],
+        ..Default::default()
+    };
+    let mut found = event("s", vec![request("film.mkv"), request("book.epub")], None);
+    found.downloads.push(pages);
+    apply(&mut view, found);
+    let results = &view.groups[0].results;
+    let previews = |name: &str| -> Vec<(String, PreviewKind)> {
+        let result = results.iter().find(|r| r.name == name).unwrap();
+        (result.previews().into_iter())
+            .map(|p| (p.name, p.kind))
+            .collect()
+    };
+    assert_eq!(
+        previews("Chapter 1"),
+        [
+            ("p1.jpg".to_owned(), PreviewKind::Image),
+            ("p2.jpg".to_owned(), PreviewKind::Image)
+        ],
+        "the pages, in order"
+    );
+    assert_eq!(
+        previews("film.mkv"),
+        [("film.mkv".to_owned(), PreviewKind::Video)]
+    );
+    assert!(previews("book.epub").is_empty());
 }
