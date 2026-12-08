@@ -369,9 +369,22 @@ impl Lookup {
         }
         self.shared.tell();
         let created = async {
-            // Its id is the source's: the server keeps it among its ids.
             let api = self.shared.api()?;
-            let book = api.create_book(&item, true, true, true).await?;
+            // A search gives a summary of the book; its source, asked by its id, gives
+            // all of it (its type, tags and people), as the web app adds it. The
+            // server answers with the library's book when it has it already.
+            let full = match RsIds::is_id(&item.item.id) {
+                true => api.get_book(&item.item.id).await.ok(),
+                false => None,
+            };
+            let book = match full {
+                Some(full) if !RsIds::is_id(&full.item.id) => full,
+                full => {
+                    let book = full.map_or_else(|| item.clone(), |full| completed(full, &item));
+                    // Its id is the source's: the server keeps it among its ids.
+                    api.create_book(&book, true, true, true).await?
+                }
+            };
             self.in_copy(&book.item.id).await;
             Ok::<_, Error>(book)
         }
@@ -413,6 +426,28 @@ impl Lookup {
             runtime.sleep(IN_COPY_STEP).await;
         }
     }
+}
+
+/// The book its source gave by id, with what only the search gave (a cover, its
+/// authors) when it lacks it.
+fn completed(
+    mut full: ItemWithRelations<Book>,
+    found: &ItemWithRelations<Book>,
+) -> ItemWithRelations<Book> {
+    let Some(found) = &found.relations else {
+        return full;
+    };
+    let relations = full.relations.get_or_insert_with(Default::default);
+    fn or_found<T: Clone>(field: &mut Option<Vec<T>>, found: &Option<Vec<T>>) {
+        if field.as_ref().is_none_or(Vec::is_empty) {
+            field.clone_from(found);
+        }
+    }
+    or_found(&mut relations.people_details, &found.people_details);
+    or_found(&mut relations.tags_details, &found.tags_details);
+    or_found(&mut relations.series_details, &found.series_details);
+    or_found(&mut relations.ext_images, &found.ext_images);
+    full
 }
 
 /// How long [`Lookup::add`] waits for the copy to have the book it created, and how

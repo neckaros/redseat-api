@@ -10,8 +10,10 @@ use crate::app::ServerCopy;
 use crate::mirror::MirrorOptions;
 use crate::mirror::tests::{FakeServer, TempDir, sample_library, server_api, until};
 use crate::transport::{Body, Method, Response};
-use crate::types::book::Book;
+use crate::types::book::{Book, BookType};
 use crate::types::person::Person;
+use crate::types::tag::Tag;
+use crate::types::{ItemWithRelations, Relations};
 
 /// A book found by a source.
 fn found(id: &str, name: &str, exact: bool, isbn13: Option<&str>) -> Value {
@@ -57,6 +59,41 @@ async fn finds_new_books_by_source_and_adds_one() {
     let fake = FakeServer::new(vec![library]);
     let server = Arc::downgrade(&fake);
     *fake.plugins.lock().unwrap() = Some(Arc::new(move |request: &crate::transport::Request| {
+        // A book asked by its source's id: all of it, its type and tags, no cover.
+        if request.method == Method::Get && request.path == "/libraries/lib/books/ol%3A2" {
+            let full = ItemWithRelations {
+                item: Book {
+                    id: "ol:2".into(),
+                    name: "Skyward".into(),
+                    kind: Some(BookType::Manga),
+                    isbn13: Some("9780000000002".into()),
+                    ..Default::default()
+                },
+                relations: Some(Relations {
+                    tags_details: Some(vec![Tag {
+                        id: "ext-space".into(),
+                        name: "Space".into(),
+                        parent: None,
+                        kind: None,
+                        alt: None,
+                        thumb: None,
+                        params: None,
+                        modified: 0,
+                        added: 0,
+                        generated: false,
+                        path: "/Space".into(),
+                        otherids: None,
+                    }]),
+                    ..Default::default()
+                }),
+            };
+            let full = serde_json::to_value(full).unwrap();
+            return Some(Ok(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: full.to_string().into_bytes(),
+            }));
+        }
         if request.method != Method::Post || request.path != "/libraries/lib/books" {
             return None;
         }
@@ -183,10 +220,18 @@ async fn finds_new_books_by_source_and_adds_one() {
     let Some(Body::Json(sent)) = &created[0].body else {
         panic!("a JSON body");
     };
+    // The book its source gave by id (its type, its tags), with the search's people
+    // and cover that it lacked.
     assert_eq!(sent["name"], "Skyward");
+    assert_eq!(sent["type"], "manga");
+    assert_eq!(sent["relations"]["tagsDetails"][0]["name"], "Space");
     assert_eq!(
         sent["relations"]["peopleDetails"][0]["name"],
         "Brandon Sanderson"
+    );
+    assert_eq!(
+        sent["relations"]["extImages"][0]["url"]["url"],
+        "https://covers.test/ol:2.jpg"
     );
     // The same book from another source (its ISBN) is the library's now.
     let other = (lookup.view().groups[1].results.iter())
