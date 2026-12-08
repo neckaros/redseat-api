@@ -379,3 +379,70 @@ fn plain(book: Book) -> ItemWithRelations<Book> {
         relations: None,
     }
 }
+
+#[test]
+fn a_manga_reads_right_to_left_by_its_type_or_its_series() {
+    use crate::types::book::BookType;
+    use crate::types::serie::SerieType;
+
+    use super::{ReadingDirection, reading_direction};
+
+    let book = |kind: Option<BookType>| Book {
+        name: "Vol. 1".into(),
+        kind,
+        ..Default::default()
+    };
+    let serie = |kind: SerieType, country: Option<&str>| Serie {
+        name: "A series".into(),
+        kind: Some(kind),
+        params: country.map(|country| serde_json::json!({ "country": country })),
+        ..Default::default()
+    };
+    let rtl = ReadingDirection::RightToLeft;
+    let ltr = ReadingDirection::LeftToRight;
+
+    // Its own type, when precise.
+    assert_eq!(reading_direction(&book(Some(BookType::Manga)), None), rtl);
+    assert_eq!(
+        reading_direction(&book(Some(BookType::Doujinshi)), None),
+        rtl
+    );
+    let manga = serie(SerieType::Manga, Some("JP"));
+    assert_eq!(
+        reading_direction(&book(Some(BookType::Comic)), Some(&manga)),
+        ltr
+    );
+    assert_eq!(reading_direction(&book(Some(BookType::Manhwa)), None), ltr);
+
+    // A generic book, another value or none: its series' type.
+    assert_eq!(
+        reading_direction(&book(Some(BookType::Book)), Some(&manga)),
+        rtl
+    );
+    let custom = book(Some(BookType::Custom("artist_cg".into())));
+    assert_eq!(reading_direction(&custom, Some(&manga)), rtl);
+    assert_eq!(reading_direction(&book(None), None), ltr);
+    // AniList types a manhwa "manga", with its country.
+    let manhwa = serie(SerieType::Manga, Some("KR"));
+    assert_eq!(reading_direction(&book(None), Some(&manhwa)), ltr);
+    let novel = serie(SerieType::Novel, Some("JP"));
+    assert_eq!(reading_direction(&book(None), Some(&novel)), ltr);
+}
+
+#[test]
+fn a_book_s_type_is_named_on_its_page_unless_generic() {
+    use crate::types::book::BookType;
+
+    use super::book_type_label;
+
+    assert_eq!(book_type_label(&BookType::Manga).as_deref(), Some("Manga"));
+    assert_eq!(
+        book_type_label(&BookType::LightNovel).as_deref(),
+        Some("Light novel")
+    );
+    assert_eq!(
+        book_type_label(&BookType::Custom("artist_cg".into())).as_deref(),
+        Some("Artist cg")
+    );
+    assert_eq!(book_type_label(&BookType::Book), None);
+}

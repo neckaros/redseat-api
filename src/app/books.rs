@@ -26,11 +26,11 @@ use std::collections::{HashMap, HashSet};
 use crate::error::Result;
 use crate::library::MediaItem;
 use crate::mirror::{BookFile, FileLinks};
-use crate::types::book::Book;
+use crate::types::book::{Book, BookType};
 use crate::types::library::LibraryType;
 use crate::types::media::{FileType, MediaQuery, RsSort, SqlOrder};
 use crate::types::person::{Person, PersonType};
-use crate::types::serie::Serie;
+use crate::types::serie::{Serie, SerieType};
 use crate::types::tag::Tag;
 use crate::types::{ItemWithRelations, Relations};
 
@@ -506,8 +506,65 @@ pub struct BookPage {
     pub files: Vec<BookFileRow>,
     /// The books of its series, in order, this one included.
     pub in_series: Vec<BookTile>,
-    /// Label and value rows: published, pages, language, ISBN...
+    /// Label and value rows: type, published, pages, language, ISBN...
     pub facts: Vec<(String, String)>,
+    /// Which way its pages turn, for an album read in the app.
+    pub direction: ReadingDirection,
+}
+
+/// Which way a book's pages turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadingDirection {
+    #[default]
+    LeftToRight,
+    /// A manga's: the next page is on the left.
+    RightToLeft,
+}
+
+/// Which way `book`'s pages turn: right to left for a manga or a doujinshi.
+///
+/// Its own type decides when it is precise. A generic `book`, another value or none
+/// (plugins often say "book" whatever it is) leaves it to its series' type: a manga
+/// or a doujinshi series, unless it comes from Korea, China or Taiwan (AniList types
+/// a manhwa `manga`, with its `country` in the series' params). Change the book's or
+/// its series' type to change it.
+pub fn reading_direction(book: &Book, serie: Option<&Serie>) -> ReadingDirection {
+    let right_to_left = match &book.kind {
+        Some(BookType::Manga | BookType::Doujinshi) => true,
+        Some(BookType::Comic | BookType::Manhwa | BookType::Manhua | BookType::LightNovel) => false,
+        Some(BookType::Book | BookType::Custom(_)) | None => serie.is_some_and(|serie| {
+            let country = (serie.params.as_ref())
+                .and_then(|params| params["country"].as_str())
+                .map(str::to_ascii_uppercase);
+            let from_mainland_asia = matches!(country.as_deref(), Some("KR" | "CN" | "TW"));
+            matches!(serie.kind, Some(SerieType::Manga | SerieType::Doujinshi))
+                && !from_mainland_asia
+        }),
+    };
+    if right_to_left {
+        ReadingDirection::RightToLeft
+    } else {
+        ReadingDirection::LeftToRight
+    }
+}
+
+/// A book's type for its page: "Manga", "Light novel"... `None` for a generic book.
+pub fn book_type_label(kind: &BookType) -> Option<String> {
+    let label = match kind {
+        BookType::Book => return None,
+        BookType::LightNovel => "Light novel",
+        BookType::Comic => "Comic",
+        BookType::Manga => "Manga",
+        BookType::Manhwa => "Manhwa",
+        BookType::Manhua => "Manhua",
+        BookType::Doujinshi => "Doujinshi",
+        BookType::Custom(value) => {
+            let value = value.replace('_', " ");
+            let mut chars = value.trim().chars();
+            return (chars.next()).map(|first| first.to_uppercase().chain(chars).collect());
+        }
+    };
+    Some(label.to_owned())
 }
 
 /// A book's series on its page.
@@ -620,6 +677,7 @@ pub fn book_page(
     let published = (book.airdate)
         .map(text::day)
         .or_else(|| book.year.map(|y| y.to_string()));
+    fact("Type", book.kind.as_ref().and_then(book_type_label));
     fact("Published", published);
     fact("Publisher", publisher(&book));
     fact("Pages", pages.map(text::thousands));
@@ -632,6 +690,7 @@ pub fn book_page(
         book.original.clone().filter(|o| *o != book.name),
     );
     fact("ISBN", book.isbn13.clone());
+    let direction = reading_direction(&book, series.as_ref().map(|s| &s.serie));
     BookPage {
         authors,
         series,
@@ -645,6 +704,7 @@ pub fn book_page(
         files: files.into_iter().map(BookFileRow::new).collect(),
         in_series,
         facts,
+        direction,
         book,
     }
 }

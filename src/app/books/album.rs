@@ -14,7 +14,7 @@ use crate::error::Result;
 use crate::mirror::Action;
 use crate::types::media::{FileType, Media, MediaFileQuery};
 
-use super::ServerCopy;
+use super::{ReadingDirection, ServerCopy};
 
 /// Pages read ahead of the one shown, and kept behind it, one at a time.
 const AHEAD: usize = 3;
@@ -43,6 +43,7 @@ pub struct AlbumReader {
     spread: bool,
     /// The book was read before or since it opened.
     read: bool,
+    direction: ReadingDirection,
 }
 
 impl AlbumReader {
@@ -56,7 +57,28 @@ impl AlbumReader {
             page,
             spread: false,
             read,
+            direction: ReadingDirection::LeftToRight,
         }
+    }
+
+    /// Which way its pages turn ([`super::reading_direction`], `BookPage::direction`).
+    pub fn direction(&self) -> ReadingDirection {
+        self.direction
+    }
+
+    pub fn set_direction(&mut self, direction: ReadingDirection) {
+        self.direction = direction;
+    }
+
+    /// The pages shown, from left to right on the screen: a manga's spread has its
+    /// next page on the left.
+    pub fn laid_out(&self) -> Vec<usize> {
+        let (first, last) = self.shown();
+        let mut pages: Vec<usize> = (first..=last).filter(|page| *page > 0).collect();
+        if self.direction == ReadingDirection::RightToLeft {
+            pages.reverse();
+        }
+        pages
     }
 
     pub fn pages(&self) -> usize {
@@ -201,9 +223,21 @@ fn not_connected() -> crate::Error {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_right_to_left_spread_has_its_next_page_on_the_left() {
+        let mut reader = AlbumReader::new(&album(5, Some(3)), false);
+        reader.set_spread(true);
+        assert_eq!(reader.laid_out(), vec![3, 4]);
+        reader.set_direction(ReadingDirection::RightToLeft);
+        assert_eq!(reader.laid_out(), vec![4, 3]);
+        assert_eq!(reader.label(), "3–4 / 5", "the label reads in page order");
+        reader.set_spread(false);
+        assert_eq!(reader.laid_out(), vec![3]);
+    }
+
     use crate::types::media::{FileType, Media};
 
-    use super::{AlbumReader, Turn, is_album};
+    use super::{AlbumReader, ReadingDirection, Turn, is_album};
 
     fn album(pages: usize, progress: Option<usize>) -> Media {
         Media {
