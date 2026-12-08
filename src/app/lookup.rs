@@ -370,6 +370,13 @@ impl Lookup {
         self.shared.tell();
         let created = async {
             let api = self.shared.api()?;
+            // Its names would go in clear, and the server matches people and tags by
+            // name: not in an encrypted library ([`super::books::BookAccess::lookup`]).
+            if api.is_encrypted() {
+                return Err(Error::transport(
+                    "Books found online can't be added to an encrypted library yet.",
+                ));
+            }
             // A search gives a summary of the book; its source, asked by its id, gives
             // all of it (its type, tags and people), as the web app adds it. The
             // server answers with the library's book when it has it already.

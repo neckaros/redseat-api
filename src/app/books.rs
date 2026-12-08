@@ -494,18 +494,24 @@ pub struct BookAccess {
     pub edit: bool,
     /// Add books to the library (the write role).
     pub add: bool,
+    /// Add books found in the sources ([`super::lookup`]): with `add`, not in an
+    /// encrypted library (their names would go in clear, and the server matches
+    /// people and tags by name).
+    pub lookup: bool,
 }
 
 pub fn book_access(library: &ServerLibraryForRead) -> BookAccess {
-    match &library.roles {
-        None => BookAccess {
-            edit: true,
-            add: true,
-        },
-        Some(roles) => BookAccess {
-            edit: roles.contains(&LibraryRole::Admin),
-            add: (roles.iter()).any(|r| matches!(r, LibraryRole::Admin | LibraryRole::Write)),
-        },
+    let (edit, add) = match &library.roles {
+        None => (true, true),
+        Some(roles) => (
+            roles.contains(&LibraryRole::Admin),
+            (roles.iter()).any(|r| matches!(r, LibraryRole::Admin | LibraryRole::Write)),
+        ),
+    };
+    BookAccess {
+        edit,
+        add,
+        lookup: add && !library.is_crypted(),
     }
 }
 

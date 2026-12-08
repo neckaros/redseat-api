@@ -556,6 +556,7 @@ fn a_book_is_changed_by_an_admin_and_added_with_the_write_role() {
     let all = BookAccess {
         edit: true,
         add: true,
+        lookup: true,
     };
     assert_eq!(with(None), all, "the server admin's");
     assert_eq!(with(Some(vec![LibraryRole::Admin])), all);
@@ -563,8 +564,15 @@ fn a_book_is_changed_by_an_admin_and_added_with_the_write_role() {
         with(Some(vec![LibraryRole::Write])),
         BookAccess {
             edit: false,
-            add: true
+            add: true,
+            lookup: true,
         }
     );
     assert_eq!(with(Some(vec![LibraryRole::Read])), BookAccess::default());
+    // An encrypted library adds no book found online: its names would go in clear.
+    let encrypted = book_access(&ServerLibraryForRead {
+        crypt: Some(true),
+        ..Default::default()
+    });
+    assert!(encrypted.add && !encrypted.lookup);
 }
