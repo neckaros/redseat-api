@@ -1,5 +1,5 @@
-//! Files of a movie or an episode found online by the library's sources (the server's
-//! plugins), as the gallery apps show them: "Find more sources".
+//! Files of a movie, an episode or a book found online by the library's sources (the
+//! server's plugins), as the gallery apps show them: "Find more sources".
 //!
 //! [`Sources`] runs a search ([`Sources::new`]) and holds what it found, grouped by
 //! source in the order they answer, each result with its name, size and quality
@@ -16,6 +16,10 @@
 //! for every source to answer, then try the results from best to worst
 //! ([`SourcesView::ranked`]) until one streams or is added; [`SourcesView::best_run`]
 //! says how it goes.
+//!
+//! A book's files are added, not played ([`SourceTarget::plays`]): Play asks to add
+//! them, and a source of several files picks the book's file (an EPUB, a PDF, a
+//! comic archive...), the largest first.
 //!
 //! The app reads [`Sources::view`] and reads it again when the listener is called.
 //! The rules, wording and tiers are the gallery's (`packages/core/src/utils/
@@ -35,11 +39,48 @@ use super::text;
 use crate::error::{Error, Result};
 use crate::library::LibraryApi;
 use crate::mirror::runtime::{Task, spawn};
-use crate::types::media::{FileEpisode, Media};
+use crate::types::media::{FileEpisode, Media, MediaForUpdate};
 use rs_plugin_common_interfaces::lookup::{RsLookupMatchType, SseLookupSearchEvent};
 use rs_plugin_common_interfaces::request::{
     RsGroupDownload, RsRequest, RsRequestFiles, RsRequestStatus,
 };
+
+/// What a search of sources finds files for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceTarget {
+    Movie(String),
+    Episode {
+        serie: String,
+        season: u32,
+        number: u32,
+    },
+    Book(String),
+}
+
+impl From<Playable> for SourceTarget {
+    fn from(playable: Playable) -> Self {
+        match playable {
+            Playable::Movie(movie) => SourceTarget::Movie(movie),
+            Playable::Episode {
+                serie,
+                season,
+                number,
+            } => SourceTarget::Episode {
+                serie,
+                season,
+                number,
+            },
+        }
+    }
+}
+
+impl SourceTarget {
+    /// Whether its files play from a source (a movie's, an episode's): a book's are
+    /// added to the library to be read.
+    pub fn plays(&self) -> bool {
+        !matches!(self, SourceTarget::Book(_))
+    }
+}
 
 /// A video's quality class, best first in the default order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -360,7 +401,7 @@ pub struct Sources {
 struct Shared {
     copy: ServerCopy,
     library: String,
-    target: Playable,
+    target: SourceTarget,
     listener: Arc<dyn Fn() + Send + Sync>,
     state: Mutex<State>,
     /// Told when the search ends and when a best run is cancelled or replaced: a run
@@ -430,19 +471,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Sources {
-    /// Searches the sources of `target`, a movie or an episode of `library`, at once.
-    /// `listener` is called on each change, on the copy's runtime.
+    /// Searches the sources of `target`, a movie, an episode or a book of `library`,
+    /// at once. `listener` is called on each change, on the copy's runtime.
     pub fn new(
         copy: ServerCopy,
         library: &str,
-        target: Playable,
+        target: impl Into<SourceTarget>,
         listener: impl Fn() + Send + Sync + 'static,
     ) -> Sources {
         let sources = Sources {
             shared: Arc::new(Shared {
                 copy,
                 library: library.to_owned(),
-                target,
+                target: target.into(),
                 listener: Arc::new(listener),
                 state: Mutex::default(),
                 best_signal: Arc::new(Notify::new()),
@@ -507,11 +548,15 @@ impl Sources {
                 let api = api.ok_or_else(not_connected)?;
                 let sources: Vec<String> = source.iter().cloned().collect();
                 let mut stream = match &target {
-                    Playable::Movie(movie) => {
+                    SourceTarget::Movie(movie) => {
                         api.search_movie_medias_stream(movie, None, &sources, page_key.as_deref())
                             .await?
                     }
-                    Playable::Episode {
+                    SourceTarget::Book(book) => {
+                        api.search_book_medias_stream(book, None, &sources, page_key.as_deref())
+                            .await?
+                    }
+                    SourceTarget::Episode {
                         serie,
                         season,
                         number,
@@ -848,7 +893,7 @@ fn is_current(shared: &Weak<Shared>, run: u64) -> bool {
 }
 
 /// Add Best's run (see [`Sources::add_best`]).
-async fn add_best(shared: Weak<Shared>, signal: Arc<Notify>, run: u64, target: Playable) {
+async fn add_best(shared: Weak<Shared>, signal: Arc<Notify>, run: u64, target: SourceTarget) {
     let Some((ranked, count)) = search_over(&shared, &signal, run).await else {
         return;
     };
@@ -1364,6 +1409,20 @@ fn file_episode(file: &RsRequestFiles) -> Option<(u32, u32)> {
     None
 }
 
+/// A book's file: an e-book, a PDF or a comic archive.
+fn is_book_file(file: &RsRequestFiles) -> bool {
+    let name = file.name.to_lowercase();
+    let by_name = [
+        ".epub", ".pdf", ".cbz", ".cbr", ".cb7", ".mobi", ".azw", ".azw3", ".fb2", ".djvu",
+    ]
+    .iter()
+    .any(|ext| name.ends_with(ext));
+    let by_mime = (file.mime.as_deref()).is_some_and(|mime| {
+        mime == "application/epub+zip" || mime == "application/pdf" || mime.contains("comicbook")
+    });
+    by_name || by_mime
+}
+
 fn is_video_file(file: &RsRequestFiles) -> bool {
     match &file.mime {
         Some(mime) => mime.starts_with("video/"),
@@ -1378,25 +1437,27 @@ fn is_video_file(file: &RsRequestFiles) -> bool {
     }
 }
 
-/// The files of a source, the episode's video first, then videos by size.
-pub fn sort_files(files: &[RsRequestFiles], target: &Playable) -> Vec<SourceFile> {
+/// The files of a source, the episode's video first, then videos by size; for a book,
+/// its files by size.
+pub fn sort_files(files: &[RsRequestFiles], target: &SourceTarget) -> Vec<SourceFile> {
     let episode = match target {
-        Playable::Episode { season, number, .. } => Some((*season, *number)),
-        Playable::Movie(_) => None,
+        SourceTarget::Episode { season, number, .. } => Some((*season, *number)),
+        SourceTarget::Movie(_) | SourceTarget::Book(_) => None,
+    };
+    let book = matches!(target, SourceTarget::Book(_));
+    let wanted = |file: &RsRequestFiles| match book {
+        true => is_book_file(file),
+        false => is_video_file(file),
     };
     let mut files: Vec<(usize, &RsRequestFiles, bool)> = (files.iter().enumerate())
         .map(|(ix, file)| {
-            let matches = episode.is_some() && file_episode(file) == episode && is_video_file(file);
+            let matches = (episode.is_some() && file_episode(file) == episode && wanted(file))
+                || (book && wanted(file));
             (ix, file, matches)
         })
         .collect();
     files.sort_by_key(|(ix, file, matches)| {
-        (
-            !matches,
-            !is_video_file(file),
-            std::cmp::Reverse(file.size),
-            *ix,
-        )
+        (!matches, !wanted(file), std::cmp::Reverse(file.size), *ix)
     });
     (files.into_iter())
         .map(|(_, file, matches)| {
@@ -1419,13 +1480,16 @@ pub fn sort_files(files: &[RsRequestFiles], target: &Playable) -> Vec<SourceFile
         .collect()
 }
 
-/// The file to use without asking: the episode's video, or a movie's main video.
-fn best_file(files: &[RsRequestFiles], target: &Playable) -> Option<String> {
+/// The file to use without asking: the episode's video, a movie's main video, or a
+/// book's largest file.
+fn best_file(files: &[RsRequestFiles], target: &SourceTarget) -> Option<String> {
     let sorted = sort_files(files, target);
     let first = sorted.first()?;
     match target {
-        Playable::Episode { .. } => first.matches.then(|| first.name.clone()),
-        Playable::Movie(_) => {
+        SourceTarget::Episode { .. } | SourceTarget::Book(_) => {
+            first.matches.then(|| first.name.clone())
+        }
+        SourceTarget::Movie(_) => {
             let file = files.iter().find(|f| f.name == first.name)?;
             is_video_file(file).then(|| first.name.clone())
         }
@@ -1448,8 +1512,12 @@ enum Playable_ {
 async fn resolve_playable(
     request: RsRequest,
     api: &LibraryApi,
-    target: &Playable,
+    target: &SourceTarget,
 ) -> Result<Playable_> {
+    // A book's file is read once in the library.
+    if !target.plays() {
+        return Ok(Playable_::Add);
+    }
     let mut current = request;
     for pass in 0.. {
         let files = current.files.clone().unwrap_or_default();
@@ -1497,7 +1565,7 @@ async fn resolve_playable(
 async fn add_request(
     api: &LibraryApi,
     request: RsRequest,
-    target: &Playable,
+    target: &SourceTarget,
 ) -> Result<SourceAction> {
     Ok(match resolve_add(api, request, target).await? {
         AddStep::Prepare(request) => {
@@ -1524,7 +1592,11 @@ enum AddStep {
 
 /// Checks a source and processes it when needed, its file picked: what adding it
 /// takes.
-async fn resolve_add(api: &LibraryApi, request: RsRequest, target: &Playable) -> Result<AddStep> {
+async fn resolve_add(
+    api: &LibraryApi,
+    request: RsRequest,
+    target: &SourceTarget,
+) -> Result<AddStep> {
     let chosen = request.selected_file.clone();
     let mut resolved = if request.permanent {
         request
@@ -1578,10 +1650,24 @@ async fn resolve_add(api: &LibraryApi, request: RsRequest, target: &Playable) ->
 }
 
 /// Has the server download a checked source into the library, joined to `target`.
-async fn save(api: &LibraryApi, request: &RsRequest, target: &Playable) -> Result<()> {
+async fn save(api: &LibraryApi, request: &RsRequest, target: &SourceTarget) -> Result<()> {
     let _: Media = match target {
-        Playable::Movie(movie) => api.add_searched_movie_media(movie, request).await?,
-        Playable::Episode {
+        SourceTarget::Movie(movie) => api.add_searched_movie_media(movie, request).await?,
+        SourceTarget::Book(book) => {
+            let mut request = request.clone();
+            link_to(&mut request, target);
+            let group = RsGroupDownload {
+                requests: vec![request],
+                infos: Some(MediaForUpdate {
+                    book: Some(book.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            api.download_medias(&group).await?;
+            return Ok(());
+        }
+        SourceTarget::Episode {
             serie,
             season,
             number,
@@ -1595,18 +1681,26 @@ async fn save(api: &LibraryApi, request: &RsRequest, target: &Playable) -> Resul
 
 /// Has a plugin prepare a request in the background. Once ready, the server downloads
 /// it into the library and links it to the title the request names (`target`).
-async fn prepare(api: &LibraryApi, mut request: RsRequest, target: &Playable) -> Result<()> {
+async fn prepare(api: &LibraryApi, mut request: RsRequest, target: &SourceTarget) -> Result<()> {
     link_to(&mut request, target);
     api.add_request(&request, None).await?;
     Ok(())
 }
 
-/// Names the title a request's file joins once the server downloads it: a movie, or
-/// an episode (its series as the album, with its season and number).
-fn link_to(request: &mut RsRequest, target: &Playable) {
+/// Names the title a request's file joins once the server downloads it: a movie, a
+/// book, or an episode (its series as the album, with its season and number).
+fn link_to(request: &mut RsRequest, target: &SourceTarget) {
     match target {
-        Playable::Movie(movie) => request.movie = Some(movie.clone()),
-        Playable::Episode {
+        SourceTarget::Movie(movie) => request.movie = Some(movie.clone()),
+        SourceTarget::Book(book) => {
+            request.book = Some(FileEpisode {
+                id: book.clone(),
+                season: None,
+                episode: None,
+                episode_to: None,
+            })
+        }
+        SourceTarget::Episode {
             serie,
             season,
             number,
@@ -1621,13 +1715,14 @@ fn link_to(request: &mut RsRequest, target: &Playable) {
     }
 }
 
-/// A pack added to a movie or an episode: every file linked to it.
-fn pack_for(download: &RsGroupDownload, target: &Playable) -> RsGroupDownload {
+/// A pack added to a movie, an episode or a book: every file linked to it.
+fn pack_for(download: &RsGroupDownload, target: &SourceTarget) -> RsGroupDownload {
     let mut group = download.clone();
     let mut infos = group.infos.take().unwrap_or_default();
     match target {
-        Playable::Movie(movie) => infos.movie = Some(movie.clone()),
-        Playable::Episode {
+        SourceTarget::Movie(movie) => infos.movie = Some(movie.clone()),
+        SourceTarget::Book(book) => infos.book = Some(book.clone()),
+        SourceTarget::Episode {
             serie,
             season,
             number,

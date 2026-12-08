@@ -355,7 +355,7 @@ impl Items {
             SyncKind::Medias => action.apply_media(self.medias.get_mut(&id)?),
             SyncKind::Movies => action.apply_movie(&mut self.movies.get_mut(&id)?.item, at),
             SyncKind::Episodes => action.apply_episode(self.episodes.get_mut(&id)?, at),
-            SyncKind::Books => action.apply_book(&mut self.books.get_mut(&id)?.item),
+            SyncKind::Books => action.apply_book(self.books.get_mut(&id)?),
             _ => None,
         };
         self.changed.insert((kind, id));
@@ -383,7 +383,7 @@ impl Items {
                 None => return,
             },
             (SyncKind::Books, undo) => match self.books.get_mut(&id) {
-                Some(book) => undo.undo_book(&mut book.item),
+                Some(book) => undo.undo_book(book),
                 None => return,
             },
             _ => return,
@@ -1005,6 +1005,18 @@ impl Inner {
             }
             Action::BookWatched { book, date } => {
                 api.set_book_watched(book, date.unwrap_or(0)).await?;
+            }
+            // The server's answer has the book's relations, but its event that follows
+            // has none: the copy keeps its own (`keep_relations`).
+            action @ (Action::BookAddTags { book, .. }
+            | Action::BookRemoveTags { book, .. }
+            | Action::BookAddPeople { book, .. }
+            | Action::BookRemovePeople { book, .. }
+            | Action::BookSerie { book, .. }) => {
+                let update = action.book_update().ok_or_else(|| {
+                    Error::transport(format!("cannot send a {} action", action.name()))
+                })?;
+                api.update_book(book, &update).await?;
             }
             action => {
                 let mut update = action.media_update().ok_or_else(|| {

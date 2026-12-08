@@ -446,3 +446,125 @@ fn a_book_s_type_is_named_on_its_page_unless_generic() {
     );
     assert_eq!(book_type_label(&BookType::Book), None);
 }
+
+#[test]
+fn a_books_page_has_chips_and_its_add_field_offers_what_it_lacks() {
+    use crate::app::details::{self, Names, RelationKind};
+    use crate::mirror::Action;
+
+    let mut item = book("two", 2);
+    item.serie_ref = Some("cinder".into());
+    item.volume = Some(2.);
+    let mut with_character = by(item, &["butcher"], &["fantasy"]);
+    with_character.relations.as_mut().unwrap().people_details = Some(vec![PersonWithRoles {
+        person: person("harry", "Harry Dresden"),
+        roles: Some(vec![PersonType::Character]),
+        ..Default::default()
+    }]);
+    let tags = [tag("fantasy", "Fantasy"), tag("crime", "Crime")];
+    let page = book_page(
+        with_character,
+        Vec::new(),
+        &tags,
+        people(),
+        vec![
+            serie("cinder", "The Cinder Spires"),
+            serie("dresden", "Dresden Files"),
+        ],
+        Vec::new(),
+        &links(&[]),
+    );
+    let chips: Vec<(RelationKind, &str, Option<&str>)> = (page.chips.iter())
+        .map(|c| (c.kind, c.name.as_str(), c.detail.as_deref()))
+        .collect();
+    assert_eq!(
+        chips,
+        [
+            (RelationKind::Person, "Harry Dresden", None),
+            (RelationKind::Person, "Jim Butcher", None),
+            (RelationKind::Serie, "The Cinder Spires", Some("Book 2")),
+            (RelationKind::Tag, "Fantasy", None),
+        ],
+        "its characters too, to remove them"
+    );
+
+    let names = Names::new(
+        people(),
+        tags.to_vec(),
+        vec![
+            serie("cinder", "The Cinder Spires"),
+            serie("dresden", "Dresden Files"),
+        ],
+        Vec::new(),
+        Vec::new(),
+    );
+    let offered = |typed: &str| -> Vec<String> {
+        (details::book_add_choices(typed, &names, &page.chips, 5).into_iter())
+            .map(|c| c.name)
+            .collect()
+    };
+    assert_eq!(
+        offered("dresden"),
+        ["Dresden Files"],
+        "Harry is on the book"
+    );
+    assert_eq!(offered("sand"), ["Brandon Sanderson"]);
+    assert_eq!(offered("c"), ["Crime"], "the Cinder Spires is its series");
+    assert!(offered(" ").is_empty());
+
+    assert_eq!(
+        details::book_add_action("two", RelationKind::Serie, "dresden"),
+        Some(Action::BookSerie {
+            book: "two".into(),
+            serie: Some("dresden".into()),
+            volume: None,
+        })
+    );
+    assert_eq!(
+        details::book_add_action("two", RelationKind::Movie, "m"),
+        None
+    );
+    let serie_chip = &page.chips[2];
+    assert_eq!(
+        details::book_remove_action("two", serie_chip),
+        Some(Action::BookSerie {
+            book: "two".into(),
+            serie: None,
+            volume: None,
+        })
+    );
+    assert_eq!(
+        details::book_remove_action("two", &page.chips[0]),
+        Some(Action::BookRemovePeople {
+            book: "two".into(),
+            people: vec!["harry".into()],
+        })
+    );
+}
+
+#[test]
+fn a_book_is_changed_by_an_admin_and_added_with_the_write_role() {
+    use super::{BookAccess, book_access};
+    use crate::types::library::{LibraryRole, ServerLibraryForRead};
+
+    let with = |roles: Option<Vec<LibraryRole>>| {
+        book_access(&ServerLibraryForRead {
+            roles,
+            ..Default::default()
+        })
+    };
+    let all = BookAccess {
+        edit: true,
+        add: true,
+    };
+    assert_eq!(with(None), all, "the server admin's");
+    assert_eq!(with(Some(vec![LibraryRole::Admin])), all);
+    assert_eq!(
+        with(Some(vec![LibraryRole::Write])),
+        BookAccess {
+            edit: false,
+            add: true
+        }
+    );
+    assert_eq!(with(Some(vec![LibraryRole::Read])), BookAccess::default());
+}

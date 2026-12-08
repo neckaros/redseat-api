@@ -27,6 +27,8 @@
 //! - [`sources`]: a movie's or an episode's files found online by the server's
 //!   plugins: grouped, ranked, played or added to the library, or the best one that
 //!   works played or added (Play Best, Add Best).
+//! - [`lookup`]: new titles found online by the library's metadata sources (books
+//!   for now), by source, and adding one with its tags, people and series.
 //! - [`convert`]: video conversions: the editor's fields, their checks and the
 //!   request they make, the grid's one-click qualities, saved presets, and (with
 //!   `mirror`) the server's conversions as they go.
@@ -50,6 +52,8 @@ pub mod details;
 pub mod downloads;
 pub mod filter;
 pub mod library_settings;
+#[cfg(feature = "mirror")]
+pub mod lookup;
 pub mod overview;
 #[cfg(feature = "mirror")]
 mod reveal;

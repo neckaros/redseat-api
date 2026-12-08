@@ -1,0 +1,198 @@
+//! The search of new titles, on a fake server.
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use super::{Lookup, LookupAdd, LookupKind};
+use crate::Error;
+use crate::app::ServerCopy;
+use crate::mirror::MirrorOptions;
+use crate::mirror::tests::{FakeServer, TempDir, sample_library, server_api, until};
+use crate::transport::{Body, Method, Response};
+use crate::types::book::Book;
+use crate::types::person::Person;
+
+/// A book found by a source.
+fn found(id: &str, name: &str, exact: bool, isbn13: Option<&str>) -> Value {
+    let book = Book {
+        id: id.into(),
+        name: name.into(),
+        year: Some(2012),
+        pages: Some(480),
+        isbn13: isbn13.map(str::to_owned),
+        ..Default::default()
+    };
+    let mut result = json!({
+        "metadata": {"book": book},
+        "relations": {
+            "peopleDetails": [Person {
+                id: "ext-sanderson".into(),
+                name: "Brandon Sanderson".into(),
+                ..Default::default()
+            }],
+            "extImages": [{"type": "poster", "url": {"url": format!("https://covers.test/{id}.jpg")}}],
+        },
+    });
+    if exact {
+        result["matchType"] = json!("exactText");
+    }
+    result
+}
+
+fn source(id: &str, name: &str, results: Vec<Value>, next: Option<&str>) -> Value {
+    let mut event = json!({"sourceId": id, "sourceName": name, "results": results});
+    if let Some(next) = next {
+        event["nextPageKey"] = json!(next);
+    }
+    event
+}
+
+#[tokio::test]
+async fn finds_new_books_by_source_and_adds_one() {
+    let dir = TempDir::new();
+    let mut library = sample_library("lib");
+    library.info["type"] = json!("books");
+    library.books[0]["isbn13"] = json!("9780000000001");
+    let fake = FakeServer::new(vec![library]);
+    let server = Arc::downgrade(&fake);
+    *fake.plugins.lock().unwrap() = Some(Arc::new(move |request: &crate::transport::Request| {
+        if request.method != Method::Post || request.path != "/libraries/lib/books" {
+            return None;
+        }
+        let Some(Body::Json(sent)) = &request.body else {
+            return None;
+        };
+        let mut created = sent.clone();
+        created["id"] = json!("new-book");
+        created["modified"] = json!(10_000);
+        created["added"] = json!(10_000);
+        // In the library: the next sync brings it to the copy.
+        let mut stored = created.clone();
+        stored.as_object_mut().unwrap().remove("relations");
+        server
+            .upgrade()?
+            .edit("lib", |library| library.books.push(stored));
+        Some(Ok(Response {
+            status: 200,
+            headers: Vec::new(),
+            body: created.to_string().into_bytes(),
+        }))
+    }));
+    *fake.search_events.lock().unwrap() = vec![
+        source(
+            "ol",
+            "open_library",
+            vec![
+                found("ol:1", "Skyward Companion", false, None),
+                found("ol:2", "Skyward", true, None),
+            ],
+            Some("page2"),
+        ),
+        source(
+            "gb",
+            "google_books",
+            vec![found("gb:1", "Owned", false, Some("9780000000001"))],
+            None,
+        ),
+    ];
+    let copy = ServerCopy::open(MirrorOptions::new(dir.0.join("mirror.db")), |_: &_| {})
+        .await
+        .unwrap();
+    let server = Arc::clone(&fake);
+    copy.connect(async move { Ok::<_, Error>(server_api(server)) });
+    until("the books in the copy", async || {
+        !copy.books("lib").await.unwrap_or_default().is_empty()
+    })
+    .await;
+
+    let lookup = Lookup::new(copy.clone(), "lib", LookupKind::Book, || {});
+    assert_eq!(lookup.view().summary, "", "nothing searched");
+    lookup.search("  skyward ");
+    until("searched", async || !lookup.view().searching).await;
+    let view = lookup.view();
+    assert_eq!(view.error, None);
+    assert_eq!(view.query, "skyward");
+    assert_eq!(view.summary, "3 results from 2 sources");
+    let open_library = &view.groups[0];
+    assert_eq!(open_library.name, "Open Library");
+    let titles: Vec<&str> = (open_library.results.iter())
+        .map(|r| r.title.as_str())
+        .collect();
+    assert_eq!(
+        titles,
+        ["Skyward", "Skyward Companion"],
+        "the exact one first"
+    );
+    let skyward = &open_library.results[0];
+    assert!(skyward.exact);
+    assert_eq!(skyward.subtitle, "Brandon Sanderson");
+    assert_eq!(skyward.meta, "2012 · 480 pages");
+    assert_eq!(
+        skyward.poster.as_ref().map(|p| p.url.as_str()),
+        Some("https://covers.test/ol:2.jpg")
+    );
+    assert_eq!(skyward.existing, None);
+    assert!(open_library.has_more);
+    let owned = &view.groups[1].results[0];
+    assert_eq!(owned.existing.as_deref(), Some("book"), "same ISBN");
+
+    // More of a source: what it had already stays once.
+    *fake.search_events.lock().unwrap() = vec![source(
+        "ol",
+        "open_library",
+        vec![
+            found("ol:2", "Skyward", true, None),
+            found("ol:3", "Starsight", false, None),
+        ],
+        None,
+    )];
+    lookup.more("ol");
+    until("more", async || {
+        let view = lookup.view();
+        !view.groups[0].loading_more && view.groups[0].results.len() == 3
+    })
+    .await;
+    assert!(!lookup.view().groups[0].has_more);
+
+    // Added with its people made, then opened: its new id.
+    let key = skyward.key.clone();
+    assert_eq!(lookup.add(&key).await.unwrap(), "new-book");
+    let book = copy.book("lib", "new-book").await.unwrap();
+    assert!(book.is_some(), "in the copy once added");
+    assert_eq!(
+        lookup.view().result(&key).unwrap().add,
+        LookupAdd::Added("new-book".into())
+    );
+    let created: Vec<_> = (fake.requests().into_iter())
+        .filter(|r| r.method == Method::Post && r.path == "/libraries/lib/books")
+        .collect();
+    assert_eq!(created.len(), 1);
+    let query = &created[0].query;
+    for upsert in ["upsertTags", "upsertPeople", "upsertSerie"] {
+        assert!(
+            query.iter().any(|(k, v)| k == upsert && v == "true"),
+            "{upsert} in {query:?}"
+        );
+    }
+    let Some(Body::Json(sent)) = &created[0].body else {
+        panic!("a JSON body");
+    };
+    assert_eq!(sent["name"], "Skyward");
+    assert_eq!(
+        sent["relations"]["peopleDetails"][0]["name"],
+        "Brandon Sanderson"
+    );
+    // Again, or one the library has: its id, not added again.
+    assert_eq!(lookup.add(&key).await.unwrap(), "new-book");
+    assert_eq!(lookup.add(&owned.key).await.unwrap(), "book");
+    let posts = (fake.requests().iter())
+        .filter(|r| r.method == Method::Post && r.path == "/libraries/lib/books")
+        .count();
+    assert_eq!(posts, 1);
+
+    // Nothing typed: back to nothing searched.
+    lookup.search(" ");
+    assert!(lookup.view().groups.is_empty());
+    assert!(!lookup.view().searching);
+}
