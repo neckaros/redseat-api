@@ -908,7 +908,7 @@ impl Inner {
         // A refresh page read before the server has the change must not undo it.
         let viewing = batch[0].action.is_viewing().then(|| self.viewing.begin());
         let result = match self.send(api, batch).await {
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Answers::default()),
             result => result,
         };
         let step = match result {
@@ -971,8 +971,9 @@ impl Inner {
         }
     }
 
-    /// Sends a batch ([`Self::next_batch`]): the server's answer for changes of medias.
-    async fn send(&self, api: &LibraryApi, batch: &[QueuedAction]) -> Result<Vec<Media>> {
+    /// Sends a batch ([`Self::next_batch`]): the server's answer for changes of medias
+    /// or of a book.
+    async fn send(&self, api: &LibraryApi, batch: &[QueuedAction]) -> Result<Answers> {
         let medias = || -> Vec<String> { batch.iter().map(|a| a.action.target().1).collect() };
         match &batch[0].action {
             Action::MediaDelete { .. } => {
@@ -1007,7 +1008,9 @@ impl Inner {
                 api.set_book_watched(book, date.unwrap_or(0)).await?;
             }
             // The server's answer has the book's relations, but its event that follows
-            // has none: the copy keeps its own (`keep_relations`).
+            // has none: the copy keeps its own (`keep_relations`). The answer is
+            // written before the action goes: a sync page read before it cannot
+            // undo the change.
             action @ (Action::BookAddTags { book, .. }
             | Action::BookRemoveTags { book, .. }
             | Action::BookAddPeople { book, .. }
@@ -1016,7 +1019,11 @@ impl Inner {
                 let update = action.book_update().ok_or_else(|| {
                     Error::transport(format!("cannot send a {} action", action.name()))
                 })?;
-                api.update_book(book, &update).await?;
+                let book = api.update_book(book, &update).await?;
+                return Ok(Answers {
+                    books: vec![book],
+                    ..Default::default()
+                });
             }
             action => {
                 let mut update = action.media_update().ok_or_else(|| {
@@ -1028,10 +1035,14 @@ impl Inner {
                 if let Some(description) = update.description.take() {
                     update.description = Some(self.text_to_send(api, description)?);
                 }
-                return api.update_medias(&medias(), &update).await;
+                let medias = api.update_medias(&medias(), &update).await?;
+                return Ok(Answers {
+                    medias,
+                    ..Default::default()
+                });
             }
         }
-        Ok(Vec::new())
+        Ok(Answers::default())
     }
 
     /// A name or a description as the server keeps it: encrypted with the library's
@@ -1047,12 +1058,45 @@ impl Inner {
     }
 
     /// Removes actions the server has: the medias it answered are written to the copy
-    /// (their relations as the copy has them), with the actions still waiting applied.
-    /// Their newer date keeps an older page of a sync from undoing the change.
-    async fn sent(&self, library: &str, ids: &[i64], answers: Vec<Media>) -> Result<()> {
+    /// (their relations as the copy has them), and the book it answered (with its
+    /// relations, the user's watched date as the copy has it), with the actions still
+    /// waiting applied. Their newer date keeps an older page of a sync from undoing
+    /// the change.
+    async fn sent(&self, library: &str, ids: &[i64], answers: Answers) -> Result<()> {
+        let Answers {
+            medias: answers,
+            books,
+        } = answers;
         let written = {
             let _write = self.viewing.write.lock().await;
             let mut changes = Changes::default();
+            if !books.is_empty() {
+                let wanted = books.iter().map(|b| b.item.id.clone()).collect();
+                let stored: HashMap<String, ItemWithRelations<Book>> = (self
+                    .stored::<ItemWithRelations<Book>>(library, SyncKind::Books, wanted)
+                    .await?
+                    .into_iter())
+                .map(|book| (book.item.id.clone(), book))
+                .collect();
+                for mut book in books {
+                    let id = book.item.id.clone();
+                    // The copy's watched date, and its relations if the answer has
+                    // none, without what the actions still waiting did.
+                    let from_copy = book.relations.is_none();
+                    if let Some(stored) = stored.get(&id) {
+                        book.item.watched = stored.item.watched;
+                        if from_copy {
+                            book.relations = stored.relations.clone();
+                        }
+                    }
+                    (self.queue).undo_waiting(library, SyncKind::Books, &id, ids, |undo| {
+                        if from_copy || matches!(undo, Undo::Watched(_)) {
+                            undo.undo_book(&mut book)
+                        }
+                    });
+                    changes.books.push(book);
+                }
+            }
             if !answers.is_empty() {
                 let wanted = answers.iter().map(|m| m.id.clone()).collect();
                 let stored: HashMap<String, MediaItem> = (self
@@ -1111,4 +1155,11 @@ impl Inner {
         };
         self.told(library, written).await
     }
+}
+
+/// What the server answered a batch: the medias changed, or the book.
+#[derive(Default)]
+struct Answers {
+    medias: Vec<Media>,
+    books: Vec<ItemWithRelations<Book>>,
 }

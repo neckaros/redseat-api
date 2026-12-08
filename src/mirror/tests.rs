@@ -2513,6 +2513,15 @@ async fn a_book_s_tags_people_and_series_change_in_the_copy_then_on_the_server()
         assert_eq!(stored["relations"]["tags"].as_array().unwrap().len(), 2);
         assert_eq!(stored["relations"]["people"][0]["id"], "alice");
     });
+    // The server's answer is in the copy, with its date: a sync page read before the
+    // change cannot undo it once its action is gone.
+    let mut answered = 0;
+    setup.fake.edit("lib", |library| {
+        answered = library.books[0]["modified"].as_u64().unwrap();
+    });
+    let copy = mirror.book(lib(), "book").await.unwrap().unwrap();
+    assert_eq!(copy.item.modified, answered, "the answer written");
+    assert_eq!(ids(&copy.relations.unwrap().tags), ["cats", "dogs"]);
 
     // The server's event after an update has no relations: the copy keeps its own,
     // with a change of the user's still waiting made again.
