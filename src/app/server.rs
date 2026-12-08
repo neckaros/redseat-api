@@ -24,6 +24,7 @@ use crate::mirror::{
 use crate::server::ServerApi;
 use crate::types::ItemWithRelations;
 use crate::types::book::Book;
+use crate::types::element_type::ElementType;
 use crate::types::episode::Episode;
 use crate::types::library::{LibraryType, ServerLibraryForRead};
 use crate::types::media::{MediaFileQuery, MediaQuery, RsSort, SqlOrder};
@@ -858,6 +859,21 @@ impl ServerCopy {
     pub async fn book(&self, library: &str, id: &str) -> Result<Option<ItemWithRelations<Book>>> {
         let items = self.shared.mirror.book(library, id).await?;
         Ok(self.reveal(library, items))
+    }
+
+    /// The user's rating of a movie, a show or a book (`kind` `Movie`, `Serie` or
+    /// `Book`), 1 to 10, from the copy: `None` when not rated (0 counts as not rated,
+    /// as for a media). Set it with [`Action::TitleRating`] ([`Self::queue`]).
+    pub async fn title_rating(
+        &self,
+        library: &str,
+        kind: &ElementType,
+        id: &str,
+    ) -> Result<Option<u8>> {
+        let rating = self.shared.mirror.title_rating(library, kind, id).await?;
+        Ok(rating
+            .map(|r| r.round().clamp(0., 10.) as u8)
+            .filter(|r| *r > 0))
     }
 
     // --- The user's changes (the mirror's action queue)

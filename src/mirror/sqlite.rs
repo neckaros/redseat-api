@@ -17,7 +17,7 @@ use serde::Serialize;
 use super::actions::{ActionStatus, QueuedAction};
 use super::store::{
     BookFile, Changes, EpisodeSpan, FileLinks, ItemIds, MirrorStore, SyncKind, SyncState,
-    ThumbRecord, Written,
+    ThumbRecord, TitleRating, Written,
 };
 use crate::client::now_ms;
 use crate::error::{Error, Result};
@@ -108,6 +108,12 @@ const MIGRATIONS: &[&str] = &[
         created INTEGER NOT NULL, attempted INTEGER, error TEXT, undo TEXT);
     CREATE INDEX actions_library ON actions(library);
     ",
+    // 4: the user's ratings of movies, shows and books (`TitleRating`), by key
+    // (`movie:<id>`...).
+    "
+    CREATE TABLE ratings (library TEXT NOT NULL, id TEXT NOT NULL, name TEXT,
+        modified INTEGER NOT NULL, gen INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (library, id));
+    ",
 ];
 
 const MEDIA_LINK_TABLES: [&str; 5] = [
@@ -132,6 +138,7 @@ fn table(kind: SyncKind) -> Option<&'static str> {
         SyncKind::Episodes => "episodes",
         SyncKind::Books => "books",
         SyncKind::Medias => "medias",
+        SyncKind::Ratings => "ratings",
         SyncKind::Deleted => return None,
     })
 }
@@ -621,21 +628,52 @@ fn apply_changes(
         let done = write_media(tx, library, generation, media)?;
         note(&mut written, SyncKind::Medias, &media.item.id, done);
     }
+    for rating in &changes.ratings {
+        let done = upsert(
+            tx,
+            "ratings",
+            library,
+            generation,
+            Row {
+                id: &rating.id,
+                name: None,
+                modified: rating.modified,
+                data: to_json(rating)?,
+                extra: Vec::new(),
+            },
+        )?;
+        note(&mut written, SyncKind::Ratings, &rating.id, done);
+        note_rated(&mut written, &rating.id, done);
+    }
     for removal in &changes.removed {
         if remove(tx, library, removal.kind, &removal.id, removal.date)? {
             written.entry(removal.kind).or_default().merge(ItemIds {
                 removed: [removal.id.clone()].into(),
                 ..ItemIds::default()
             });
+            if removal.kind == SyncKind::Ratings {
+                note_rated(&mut written, &removal.id, Upsert::Updated);
+            }
         }
     }
     written.retain(|_, ids| !ids.is_empty());
     Ok(written)
 }
 
+/// A rating written (`upsert`) or removed changes its movie, show or book for whoever
+/// shows it: noted as an update of it too.
+fn note_rated(written: &mut Written, key: &str, upsert: Upsert) {
+    if matches!(upsert, Upsert::Kept) {
+        return;
+    }
+    if let Some((kind, title)) = TitleRating::parse_key(key) {
+        note(written, kind, title, Upsert::Updated);
+    }
+}
+
 fn remove_library_data(tx: &Transaction<'_>, library: &str) -> rusqlite::Result<()> {
     let tables = [
-        "medias", "tags", "people", "series", "movies", "episodes", "books",
+        "medias", "tags", "people", "series", "movies", "episodes", "books", "ratings",
     ];
     for table in tables.iter().chain(MEDIA_LINK_TABLES.iter()) {
         tx.execute(

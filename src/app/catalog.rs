@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use crate::library::MediaItem;
 use crate::mirror::FileLinks;
 use crate::types::ItemWithRelations;
+use crate::types::element_type::ElementType;
 use crate::types::episode::Episode;
 use crate::types::media::FileType;
 use crate::types::movie::Movie;
@@ -818,6 +819,8 @@ pub struct MoviePage {
     pub meta: String,
     /// Its IMDb rating, "7.8", for a chip beside the meta line.
     pub imdb: Option<String>,
+    /// The user's rating, 1 to 10 ([`ServerCopy::title_rating`]).
+    pub rating: Option<u8>,
     pub genres: Vec<String>,
     pub watched: bool,
     pub progress: Option<f32>,
@@ -841,6 +844,8 @@ pub struct ShowPage {
     pub meta: String,
     /// Its IMDb rating, "9.5", for a chip beside the meta line.
     pub imdb: Option<String>,
+    /// The user's rating, 1 to 10 ([`ServerCopy::title_rating`]).
+    pub rating: Option<u8>,
     pub genres: Vec<String>,
     /// Its seasons in order, specials last.
     pub seasons: Vec<Season>,
@@ -967,6 +972,7 @@ pub fn movie_page(
     );
     MoviePage {
         meta,
+        rating: None,
         imdb: imdb(movie.imdb_rating.filter(|r| *r > 0.)),
         genres,
         watched: is_watched(movie.watched),
@@ -1056,6 +1062,7 @@ pub fn show_page(
     fact("Trakt", rating(serie.trakt_rating, serie.trakt_votes));
     ShowPage {
         meta: catalog.meta(entry),
+        rating: None,
         imdb: imdb(serie.imdb_rating.filter(|r| *r > 0.)),
         genres: catalog.genre_names_all(entry),
         play: catalog.show_play(entry),
@@ -1341,7 +1348,13 @@ impl ServerCopy {
         let files = self
             .files(library, &Playable::Movie(movie.to_owned()))
             .await?;
-        Ok(Some(movie_page(found, &tags, files, now_ms())))
+        let rating = self
+            .title_rating(library, &ElementType::Movie, movie)
+            .await?;
+        Ok(Some(MoviePage {
+            rating,
+            ..movie_page(found, &tags, files, now_ms())
+        }))
     }
 
     /// A show's page, from the copy. `None` when the copy does not have it.
@@ -1352,7 +1365,13 @@ impl ServerCopy {
         let tags = self.tags(library).await?;
         let episodes = self.episodes(library, Some(serie)).await?;
         let links = self.mirror().file_links(library).await?;
-        Ok(Some(show_page(found, episodes, &tags, links, now_ms())))
+        let rating = self
+            .title_rating(library, &ElementType::Serie, serie)
+            .await?;
+        Ok(Some(ShowPage {
+            rating,
+            ..show_page(found, episodes, &tags, links, now_ms())
+        }))
     }
 
     /// The video files of a movie or an episode, by name, from the copy: the first

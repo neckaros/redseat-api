@@ -7,9 +7,10 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::store::{Changes, SyncKind};
+use super::store::{Changes, SyncKind, TitleRating};
 use crate::library::MediaItem;
 use crate::types::book::{Book, BookForUpdate};
+use crate::types::element_type::ElementType;
 use crate::types::episode::Episode;
 use crate::types::media::{FileEpisode, MediaForUpdate, MediaItemReference};
 use crate::types::movie::Movie;
@@ -134,6 +135,14 @@ pub enum Action {
         serie: Option<String>,
         volume: Option<f64>,
     },
+    /// The user's rating of a movie, a show or a book (`kind` `Movie`, `Serie` or
+    /// `Book`), 0 to 10. A media's is [`Action::MediaRating`].
+    #[serde(rename = "title.rating")]
+    TitleRating {
+        kind: ElementType,
+        id: String,
+        rating: u16,
+    },
 }
 
 /// Where an action stands.
@@ -238,6 +247,7 @@ impl Action {
             Action::BookAddPeople { .. } => "book.addPeople",
             Action::BookRemovePeople { .. } => "book.removePeople",
             Action::BookSerie { .. } => "book.serie",
+            Action::TitleRating { .. } => "title.rating",
         }
     }
 
@@ -283,6 +293,7 @@ impl Action {
             | Action::BookAddPeople { book, .. }
             | Action::BookRemovePeople { book, .. }
             | Action::BookSerie { book, .. } => (SyncKind::Books, book.clone()),
+            Action::TitleRating { kind, id, .. } => (SyncKind::Ratings, TitleRating::key(kind, id)),
         }
     }
 
@@ -359,6 +370,15 @@ impl Action {
                 "Remove book from its series"
             }
             .to_owned(),
+            Action::TitleRating { kind, rating, .. } => {
+                let title = match kind {
+                    ElementType::Movie => "movie",
+                    ElementType::Serie => "show",
+                    ElementType::Book => "book",
+                    _ => "item",
+                };
+                format!("Rate {title} {rating}/10")
+            }
         }
     }
 
@@ -401,7 +421,8 @@ impl Action {
             | Action::MovieProgress { .. }
             | Action::EpisodeWatched { .. }
             | Action::EpisodeProgress { .. }
-            | Action::BookWatched { .. } => self.field() == older.field(),
+            | Action::BookWatched { .. }
+            | Action::TitleRating { .. } => self.field() == older.field(),
             _ => false,
         }
     }
@@ -685,6 +706,33 @@ impl Action {
         }
     }
 
+    /// Sets a title's rating as the action does, like [`Self::apply_movie`].
+    pub(super) fn apply_rating(&self, stored: &mut TitleRating) -> Option<Undo> {
+        match self {
+            Action::TitleRating { rating, .. } => Some(Undo::Rating(Some(std::mem::replace(
+                &mut stored.rating,
+                f64::from(*rating),
+            ) as f32))),
+            _ => None,
+        }
+    }
+
+    /// The rating a [`Action::TitleRating`] makes, for a title the copy has none of
+    /// (the server has none, or the copy has not read it yet): undone, it goes
+    /// ([`Undo::Rating`] `None`).
+    pub(super) fn new_rating(&self) -> Option<TitleRating> {
+        match self {
+            Action::TitleRating { kind, id, rating } => Some(TitleRating {
+                id: TitleRating::key(kind, id),
+                kind: kind.clone(),
+                title: id.clone(),
+                rating: f64::from(*rating),
+                modified: 0,
+            }),
+            _ => None,
+        }
+    }
+
     /// Changes an episode as the action does, like [`Self::apply_movie`].
     pub(super) fn apply_episode(&self, episode: &mut Episode, at: i64) -> Option<Undo> {
         match self {
@@ -964,6 +1012,9 @@ pub(super) fn rebase<'a>(
             SyncKind::Books => (changes.books.iter_mut())
                 .find(|b| b.item.id == id)
                 .and_then(|book| queued.action.apply_book(book)),
+            SyncKind::Ratings => (changes.ratings.iter_mut())
+                .find(|r| r.id == id)
+                .and_then(|rating| queued.action.apply_rating(rating)),
             _ => None,
         };
         if let Some(undo) = undo {

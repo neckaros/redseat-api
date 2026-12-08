@@ -4,7 +4,9 @@
 
 use std::sync::Arc;
 
-use super::store::{Changes, ItemIds, Removal, SyncKind, SyncState, ThumbRecord, Written};
+use super::store::{
+    Changes, ItemIds, Removal, SyncKind, SyncState, ThumbRecord, TitleRating, Written,
+};
 use super::{Inner, LibrarySyncState, MirrorEvent, OVERLAP_MS, PAGE_SIZE, SyncProgress};
 use crate::client::now_ms;
 use crate::error::{Error, Result};
@@ -15,7 +17,7 @@ use crate::types::book::BookQuery;
 use crate::types::deleted::DeletedQuery;
 use crate::types::element_type::ElementType;
 use crate::types::episode::EpisodeQuery;
-use crate::types::library::LibrarySocketMessage;
+use crate::types::library::{LibrarySocketMessage, LibraryType};
 use crate::types::media::{Media, MediaQuery, RsSort, SqlOrder};
 use crate::types::movie::MovieQuery;
 use crate::types::person::PeopleQuery;
@@ -231,10 +233,36 @@ pub(super) async fn fetch_page(
                 },
             }
         }
+        SyncKind::Ratings => {
+            // All at once (the server pages them not): a second page, the same,
+            // ends the scan. Only those of movies, shows and books are kept.
+            let ratings = api.get_ratings(after, None).await?;
+            Page {
+                len: ratings.len(),
+                ids: (ratings.iter())
+                    .map(|r| TitleRating::key(&r.kind, &r.ref_id))
+                    .collect(),
+                max: ratings.iter().map(|r| r.modified).max().unwrap_or(0),
+                changes: Changes {
+                    ratings: (ratings.into_iter())
+                        .filter_map(TitleRating::from_server)
+                        .collect(),
+                    ..Default::default()
+                },
+            }
+        }
         SyncKind::Medias => {
             return Err(Error::transport("medias are not synced by offset"));
         }
     })
+}
+
+/// Whether a library has titles the user rates: movies, shows or books.
+fn has_rated_titles(api: &LibraryApi) -> bool {
+    matches!(
+        api.library().kind,
+        LibraryType::Movies | LibraryType::Shows | LibraryType::Books
+    )
 }
 
 impl Inner {
@@ -294,14 +322,42 @@ impl Inner {
         if kind == SyncKind::Medias {
             self.forget_thumbs(library, removed.clone()).await?;
         }
+        let mut changes = Written::new();
+        for key in &removed {
+            // A rating's movie, show or book changes too (see the store's writes).
+            if let Some((title_kind, title)) = TitleRating::parse_key(key) {
+                (changes.entry(title_kind).or_default().updated).insert(title.to_owned());
+            }
+        }
         let ids = ItemIds {
             removed: removed.into_iter().collect(),
             ..ItemIds::default()
         };
+        changes.insert(kind, ids);
         self.emit(MirrorEvent::Changed {
             library: library.to_owned(),
-            changes: [(kind, ids)].into(),
+            changes,
         });
+        Ok(())
+    }
+
+    /// Stamps the ratings the actions waiting or failed make, so the sweep keeps them:
+    /// the server does not list a rating of a title it has none of yet.
+    async fn keep_unsent_ratings(&self, library: &str, generation: i64) -> Result<()> {
+        let keys = self.queue.rated(library);
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let _write = self.viewing.write.lock().await;
+        let ratings = (self.stored::<TitleRating>(library, SyncKind::Ratings, keys)).await?;
+        if !ratings.is_empty() {
+            // The same rows again: only stamped.
+            let changes = Changes {
+                ratings,
+                ..Default::default()
+            };
+            self.store.apply(library, generation, changes).await?;
+        }
         Ok(())
     }
 
@@ -323,6 +379,7 @@ impl Inner {
         for kind in SyncKind::ALL {
             match kind {
                 SyncKind::Medias => self.sync_medias(api, &mut state).await?,
+                SyncKind::Ratings if !has_rated_titles(api) => {}
                 _ => self.sync_list(api, kind, &mut state).await?,
             }
         }
@@ -390,6 +447,9 @@ impl Inner {
                 offset += len as u32 - PAGE_OVERLAP;
             }
         };
+        if full && kind == SyncKind::Ratings {
+            self.keep_unsent_ratings(library, state.generation).await?;
+        }
         if full && kind != SyncKind::Deleted {
             self.sweep(library, kind, state.generation).await?;
         }
@@ -637,6 +697,19 @@ impl Inner {
                     Changes {
                         books: kept.into_iter().map(|b| b.book).collect(),
                         removed,
+                        ..Default::default()
+                    },
+                )
+            }
+            // The user's own (the server tells each user theirs).
+            ServerEvent::MediaRating(message) => {
+                let Some(rating) = TitleRating::from_server(message.rating) else {
+                    return Ok(());
+                };
+                (
+                    message.library,
+                    Changes {
+                        ratings: vec![rating],
                         ..Default::default()
                     },
                 )

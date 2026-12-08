@@ -27,6 +27,7 @@ use crate::error::Result;
 use crate::library::MediaItem;
 use crate::mirror::{BookFile, FileLinks};
 use crate::types::book::{Book, BookType};
+use crate::types::element_type::ElementType;
 use crate::types::library::{LibraryRole, LibraryType, ServerLibraryForRead};
 use crate::types::media::{FileType, MediaQuery, RsSort, SqlOrder};
 use crate::types::person::{Person, PersonType};
@@ -528,6 +529,8 @@ pub struct BookPage {
     /// Its description, in paragraphs.
     pub overview: Vec<String>,
     pub read: bool,
+    /// The user's rating, 1 to 10 ([`ServerCopy::title_rating`]).
+    pub rating: Option<u8>,
     /// How far the user is, from 0 to 1, while reading it.
     pub progress: Option<f32>,
     /// "Page 42 of 310" while reading it, when its file has pages.
@@ -754,6 +757,7 @@ pub fn book_page(
     }));
     BookPage {
         chips,
+        rating: None,
         authors,
         series,
         meta: meta.join(" · "),
@@ -963,9 +967,11 @@ impl ServerCopy {
         let series = self.series_items(library).await?;
         let files = self.book_files(library, book).await?;
         let links = self.mirror().file_links(library).await?;
-        Ok(Some(book_page(
-            found, others, &tags, people, series, files, &links,
-        )))
+        let rating = self.title_rating(library, &ElementType::Book, book).await?;
+        Ok(Some(BookPage {
+            rating,
+            ..book_page(found, others, &tags, people, series, files, &links)
+        }))
     }
 
     /// The files of a book, from the copy, the last added first: Read opens the
