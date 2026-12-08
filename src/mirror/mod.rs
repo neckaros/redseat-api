@@ -82,7 +82,7 @@ use crate::types::episode::Episode;
 use crate::types::external_images::ImageType;
 use crate::types::image::{ImageRequestOptions, ImageSize};
 use crate::types::library::{LibraryStatusMessage, ServerLibraryForRead};
-use crate::types::media::{ConvertMessage, Media, MediaQuery};
+use crate::types::media::{ConvertMessage, Media, MediaQuery, UploadProgressMessage};
 use crate::types::movie::Movie;
 use crate::types::person::Person;
 use crate::types::serie::Serie;
@@ -211,6 +211,10 @@ pub enum MirrorEvent {
     /// told it: the copy keeps nothing of it. See
     /// [`app::convert`](crate::app::convert) (feature `app`).
     Convert(Box<ConvertMessage>),
+    /// A file the server adds to a library moved on (downloaded, written, analyzed,
+    /// added, a duplicate, failed), as the server told it: the copy keeps nothing of
+    /// it. See [`app::uploads`](crate::app::uploads) (feature `app`).
+    Upload(Box<UploadProgressMessage>),
     /// A `library-status` message of the server (a library being deleted, its files
     /// encrypted again, a refresh under way), as told: the copy keeps nothing of it.
     /// See [`app::library_settings`](crate::app::library_settings) (feature `app`).
@@ -1399,6 +1403,9 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
                                 // Not the copy's: handed to whoever follows them.
                                 Ok(ServerEvent::ConvertProgress(message)) => {
                                     inner.emit(MirrorEvent::Convert(Box::new(message)));
+                                }
+                                Ok(ServerEvent::UploadProgress(message)) => {
+                                    inner.emit(MirrorEvent::Upload(Box::new(message)));
                                 }
                                 Ok(ServerEvent::LibraryStatus(message)) => {
                                     inner.emit(MirrorEvent::LibraryStatus(message));

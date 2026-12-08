@@ -32,6 +32,8 @@
 //! - [`convert`]: video conversions: the editor's fields, their checks and the
 //!   request they make, the grid's one-click qualities, saved presets, and (with
 //!   `mirror`) the server's conversions as they go.
+//! - [`uploads`]: the files the server adds to its libraries as they go: downloaded
+//!   from a link or a source, or sent by a device.
 //!
 //! The state is read, not pushed: an app reads what it shows, and reads it again when
 //! a [`Change`] says it changed. That fits every UI: an Exact source observes a topic,
@@ -64,6 +66,8 @@ pub mod sources;
 pub mod text;
 mod tokens;
 pub mod tracks;
+#[cfg(feature = "mirror")]
+pub mod uploads;
 
 #[cfg(feature = "mirror")]
 pub use crate::mirror::{

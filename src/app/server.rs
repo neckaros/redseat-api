@@ -1181,10 +1181,11 @@ async fn follow(
                 libraries.entry(library).or_default();
             }
             Ok(MirrorEvent::Libraries | MirrorEvent::Connection(_)) => server = true,
-            // Not the copy's: `convert::Conversions` and a library's settings follow
-            // them.
+            // Not the copy's: `convert::Conversions`, `uploads::Uploads` and a
+            // library's settings follow them.
             Ok(
                 MirrorEvent::Convert(_)
+                | MirrorEvent::Upload(_)
                 | MirrorEvent::LibraryStatus(_)
                 | MirrorEvent::EmbeddingProgress(_),
             ) => continue,
