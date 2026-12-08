@@ -1,6 +1,7 @@
 //! The search of new titles, on a fake server.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -92,6 +93,14 @@ async fn finds_new_books_by_source_and_adds_one() {
                 status: 200,
                 headers: Vec::new(),
                 body: full.to_string().into_bytes(),
+            }));
+        }
+        // Another book asked by id: its source has nothing more.
+        if request.method == Method::Get && request.path.starts_with("/libraries/lib/books/") {
+            return Some(Ok(Response {
+                status: 404,
+                headers: Vec::new(),
+                body: b"{}".to_vec(),
             }));
         }
         if request.method != Method::Post || request.path != "/libraries/lib/books" {
@@ -282,6 +291,28 @@ async fn finds_new_books_by_source_and_adds_one() {
         .filter(|r| r.method == Method::Post && r.path == "/libraries/lib/books")
         .count();
     assert_eq!(posts, 1);
+
+    // An add given up on (its view closed) is no longer under way: the next add of
+    // its book goes on, and it is created once.
+    let starsight = (lookup.view().groups[0].results.iter())
+        .find(|result| result.title == "Starsight")
+        .map(|result| result.key.clone())
+        .unwrap();
+    assert!(
+        futures_util::FutureExt::now_or_never(lookup.add(&starsight)).is_none(),
+        "under way"
+    );
+    assert_ne!(
+        lookup.view().result(&starsight).unwrap().add,
+        LookupAdd::Adding
+    );
+    let again = tokio::time::timeout(Duration::from_secs(10), lookup.add(&starsight));
+    let added = again.await.expect("not waiting for the add given up on");
+    assert_eq!(added.unwrap(), "new-book");
+    let posts = (fake.requests().iter())
+        .filter(|r| r.method == Method::Post && r.path == "/libraries/lib/books")
+        .count();
+    assert_eq!(posts, 2, "Starsight, once");
 
     // Nothing typed: back to nothing searched.
     lookup.search(" ");

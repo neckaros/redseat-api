@@ -383,8 +383,20 @@ impl Lookup {
             if let Some(started) = started {
                 break started;
             }
+            // Dropped while waiting: its result is no longer being added.
+            let _waiting = UnderWay {
+                shared: &self.shared,
+                key,
+                ids: None,
+            };
             self.shared.tell();
             ended.await;
+        };
+        // Dropped before it ends: the book is free for another add.
+        let under_way = UnderWay {
+            shared: &self.shared,
+            key,
+            ids: Some(ids.clone()),
         };
         self.shared.tell();
         let created = async {
@@ -405,6 +417,10 @@ impl Lookup {
                     api.create_book(&book, true, true, true).await?
                 }
             };
+            // The library has it now, before the copy does: the same book from another
+            // source, on this page or the next ones, opens it instead of adding it
+            // again, even if this add is given up on while it waits for the copy.
+            self.owns(&ids, &book);
             self.in_copy(&book.item.id).await;
             Ok::<_, Error>(book)
         }
@@ -414,26 +430,26 @@ impl Lookup {
             Err(error) => LookupAdd::Failed(error.to_string()),
         };
         let mut state = lock(&self.shared.state);
-        if let Some(ix) = state.adding.iter().position(|other| *other == ids) {
-            state.adding.swap_remove(ix);
-        }
-        if let Ok(book) = &created {
-            // The library has it now: the same book from another source, on this page
-            // or the next ones, opens it instead of adding it again.
-            let mut ids = ids;
-            ids.extend(external_ids(&book.item));
-            if !ids.is_empty() {
-                state.view.mark_existing(&book.item.id, &ids);
-                state.owned.push((book.item.id.clone(), ids));
-            }
-        }
         if let Some(result) = state.view.result_mut(key) {
             result.add = outcome;
         }
         drop(state);
-        self.shared.added.notify_waiters();
-        self.shared.tell();
+        // An add waiting for this one goes on.
+        drop(under_way);
         created.map(|book| book.item.id)
+    }
+
+    /// The library has `book`, found with `ids`: the results naming one of its ids are
+    /// its.
+    fn owns(&self, ids: &HashSet<String>, book: &ItemWithRelations<Book>) {
+        let mut ids = ids.clone();
+        ids.extend(external_ids(&book.item));
+        if ids.is_empty() {
+            return;
+        }
+        let mut state = lock(&self.shared.state);
+        state.view.mark_existing(&book.item.id, &ids);
+        state.owned.push((book.item.id.clone(), ids));
     }
 
     /// A result's page before it is added, as the library's book page shows it (its
@@ -473,6 +489,37 @@ impl Lookup {
 
 /// The book its source gave by id, with what only the search gave (a cover, its
 /// authors) when it lacks it.
+/// An add under way, of the result `key`: dropped (ended, or the caller gave up on
+/// it), its result is no longer marked as being added, and with `ids` (the add that
+/// reserved its book) an add of the same book waiting for it goes on. Never dropped
+/// while the state is locked.
+struct UnderWay<'a> {
+    shared: &'a Shared,
+    key: &'a str,
+    ids: Option<HashSet<String>>,
+}
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.shared.state);
+        if let Some(ids) = &self.ids
+            && let Some(ix) = state.adding.iter().position(|other| other == ids)
+        {
+            state.adding.swap_remove(ix);
+        }
+        if let Some(result) = state.view.result_mut(self.key)
+            && result.add == LookupAdd::Adding
+        {
+            result.add = LookupAdd::Idle;
+        }
+        drop(state);
+        if self.ids.is_some() {
+            self.shared.added.notify_waiters();
+        }
+        self.shared.tell();
+    }
+}
+
 /// A result's whole book: a search gives a summary of it; its source, asked by its
 /// id, gives all of it (its type, tags and people), as the web app adds it. `None`
 /// when it cannot say.
