@@ -2511,6 +2511,40 @@ async fn a_sync_page_older_than_a_change_keeps_what_the_user_watched() {
 }
 
 #[tokio::test]
+async fn a_sync_page_older_than_a_book_marked_read_keeps_it() {
+    let setup = setup(vec![catalog_library("books")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    // The book changed on the server: the sync reads it before the user marks it
+    // read, and gets it after the mark reached the server.
+    setup
+        .fake
+        .edit("lib", |l| l.books[0]["modified"] = json!(50));
+    *setup.fake.late.lock().unwrap() = Some("/libraries/lib/books".into());
+    let gate = setup.fake.gate.lock().await;
+    setup.fake.clear_requests();
+    let sync = tokio::spawn({
+        let mirror = mirror.clone();
+        async move { sync_again(&mirror, "lib").await }
+    });
+    until("the sync reads the books", async || {
+        let requests = setup.fake.requests();
+        requests.iter().any(|r| r.path == "/libraries/lib/books")
+    })
+    .await;
+    mirror.set_book_watched(lib(), "book", true).await.unwrap();
+    sent(mirror).await;
+    drop(gate);
+    sync.await.unwrap();
+
+    let book = mirror.book(lib(), "book").await.unwrap().unwrap().item;
+    assert_eq!(book.modified, 50, "the server's change is in");
+    assert!(book.watched.is_some(), "and the user's stays");
+}
+
+#[tokio::test]
 async fn two_changes_of_one_title_at_once_both_stay() {
     let setup = setup(vec![catalog_library("shows")], |_| {}).await;
     let mirror = &setup.mirror;
