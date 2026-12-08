@@ -1,0 +1,397 @@
+//! The files the server adds to its libraries as they go (the web app's
+//! `LibraryUploadStore` and its Uploads dialog): downloaded from a link or a source
+//! the server's plugins found, or sent by a device. Told by the server's
+//! `upload_progress` events, which the copy hands over ([`MirrorEvent::Upload`]); the
+//! server keeps no list of them, so those started while the app did not listen are
+//! not known.
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::app::{ServerCopy, text};
+use crate::mirror::MirrorEvent;
+use crate::mirror::runtime::{Task, spawn};
+use crate::types::media::UploadProgressMessage;
+use crate::types::progress::RsProgressType;
+
+/// How many ended uploads stay listed: past them, the oldest are forgotten (a device
+/// sending a thousand photos lists the last ones only).
+pub const ENDED_KEPT: usize = 50;
+
+/// Where an upload stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UploadStatus {
+    /// The server downloads the file, from a link or a source.
+    Downloading,
+    /// The file is written to the library: sent by a device, or downloaded.
+    Uploading,
+    /// The server reads the new media: its infos, its thumbnail.
+    Analyzing,
+    Added,
+    /// The library has it already: the media there.
+    Duplicate(String),
+    /// Why it failed.
+    Failed(String),
+}
+
+impl UploadStatus {
+    /// Whether it ended, well or not.
+    pub fn ended(&self) -> bool {
+        matches!(
+            self,
+            UploadStatus::Added | UploadStatus::Duplicate(_) | UploadStatus::Failed(_)
+        )
+    }
+
+    fn from_server(kind: RsProgressType) -> Self {
+        match kind {
+            RsProgressType::Download => Self::Downloading,
+            RsProgressType::Transfert => Self::Uploading,
+            RsProgressType::Analysing => Self::Analyzing,
+            RsProgressType::Finished => Self::Added,
+            RsProgressType::Duplicate(media) => Self::Duplicate(media),
+            RsProgressType::Failed(error) => Self::Failed(error),
+        }
+    }
+}
+
+/// One file the server adds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Upload {
+    /// The upload's id (a request's, or the one a device gave).
+    pub id: String,
+    pub library: String,
+    /// The file's name, "File" until the server says.
+    pub filename: String,
+    pub status: UploadStatus,
+    /// Bytes done, when the server says.
+    pub current: Option<u64>,
+    /// Bytes in all, when the server knows (a download's may be a guess).
+    pub total: Option<u64>,
+    /// Seconds left, when the server says.
+    pub remaining: Option<u64>,
+}
+
+impl Upload {
+    /// From 0 to 1, when the size is known.
+    pub fn progress(&self) -> Option<f64> {
+        match (self.current, self.total) {
+            (Some(current), Some(total)) if total > 0 => {
+                Some((current as f64 / total as f64).clamp(0.0, 1.0))
+            }
+            _ => None,
+        }
+    }
+
+    /// Where it stands, in a few words: "Downloading · 12 MB of 40 MB · 0:30 left",
+    /// "Uploading · 3.2 MB", "Analyzing…", "Added", "Already in the library",
+    /// "Failed: …".
+    pub fn status_text(&self) -> String {
+        let going = |verb: &str| {
+            let mut parts = vec![verb.to_owned()];
+            match (self.current, self.total) {
+                (Some(current), Some(total)) if total > 0 => parts.push(format!(
+                    "{} of {}",
+                    text::bytes(current.min(total)),
+                    text::bytes(total)
+                )),
+                (Some(current), _) if current > 0 => parts.push(text::bytes(current)),
+                _ => {}
+            }
+            if let Some(left) = self.remaining.filter(|left| *left > 0) {
+                parts.push(format!("{} left", text::duration(left)));
+            }
+            parts.join(" · ")
+        };
+        match &self.status {
+            UploadStatus::Downloading => going("Downloading"),
+            UploadStatus::Uploading => going("Uploading"),
+            UploadStatus::Analyzing => "Analyzing…".to_owned(),
+            UploadStatus::Added => "Added".to_owned(),
+            UploadStatus::Duplicate(_) => "Already in the library".to_owned(),
+            UploadStatus::Failed(error) if error.is_empty() => "Failed".to_owned(),
+            UploadStatus::Failed(error) => format!("Failed: {error}"),
+        }
+    }
+}
+
+/// The files a server adds to its libraries, in the order they started. Cheap to
+/// clone; clones share them. The listener is called on the copy's runtime each time
+/// they change; read [`Self::list`] again then.
+#[derive(Clone)]
+pub struct Uploads {
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    copy: ServerCopy,
+    listener: Arc<dyn Fn() + Send + Sync>,
+    list: Mutex<Vec<Upload>>,
+    follow: Mutex<Option<Task>>,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if let Some(task) = lock(&self.follow).take() {
+            task.abort();
+        }
+    }
+}
+
+impl Uploads {
+    /// Follows the uploads of `copy`'s server, as its events tell them. `listener` is
+    /// called on the copy's runtime.
+    pub fn open(copy: ServerCopy, listener: impl Fn() + Send + Sync + 'static) -> Uploads {
+        let uploads = Uploads {
+            shared: Arc::new(Shared {
+                copy,
+                listener: Arc::new(listener),
+                list: Mutex::default(),
+                follow: Mutex::default(),
+            }),
+        };
+        uploads.follow();
+        uploads
+    }
+
+    /// Every upload, in the order they started.
+    pub fn list(&self) -> Vec<Upload> {
+        lock(&self.shared.list).clone()
+    }
+
+    /// The uploads not ended.
+    pub fn active(&self) -> usize {
+        (lock(&self.shared.list).iter())
+            .filter(|u| !u.status.ended())
+            .count()
+    }
+
+    /// The progress of those under way whose size is known, on average, from 0 to 1:
+    /// `None` when none is.
+    pub fn progress(&self) -> Option<f64> {
+        progress(&lock(&self.shared.list))
+    }
+
+    /// Takes an upload out of the list. The server goes on with one under way: it
+    /// comes back with its next event.
+    pub fn remove(&self, id: &str) {
+        lock(&self.shared.list).retain(|u| u.id != id);
+        self.shared.tell();
+    }
+
+    /// Takes every ended upload out of the list (the web app's "clear").
+    pub fn clear_ended(&self) {
+        lock(&self.shared.list).retain(|u| !u.status.ended());
+        self.shared.tell();
+    }
+
+    /// Applies the copy's upload events.
+    fn follow(&self) {
+        let mut events = self.shared.copy.mirror().subscribe();
+        let weak: Weak<Shared> = Arc::downgrade(&self.shared);
+        let future = async move {
+            loop {
+                let event = events.recv().await;
+                let Some(shared) = weak.upgrade() else {
+                    return;
+                };
+                match event {
+                    Ok(MirrorEvent::Upload(message)) => {
+                        put(&mut lock(&shared.list), *message);
+                        shared.tell();
+                    }
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return,
+                }
+            }
+        };
+        let task = spawn(self.shared.copy.runtime().as_ref(), Box::pin(future));
+        *lock(&self.shared.follow) = Some(task);
+    }
+}
+
+/// The average progress of the uploads under way whose size is known.
+pub fn progress(list: &[Upload]) -> Option<f64> {
+    let known: Vec<f64> = (list.iter())
+        .filter(|u| !u.status.ended())
+        .filter_map(Upload::progress)
+        .collect();
+    (!known.is_empty()).then(|| known.iter().sum::<f64>() / known.len() as f64)
+}
+
+/// Lists an event's upload, or moves on the one known; past [`ENDED_KEPT`] ended
+/// ones, forgets the oldest.
+fn put(list: &mut Vec<Upload>, message: UploadProgressMessage) {
+    let progress = message.progress;
+    let known = list.iter().position(|u| u.id == progress.id);
+    let filename = (progress.filename.filter(|name| !name.is_empty()))
+        .or_else(|| known.map(|at| list[at].filename.clone()))
+        .unwrap_or_else(|| "File".to_owned());
+    let status = UploadStatus::from_server(progress.kind);
+    let upload = Upload {
+        id: progress.id,
+        library: message.library,
+        filename,
+        remaining: message.remaining_secondes.filter(|_| !status.ended()),
+        status,
+        current: progress.current,
+        total: progress.total,
+    };
+    match known {
+        Some(at) => list[at] = upload,
+        None => list.push(upload),
+    }
+    let ended = list.iter().filter(|u| u.status.ended()).count();
+    let mut forget = ended.saturating_sub(ENDED_KEPT);
+    list.retain(|u| {
+        let gone = forget > 0 && u.status.ended();
+        forget -= usize::from(gone);
+        !gone
+    });
+}
+
+impl Shared {
+    /// Tells the listener on the copy's runtime, never inside the app's own call.
+    fn tell(&self) {
+        let listener = Arc::clone(&self.listener);
+        spawn(
+            self.copy.runtime().as_ref(),
+            Box::pin(async move { listener() }),
+        );
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::progress::RsProgress;
+
+    fn message(id: &str, kind: RsProgressType, current: u64, total: u64) -> UploadProgressMessage {
+        UploadProgressMessage {
+            library: "lib".into(),
+            progress: RsProgress {
+                id: id.into(),
+                total: Some(total),
+                current: Some(current),
+                filename: None,
+                kind,
+            },
+            remaining_secondes: Some(30),
+        }
+    }
+
+    #[test]
+    fn says_where_an_upload_stands() {
+        let mut list = Vec::new();
+        let mut first = message(
+            "a",
+            RsProgressType::Download,
+            2 * 1024 * 1024,
+            8 * 1024 * 1024,
+        );
+        first.progress.filename = Some("movie.mkv".into());
+        put(&mut list, first);
+        assert_eq!(list[0].filename, "movie.mkv");
+        assert_eq!(list[0].progress(), Some(0.25));
+        assert_eq!(
+            list[0].status_text(),
+            "Downloading · 2.0 MB of 8.0 MB · 0:30 left"
+        );
+
+        // A later event without a name keeps the one known.
+        put(&mut list, message("a", RsProgressType::Analysing, 8, 8));
+        assert_eq!(list[0].filename, "movie.mkv");
+        assert_eq!(list[0].status_text(), "Analyzing…");
+
+        put(
+            &mut list,
+            message("a", RsProgressType::Duplicate("m1".into()), 8, 8),
+        );
+        assert_eq!(list[0].status, UploadStatus::Duplicate("m1".into()));
+        assert_eq!(list[0].remaining, None);
+        assert_eq!(list[0].status_text(), "Already in the library");
+
+        let failed = RsProgressType::Failed("Not found".into());
+        put(&mut list, message("b", failed, 1, 1));
+        assert_eq!(list[1].filename, "File");
+        assert_eq!(list[1].status_text(), "Failed: Not found");
+        assert_eq!(progress(&list), None);
+    }
+
+    #[test]
+    fn keeps_the_last_ended_ones() {
+        let mut list = Vec::new();
+        put(&mut list, message("going", RsProgressType::Transfert, 1, 4));
+        for n in 0..ENDED_KEPT + 3 {
+            put(
+                &mut list,
+                message(&n.to_string(), RsProgressType::Finished, 1, 1),
+            );
+        }
+        assert_eq!(list.len(), ENDED_KEPT + 1);
+        assert_eq!(list[0].id, "going");
+        assert_eq!(list[1].id, "3");
+        assert_eq!(progress(&list), Some(0.25));
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod live {
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::{UploadStatus, Uploads};
+    use crate::Error;
+    use crate::app::ServerCopy;
+    use crate::mirror::MirrorOptions;
+    use crate::mirror::tests::{FakeServer, TempDir, sample_library, server_api, until};
+
+    #[tokio::test]
+    async fn follows_the_server_events() {
+        let dir = TempDir::new();
+        let fake = FakeServer::new(vec![sample_library("lib")]);
+        let copy = ServerCopy::open(MirrorOptions::new(dir.0.join("mirror.db")), |_: &_| {})
+            .await
+            .unwrap();
+        let server = Arc::clone(&fake);
+        copy.connect(async move { Ok::<_, Error>(server_api(server)) });
+        until("connected", async || fake.has_event_stream()).await;
+        let uploads = Uploads::open(copy.clone(), || {});
+
+        let event = |kind: serde_json::Value, current: u64| {
+            json!({"library": "lib", "remainingSecondes": 10, "progress": {
+                "id": "up", "total": 100, "current": current, "filename": "song.mp3",
+                "type": kind
+            }})
+        };
+        fake.send_event(
+            "upload_progress",
+            "uploadProgress",
+            event(json!("download"), 40),
+        );
+        until("listed", async || uploads.list().len() == 1).await;
+        assert_eq!(uploads.list()[0].status, UploadStatus::Downloading);
+        assert_eq!(uploads.active(), 1);
+        assert_eq!(uploads.progress(), Some(0.4));
+
+        fake.send_event(
+            "upload_progress",
+            "uploadProgress",
+            event(json!({"failed": "Too big"}), 100),
+        );
+        until("failed", async || uploads.active() == 0).await;
+        assert_eq!(
+            uploads.list()[0].status,
+            UploadStatus::Failed("Too big".into())
+        );
+
+        uploads.clear_ended();
+        assert!(uploads.list().is_empty());
+    }
+}
