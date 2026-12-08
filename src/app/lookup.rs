@@ -109,6 +109,16 @@ impl LookupView {
             .find(|result| result.key == key)
     }
 
+    /// The results naming one of `ids`: the library's book `book`.
+    fn mark_existing(&mut self, book: &str, ids: &HashSet<String>) {
+        let results = (self.groups.iter_mut()).flat_map(|group| group.results.iter_mut());
+        for result in results {
+            if result.existing.is_none() && !external_ids(&result.item.item).is_disjoint(ids) {
+                result.existing = Some(book.to_owned());
+            }
+        }
+    }
+
     fn result_mut(&mut self, key: &str) -> Option<&mut LookupResult> {
         (self.groups.iter_mut())
             .flat_map(|group| group.results.iter_mut())
@@ -370,9 +380,21 @@ impl Lookup {
             Ok(book) => LookupAdd::Added(book.item.id.clone()),
             Err(error) => LookupAdd::Failed(error.to_string()),
         };
-        if let Some(result) = lock(&self.shared.state).view.result_mut(key) {
+        let mut state = lock(&self.shared.state);
+        if let Ok(book) = &created {
+            // The library has it now: the same book from another source, on this page
+            // or the next ones, opens it instead of adding it again.
+            let mut ids = external_ids(&item.item);
+            ids.extend(external_ids(&book.item));
+            if !ids.is_empty() {
+                state.view.mark_existing(&book.item.id, &ids);
+                state.owned.push((book.item.id.clone(), ids));
+            }
+        }
+        if let Some(result) = state.view.result_mut(key) {
             result.add = outcome;
         }
+        drop(state);
         self.shared.tell();
         created.map(|book| book.item.id)
     }

@@ -85,14 +85,17 @@ async fn finds_new_books_by_source_and_adds_one() {
             "open_library",
             vec![
                 found("ol:1", "Skyward Companion", false, None),
-                found("ol:2", "Skyward", true, None),
+                found("ol:2", "Skyward", true, Some("9780000000002")),
             ],
             Some("page2"),
         ),
         source(
             "gb",
             "google_books",
-            vec![found("gb:1", "Owned", false, Some("9780000000001"))],
+            vec![
+                found("gb:1", "Owned", false, Some("9780000000001")),
+                found("gb:2", "Skyward", true, Some("9780000000002")),
+            ],
             None,
         ),
     ];
@@ -113,7 +116,7 @@ async fn finds_new_books_by_source_and_adds_one() {
     let view = lookup.view();
     assert_eq!(view.error, None);
     assert_eq!(view.query, "skyward");
-    assert_eq!(view.summary, "3 results from 2 sources");
+    assert_eq!(view.summary, "4 results from 2 sources");
     let open_library = &view.groups[0];
     assert_eq!(open_library.name, "Open Library");
     let titles: Vec<&str> = (open_library.results.iter())
@@ -134,7 +137,9 @@ async fn finds_new_books_by_source_and_adds_one() {
     );
     assert_eq!(skyward.existing, None);
     assert!(open_library.has_more);
-    let owned = &view.groups[1].results[0];
+    let owned = (view.groups[1].results.iter())
+        .find(|result| result.title == "Owned")
+        .unwrap();
     assert_eq!(owned.existing.as_deref(), Some("book"), "same ISBN");
 
     // More of a source: what it had already stays once.
@@ -142,7 +147,7 @@ async fn finds_new_books_by_source_and_adds_one() {
         "ol",
         "open_library",
         vec![
-            found("ol:2", "Skyward", true, None),
+            found("ol:2", "Skyward", true, Some("9780000000002")),
             found("ol:3", "Starsight", false, None),
         ],
         None,
@@ -183,8 +188,15 @@ async fn finds_new_books_by_source_and_adds_one() {
         sent["relations"]["peopleDetails"][0]["name"],
         "Brandon Sanderson"
     );
-    // Again, or one the library has: its id, not added again.
+    // The same book from another source (its ISBN) is the library's now.
+    let other = (lookup.view().groups[1].results.iter())
+        .find(|result| result.title == "Skyward")
+        .map(|result| (result.key.clone(), result.existing.clone()))
+        .unwrap();
+    assert_eq!(other.1.as_deref(), Some("new-book"));
+    // Again, from another source, or one the library has: its id, not added again.
     assert_eq!(lookup.add(&key).await.unwrap(), "new-book");
+    assert_eq!(lookup.add(&other.0).await.unwrap(), "new-book");
     assert_eq!(lookup.add(&owned.key).await.unwrap(), "book");
     let posts = (fake.requests().iter())
         .filter(|r| r.method == Method::Post && r.path == "/libraries/lib/books")
