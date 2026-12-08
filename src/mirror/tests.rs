@@ -2829,6 +2829,24 @@ async fn a_title_s_rating_syncs_changes_at_once_and_goes_to_the_server() {
             .unwrap();
         assert_eq!(sent["rating"], 9.0);
     });
+    // The server's answer is in the copy, with its date: a sync page read before the
+    // change cannot undo it once its action is gone.
+    let mut answered = 0;
+    setup.fake.edit("lib", |library| {
+        let sent = (library.ratings.iter())
+            .find(|r| r["refId"] == "show")
+            .unwrap();
+        answered = sent["modified"].as_i64().unwrap();
+    });
+    let stored = (mirror.inner)
+        .stored::<TitleRating>(
+            "lib",
+            SyncKind::Ratings,
+            vec![TitleRating::key(&ElementType::Serie, "show")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored[0].modified, answered, "the answer written");
 
     // Told by another app.
     setup.fake.send_event(

@@ -1046,9 +1046,14 @@ impl Inner {
             Action::BookWatched { book, date } => {
                 api.set_book_watched(book, date.unwrap_or(0)).await?;
             }
-            // Its `media_rating` event brings the server's date.
+            // The answer is written before the action goes: a sync page read before
+            // it cannot undo the change.
             Action::TitleRating { kind, id, rating } => {
-                api.set_rating(kind, id, f64::from(*rating)).await?;
+                let rating = api.set_rating(kind, id, f64::from(*rating)).await?;
+                return Ok(Answers {
+                    ratings: TitleRating::from_server(rating).into_iter().collect(),
+                    ..Default::default()
+                });
             }
             // The server's answer has the book's relations, but its event that follows
             // has none: the copy keeps its own (`keep_relations`). The answer is
@@ -1109,10 +1114,16 @@ impl Inner {
         let Answers {
             medias: answers,
             books,
+            ratings,
         } = answers;
         let written = {
             let _write = self.viewing.write.lock().await;
-            let mut changes = Changes::default();
+            // The server's rating, without the actions still waiting: `rebase` makes
+            // them again.
+            let mut changes = Changes {
+                ratings,
+                ..Default::default()
+            };
             if !books.is_empty() {
                 let wanted = books.iter().map(|b| b.item.id.clone()).collect();
                 let stored: HashMap<String, ItemWithRelations<Book>> = (self
@@ -1200,9 +1211,10 @@ impl Inner {
     }
 }
 
-/// What the server answered a batch: the medias changed, or the book.
+/// What the server answered a batch: the medias changed, the book, or the rating.
 #[derive(Default)]
 struct Answers {
     medias: Vec<Media>,
     books: Vec<ItemWithRelations<Book>>,
+    ratings: Vec<TitleRating>,
 }
