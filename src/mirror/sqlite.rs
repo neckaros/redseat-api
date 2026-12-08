@@ -16,8 +16,8 @@ use serde::Serialize;
 
 use super::actions::{ActionStatus, QueuedAction};
 use super::store::{
-    Changes, EpisodeSpan, FileLinks, ItemIds, MirrorStore, SyncKind, SyncState, ThumbRecord,
-    Written,
+    BookFile, Changes, EpisodeSpan, FileLinks, ItemIds, MirrorStore, SyncKind, SyncState,
+    ThumbRecord, Written,
 };
 use crate::client::now_ms;
 use crate::error::{Error, Result};
@@ -1190,6 +1190,27 @@ impl MirrorStore for SqliteStore {
                     last: last.map(number).unwrap_or(first).max(first),
                 };
                 links.episodes.entry(serie).or_default().push(span);
+            }
+            // Any media is a book's file: an EPUB, a PDF, an album of pages...
+            let mut books = conn.prepare_cached(
+                "SELECT l.book, m.id, json_extract(m.data, '$.progress'),                  json_extract(m.data, '$.pages'), m.modified FROM media_books l                  JOIN medias m ON m.library = l.library AND m.id = l.media WHERE l.library = ?1",
+            )?;
+            let rows = books.query_map([&library], |row| {
+                // Counts read as numbers of any kind: a JSON number may be a float.
+                let count = |n: Option<f64>| n.filter(|n| *n > 0.).map(|n| n as u64);
+                Ok((
+                    row.get::<_, String>(0)?,
+                    BookFile {
+                        media: row.get(1)?,
+                        progress: count(row.get(2)?),
+                        pages: count(row.get(3)?),
+                        modified: row.get(4)?,
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (book, file) = row?;
+                links.books.entry(book).or_default().push(file);
             }
             Ok(links)
         })

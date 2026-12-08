@@ -87,6 +87,7 @@ fn links(movies: &[&str], episodes: &[(&str, u32, u32, u32)]) -> FileLinks {
             .map(|m| (*m).to_owned())
             .collect::<HashSet<_>>(),
         episodes: by_serie,
+        ..Default::default()
     }
 }
 

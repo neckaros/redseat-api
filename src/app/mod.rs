@@ -41,6 +41,8 @@
 //! app's [`Runtime`](crate::mirror::Runtime), as the mirror does.
 
 #[cfg(feature = "mirror")]
+pub mod books;
+#[cfg(feature = "mirror")]
 pub mod catalog;
 pub mod convert;
 pub mod details;
