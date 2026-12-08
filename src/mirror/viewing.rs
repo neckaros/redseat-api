@@ -185,6 +185,9 @@ impl Inner {
             let modified = i64::try_from(book.item.modified).unwrap_or(i64::MAX);
             sent.insert((SyncKind::Books, book.item.id.clone()), modified);
         }
+        for rating in &changes.ratings {
+            sent.insert((SyncKind::Ratings, rating.id.clone()), rating.modified);
+        }
         let mut wanted: HashMap<SyncKind, Vec<String>> = HashMap::new();
         for (_, kind, item, _) in undos {
             if sent.contains_key(&(*kind, item.clone())) {

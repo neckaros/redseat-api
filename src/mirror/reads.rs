@@ -3,11 +3,12 @@
 use serde::de::DeserializeOwned;
 
 use super::Mirror;
-use super::store::SyncKind;
+use super::store::{SyncKind, TitleRating};
 use crate::error::{Error, Result};
 use crate::library::MediaItem;
 use crate::types::ItemWithRelations;
 use crate::types::book::Book;
+use crate::types::element_type::ElementType;
 use crate::types::episode::Episode;
 use crate::types::media::{FileEpisode, MediaItemReference};
 use crate::types::movie::Movie;
@@ -93,6 +94,19 @@ impl Mirror {
     /// One book of a library, with its relations.
     pub async fn book(&self, library: &str, id: &str) -> Result<Option<ItemWithRelations<Book>>> {
         self.item(library, SyncKind::Books, id).await
+    }
+
+    /// The user's rating of a movie, a show or a book (`kind` `Movie`, `Serie` or
+    /// `Book`), 0 to 10, with a change not sent yet.
+    pub async fn title_rating(
+        &self,
+        library: &str,
+        kind: &ElementType,
+        id: &str,
+    ) -> Result<Option<f64>> {
+        let key = TitleRating::key(kind, id);
+        let rating: Option<TitleRating> = self.item(library, SyncKind::Ratings, &key).await?;
+        Ok(rating.map(|r| r.rating))
     }
 
     /// What `media` is linked to, in the order the media lists them: one read per

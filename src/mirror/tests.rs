@@ -28,6 +28,8 @@ pub(crate) struct FakeLibrary {
     pub(crate) books: Vec<Value>,
     deleted: Vec<RsDeleted>,
     thumbs: HashMap<String, Vec<u8>>,
+    /// The user's ratings (`RsMediaRating`), as `GET /ratings` lists them.
+    pub(crate) ratings: Vec<Value>,
 }
 
 #[derive(Default)]
@@ -391,6 +393,30 @@ impl FakeServer {
                 body: Vec::new(),
             });
         }
+        // A title's rating, as the server keeps it: dated now.
+        if request.method == crate::transport::Method::Patch && path.last() == Some(&"rating") {
+            let Some(crate::transport::Body::Json(body)) = &request.body else {
+                panic!("no body in {request:?}");
+            };
+            let library = (state.libraries.iter_mut())
+                .find(|l| l.info["id"] == path[1])
+                .unwrap();
+            let kind = match path[2] {
+                "movies" => "movie",
+                "series" => "serie",
+                "books" => "book",
+                other => panic!("unexpected rating of {other}"),
+            };
+            let rating = json!({
+                "type": kind, "refId": path[3], "userRef": "me",
+                "rating": body["rating"], "modified": crate::client::now_ms(),
+            });
+            library
+                .ratings
+                .retain(|r| !(r["type"] == kind && r["refId"] == path[3]));
+            library.ratings.push(rating.clone());
+            return Ok(json_response(rating));
+        }
         // The user's changes of medias, as the server applies them.
         if matches!(
             request.method,
@@ -562,6 +588,16 @@ impl FakeServer {
                 let offset = param(request, "offset").map_or(0, |v| v.parse().unwrap());
                 let limit = param(request, "limit").map_or(usize::MAX, |v| v.parse().unwrap());
                 Value::Array(values.into_iter().skip(offset).take(limit).collect())
+            }
+            // All at once, by date, as the server lists them.
+            ["ratings"] => {
+                let after = param(request, "after").and_then(|v| v.parse::<i64>().ok());
+                Value::Array(
+                    (library.ratings.iter())
+                        .filter(|r| after.is_none_or(|after| r["modified"].as_i64() > Some(after)))
+                        .cloned()
+                        .collect(),
+                )
             }
             ["medias"] => Value::Array(medias(&library.medias, &filter())),
             ["medias", "count"] => {
@@ -849,6 +885,7 @@ pub(crate) fn sample_library(id: &str) -> FakeLibrary {
             ..Default::default()
         })],
         deleted: Vec::new(),
+        ratings: Vec::new(),
         thumbs: (1..=3)
             .map(|i| (format!("m{i}"), vec![i as u8; 10]))
             .collect(),
@@ -2744,6 +2781,88 @@ async fn two_changes_of_one_title_at_once_both_stay() {
     progress.unwrap();
     let episode = mirror.episode(lib(), "showx1x2").await.unwrap().unwrap();
     assert!(episode.watched.is_some() && episode.progress == Some(60_000));
+}
+
+#[tokio::test]
+async fn a_title_s_rating_syncs_changes_at_once_and_goes_to_the_server() {
+    use crate::types::element_type::ElementType;
+    let mut library = catalog_library("movies");
+    library.ratings = vec![
+        json!({"type": "movie", "refId": "film", "userRef": "me", "rating": 7.0, "modified": 50}),
+        // A media's own rating is the media's: not kept here.
+        json!({"type": "media", "refId": "m1", "userRef": "me", "rating": 3.0, "modified": 60}),
+    ];
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let rating =
+        async |kind: ElementType, id: &str| mirror.title_rating(lib(), &kind, id).await.unwrap();
+    assert_eq!(rating(ElementType::Movie, "film").await, Some(7.0));
+    assert_eq!(mirror.count(lib(), SyncKind::Ratings).await.unwrap(), 1);
+
+    // Rated: in the copy at once, told as a change of the show.
+    let mut events = mirror.subscribe();
+    let rate = |kind: ElementType, id: &str, rating: u16| Action::TitleRating {
+        kind,
+        id: id.to_owned(),
+        rating,
+    };
+    mirror
+        .queue(lib(), vec![rate(ElementType::Serie, "show", 9)])
+        .await
+        .unwrap();
+    assert_eq!(rating(ElementType::Serie, "show").await, Some(9.0));
+    loop {
+        if let MirrorEvent::Changed { changes, .. } = events.recv().await.unwrap() {
+            assert!(changes[&SyncKind::Series].updated.contains("show"));
+            break;
+        }
+    }
+    until("the rating is sent", async || {
+        mirror.pending(None).total() == 0
+    })
+    .await;
+    setup.fake.edit("lib", |library| {
+        let sent = (library.ratings.iter())
+            .find(|r| r["refId"] == "show")
+            .unwrap();
+        assert_eq!(sent["rating"], 9.0);
+    });
+
+    // Told by another app.
+    setup.fake.send_event(
+        "media_rating",
+        "mediaRating",
+        json!({"library": "lib", "rating": {
+            "type": "movie", "refId": "film", "userRef": "me", "rating": 4.0,
+            "modified": 999_999_999_999_i64
+        }}),
+    );
+    until("the event is applied", async || {
+        rating(ElementType::Movie, "film").await == Some(4.0)
+    })
+    .await;
+
+    // Offline, then discarded: what was before comes back, none for a new one.
+    mirror.disconnect();
+    mirror
+        .queue(
+            lib(),
+            vec![
+                rate(ElementType::Movie, "film", 10),
+                rate(ElementType::Book, "novel", 6),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rating(ElementType::Movie, "film").await, Some(10.0));
+    assert_eq!(rating(ElementType::Book, "novel").await, Some(6.0));
+    for action in mirror.actions(None) {
+        mirror.discard(action.id).await.unwrap();
+    }
+    assert_eq!(rating(ElementType::Movie, "film").await, Some(4.0));
+    assert_eq!(rating(ElementType::Book, "novel").await, None);
 }
 
 #[tokio::test]

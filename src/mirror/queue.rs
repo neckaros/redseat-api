@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use super::actions::{
     Action, ActionCounts, ActionStatus, MAX_ATTEMPTS, QueuedAction, RebasedUndo, Undo, rebase,
 };
-use super::store::{Changes, Removal, SyncKind, Written};
+use super::store::{Changes, Removal, SyncKind, TitleRating, Written};
 use super::{Inner, MAX_RETRY_DELAY, Mirror, MirrorEvent, RETRY_DELAY};
 use crate::client::now_ms;
 use crate::error::{Error, ErrorKind, Result};
@@ -279,6 +279,7 @@ struct Items {
     movies: HashMap<String, ItemWithRelations<Movie>>,
     episodes: HashMap<String, Episode>,
     books: HashMap<String, ItemWithRelations<Book>>,
+    ratings: HashMap<String, TitleRating>,
     changed: HashSet<(SyncKind, String)>,
     removed: Vec<Removal>,
 }
@@ -312,6 +313,11 @@ impl Items {
                     let books = inner.stored::<ItemWithRelations<Book>>(library, kind, ids);
                     for book in books.await? {
                         items.books.insert(book.item.id.clone(), book);
+                    }
+                }
+                SyncKind::Ratings => {
+                    for rating in inner.stored::<TitleRating>(library, kind, ids).await? {
+                        items.ratings.insert(rating.id.clone(), rating);
                     }
                 }
                 _ => {}
@@ -356,6 +362,16 @@ impl Items {
             SyncKind::Movies => action.apply_movie(&mut self.movies.get_mut(&id)?.item, at),
             SyncKind::Episodes => action.apply_episode(self.episodes.get_mut(&id)?, at),
             SyncKind::Books => action.apply_book(self.books.get_mut(&id)?),
+            // A title the copy has no rating of gets one: undone, it goes.
+            SyncKind::Ratings => match self.ratings.get_mut(&id) {
+                Some(rating) => action.apply_rating(rating),
+                None => {
+                    let rating = action.new_rating()?;
+                    self.removed.retain(|r| !(r.kind == kind && r.id == id));
+                    self.ratings.insert(id.clone(), rating);
+                    Some(Undo::Rating(None))
+                }
+            },
             _ => None,
         };
         self.changed.insert((kind, id));
@@ -386,6 +402,24 @@ impl Items {
                 Some(book) => undo.undo_book(book),
                 None => return,
             },
+            (SyncKind::Ratings, Undo::Rating(before)) => match before {
+                Some(before) => match self.ratings.get_mut(&id) {
+                    Some(rating) => rating.rating = f64::from(before),
+                    None => return,
+                },
+                // There was none: it goes.
+                None => {
+                    if self.ratings.remove(&id).is_some() {
+                        self.changed.remove(&(kind, id.clone()));
+                        self.removed.push(Removal {
+                            kind,
+                            id,
+                            date: None,
+                        });
+                    }
+                    return;
+                }
+            },
             _ => return,
         }
         self.changed.insert((kind, id));
@@ -397,6 +431,7 @@ impl Items {
             movies,
             episodes,
             books,
+            ratings,
             changed,
             removed,
         } = self;
@@ -417,6 +452,10 @@ impl Items {
             books: (books.into_iter())
                 .filter(|(id, _)| changed(SyncKind::Books, id))
                 .map(|(_, book)| book)
+                .collect(),
+            ratings: (ratings.into_iter())
+                .filter(|(id, _)| changed(SyncKind::Ratings, id))
+                .map(|(_, rating)| rating)
                 .collect(),
             removed,
             ..Default::default()
@@ -1006,6 +1045,10 @@ impl Inner {
             }
             Action::BookWatched { book, date } => {
                 api.set_book_watched(book, date.unwrap_or(0)).await?;
+            }
+            // Its `media_rating` event brings the server's date.
+            Action::TitleRating { kind, id, rating } => {
+                api.set_rating(kind, id, f64::from(*rating)).await?;
             }
             // The server's answer has the book's relations, but its event that follows
             // has none: the copy keeps its own (`keep_relations`). The answer is

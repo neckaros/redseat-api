@@ -63,7 +63,7 @@ pub use runtime::{BoxFuture, Runtime};
 pub use sqlite::{SCHEMA_VERSION, SqliteStore};
 pub use store::{
     BookFile, Changes, EpisodeSpan, FileLinks, ItemIds, MirrorStore, Removal, SyncKind, SyncState,
-    ThumbRecord, Written,
+    ThumbRecord, TitleRating, Written,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use thumbs::ThumbDir;

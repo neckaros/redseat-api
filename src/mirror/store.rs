@@ -10,9 +10,11 @@ use crate::error::Result;
 use crate::library::MediaItem;
 use crate::types::ItemWithRelations;
 use crate::types::book::Book;
+use crate::types::element_type::ElementType;
 use crate::types::episode::Episode;
 use crate::types::library::ServerLibraryForRead;
 use crate::types::media::MediaQuery;
+use crate::types::media_rating::RsMediaRating;
 use crate::types::movie::Movie;
 use crate::types::person::Person;
 use crate::types::serie::Serie;
@@ -30,6 +32,10 @@ pub enum SyncKind {
     Episodes,
     Books,
     Medias,
+    /// The user's ratings of the library's movies, shows and books
+    /// ([`TitleRating`]; `GET /libraries/:id/ratings`). A media's own is a field of
+    /// the media.
+    Ratings,
     /// The deletions list (`GET /libraries/:id/deleted`).
     Deleted,
 }
@@ -37,7 +43,7 @@ pub enum SyncKind {
 impl SyncKind {
     /// Every kind, in the order a library is synced: what medias refer to first, the
     /// deletions last.
-    pub const ALL: [SyncKind; 8] = [
+    pub const ALL: [SyncKind; 9] = [
         SyncKind::Tags,
         SyncKind::People,
         SyncKind::Series,
@@ -45,6 +51,7 @@ impl SyncKind {
         SyncKind::Episodes,
         SyncKind::Books,
         SyncKind::Medias,
+        SyncKind::Ratings,
         SyncKind::Deleted,
     ];
 
@@ -58,8 +65,63 @@ impl SyncKind {
             SyncKind::Episodes => "episodes",
             SyncKind::Books => "books",
             SyncKind::Medias => "medias",
+            SyncKind::Ratings => "ratings",
             SyncKind::Deleted => "deleted",
         }
+    }
+}
+
+/// The user's rating of a movie, a show or a book, as the copy keeps it (the server's
+/// `RsMediaRating`, under its [`TitleRating::key`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TitleRating {
+    /// Its key in the copy: [`TitleRating::key`].
+    pub id: String,
+    /// `Movie`, `Serie` or `Book`.
+    pub kind: ElementType,
+    /// The movie's, the show's or the book's id.
+    pub title: String,
+    /// 0 to 10.
+    pub rating: f64,
+    /// When the server last changed it (Unix ms); 0 for one it does not have yet.
+    pub modified: i64,
+}
+
+impl TitleRating {
+    /// Its key in the copy: `movie:<id>`, `serie:<id>` or `book:<id>`.
+    pub fn key(kind: &ElementType, title: &str) -> String {
+        format!("{kind}:{title}")
+    }
+
+    /// The kind of item rated: `Movies`, `Series` or `Books`; `None` for another kind
+    /// (a media's rating is a field of the media).
+    pub fn title_kind(kind: &ElementType) -> Option<SyncKind> {
+        match kind {
+            ElementType::Movie => Some(SyncKind::Movies),
+            ElementType::Serie => Some(SyncKind::Series),
+            ElementType::Book => Some(SyncKind::Books),
+            _ => None,
+        }
+    }
+
+    /// From the server's, when it is of a movie, a show or a book.
+    pub fn from_server(rating: RsMediaRating) -> Option<TitleRating> {
+        TitleRating::title_kind(&rating.kind)?;
+        Some(TitleRating {
+            id: TitleRating::key(&rating.kind, &rating.ref_id),
+            kind: rating.kind,
+            title: rating.ref_id,
+            rating: rating.rating,
+            modified: rating.modified,
+        })
+    }
+
+    /// The kind and id of the item a key names: `(Movies, id)` for `movie:<id>`.
+    pub fn parse_key(key: &str) -> Option<(SyncKind, &str)> {
+        let (kind, title) = key.split_once(':')?;
+        let kind: ElementType = kind.parse().ok()?;
+        Some((TitleRating::title_kind(&kind)?, title))
     }
 }
 
@@ -88,6 +150,7 @@ pub struct Changes {
     pub movies: Vec<ItemWithRelations<Movie>>,
     pub episodes: Vec<Episode>,
     pub books: Vec<ItemWithRelations<Book>>,
+    pub ratings: Vec<TitleRating>,
     /// Items to remove.
     pub removed: Vec<Removal>,
 }
@@ -128,6 +191,7 @@ impl Changes {
             && self.movies.is_empty()
             && self.episodes.is_empty()
             && self.books.is_empty()
+            && self.ratings.is_empty()
             && self.removed.is_empty()
     }
 
@@ -146,6 +210,7 @@ impl Changes {
         add(SyncKind::Episodes, !self.episodes.is_empty());
         add(SyncKind::Books, !self.books.is_empty());
         add(SyncKind::Medias, !self.medias.is_empty());
+        add(SyncKind::Ratings, !self.ratings.is_empty());
         for removal in &self.removed {
             add(removal.kind, true);
         }

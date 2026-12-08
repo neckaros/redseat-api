@@ -19,6 +19,7 @@ use crate::types::ItemWithRelations;
 use crate::types::book::{Book, BookForUpdate, BookQuery};
 use crate::types::channel::{Channel, ChannelQuery};
 use crate::types::deleted::{DeletedQuery, RsDeleted};
+use crate::types::element_type::ElementType;
 use crate::types::embedding::{MediaEmbeddingProcessResult, MediaEmbeddingStatus};
 use crate::types::episode::{Episode, EpisodeQuery};
 use crate::types::external_images::ImageType;
@@ -31,6 +32,7 @@ use crate::types::media::{
     DetectedFaceResult, FaceEmbedding, Media, MediaFileQuery, MediaForUpdate, MediaQuery, RsSort,
 };
 use crate::types::media_progress::RsMediaProgress;
+use crate::types::media_rating::RsMediaRating;
 use crate::types::movie::{Movie, MovieForUpdate, MovieQuery};
 use crate::types::person::{PeopleQuery, Person, PersonForAdd, PersonForUpdate, PersonWithRoles};
 use crate::types::plugin_convert_queue::PluginConvertQueueItem;
@@ -1452,6 +1454,34 @@ impl LibraryApi {
         self.client.run(calls::get_deleted(self.id(), query)?).await
     }
 
+    /// The user's ratings in the library (of medias, movies, shows, books...), the
+    /// oldest change first: with `after`, those changed strictly after it (Unix
+    /// milliseconds); with `kind`, of that kind only. The server sends them all at
+    /// once.
+    pub async fn get_ratings(
+        &self,
+        after: Option<i64>,
+        kind: Option<ElementType>,
+    ) -> Result<Vec<RsMediaRating>> {
+        self.client
+            .run(calls::get_ratings(self.id(), after, kind)?)
+            .await
+    }
+
+    /// Sets the user's rating of a movie, a show or a book (`kind` `Movie`, `Serie` or
+    /// `Book`), 0 to 10; the server answers with it and tells it by a `media_rating`
+    /// event. A media's rating goes with its update ([`Self::update_media`]).
+    pub async fn set_rating(
+        &self,
+        kind: &ElementType,
+        id: &str,
+        rating: f64,
+    ) -> Result<RsMediaRating> {
+        self.client
+            .run(calls::set_rating(self.id(), kind, id, rating)?)
+            .await
+    }
+
     /// Sets the passphrase of an encrypted library. It is checked on the thumbnail of
     /// one media when there is one: a wrong passphrase gives
     /// [`Error::InvalidPassphrase`], and a failure to fetch that thumbnail its own error.
@@ -1508,6 +1538,7 @@ pub mod calls {
     use crate::types::book::{Book, BookForUpdate, BookQuery};
     use crate::types::channel::{Channel, ChannelQuery};
     use crate::types::deleted::{DeletedQuery, RsDeleted};
+    use crate::types::element_type::ElementType;
     use crate::types::embedding::{MediaEmbeddingProcessResult, MediaEmbeddingStatus};
     use crate::types::episode::{Episode, EpisodeQuery};
     use crate::types::external_images::ImageType;
@@ -1522,6 +1553,7 @@ pub mod calls {
         MediaForUpdate, MediaQuery,
     };
     use crate::types::media_progress::RsMediaProgress;
+    use crate::types::media_rating::RsMediaRating;
     use crate::types::movie::{Movie, MovieForUpdate, MovieQuery};
     use crate::types::person::{
         PeopleQuery, Person, PersonForAdd, PersonForUpdate, PersonWithRoles,
@@ -2382,6 +2414,44 @@ pub mod calls {
     /// [`super::LibraryApi::get_deleted`].
     pub fn get_deleted(library: &str, query: &DeletedQuery) -> Result<Call<Vec<RsDeleted>>> {
         list(library, "/deleted", query)
+    }
+
+    /// [`super::LibraryApi::get_ratings`].
+    pub fn get_ratings(
+        library: &str,
+        after: Option<i64>,
+        kind: Option<ElementType>,
+    ) -> Result<Call<Vec<RsMediaRating>>> {
+        #[derive(serde::Serialize)]
+        struct Query {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            after: Option<i64>,
+            #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+            kind: Option<ElementType>,
+        }
+        list(library, "/ratings", &Query { after, kind })
+    }
+
+    /// [`super::LibraryApi::set_rating`].
+    pub fn set_rating(
+        library: &str,
+        kind: &ElementType,
+        id: &str,
+        rating: f64,
+    ) -> Result<Call<RsMediaRating>> {
+        let path = match kind {
+            ElementType::Movie => "movies",
+            ElementType::Serie => "series",
+            ElementType::Book => "books",
+            other => {
+                return Err(Error::transport(format!(
+                    "a {other} has no rating of its own"
+                )));
+            }
+        };
+        let request = Request::patch(item_path(library, path, id, "/rating"));
+        let body = serde_json::json!({ "rating": rating });
+        Ok(Call::json(with_json(request, &body)?))
     }
 }
 
