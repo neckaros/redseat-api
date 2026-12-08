@@ -13,6 +13,7 @@ use crate::types::book::{Book, BookForUpdate};
 use crate::types::episode::Episode;
 use crate::types::media::{FileEpisode, MediaForUpdate, MediaItemReference};
 use crate::types::movie::Movie;
+use crate::types::person::PersonWithRoles;
 use crate::types::{ItemWithRelations, Relations};
 
 /// A change of the user's, applied to the copy at once and sent to the server when it
@@ -366,12 +367,27 @@ impl Action {
     /// of it), or anything on a media `self` deletes. Additions and removals of
     /// relations are kept, in order, and so is a removal of a movie or a book: it
     /// applies only to the media's one, which a set waiting before it may be (set B,
-    /// then remove B: alone, the removal would leave the movie the server has).
+    /// then remove B: alone, the removal would leave the movie the server has). A
+    /// book's series replaces an older one only when it changes all it did
+    /// ([`book_serie_replaces`]).
     pub fn replaces(&self, older: &Action) -> bool {
         if self.target() != older.target() {
             return false;
         }
         match self {
+            Action::BookSerie { serie, volume, .. } => match older {
+                Action::BookSerie {
+                    serie: older_serie,
+                    volume: older_volume,
+                    ..
+                } => book_serie_replaces(
+                    serie.is_some(),
+                    volume.is_some(),
+                    older_serie.is_some(),
+                    older_volume.is_some(),
+                ),
+                _ => false,
+            },
             Action::MediaDelete { .. } => true,
             Action::MediaRename { .. }
             | Action::MediaDescription { .. }
@@ -385,8 +401,7 @@ impl Action {
             | Action::MovieProgress { .. }
             | Action::EpisodeWatched { .. }
             | Action::EpisodeProgress { .. }
-            | Action::BookWatched { .. }
-            | Action::BookSerie { .. } => self.field() == older.field(),
+            | Action::BookWatched { .. } => self.field() == older.field(),
             _ => false,
         }
     }
@@ -605,9 +620,13 @@ impl Action {
             }
             Action::MediaRemovePeople { people, .. } | Action::BookRemovePeople { people, .. } => {
                 undo.add_people = remove_references(&mut relations.people, people);
-                // A book's credits name its people too (with their roles).
+                // A book's credits name its people too (with their roles): kept to put
+                // back.
                 if let Some(credits) = relations.people_details.as_mut() {
-                    credits.retain(|credit| !people.contains(&credit.person.id));
+                    let (removed, kept) = (std::mem::take(credits).into_iter())
+                        .partition(|credit| people.contains(&credit.person.id));
+                    *credits = kept;
+                    undo.add_credits = removed;
                 }
             }
             _ => {}
@@ -766,6 +785,23 @@ pub(super) struct RelationsUndo {
     remove_people: Vec<String>,
     add_series: Vec<FileEpisode>,
     remove_series: Vec<FileEpisode>,
+    /// A book's credits removed with their people.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    add_credits: Vec<PersonWithRoles>,
+}
+
+/// Whether a book's series action (setting one, with a volume or not, or removing it)
+/// replaces an older one waiting: only when it changes all the older one did. A
+/// removal clears everything; a series set keeps the volume without one, and never
+/// clears the chapter, so it does not replace a removal (removed, then set to B: B
+/// alone would leave the old volume and chapter on the server) nor a set volume.
+fn book_serie_replaces(
+    sets: bool,
+    with_volume: bool,
+    older_sets: bool,
+    older_volume: bool,
+) -> bool {
+    !sets || (older_sets && (with_volume || !older_volume))
 }
 
 impl RelationsUndo {
@@ -775,6 +811,14 @@ impl RelationsUndo {
         remove_references(&mut relations.tags, &self.remove_tags);
         add_references(&mut relations.people, &self.add_people);
         remove_references(&mut relations.people, &self.remove_people);
+        if !self.add_credits.is_empty() {
+            let credits = relations.people_details.get_or_insert_with(Vec::new);
+            for credit in &self.add_credits {
+                if !credits.iter().any(|c| c.person.id == credit.person.id) {
+                    credits.push(credit.clone());
+                }
+            }
+        }
     }
 }
 

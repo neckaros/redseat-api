@@ -4005,3 +4005,61 @@ async fn hands_on_library_status_and_embedding_progress() {
     assert_eq!(status.unwrap().message, "encryption-running");
     assert_eq!(progress.unwrap().processed, 1);
 }
+
+#[test]
+fn a_book_s_series_set_after_its_removal_does_not_replace_it() {
+    let serie = |serie: Option<&str>, volume: Option<f64>| Action::BookSerie {
+        book: "book".into(),
+        serie: serie.map(Into::into),
+        volume,
+    };
+    // Removed, then set to B: both sent (B alone would leave the old volume).
+    assert!(!serie(Some("b"), None).replaces(&serie(None, None)));
+    assert!(!serie(Some("b"), Some(1.)).replaces(&serie(None, None)));
+    // Set with a volume, then without: the volume set stays.
+    assert!(!serie(Some("b"), None).replaces(&serie(Some("a"), Some(3.))));
+    // What changes all the older one did replaces it.
+    assert!(serie(None, None).replaces(&serie(Some("a"), Some(3.))));
+    assert!(serie(Some("b"), Some(1.)).replaces(&serie(Some("a"), Some(3.))));
+    assert!(serie(Some("b"), None).replaces(&serie(Some("a"), None)));
+}
+
+#[test]
+fn a_person_removed_from_a_book_comes_back_with_their_credit() {
+    let alice = crate::types::person::PersonWithRoles {
+        person: Person {
+            id: "alice".into(),
+            name: "Alice".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut book = ItemWithRelations {
+        item: Book {
+            id: "book".into(),
+            ..Default::default()
+        },
+        relations: Some(crate::types::Relations {
+            people_details: Some(vec![alice.clone()]),
+            ..Default::default()
+        }),
+    };
+    let remove = Action::BookRemovePeople {
+        book: "book".into(),
+        people: vec!["alice".into()],
+    };
+    let undo = remove.apply_book(&mut book).unwrap();
+    assert!(
+        book.relations
+            .as_ref()
+            .unwrap()
+            .people_details
+            .as_ref()
+            .unwrap()
+            .is_empty()
+    );
+    // Kept with the action, then put back when it is discarded.
+    let undo = actions::Undo::from_json(&undo.to_json().unwrap()).unwrap();
+    undo.undo_book(&mut book);
+    assert_eq!(book.relations.unwrap().people_details.unwrap(), [alice]);
+}

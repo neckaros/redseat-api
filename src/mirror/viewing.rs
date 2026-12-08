@@ -350,9 +350,13 @@ impl Inner {
                 if let Some(stored) = stored.get(&book.item.id) {
                     book.item.watched = stored.watched;
                 }
+                // Only what was copied from the copy: the rest is the server's, its
+                // relations kept apart (`keep_relations`).
                 let id = book.item.id.clone();
                 (self.queue).undo_waiting(library, SyncKind::Books, &id, &[], |undo| {
-                    undo.undo_book(book)
+                    if matches!(undo, Undo::Watched(_)) {
+                        undo.undo_book(book)
+                    }
                 });
             }
         }
