@@ -77,7 +77,8 @@ pub(crate) struct FakeServer {
     pub(crate) hold_searches: std::sync::atomic::AtomicBool,
     searches: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<crate::Result<RawEvent>>>>,
     /// The next requests of the user's changes (every method but GET) fail in turn
-    /// with these statuses; 0 is a lost connection, 200 goes through.
+    /// with these statuses; 0 is a lost connection, 1 one lost after the server made
+    /// the change, 200 goes through.
     pub(crate) action_errors: Mutex<VecDeque<u16>>,
     /// Changes (every method but GET) of this path wait on `gate`, then are answered.
     held: Mutex<Option<String>>,
@@ -603,6 +604,10 @@ impl FakeServer {
         let value = match &path[2..] {
             ["tags"] => list(&library.tags, request),
             ["people"] => list(&library.people, request),
+            ["people", id] => (library.people.iter())
+                .find(|p| item_id(p) == *id)
+                .cloned()
+                .ok_or_else(|| crate::Error::from_status(404, Some(&request.path), b""))?,
             ["series"] => list(&library.series, request),
             ["movies"] => list(&library.movies, request),
             ["series", "episodes"] => list(&library.episodes, request),
@@ -699,9 +704,13 @@ impl Transport for FakeServer {
             && let Some(status) =
                 (self.action_errors.lock().unwrap().pop_front()).filter(|status| *status != 200)
         {
-            self.state.lock().unwrap().requests.push(request.clone());
+            if status == 1 {
+                let _ = self.answer(&request);
+            } else {
+                self.state.lock().unwrap().requests.push(request.clone());
+            }
             return Err(match status {
-                0 => crate::Error::Network {
+                0 | 1 => crate::Error::Network {
                     message: "connection lost".into(),
                     path: Some(request.path.clone()),
                 },
@@ -3336,6 +3345,57 @@ async fn an_encrypted_person_s_names_go_replaced_added_then_removed() {
     mirror.queue(lib(), vec![edit]).await.unwrap();
     sent(mirror).await;
     assert_eq!(server_alts(), ["Al", "Bo"]);
+}
+
+#[tokio::test]
+async fn an_encrypted_person_s_update_sent_again_adds_nothing_twice() {
+    use super::actions::PersonChange;
+    let text_key = redseat_crypto::derive_text_key("secret");
+    let encrypt = |text: &str| redseat_crypto::encrypt_text(&text_key, text).unwrap();
+    let decrypt = |text: &str| redseat_crypto::decrypt_text(&text_key, text).unwrap();
+    let library = FakeLibrary {
+        info: library_info("lib", true),
+        people: vec![to_value(Person {
+            id: "alice".into(),
+            name: encrypt("Alice"),
+            alt: Some(vec![encrypt("Ally")]),
+            modified: 10,
+            ..Default::default()
+        })],
+        ..Default::default()
+    };
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.set_passphrase(lib(), "secret").await.unwrap();
+
+    // The server makes the change, its answer is lost: the action is sent again.
+    setup.fake.action_errors.lock().unwrap().push_back(1);
+    let edit = Action::PersonUpdate {
+        person: "alice".into(),
+        data: Box::new(PersonChange {
+            add_alts: Some(vec!["Al".into()]),
+            add_social_url: Some("https://example.com/alicia".into()),
+            ..Default::default()
+        }),
+    };
+    mirror.queue(lib(), vec![edit]).await.unwrap();
+    until("sent again", async || {
+        let patches = (changes_sent(&setup.fake).into_iter())
+            .filter(|(_, path, _)| path == "/libraries/lib/people/alice")
+            .count();
+        patches == 2 && mirror.actions(None).is_empty()
+    })
+    .await;
+    setup.fake.edit("lib", |library| {
+        let person: Person = serde_json::from_value(library.people[0].clone()).unwrap();
+        let alts: Vec<String> = person.alt.unwrap().iter().map(|a| decrypt(a)).collect();
+        assert_eq!(alts, ["Ally", "Al"], "added once");
+        let socials = person.socials.unwrap();
+        assert_eq!(socials.len(), 1, "added once");
+        assert_eq!(decrypt(&socials[0].id), "https://example.com/alicia");
+    });
 }
 
 #[tokio::test]

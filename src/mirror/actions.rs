@@ -277,7 +277,7 @@ impl PersonChange {
     /// Changes a person as the server does (a pasted URL aside: only the server reads
     /// it), and says how to undo it. With `key` (an encrypted library), a name or a
     /// link removed or added matches the copy's encrypted ones by their text.
-    fn apply(&self, person: &mut Person, key: Option<&Key>) -> PersonUndo {
+    pub(super) fn apply(&self, person: &mut Person, key: Option<&Key>) -> PersonUndo {
         let mut undo = PersonUndo {
             before: Box::new(person.clone()),
             values: self.fields(),
@@ -392,9 +392,9 @@ impl PersonField {
 pub(super) struct PersonUndo {
     before: Box<Person>,
     values: Vec<PersonField>,
-    added_alts: Vec<String>,
+    pub(super) added_alts: Vec<String>,
     removed_alts: Vec<String>,
-    added_socials: Vec<RsLink>,
+    pub(super) added_socials: Vec<RsLink>,
     removed_socials: Vec<RsLink>,
 }
 
@@ -1287,15 +1287,6 @@ impl Undo {
     pub(super) fn undo_person(self, person: &mut Person) {
         if let Undo::Person(undo) = self {
             undo.undo(person);
-        }
-    }
-
-    /// The person before an update: as the server last sent it, with the changes
-    /// waiting before it.
-    pub(super) fn person(&self) -> Option<&Person> {
-        match self {
-            Undo::Person(undo) => Some(&undo.before),
-            _ => None,
         }
     }
 

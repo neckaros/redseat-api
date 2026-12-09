@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::actions::{
     Action, ActionCounts, ActionStatus, MAX_ATTEMPTS, PersonChange, QueuedAction, RebasedUndo,
-    Undo, rebase, same_link, same_text,
+    Undo, rebase,
 };
 use super::store::{Changes, Removal, SyncKind, TitleRating, Written};
 use super::{Inner, MAX_RETRY_DELAY, Mirror, MirrorEvent, RETRY_DELAY};
@@ -1118,10 +1118,7 @@ impl Inner {
             }
             // Written like a book's answer: before the action goes.
             Action::PersonUpdate { person, data } => {
-                let before = (batch[0].undo.as_ref())
-                    .and_then(Undo::from_json)
-                    .and_then(|undo| undo.person().cloned());
-                let update = self.person_to_send(api, data, before.as_ref()).await?;
+                let update = self.person_to_send(api, person, data).await?;
                 let person = api.update_person(person, &update).await?;
                 return Ok(Answers {
                     people: vec![person],
@@ -1165,16 +1162,17 @@ impl Inner {
         self.lock().text_keys.get(library).copied()
     }
 
-    /// A person's change as the server takes it. In an encrypted library the names and
-    /// the links' platform and id are encrypted; a name or a link to remove is sent as
-    /// `before` (the person as the server last sent it, the action's undo) keeps it,
-    /// and one it has already is not added again; a pasted URL is read by the server's
-    /// plugins first, and its link added encrypted.
+    /// A person's update as the server takes it. In an encrypted library the server
+    /// cannot tell an encrypted name or link from another: the person is read from
+    /// the server, the change made on it by text (in the server's order: replaced,
+    /// added, removed) and the other names and links sent as whole lists, what it adds
+    /// encrypted (a pasted URL read first, `parse_url`). Sent again after an answer
+    /// lost, it finds them there and adds nothing twice.
     async fn person_to_send(
         &self,
         api: &LibraryApi,
+        id: &str,
         change: &PersonChange,
-        before: Option<&Person>,
     ) -> Result<PersonForUpdate> {
         let mut update = change.update();
         if !api.is_encrypted() {
@@ -1184,73 +1182,54 @@ impl Inner {
             .text_key_of(api.id())
             .ok_or(Error::PassphraseRequired)?;
         let encrypt = |text: &str| -> Result<String> { self.text_to_send(api, text.to_owned()) };
-        let encrypt_link = |link: &RsLink| -> Result<RsLink> {
-            Ok(RsLink {
-                platform: encrypt(&link.platform)?,
-                id: encrypt(&link.id)?,
-                ..link.clone()
-            })
-        };
-        let alts = before.and_then(|p| p.alt.clone()).unwrap_or_default();
-        let socials = before.and_then(|p| p.socials.clone()).unwrap_or_default();
         if let Some(name) = update.name.take() {
             update.name = Some(encrypt(&name)?);
         }
-        // The server can't tell an encrypted name from another: it gets the names as
-        // they end up, in its order (replaced, added, then removed).
-        let removed_alts = update.remove_alts.take();
-        let is_removed = |alt: &str| {
-            (removed_alts.iter().flatten()).any(|removed| same_text(Some(&key), removed, alt))
-        };
-        if let Some(mut alt) = update.alt.take() {
-            for added in update.add_alts.take().into_iter().flatten() {
-                if !alt.contains(&added) {
-                    alt.push(added);
-                }
-            }
-            alt.retain(|alt| !is_removed(alt));
-            update.alt = Some(alt.iter().map(|a| encrypt(a)).collect::<Result<_>>()?);
-        } else {
-            if let Some(added) = update.add_alts.take() {
-                let mut sent: Vec<&String> = Vec::new();
-                for alt in &added {
-                    let stored = alts.iter().any(|s| same_text(Some(&key), s, alt));
-                    if !stored && !is_removed(alt) && !sent.contains(&alt) {
-                        sent.push(alt);
-                    }
-                }
-                update.add_alts = Some(
-                    sent.into_iter()
-                        .map(|a| encrypt(a))
-                        .collect::<Result<_>>()?,
-                );
-            }
-            if let Some(removed) = &removed_alts {
-                update.remove_alts = Some(stored_matches(&alts, removed, |stored, alt| {
-                    same_text(Some(&key), stored, alt)
-                }));
-            }
+        let alts =
+            change.alt.is_some() || change.add_alts.is_some() || change.remove_alts.is_some();
+        let socials = change.add_socials.is_some()
+            || change.remove_socials.is_some()
+            || change.add_social_url.is_some();
+        update.add_alts = None;
+        update.remove_alts = None;
+        update.add_socials = None;
+        update.remove_socials = None;
+        update.add_social_url = None;
+        if !alts && !socials {
+            return Ok(update);
         }
-        let mut added = update.add_socials.take().unwrap_or_default();
-        if let Some(url) = update.add_social_url.take() {
-            added.push(api.parse_url(&url).await?);
+        let mut person = api.get_person(id).await?.ok_or_else(|| Error::NotFound {
+            message: format!("no person {id} on the server"),
+            path: None,
+        })?;
+        let mut change = change.clone();
+        if let Some(url) = change.add_social_url.take() {
+            let link = api.parse_url(&url).await?;
+            change.add_socials.get_or_insert_with(Vec::new).push(link);
         }
-        if !added.is_empty() {
-            let removed = update.remove_socials.as_deref().unwrap_or_default();
-            let mut sent: Vec<&RsLink> = Vec::new();
-            for link in &added {
-                let stored = socials.iter().any(|s| same_link(Some(&key), s, link));
-                let gone = removed.iter().any(|r| same_link(None, r, link));
-                if !stored && !gone && !sent.iter().any(|s| same_link(None, s, link)) {
-                    sent.push(link);
-                }
-            }
-            update.add_socials = Some(sent.into_iter().map(encrypt_link).collect::<Result<_>>()?);
+        let added = change.apply(&mut person, Some(&key));
+        if alts {
+            let replaced = change.alt.is_some();
+            let alt = (person.alt.unwrap_or_default().into_iter())
+                .map(|alt| match replaced || added.added_alts.contains(&alt) {
+                    true => encrypt(&alt),
+                    false => Ok(alt),
+                })
+                .collect::<Result<_>>()?;
+            update.alt = Some(alt);
         }
-        if let Some(removed) = update.remove_socials.take() {
-            update.remove_socials = Some(stored_matches(&socials, &removed, |stored, link| {
-                same_link(Some(&key), stored, link)
-            }));
+        if socials {
+            let links = (person.socials.unwrap_or_default().into_iter())
+                .map(|link| match added.added_socials.contains(&link) {
+                    true => Ok(RsLink {
+                        platform: encrypt(&link.platform)?,
+                        id: encrypt(&link.id)?,
+                        ..link
+                    }),
+                    false => Ok(link),
+                })
+                .collect::<Result<_>>()?;
+            update.socials = Some(links);
         }
         Ok(update)
     }
@@ -1373,22 +1352,4 @@ struct Answers {
     books: Vec<ItemWithRelations<Book>>,
     ratings: Vec<TitleRating>,
     people: Vec<Person>,
-}
-
-/// What to send to remove `wanted` from `stored`: the stored values that match one
-/// (as the server keeps them), and those that match none as they are.
-fn stored_matches<T: Clone>(
-    stored: &[T],
-    wanted: &[T],
-    matches: impl Fn(&T, &T) -> bool,
-) -> Vec<T> {
-    let mut sent = Vec::new();
-    for value in wanted {
-        let found: Vec<&T> = stored.iter().filter(|s| matches(s, value)).collect();
-        if found.is_empty() {
-            sent.push(value.clone());
-        }
-        sent.extend(found.into_iter().cloned());
-    }
-    sent
 }
