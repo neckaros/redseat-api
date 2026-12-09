@@ -285,8 +285,14 @@ impl PersonForm {
             .filter(|a| !before.aka.contains(a))
             .cloned()
             .collect();
-        let removed: Vec<String> = (before.aka.iter())
+        // A name shown once can be stored several times (spaces, case): each goes,
+        // as stored, but one typed again as it is stored.
+        let gone: Vec<String> = (before.aka.iter())
             .filter(|a| !typed.contains(a))
+            .map(|a| a.to_lowercase())
+            .collect();
+        let removed: Vec<String> = (person.alt.iter().flatten())
+            .filter(|alt| gone.contains(&alt.trim().to_lowercase()) && !typed.contains(alt))
             .cloned()
             .collect();
         change.add_alts = (!added.is_empty()).then_some(added);

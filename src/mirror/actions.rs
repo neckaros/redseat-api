@@ -266,10 +266,23 @@ impl PersonChange {
         }
     }
 
+    /// The fields whose value it sets.
+    fn fields(&self) -> Vec<PersonField> {
+        (PersonField::ALL.into_iter())
+            .zip(self.values())
+            .filter_map(|(field, set)| set.then_some(field))
+            .collect()
+    }
+
     /// Changes a person as the server does (a pasted URL aside: only the server reads
-    /// it). With `key` (an encrypted library), a name or a link removed or added
-    /// matches the copy's encrypted ones by their text.
-    fn apply(&self, person: &mut Person, key: Option<&Key>) {
+    /// it), and says how to undo it. With `key` (an encrypted library), a name or a
+    /// link removed or added matches the copy's encrypted ones by their text.
+    fn apply(&self, person: &mut Person, key: Option<&Key>) -> PersonUndo {
+        let mut undo = PersonUndo {
+            before: Box::new(person.clone()),
+            values: self.fields(),
+            ..Default::default()
+        };
         if let Some(name) = &self.name {
             person.name = name.clone();
         }
@@ -299,22 +312,133 @@ impl PersonChange {
             for alt in added {
                 if !alts.iter().any(|stored| same_text(key, stored, alt)) {
                     alts.push(alt.clone());
+                    undo.added_alts.push(alt.clone());
                 }
             }
         }
         if let (Some(removed), Some(alts)) = (&self.remove_alts, person.alt.as_mut()) {
-            alts.retain(|stored| !removed.iter().any(|alt| same_text(key, stored, alt)));
+            let (gone, kept) = (std::mem::take(alts).into_iter())
+                .partition(|stored| removed.iter().any(|alt| same_text(key, stored, alt)));
+            *alts = kept;
+            undo.removed_alts = gone;
         }
         if let Some(added) = &self.add_socials {
             let socials = person.socials.get_or_insert_with(Vec::new);
             for link in added {
                 if !socials.iter().any(|stored| same_link(key, stored, link)) {
                     socials.push(link.clone());
+                    undo.added_socials.push(link.clone());
                 }
             }
         }
         if let (Some(removed), Some(socials)) = (&self.remove_socials, person.socials.as_mut()) {
-            socials.retain(|stored| !removed.iter().any(|link| same_link(key, stored, link)));
+            let (gone, kept) = (std::mem::take(socials).into_iter())
+                .partition(|stored| removed.iter().any(|link| same_link(key, stored, link)));
+            *socials = kept;
+            undo.removed_socials = gone;
+        }
+        undo
+    }
+}
+
+/// A value a person's update sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum PersonField {
+    Name,
+    Alt,
+    Type,
+    Bio,
+    Birthday,
+    Death,
+    Gender,
+    Country,
+}
+
+impl PersonField {
+    /// In the order of [`PersonChange::values`].
+    const ALL: [PersonField; 8] = [
+        PersonField::Name,
+        PersonField::Alt,
+        PersonField::Type,
+        PersonField::Bio,
+        PersonField::Birthday,
+        PersonField::Death,
+        PersonField::Gender,
+        PersonField::Country,
+    ];
+
+    /// Puts `from`'s value of this field in `to`.
+    fn copy(self, from: &Person, to: &mut Person) {
+        match self {
+            PersonField::Name => to.name = from.name.clone(),
+            PersonField::Alt => to.alt = from.alt.clone(),
+            PersonField::Type => to.kind = from.kind.clone(),
+            PersonField::Bio => to.bio = from.bio.clone(),
+            PersonField::Birthday => to.birthday = from.birthday,
+            PersonField::Death => to.death = from.death,
+            PersonField::Gender => to.gender = from.gender.clone(),
+            PersonField::Country => to.country = from.country.clone(),
+        }
+    }
+}
+
+/// What discarding a person's update puts back, like a media's: the values it set,
+/// as they were (`before`, the person before it: only its `values` are put back, so
+/// another update replaced meanwhile never comes back through it), and the other
+/// names and links it really added or removed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(super) struct PersonUndo {
+    before: Box<Person>,
+    values: Vec<PersonField>,
+    added_alts: Vec<String>,
+    removed_alts: Vec<String>,
+    added_socials: Vec<RsLink>,
+    removed_socials: Vec<RsLink>,
+}
+
+impl PersonUndo {
+    /// Puts back what the update changed, in the reverse of its order.
+    fn undo(self, person: &mut Person) {
+        if !self.removed_socials.is_empty() || !self.added_socials.is_empty() {
+            let socials = person.socials.get_or_insert_with(Vec::new);
+            for link in self.removed_socials {
+                if !socials.contains(&link) {
+                    socials.push(link);
+                }
+            }
+            socials.retain(|link| !self.added_socials.contains(link));
+        }
+        if !self.removed_alts.is_empty() || !self.added_alts.is_empty() {
+            let alts = person.alt.get_or_insert_with(Vec::new);
+            for alt in self.removed_alts {
+                if !alts.contains(&alt) {
+                    alts.push(alt);
+                }
+            }
+            alts.retain(|alt| !self.added_alts.contains(alt));
+        }
+        for field in self.values {
+            field.copy(&self.before, person);
+        }
+        // A list it made, left empty: as it was.
+        if self.before.alt.is_none() && person.alt.as_ref().is_some_and(Vec::is_empty) {
+            person.alt = None;
+        }
+        if self.before.socials.is_none() && person.socials.as_ref().is_some_and(Vec::is_empty) {
+            person.socials = None;
+        }
+    }
+
+    /// Takes the values of an older update it replaces (one that only sets values):
+    /// discarding it then gives what was before them both.
+    pub(super) fn keep_older(&mut self, older: PersonUndo) {
+        for field in older.values {
+            field.copy(&older.before, &mut self.before);
+            if !self.values.contains(&field) {
+                self.values.push(field);
+            }
         }
     }
 }
@@ -938,15 +1062,10 @@ impl Action {
     }
 
     /// Changes a person as the action does, like [`Self::apply_movie`]; `key` is an
-    /// encrypted library's text key, when set ([`PersonChange::apply`]). Its undo is
-    /// the person before.
+    /// encrypted library's text key, when set ([`PersonChange::apply`]).
     pub(super) fn apply_person(&self, person: &mut Person, key: Option<&Key>) -> Option<Undo> {
         match self {
-            Action::PersonUpdate { data, .. } => {
-                let before = person.clone();
-                data.apply(person, key);
-                Some(Undo::Person(Box::new(before)))
-            }
+            Action::PersonUpdate { data, .. } => Some(Undo::Person(data.apply(person, key))),
             _ => None,
         }
     }
@@ -1040,8 +1159,8 @@ pub(super) enum Undo {
         volume: Option<f64>,
         chapter: Option<f64>,
     },
-    /// A person as it was.
-    Person(Box<Person>),
+    /// A person's values and other names and links as they were.
+    Person(PersonUndo),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1166,16 +1285,16 @@ impl Undo {
     }
 
     pub(super) fn undo_person(self, person: &mut Person) {
-        if let Undo::Person(before) = self {
-            *person = *before;
+        if let Undo::Person(undo) = self {
+            undo.undo(person);
         }
     }
 
-    /// The person an update's undo keeps: as the server last sent it, with the
-    /// changes waiting before it.
+    /// The person before an update: as the server last sent it, with the changes
+    /// waiting before it.
     pub(super) fn person(&self) -> Option<&Person> {
         match self {
-            Undo::Person(person) => Some(person),
+            Undo::Person(undo) => Some(&undo.before),
             _ => None,
         }
     }

@@ -291,3 +291,26 @@ fn a_form_changes_what_differs() {
     form.name = "  ".into();
     assert_eq!(form.change(&person).name, None);
 }
+
+#[test]
+fn a_form_removes_a_name_as_each_of_its_stored_forms() {
+    let person = Person {
+        alt: Some(vec![" Al ".into(), "al".into(), "Ally".into()]),
+        ..alice()
+    };
+    let mut form = PersonForm::new(&person);
+    assert_eq!(form.aka, ["Al", "Ally"], "shown once");
+    form.aka = vec!["Ally".into()];
+    let change = form.change(&person);
+    assert_eq!(
+        change.remove_alts,
+        Some(vec![" Al ".to_owned(), "al".to_owned()])
+    );
+    assert_eq!(change.add_alts, None);
+
+    // Typed again in another case: the one stored that way stays.
+    form.aka = vec!["al".into(), "Ally".into()];
+    let change = form.change(&person);
+    assert_eq!(change.remove_alts, Some(vec![" Al ".to_owned()]));
+    assert_eq!(change.add_alts, Some(vec!["al".to_owned()]));
+}

@@ -3139,6 +3139,86 @@ async fn a_person_s_update_syncs_changes_at_once_and_goes_to_the_server() {
 }
 
 #[tokio::test]
+async fn a_replaced_person_s_update_leaves_the_others_undo_right() {
+    use super::actions::PersonChange;
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.disconnect();
+    let person = async || mirror.person(lib(), "alice").await.unwrap().unwrap();
+    let update = |name: Option<&str>, bio: Option<&str>| Action::PersonUpdate {
+        person: "alice".into(),
+        data: Box::new(PersonChange {
+            name: name.map(Into::into),
+            bio: bio.map(Into::into),
+            ..Default::default()
+        }),
+    };
+    let is_name = |action: &QueuedAction| match &action.action {
+        Action::PersonUpdate { data, .. } => data.name.is_some(),
+        _ => false,
+    };
+
+    // A name, a bio, then another name: the first name goes.
+    for edit in [
+        update(Some("Alicia"), None),
+        update(None, Some("Bio")),
+        update(Some("Ally"), None),
+    ] {
+        mirror.queue(lib(), vec![edit]).await.unwrap();
+    }
+    assert_eq!(mirror.actions(None).len(), 2, "the bio and the last name");
+    let name = (mirror.actions(None).into_iter()).find(is_name).unwrap();
+    mirror.discard(name.id).await.unwrap();
+    let back = person().await;
+    assert_eq!(
+        (back.name.as_str(), back.bio.as_deref()),
+        ("Alice", Some("Bio"))
+    );
+    for action in mirror.actions(None) {
+        mirror.discard(action.id).await.unwrap();
+    }
+    let back = person().await;
+    assert_eq!((back.name.as_str(), back.bio), ("Alice", None));
+
+    // Again, the bio discarded first.
+    for edit in [
+        update(Some("Alicia"), None),
+        update(None, Some("Bio")),
+        update(Some("Ally"), None),
+    ] {
+        mirror.queue(lib(), vec![edit]).await.unwrap();
+    }
+    let bio = (mirror.actions(None).into_iter())
+        .find(|action| !is_name(action))
+        .unwrap();
+    mirror.discard(bio.id).await.unwrap();
+    let back = person().await;
+    assert_eq!((back.name.as_str(), back.bio.as_deref()), ("Ally", None));
+    for action in mirror.actions(None) {
+        mirror.discard(action.id).await.unwrap();
+    }
+    assert_eq!(person().await.name, "Alice");
+
+    // A name replaced by a name and a bio: both put back.
+    mirror
+        .queue(lib(), vec![update(Some("Alicia"), None)])
+        .await
+        .unwrap();
+    mirror
+        .queue(lib(), vec![update(Some("Ally"), Some("Bio"))])
+        .await
+        .unwrap();
+    assert_eq!(mirror.actions(None).len(), 1);
+    for action in mirror.actions(None) {
+        mirror.discard(action.id).await.unwrap();
+    }
+    let back = person().await;
+    assert_eq!((back.name.as_str(), back.bio), ("Alice", None));
+}
+
+#[tokio::test]
 async fn an_encrypted_person_s_names_go_encrypted() {
     use super::actions::PersonChange;
     use rs_plugin_common_interfaces::url::RsLink;
@@ -3195,6 +3275,67 @@ async fn an_encrypted_person_s_names_go_encrypted() {
         assert_eq!(decrypt(&socials[0].platform), "link");
         assert_eq!(decrypt(&socials[0].id), "https://example.com/alicia");
     });
+}
+
+#[tokio::test]
+async fn an_encrypted_person_s_names_go_replaced_added_then_removed() {
+    use super::actions::PersonChange;
+    let text_key = redseat_crypto::derive_text_key("secret");
+    let encrypt = |text: &str| redseat_crypto::encrypt_text(&text_key, text).unwrap();
+    let decrypt = |text: &str| redseat_crypto::decrypt_text(&text_key, text).unwrap();
+    let library = FakeLibrary {
+        info: library_info("lib", true),
+        people: vec![to_value(Person {
+            id: "alice".into(),
+            name: encrypt("Alice"),
+            alt: Some(vec![encrypt("Ally"), encrypt("Al")]),
+            modified: 10,
+            ..Default::default()
+        })],
+        ..Default::default()
+    };
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.set_passphrase(lib(), "secret").await.unwrap();
+    let server_alts = || {
+        let mut alts = Vec::new();
+        setup.fake.edit("lib", |library| {
+            let person: Person = serde_json::from_value(library.people[0].clone()).unwrap();
+            alts = person
+                .alt
+                .unwrap_or_default()
+                .iter()
+                .map(|a| decrypt(a))
+                .collect();
+        });
+        alts
+    };
+    let update = |data: PersonChange| Action::PersonUpdate {
+        person: "alice".into(),
+        data: Box::new(data),
+    };
+
+    // All replaced, then one it had added again: it stays.
+    let edit = update(PersonChange {
+        alt: Some(Vec::new()),
+        add_alts: Some(vec!["Al".into()]),
+        ..Default::default()
+    });
+    mirror.queue(lib(), vec![edit]).await.unwrap();
+    sent(mirror).await;
+    assert_eq!(server_alts(), ["Al"]);
+
+    // Added then removed: not there.
+    let edit = update(PersonChange {
+        add_alts: Some(vec!["Lissa".into(), "Bo".into(), "Bo".into()]),
+        remove_alts: Some(vec!["Lissa".into()]),
+        ..Default::default()
+    });
+    mirror.queue(lib(), vec![edit]).await.unwrap();
+    sent(mirror).await;
+    assert_eq!(server_alts(), ["Al", "Bo"]);
 }
 
 #[tokio::test]

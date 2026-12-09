@@ -631,7 +631,12 @@ impl Inner {
                         replaced.push(old.id);
                     }
                     let old_undo = old.undo.as_ref().and_then(Undo::from_json);
-                    if old.action.name() == action.name() {
+                    if let (Some(Undo::Person(newer)), Some(Undo::Person(older))) =
+                        (undo.as_mut(), old_undo.clone())
+                    {
+                        // Only its values: another update made meanwhile keeps its own.
+                        newer.keep_older(older);
+                    } else if old.action.name() == action.name() {
                         undo = old_undo.or(undo);
                     } else if let (Some(Undo::Media { media }), Some(old_undo)) =
                         (undo.as_mut(), old_undo)
@@ -1191,31 +1196,56 @@ impl Inner {
         if let Some(name) = update.name.take() {
             update.name = Some(encrypt(&name)?);
         }
-        if let Some(alt) = update.alt.take() {
+        // The server can't tell an encrypted name from another: it gets the names as
+        // they end up, in its order (replaced, added, then removed).
+        let removed_alts = update.remove_alts.take();
+        let is_removed = |alt: &str| {
+            (removed_alts.iter().flatten()).any(|removed| same_text(Some(&key), removed, alt))
+        };
+        if let Some(mut alt) = update.alt.take() {
+            for added in update.add_alts.take().into_iter().flatten() {
+                if !alt.contains(&added) {
+                    alt.push(added);
+                }
+            }
+            alt.retain(|alt| !is_removed(alt));
             update.alt = Some(alt.iter().map(|a| encrypt(a)).collect::<Result<_>>()?);
-        }
-        if let Some(added) = update.add_alts.take() {
-            let added = (added.iter())
-                .filter(|alt| !alts.iter().any(|stored| same_text(Some(&key), stored, alt)))
-                .map(|alt| encrypt(alt))
-                .collect::<Result<Vec<_>>>()?;
-            update.add_alts = Some(added);
-        }
-        if let Some(removed) = update.remove_alts.take() {
-            update.remove_alts = Some(stored_matches(&alts, &removed, |stored, alt| {
-                same_text(Some(&key), stored, alt)
-            }));
+        } else {
+            if let Some(added) = update.add_alts.take() {
+                let mut sent: Vec<&String> = Vec::new();
+                for alt in &added {
+                    let stored = alts.iter().any(|s| same_text(Some(&key), s, alt));
+                    if !stored && !is_removed(alt) && !sent.contains(&alt) {
+                        sent.push(alt);
+                    }
+                }
+                update.add_alts = Some(
+                    sent.into_iter()
+                        .map(|a| encrypt(a))
+                        .collect::<Result<_>>()?,
+                );
+            }
+            if let Some(removed) = &removed_alts {
+                update.remove_alts = Some(stored_matches(&alts, removed, |stored, alt| {
+                    same_text(Some(&key), stored, alt)
+                }));
+            }
         }
         let mut added = update.add_socials.take().unwrap_or_default();
         if let Some(url) = update.add_social_url.take() {
             added.push(api.parse_url(&url).await?);
         }
         if !added.is_empty() {
-            let added = (added.iter())
-                .filter(|link| !socials.iter().any(|s| same_link(Some(&key), s, link)))
-                .map(encrypt_link)
-                .collect::<Result<Vec<_>>>()?;
-            update.add_socials = Some(added);
+            let removed = update.remove_socials.as_deref().unwrap_or_default();
+            let mut sent: Vec<&RsLink> = Vec::new();
+            for link in &added {
+                let stored = socials.iter().any(|s| same_link(Some(&key), s, link));
+                let gone = removed.iter().any(|r| same_link(None, r, link));
+                if !stored && !gone && !sent.iter().any(|s| same_link(None, s, link)) {
+                    sent.push(link);
+                }
+            }
+            update.add_socials = Some(sent.into_iter().map(encrypt_link).collect::<Result<_>>()?);
         }
         if let Some(removed) = update.remove_socials.take() {
             update.remove_socials = Some(stored_matches(&socials, &removed, |stored, link| {
