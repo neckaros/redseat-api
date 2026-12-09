@@ -626,9 +626,9 @@ fn ranked<'a>(
 /// each in a name or another name, or a tag's path, without case or accents: "cloth
 /// sk" finds the tag "skirt" in "/cloth"), `per_kind` of each, in that kind order
 /// ([`best`]: the best first, tags then by their full path). What
-/// the media has is marked [`AddChoice::present`], except its tags below 100 % (adding
-/// one validates it).
-/// Generated tags only with `generated` (the generated tags shown). Nothing typed:
+/// the media has is marked [`AddChoice::present`], generated or not, except its tags
+/// below 100 % (adding one validates it).
+/// Generated tags only with `generated` (the generated tags shown) or set. Nothing typed:
 /// nothing.
 pub fn add_choices(
     typed: &str,
@@ -676,7 +676,8 @@ pub fn add_choices(
     choices.extend(ranked(
         RelationKind::Tag,
         (names.tags.list.iter())
-            .filter(|t| generated || !t.generated)
+            // A generated tag the media has shows, set, like any other.
+            .filter(|t| generated || !t.generated || tags.contains(&t.id.as_str()))
             .map(|t| {
                 let candidate = Candidate {
                     path: Some(&t.path),
@@ -827,13 +828,16 @@ pub fn book_add_choices(
     ));
     choices.extend(ranked(
         RelationKind::Tag,
-        (names.tags.list.iter()).filter(|t| !t.generated).map(|t| {
-            let candidate = Candidate {
-                path: Some(&t.path),
-                ..Candidate::new(&t.name, t.alt.as_ref())
-            };
-            (t.id.as_str(), candidate)
-        }),
+        // A generated tag the book has (a source's) shows, set, like any other.
+        (names.tags.list.iter())
+            .filter(|t| !t.generated || has(RelationKind::Tag, &t.id))
+            .map(|t| {
+                let candidate = Candidate {
+                    path: Some(&t.path),
+                    ..Candidate::new(&t.name, t.alt.as_ref())
+                };
+                (t.id.as_str(), candidate)
+            }),
         typed,
         per_kind,
         |id| has(RelationKind::Tag, id),

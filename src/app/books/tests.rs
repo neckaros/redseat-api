@@ -462,7 +462,16 @@ fn a_books_page_has_chips_and_its_add_field_marks_what_it_has() {
         roles: Some(vec![PersonType::Character]),
         ..Default::default()
     }]);
-    let tags = [tag("fantasy", "Fantasy"), tag("crime", "Crime")];
+    // Its tag came from a source: generated, like a third one it lacks.
+    let generated = |id: &str, name: &str| Tag {
+        generated: true,
+        ..tag(id, name)
+    };
+    let tags = [
+        generated("fantasy", "Fantasy"),
+        tag("crime", "Crime"),
+        generated("gore", "Gore"),
+    ];
     let page = book_page(
         with_character,
         Vec::new(),
@@ -521,6 +530,12 @@ fn a_books_page_has_chips_and_its_add_field_marks_what_it_has() {
         "Harry is on the book"
     );
     assert_eq!(offered("sand"), of(&[("Brandon Sanderson", false)]));
+    assert_eq!(
+        offered("fanta"),
+        of(&[("Fantasy", true)]),
+        "a generated tag it has shows too"
+    );
+    assert!(offered("gore").is_empty(), "not one it lacks");
     assert_eq!(
         offered("c"),
         of(&[
