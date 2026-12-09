@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::error::Result;
 use crate::library::MediaItem;
-use crate::mirror::{BookFile, FileLinks};
+use crate::mirror::{Action, BookChange, BookFile, FileLinks};
 use crate::types::book::{Book, BookType};
 use crate::types::element_type::ElementType;
 use crate::types::library::{LibraryRole, LibraryType, ServerLibraryForRead};
@@ -616,6 +616,126 @@ pub fn reading_direction(book: &Book, serie: Option<&Serie>) -> ReadingDirection
     }
 }
 
+/// The values of a book's edit form, as the user types them: numbers as text, parsed
+/// by [`Self::change`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BookForm {
+    pub name: String,
+    pub kind: Option<BookType>,
+    pub volume: String,
+    pub chapter: String,
+    pub year: String,
+    pub overview: String,
+    pub lang: String,
+    pub isbn13: String,
+}
+
+impl BookForm {
+    pub fn new(book: &Book) -> BookForm {
+        let number = |value: Option<f64>| value.map(|v| v.to_string()).unwrap_or_default();
+        BookForm {
+            name: book.name.clone(),
+            kind: book.kind.clone(),
+            volume: number(book.volume),
+            chapter: number(book.chapter),
+            year: (book.year.filter(|y| *y != 0))
+                .map(|y| y.to_string())
+                .unwrap_or_default(),
+            overview: book.overview.clone().unwrap_or_default(),
+            lang: book.lang.clone().unwrap_or_default(),
+            isbn13: book.isbn13.clone().unwrap_or_default(),
+        }
+    }
+
+    /// What is wrong with a number typed: the field's message, else `None`.
+    pub fn problem(&self) -> Option<&'static str> {
+        let number = |text: &str| text.trim().is_empty() || parse_number(text).is_some();
+        if !number(&self.volume) {
+            Some("The volume is a number, like 3 or 3.5.")
+        } else if !number(&self.chapter) {
+            Some("The chapter is a number, like 12 or 12.5.")
+        } else if !self.year.trim().is_empty() && self.year.trim().parse::<u16>().is_err() {
+            Some("The year is a number, like 1965.")
+        } else {
+            None
+        }
+    }
+
+    /// What it changes in `book` (as read from the copy): the fields that differ. An
+    /// emptied name, type, volume, chapter or year changes nothing (the server cannot
+    /// clear a field), nor does a number that does not read ([`Self::problem`]); an
+    /// emptied description, language or ISBN goes as empty. Queue it with
+    /// [`ServerCopy::update_book`].
+    pub fn change(&self, book: &Book) -> BookChange {
+        let before = BookForm::new(book);
+        let mut change = BookChange::default();
+        let name = self.name.trim();
+        if !name.is_empty() && name != book.name {
+            change.name = Some(name.to_owned());
+        }
+        if self.kind.is_some() && self.kind != book.kind {
+            change.kind = self.kind.clone();
+        }
+        let number = |typed: &str, stored: Option<f64>| {
+            parse_number(typed).filter(|value| Some(*value) != stored)
+        };
+        change.volume = number(&self.volume, book.volume);
+        change.chapter = number(&self.chapter, book.chapter);
+        change.year =
+            (self.year.trim().parse::<u16>().ok()).filter(|year| Some(*year) != book.year);
+        let text = |typed: &str, before: &str| {
+            let typed = typed.trim();
+            (typed != before.trim()).then(|| typed.to_owned())
+        };
+        change.overview = text(&self.overview, &before.overview);
+        change.lang = text(&self.lang, &before.lang);
+        change.isbn13 = text(&self.isbn13, &before.isbn13);
+        change
+    }
+}
+
+/// A volume or a chapter typed: "3", "3.5", "3,5".
+fn parse_number(text: &str) -> Option<f64> {
+    let value: f64 = text.trim().replace(',', ".").parse().ok()?;
+    (value.is_finite() && value >= 0.).then_some(value)
+}
+
+/// A type a book can be given, for the edit form's choices.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BookTypeChoice {
+    pub kind: BookType,
+    /// "Book", "Manga"...
+    pub label: String,
+    /// How its pages read: "Right to left", "Left to right", or, for a generic book,
+    /// "As its series".
+    pub hint: &'static str,
+}
+
+/// The types a book can be given, in the form's order: [`BookType::Book`], then
+/// comics by tradition. A custom type is not offered.
+pub fn book_type_choices() -> Vec<BookTypeChoice> {
+    [
+        BookType::Book,
+        BookType::LightNovel,
+        BookType::Comic,
+        BookType::Manga,
+        BookType::Manhwa,
+        BookType::Manhua,
+        BookType::Doujinshi,
+    ]
+    .into_iter()
+    .map(|kind| {
+        let label = book_type_label(&kind).unwrap_or_else(|| "Book".to_owned());
+        let hint = match kind {
+            BookType::Manga | BookType::Doujinshi => "Right to left",
+            BookType::Book | BookType::Custom(_) => "As its series",
+            _ => "Left to right",
+        };
+        BookTypeChoice { kind, label, hint }
+    })
+    .collect()
+}
+
 /// A book's type for its page: "Manga", "Light novel"... `None` for a generic book.
 pub fn book_type_label(kind: &BookType) -> Option<String> {
     let label = match kind {
@@ -1003,6 +1123,21 @@ impl ServerCopy {
     /// action queue, offline too).
     pub async fn set_book_read(&self, library: &str, book: &str, read: bool) -> Result<()> {
         self.mirror().set_book_watched(library, book, read).await
+    }
+
+    /// Changes a book (its name, type, volume, chapter, year, description, language,
+    /// ISBN): in the copy at once, on the server when it can be reached (the copy's
+    /// action queue, offline too; the server's admin role, [`BookAccess::edit`]).
+    /// Nothing for an empty change. Make it with [`BookForm::change`].
+    pub async fn update_book(&self, library: &str, book: &str, change: BookChange) -> Result<()> {
+        if change.is_empty() {
+            return Ok(());
+        }
+        let action = Action::BookUpdate {
+            book: book.to_owned(),
+            data: Box::new(change),
+        };
+        self.queue(library, vec![action]).await
     }
 
     /// The library's series, without their relations.

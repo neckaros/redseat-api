@@ -611,3 +611,64 @@ fn a_book_is_changed_by_an_admin_and_added_with_the_write_role() {
     });
     assert!(encrypted.add && !encrypted.lookup);
 }
+
+#[test]
+fn a_book_s_form_changes_only_what_differs() {
+    use super::{BookForm, book_type_choices};
+    use crate::types::book::BookType;
+    let book = Book {
+        id: "b".into(),
+        name: "Akira".into(),
+        kind: Some(BookType::Manga),
+        volume: Some(2.),
+        year: Some(1984),
+        overview: Some("Neo-Tokyo.".into()),
+        ..Default::default()
+    };
+    let form = BookForm::new(&book);
+    assert_eq!(form.volume, "2");
+    assert_eq!(form.year, "1984");
+    assert!(form.change(&book).is_empty(), "nothing typed");
+
+    // Read left to right: Comic; a volume typed with a comma; the description emptied.
+    let typed = BookForm {
+        name: " Akira ".into(),
+        kind: Some(BookType::Comic),
+        volume: "2,5".into(),
+        overview: String::new(),
+        lang: "en".into(),
+        ..form.clone()
+    };
+    assert_eq!(typed.problem(), None);
+    let change = typed.change(&book);
+    assert_eq!(change.name, None, "the same name, trimmed");
+    assert_eq!(change.kind, Some(BookType::Comic));
+    assert_eq!(change.volume, Some(2.5));
+    assert_eq!(change.year, None);
+    assert_eq!(change.overview.as_deref(), Some(""));
+    assert_eq!(change.lang.as_deref(), Some("en"));
+
+    // What cannot be cleared, emptied, changes nothing; a bad number says so.
+    let emptied = BookForm {
+        name: " ".into(),
+        kind: None,
+        volume: String::new(),
+        year: String::new(),
+        ..form.clone()
+    };
+    assert!(emptied.change(&book).is_empty());
+    let wrong = BookForm {
+        year: "84a".into(),
+        ..form
+    };
+    assert_eq!(wrong.problem(), Some("The year is a number, like 1965."));
+    assert_eq!(wrong.change(&book).year, None);
+
+    // The types offered say how they read.
+    let choices = book_type_choices();
+    let hint = |label: &str| choices.iter().find(|c| c.label == label).unwrap().hint;
+    assert_eq!(choices[0].label, "Book");
+    assert_eq!(hint("Manga"), "Right to left");
+    assert_eq!(hint("Comic"), "Left to right");
+    assert_eq!(hint("Book"), "As its series");
+}

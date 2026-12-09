@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::store::{Changes, SyncKind, TitleRating};
 use crate::crypto::Key;
 use crate::library::MediaItem;
-use crate::types::book::{Book, BookForUpdate};
+use crate::types::book::{Book, BookForUpdate, BookType};
 use crate::types::element_type::ElementType;
 use crate::types::episode::Episode;
 use crate::types::media::{FileEpisode, MediaForUpdate, MediaItemReference};
@@ -154,6 +154,167 @@ pub enum Action {
         person: String,
         data: Box<PersonChange>,
     },
+    /// Changes a book: its name, type, place in its series, year, description,
+    /// language and ISBN ([`BookChange`]), sent as the server's book update (`PATCH`,
+    /// the admin role).
+    #[serde(rename = "book.update")]
+    BookUpdate { book: String, data: Box<BookChange> },
+}
+
+/// What an [`Action::BookUpdate`] changes: the fields of the server's
+/// [`BookForUpdate`] the apps edit, under the same names in JSON. Only the set fields
+/// change: the server cannot clear one (an empty description or language is how one
+/// goes). Its series is [`Action::BookSerie`]'s.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookChange {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<BookType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapter: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub year: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isbn13: Option<String>,
+}
+
+impl BookChange {
+    /// Whether it changes nothing.
+    pub fn is_empty(&self) -> bool {
+        *self == BookChange::default()
+    }
+
+    /// The values it sets, in the order of [`BookField::ALL`].
+    fn values(&self) -> [bool; 8] {
+        [
+            self.name.is_some(),
+            self.kind.is_some(),
+            self.volume.is_some(),
+            self.chapter.is_some(),
+            self.year.is_some(),
+            self.overview.is_some(),
+            self.lang.is_some(),
+            self.isbn13.is_some(),
+        ]
+    }
+
+    /// Whether it replaces `older`, waiting for the same book: it sets each value
+    /// `older` sets.
+    fn replaces(&self, older: &BookChange) -> bool {
+        (older.values().iter().zip(self.values())).all(|(older, newer)| !older || newer)
+    }
+
+    /// The server's update with these fields.
+    pub fn update(&self) -> BookForUpdate {
+        BookForUpdate {
+            name: self.name.clone(),
+            kind: self.kind.clone(),
+            volume: self.volume,
+            chapter: self.chapter,
+            year: self.year,
+            overview: self.overview.clone(),
+            lang: self.lang.clone(),
+            isbn13: self.isbn13.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Changes a book as the server does, and says how to undo it: the values it
+    /// set, as they were.
+    fn apply(&self, book: &mut Book) -> BookUndo {
+        let undo = BookUndo {
+            before: Box::new(book.clone()),
+            values: (BookField::ALL.into_iter())
+                .zip(self.values())
+                .filter_map(|(field, set)| set.then_some(field))
+                .collect(),
+        };
+        if let Some(name) = &self.name {
+            book.name = name.clone();
+        }
+        if let Some(kind) = &self.kind {
+            book.kind = Some(kind.clone());
+        }
+        if let Some(volume) = self.volume {
+            book.volume = Some(volume);
+        }
+        if let Some(chapter) = self.chapter {
+            book.chapter = Some(chapter);
+        }
+        if let Some(year) = self.year {
+            book.year = Some(year);
+        }
+        if let Some(overview) = &self.overview {
+            book.overview = Some(overview.clone());
+        }
+        if let Some(lang) = &self.lang {
+            book.lang = Some(lang.clone());
+        }
+        if let Some(isbn13) = &self.isbn13 {
+            book.isbn13 = Some(isbn13.clone());
+        }
+        undo
+    }
+}
+
+/// A value a book's update sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum BookField {
+    Name,
+    Type,
+    Volume,
+    Chapter,
+    Year,
+    Overview,
+    Lang,
+    Isbn13,
+}
+
+impl BookField {
+    /// In the order of [`BookChange::values`].
+    const ALL: [BookField; 8] = [
+        BookField::Name,
+        BookField::Type,
+        BookField::Volume,
+        BookField::Chapter,
+        BookField::Year,
+        BookField::Overview,
+        BookField::Lang,
+        BookField::Isbn13,
+    ];
+
+    /// Puts `from`'s value of this field in `to`.
+    fn copy(self, from: &Book, to: &mut Book) {
+        match self {
+            BookField::Name => to.name = from.name.clone(),
+            BookField::Type => to.kind = from.kind.clone(),
+            BookField::Volume => to.volume = from.volume,
+            BookField::Chapter => to.chapter = from.chapter,
+            BookField::Year => to.year = from.year,
+            BookField::Overview => to.overview = from.overview.clone(),
+            BookField::Lang => to.lang = from.lang.clone(),
+            BookField::Isbn13 => to.isbn13 = from.isbn13.clone(),
+        }
+    }
+}
+
+/// What discarding a book's update puts back: the values it set, as they were
+/// (`before`, the book before it: only its `values` are put back, so another change
+/// meanwhile never comes back through it).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(super) struct BookUndo {
+    before: Box<Book>,
+    values: Vec<BookField>,
 }
 
 /// What an [`Action::PersonUpdate`] changes: the fields of the server's
@@ -568,6 +729,7 @@ impl Action {
             Action::BookSerie { .. } => "book.serie",
             Action::TitleRating { .. } => "title.rating",
             Action::PersonUpdate { .. } => "person.update",
+            Action::BookUpdate { .. } => "book.update",
         }
     }
 
@@ -612,7 +774,8 @@ impl Action {
             | Action::BookRemoveTags { book, .. }
             | Action::BookAddPeople { book, .. }
             | Action::BookRemovePeople { book, .. }
-            | Action::BookSerie { book, .. } => (SyncKind::Books, book.clone()),
+            | Action::BookSerie { book, .. }
+            | Action::BookUpdate { book, .. } => (SyncKind::Books, book.clone()),
             Action::TitleRating { kind, id, .. } => (SyncKind::Ratings, TitleRating::key(kind, id)),
             Action::PersonUpdate { person, .. } => (SyncKind::People, person.clone()),
         }
@@ -701,6 +864,7 @@ impl Action {
                 format!("Rate {title} {rating}/10")
             }
             Action::PersonUpdate { .. } => "Update person".to_owned(),
+            Action::BookUpdate { .. } => "Update book".to_owned(),
         }
     }
 
@@ -721,6 +885,10 @@ impl Action {
         match self {
             Action::PersonUpdate { data, .. } => match older {
                 Action::PersonUpdate { data: older, .. } => data.replaces(older),
+                _ => false,
+            },
+            Action::BookUpdate { data, .. } => match older {
+                Action::BookUpdate { data: older, .. } => data.replaces(older),
                 _ => false,
             },
             Action::BookSerie { serie, volume, .. } => match older {
@@ -875,6 +1043,7 @@ impl Action {
                 volume: *volume,
                 ..Default::default()
             },
+            Action::BookUpdate { data, .. } => data.update(),
             _ => return None,
         };
         Some(update)
@@ -1021,6 +1190,7 @@ impl Action {
                 }
                 Some(undo)
             }
+            Action::BookUpdate { data, .. } => Some(Undo::Book(data.apply(&mut book.item))),
             Action::BookAddTags { .. }
             | Action::BookRemoveTags { .. }
             | Action::BookAddPeople { .. }
@@ -1161,6 +1331,8 @@ pub(super) enum Undo {
     },
     /// A person's values and other names and links as they were.
     Person(PersonUndo),
+    /// A book's values as they were.
+    Book(BookUndo),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1279,6 +1451,11 @@ impl Undo {
             }
             Undo::Relations(undo) => {
                 undo.undo_references(book.relations.get_or_insert_with(Default::default));
+            }
+            Undo::Book(undo) => {
+                for field in undo.values {
+                    field.copy(&undo.before, &mut book.item);
+                }
             }
             _ => {}
         }
