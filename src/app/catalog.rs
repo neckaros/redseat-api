@@ -860,6 +860,30 @@ pub struct MoviePage {
     pub files: Vec<FileRow>,
     /// Label and value rows: released, original title, country...
     pub facts: Vec<(String, String)>,
+    /// Its cast and crew, by their rank in it.
+    pub cast: Vec<CastMember>,
+}
+
+/// Someone in a title's cast or crew, on its page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CastMember {
+    pub person: Person,
+    /// "Actor · as Tyler Durden", "Director"; `None` when the title names them
+    /// without a role.
+    pub role: Option<String>,
+}
+
+/// A title's cast and crew, by their rank in it (the unranked last, in the order
+/// given).
+fn cast_members(relations: Option<&crate::types::Relations>) -> Vec<CastMember> {
+    let mut credits = credits(relations);
+    credits.sort_by_key(|credit| credit.rank.unwrap_or(u32::MAX));
+    (credits.iter())
+        .map(|credit| CastMember {
+            role: super::person::credit_role(credit),
+            person: credit.person.clone(),
+        })
+        .collect()
 }
 
 /// A show's page.
@@ -880,6 +904,8 @@ pub struct ShowPage {
     /// Plays the next episode, with a file.
     pub play: Option<Play>,
     pub facts: Vec<(String, String)>,
+    /// Its cast and crew, by their rank in it.
+    pub cast: Vec<CastMember>,
 }
 
 /// A season of a show's page.
@@ -953,6 +979,7 @@ pub fn movie_page(
     files: Vec<MediaItem>,
     now: i64,
 ) -> MoviePage {
+    let cast = cast_members(movie.relations.as_ref());
     let catalog = Catalog::movies(vec![movie.clone()], tags, FileLinks::default(), now);
     let genres = (catalog.entries.first())
         .map(|entry| catalog.genre_names_all(entry))
@@ -1008,6 +1035,7 @@ pub fn movie_page(
         start_over,
         files,
         facts,
+        cast,
         movie,
     }
 }
@@ -1021,6 +1049,7 @@ pub fn show_page(
     links: FileLinks,
     now: i64,
 ) -> ShowPage {
+    let cast = cast_members(serie.relations.as_ref());
     let entry = show_entry(serie, episodes, &links);
     let catalog = Catalog::new(CatalogKind::Shows, Vec::new(), tags, links, now);
     let entry = &entry;
@@ -1095,6 +1124,7 @@ pub fn show_page(
         current_season,
         seasons,
         facts,
+        cast,
         serie: serie.clone(),
     }
 }

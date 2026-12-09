@@ -507,3 +507,49 @@ fn a_movie_page_resumes_or_starts_over() {
     assert_eq!((over.label.as_str(), over.start), ("Start Over", 0));
     assert_eq!(page.files[0].details, "2160p · 2.0 GB · 2:05:00");
 }
+
+#[test]
+fn a_title_page_gives_its_cast_by_rank_with_their_roles() {
+    use crate::types::person::PersonType;
+    let credit = |id: &str, rank: Option<u32>, roles: Vec<PersonType>, characters: &[&str]| {
+        PersonWithRoles {
+            person: Person {
+                id: id.into(),
+                name: id.into(),
+                ..Default::default()
+            },
+            roles: Some(roles),
+            characters: Some(characters.iter().map(|c| (*c).to_owned()).collect()),
+            rank,
+            ..Default::default()
+        }
+    };
+    let mut film = with_tags(movie("film", 1), &[]);
+    if let Some(relations) = &mut film.relations {
+        relations.people_details = Some(vec![
+            credit("crew", None, vec![PersonType::Director], &[]),
+            credit("second", Some(2), vec![PersonType::Actor], &["Marla"]),
+            credit("lead", Some(1), vec![PersonType::Actor], &["Tyler"]),
+        ]);
+    }
+    let page = movie_page(film, &[], Vec::new(), NOW);
+    let cast: Vec<(&str, Option<&str>)> = (page.cast.iter())
+        .map(|member| (member.person.id.as_str(), member.role.as_deref()))
+        .collect();
+    assert_eq!(
+        cast,
+        [
+            ("lead", Some("Actor · as Tyler")),
+            ("second", Some("Actor · as Marla")),
+            ("crew", Some("Director")),
+        ]
+    );
+
+    let mut serie = with_tags(Serie::default(), &[]);
+    if let Some(relations) = &mut serie.relations {
+        relations.people_details = Some(vec![credit("host", None, Vec::new(), &[])]);
+    }
+    let page = show_page(serie, Vec::new(), &[], FileLinks::default(), NOW);
+    assert_eq!(page.cast.len(), 1);
+    assert_eq!(page.cast[0].role, None, "named without a role");
+}
