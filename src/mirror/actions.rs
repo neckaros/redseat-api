@@ -8,14 +8,17 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use super::store::{Changes, SyncKind, TitleRating};
+use crate::crypto::Key;
 use crate::library::MediaItem;
 use crate::types::book::{Book, BookForUpdate};
 use crate::types::element_type::ElementType;
 use crate::types::episode::Episode;
 use crate::types::media::{FileEpisode, MediaForUpdate, MediaItemReference};
 use crate::types::movie::Movie;
-use crate::types::person::PersonWithRoles;
+use crate::types::person::{Person, PersonForUpdate, PersonType, PersonWithRoles};
 use crate::types::{ItemWithRelations, Relations};
+use rs_plugin_common_interfaces::Gender;
+use rs_plugin_common_interfaces::url::RsLink;
 
 /// A change of the user's, applied to the copy at once and sent to the server when it
 /// can be reached ([`crate::Mirror::queue`]). Its JSON names (`type`) are the phone
@@ -143,6 +146,322 @@ pub enum Action {
         id: String,
         rating: u16,
     },
+    /// Changes a person: its name, other names, type, bio, dates, gender, country and
+    /// links ([`PersonChange`]), sent as the server's person update (`PATCH`, the
+    /// admin role). `data`, as the phone app's payload.
+    #[serde(rename = "person.update")]
+    PersonUpdate {
+        person: String,
+        data: Box<PersonChange>,
+    },
+}
+
+/// What an [`Action::PersonUpdate`] changes: the fields of the server's
+/// [`PersonForUpdate`] the apps edit, under the same names in JSON. Only the set fields
+/// change. The server applies `alt` (all the other names), then `add_alts`, then
+/// `remove_alts`; `add_socials`, then `remove_socials` (a link matches when it is the
+/// same in every field).
+///
+/// `add_social_url` is a URL pasted by the user: the server's URL plugins read it into
+/// a link, so the copy cannot show it before the server answers (its answer, or its
+/// event, brings the link). A date of 0 is how the phone app clears one: the server
+/// cannot clear a field.
+///
+/// In an encrypted library the names (`name`, the other names) and the links' platform
+/// and id are kept as typed in the copy and encrypted when sent, like a media's name;
+/// one to remove is sent as the server keeps it, and one the person has already is not
+/// added again. A pasted URL is read by the server first, then its link is encrypted
+/// and added. The bio is sent as typed: the web app keeps it in clear.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonChange {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// All its other names, replacing those it has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alt: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub add_alts: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remove_alts: Option<Vec<String>>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<PersonType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bio: Option<String>,
+    /// Unix ms; 0 clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub birthday: Option<i64>,
+    /// Unix ms; 0 clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub death: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gender: Option<Gender>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub add_socials: Option<Vec<RsLink>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remove_socials: Option<Vec<RsLink>>,
+    /// A URL the server's plugins read into a link to add.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub add_social_url: Option<String>,
+}
+
+impl PersonChange {
+    /// Whether it changes nothing.
+    pub fn is_empty(&self) -> bool {
+        *self == PersonChange::default()
+    }
+
+    /// Whether it adds or removes other names or links (or reads a URL into one):
+    /// changes that apply to what the person has, kept in order.
+    fn changes_lists(&self) -> bool {
+        self.add_alts.is_some()
+            || self.remove_alts.is_some()
+            || self.add_socials.is_some()
+            || self.remove_socials.is_some()
+            || self.add_social_url.is_some()
+    }
+
+    /// The values it sets, by field.
+    fn values(&self) -> [bool; 8] {
+        [
+            self.name.is_some(),
+            self.alt.is_some(),
+            self.kind.is_some(),
+            self.bio.is_some(),
+            self.birthday.is_some(),
+            self.death.is_some(),
+            self.gender.is_some(),
+            self.country.is_some(),
+        ]
+    }
+
+    /// Whether it replaces `older`, waiting for the same person: `older` only sets
+    /// values (no other names or links added or removed), and this sets each of them
+    /// too. A newer `alt` replaces every other name, so it also covers an older one.
+    fn replaces(&self, older: &PersonChange) -> bool {
+        !older.changes_lists()
+            && (older.values().iter().zip(self.values())).all(|(older, newer)| !older || newer)
+    }
+
+    /// The server's update with these fields, as typed (see [`Self`] for an encrypted
+    /// library).
+    pub fn update(&self) -> PersonForUpdate {
+        PersonForUpdate {
+            name: self.name.clone(),
+            alt: self.alt.clone(),
+            add_alts: self.add_alts.clone(),
+            remove_alts: self.remove_alts.clone(),
+            kind: self.kind.clone(),
+            bio: self.bio.clone(),
+            birthday: self.birthday,
+            death: self.death,
+            gender: self.gender.clone(),
+            country: self.country.clone(),
+            add_socials: self.add_socials.clone(),
+            remove_socials: self.remove_socials.clone(),
+            add_social_url: self.add_social_url.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// The fields whose value it sets.
+    fn fields(&self) -> Vec<PersonField> {
+        (PersonField::ALL.into_iter())
+            .zip(self.values())
+            .filter_map(|(field, set)| set.then_some(field))
+            .collect()
+    }
+
+    /// Changes a person as the server does (a pasted URL aside: only the server reads
+    /// it), and says how to undo it. With `key` (an encrypted library), a name or a
+    /// link removed or added matches the copy's encrypted ones by their text.
+    pub(super) fn apply(&self, person: &mut Person, key: Option<&Key>) -> PersonUndo {
+        let mut undo = PersonUndo {
+            before: Box::new(person.clone()),
+            values: self.fields(),
+            ..Default::default()
+        };
+        if let Some(name) = &self.name {
+            person.name = name.clone();
+        }
+        if let Some(kind) = &self.kind {
+            person.kind = Some(kind.clone());
+        }
+        if let Some(bio) = &self.bio {
+            person.bio = Some(bio.clone());
+        }
+        if let Some(birthday) = self.birthday {
+            person.birthday = Some(birthday);
+        }
+        if let Some(death) = self.death {
+            person.death = Some(death);
+        }
+        if let Some(gender) = &self.gender {
+            person.gender = Some(gender.clone());
+        }
+        if let Some(country) = &self.country {
+            person.country = Some(country.clone());
+        }
+        if let Some(alt) = &self.alt {
+            person.alt = Some(alt.clone());
+        }
+        if let Some(added) = &self.add_alts {
+            let alts = person.alt.get_or_insert_with(Vec::new);
+            for alt in added {
+                if !alts.iter().any(|stored| same_text(key, stored, alt)) {
+                    alts.push(alt.clone());
+                    undo.added_alts.push(alt.clone());
+                }
+            }
+        }
+        if let (Some(removed), Some(alts)) = (&self.remove_alts, person.alt.as_mut()) {
+            let (gone, kept) = (std::mem::take(alts).into_iter())
+                .partition(|stored| removed.iter().any(|alt| same_text(key, stored, alt)));
+            *alts = kept;
+            undo.removed_alts = gone;
+        }
+        if let Some(added) = &self.add_socials {
+            let socials = person.socials.get_or_insert_with(Vec::new);
+            for link in added {
+                if !socials.iter().any(|stored| same_link(key, stored, link)) {
+                    socials.push(link.clone());
+                    undo.added_socials.push(link.clone());
+                }
+            }
+        }
+        if let (Some(removed), Some(socials)) = (&self.remove_socials, person.socials.as_mut()) {
+            let (gone, kept) = (std::mem::take(socials).into_iter())
+                .partition(|stored| removed.iter().any(|link| same_link(key, stored, link)));
+            *socials = kept;
+            undo.removed_socials = gone;
+        }
+        undo
+    }
+}
+
+/// A value a person's update sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum PersonField {
+    Name,
+    Alt,
+    Type,
+    Bio,
+    Birthday,
+    Death,
+    Gender,
+    Country,
+}
+
+impl PersonField {
+    /// In the order of [`PersonChange::values`].
+    const ALL: [PersonField; 8] = [
+        PersonField::Name,
+        PersonField::Alt,
+        PersonField::Type,
+        PersonField::Bio,
+        PersonField::Birthday,
+        PersonField::Death,
+        PersonField::Gender,
+        PersonField::Country,
+    ];
+
+    /// Puts `from`'s value of this field in `to`.
+    fn copy(self, from: &Person, to: &mut Person) {
+        match self {
+            PersonField::Name => to.name = from.name.clone(),
+            PersonField::Alt => to.alt = from.alt.clone(),
+            PersonField::Type => to.kind = from.kind.clone(),
+            PersonField::Bio => to.bio = from.bio.clone(),
+            PersonField::Birthday => to.birthday = from.birthday,
+            PersonField::Death => to.death = from.death,
+            PersonField::Gender => to.gender = from.gender.clone(),
+            PersonField::Country => to.country = from.country.clone(),
+        }
+    }
+}
+
+/// What discarding a person's update puts back, like a media's: the values it set,
+/// as they were (`before`, the person before it: only its `values` are put back, so
+/// another update replaced meanwhile never comes back through it), and the other
+/// names and links it really added or removed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(super) struct PersonUndo {
+    before: Box<Person>,
+    values: Vec<PersonField>,
+    pub(super) added_alts: Vec<String>,
+    removed_alts: Vec<String>,
+    pub(super) added_socials: Vec<RsLink>,
+    removed_socials: Vec<RsLink>,
+}
+
+impl PersonUndo {
+    /// Puts back what the update changed, in the reverse of its order.
+    fn undo(self, person: &mut Person) {
+        if !self.removed_socials.is_empty() || !self.added_socials.is_empty() {
+            let socials = person.socials.get_or_insert_with(Vec::new);
+            for link in self.removed_socials {
+                if !socials.contains(&link) {
+                    socials.push(link);
+                }
+            }
+            socials.retain(|link| !self.added_socials.contains(link));
+        }
+        if !self.removed_alts.is_empty() || !self.added_alts.is_empty() {
+            let alts = person.alt.get_or_insert_with(Vec::new);
+            for alt in self.removed_alts {
+                if !alts.contains(&alt) {
+                    alts.push(alt);
+                }
+            }
+            alts.retain(|alt| !self.added_alts.contains(alt));
+        }
+        for field in self.values {
+            field.copy(&self.before, person);
+        }
+        // A list it made, left empty: as it was.
+        if self.before.alt.is_none() && person.alt.as_ref().is_some_and(Vec::is_empty) {
+            person.alt = None;
+        }
+        if self.before.socials.is_none() && person.socials.as_ref().is_some_and(Vec::is_empty) {
+            person.socials = None;
+        }
+    }
+
+    /// Takes the values of an older update it replaces (one that only sets values):
+    /// discarding it then gives what was before them both.
+    pub(super) fn keep_older(&mut self, older: PersonUndo) {
+        for field in older.values {
+            field.copy(&older.before, &mut self.before);
+            if !self.values.contains(&field) {
+                self.values.push(field);
+            }
+        }
+    }
+}
+
+/// Whether `stored` (as the copy keeps it: encrypted in an encrypted library, unless
+/// typed here) is the text `wanted`.
+pub(super) fn same_text(key: Option<&Key>, stored: &str, wanted: &str) -> bool {
+    stored == wanted
+        || key.is_some_and(|key| {
+            redseat_crypto::decrypt_text(key, stored).is_ok_and(|clear| clear == wanted)
+        })
+}
+
+/// Whether `stored` is the link `wanted`, its platform and id compared as texts
+/// ([`same_text`]).
+pub(super) fn same_link(key: Option<&Key>, stored: &RsLink, wanted: &RsLink) -> bool {
+    stored == wanted
+        || (stored.kind == wanted.kind
+            && stored.file == wanted.file
+            && stored.user == wanted.user
+            && stored.plugin == wanted.plugin
+            && same_text(key, &stored.platform, &wanted.platform)
+            && same_text(key, &stored.id, &wanted.id))
 }
 
 /// Where an action stands.
@@ -248,6 +567,7 @@ impl Action {
             Action::BookRemovePeople { .. } => "book.removePeople",
             Action::BookSerie { .. } => "book.serie",
             Action::TitleRating { .. } => "title.rating",
+            Action::PersonUpdate { .. } => "person.update",
         }
     }
 
@@ -294,6 +614,7 @@ impl Action {
             | Action::BookRemovePeople { book, .. }
             | Action::BookSerie { book, .. } => (SyncKind::Books, book.clone()),
             Action::TitleRating { kind, id, .. } => (SyncKind::Ratings, TitleRating::key(kind, id)),
+            Action::PersonUpdate { person, .. } => (SyncKind::People, person.clone()),
         }
     }
 
@@ -379,6 +700,7 @@ impl Action {
                 };
                 format!("Rate {title} {rating}/10")
             }
+            Action::PersonUpdate { .. } => "Update person".to_owned(),
         }
     }
 
@@ -389,12 +711,18 @@ impl Action {
     /// applies only to the media's one, which a set waiting before it may be (set B,
     /// then remove B: alone, the removal would leave the movie the server has). A
     /// book's series replaces an older one only when it changes all it did
-    /// ([`book_serie_replaces`]).
+    /// ([`book_serie_replaces`]). A person's update replaces an older one that only
+    /// sets values it sets too ([`PersonChange`]): other names and links added or
+    /// removed stay, in order.
     pub fn replaces(&self, older: &Action) -> bool {
         if self.target() != older.target() {
             return false;
         }
         match self {
+            Action::PersonUpdate { data, .. } => match older {
+                Action::PersonUpdate { data: older, .. } => data.replaces(older),
+                _ => false,
+            },
             Action::BookSerie { serie, volume, .. } => match older {
                 Action::BookSerie {
                     serie: older_serie,
@@ -733,6 +1061,15 @@ impl Action {
         }
     }
 
+    /// Changes a person as the action does, like [`Self::apply_movie`]; `key` is an
+    /// encrypted library's text key, when set ([`PersonChange::apply`]).
+    pub(super) fn apply_person(&self, person: &mut Person, key: Option<&Key>) -> Option<Undo> {
+        match self {
+            Action::PersonUpdate { data, .. } => Some(Undo::Person(data.apply(person, key))),
+            _ => None,
+        }
+    }
+
     /// Changes an episode as the action does, like [`Self::apply_movie`].
     pub(super) fn apply_episode(&self, episode: &mut Episode, at: i64) -> Option<Undo> {
         match self {
@@ -822,6 +1159,8 @@ pub(super) enum Undo {
         volume: Option<f64>,
         chapter: Option<f64>,
     },
+    /// A person's values and other names and links as they were.
+    Person(PersonUndo),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -945,6 +1284,12 @@ impl Undo {
         }
     }
 
+    pub(super) fn undo_person(self, person: &mut Person) {
+        if let Undo::Person(undo) = self {
+            undo.undo(person);
+        }
+    }
+
     pub(super) fn undo_episode(self, episode: &mut Episode) {
         match self {
             Undo::Watched(date) => episode.watched = date,
@@ -977,6 +1322,7 @@ pub(super) fn rebase<'a>(
     actions: impl IntoIterator<Item = &'a QueuedAction>,
     library: &str,
     changes: &mut Changes,
+    key: Option<&Key>,
 ) -> Rebased {
     let actions: Vec<&QueuedAction> = (actions.into_iter())
         .filter(|a| a.library == library)
@@ -1015,6 +1361,9 @@ pub(super) fn rebase<'a>(
             SyncKind::Ratings => (changes.ratings.iter_mut())
                 .find(|r| r.id == id)
                 .and_then(|rating| queued.action.apply_rating(rating)),
+            SyncKind::People => (changes.people.iter_mut())
+                .find(|p| p.id == id)
+                .and_then(|person| queued.action.apply_person(person, key)),
             _ => None,
         };
         if let Some(undo) = undo {
@@ -1299,7 +1648,7 @@ mod tests {
             ),
             other_library,
         ];
-        let rebased = rebase(&actions, "lib", &mut changes);
+        let rebased = rebase(&actions, "lib", &mut changes, None);
         let left_out = rebased.left_out;
         let undone: Vec<i64> = rebased.undos.iter().map(|u| u.0).collect();
         assert_eq!(undone, [2, 3]);
@@ -1308,5 +1657,159 @@ mod tests {
         assert_eq!(changes.medias.len(), 1);
         assert_eq!(tag_ids(&changes.medias[0]), ["b"]);
         assert_eq!(changes.movies[0].item.watched, None);
+    }
+
+    fn person_update(data: PersonChange) -> Action {
+        Action::PersonUpdate {
+            person: "alice".into(),
+            data: Box::new(data),
+        }
+    }
+
+    fn link(platform: &str, id: &str) -> RsLink {
+        RsLink {
+            platform: platform.into(),
+            id: id.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_person_s_update_keeps_the_phone_apps_payload() {
+        let action = person_update(PersonChange {
+            name: Some("Alicia".into()),
+            add_alts: Some(vec!["Al".into()]),
+            kind: Some(PersonType::Actor),
+            add_social_url: Some("https://example.com/alice".into()),
+            ..Default::default()
+        });
+        let json = serde_json::to_value(&action).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"type": "person.update", "person": "alice", "data": {
+                "name": "Alicia", "addAlts": ["Al"], "type": "Actor",
+                "addSocialUrl": "https://example.com/alice"}})
+        );
+        assert_eq!(serde_json::from_value::<Action>(json).unwrap(), action);
+        assert_eq!(action.target(), (SyncKind::People, "alice".into()));
+        assert_eq!(action.describe(), "Update person");
+        // The server's update reads the same names.
+        let Action::PersonUpdate { data, .. } = &action else {
+            unreachable!()
+        };
+        let sent = serde_json::to_value(data.update()).unwrap();
+        assert_eq!(sent["addAlts"], serde_json::json!(["Al"]));
+        assert_eq!(sent["addSocialUrl"], "https://example.com/alice");
+    }
+
+    #[test]
+    fn a_person_s_update_and_its_undo_leave_the_person_as_it_was() {
+        let before = Person {
+            id: "alice".into(),
+            name: "Alice".into(),
+            alt: Some(vec!["Ally".into(), "A.".into()]),
+            socials: Some(vec![link("instagram", "alice")]),
+            ..Default::default()
+        };
+        let mut person = before.clone();
+        let action = person_update(PersonChange {
+            name: Some("Alicia".into()),
+            add_alts: Some(vec!["Al".into(), "Ally".into()]),
+            remove_alts: Some(vec!["A.".into()]),
+            bio: Some("An actress.".into()),
+            birthday: Some(1_000),
+            country: Some("FR".into()),
+            add_socials: Some(vec![link("x", "alicia")]),
+            remove_socials: Some(vec![link("instagram", "alice")]),
+            // Only the server reads it.
+            add_social_url: Some("https://example.com".into()),
+            ..Default::default()
+        });
+        let undo = action.apply_person(&mut person, None).unwrap();
+        assert_eq!(person.name, "Alicia");
+        assert_eq!(person.alt, Some(vec!["Ally".into(), "Al".into()]));
+        assert_eq!(person.socials, Some(vec![link("x", "alicia")]));
+        assert_eq!(
+            (person.birthday, person.country.as_deref()),
+            (Some(1_000), Some("FR"))
+        );
+        // Applied again (the server's version has it): nothing more.
+        let again = person.clone();
+        action.apply_person(&mut person, None);
+        assert_eq!(person, again);
+        Undo::from_json(&undo.to_json().unwrap())
+            .unwrap()
+            .undo_person(&mut person);
+        assert_eq!(person, before);
+
+        // All its other names replaced, then one added.
+        let replace = person_update(PersonChange {
+            alt: Some(vec!["B".into()]),
+            add_alts: Some(vec!["C".into()]),
+            ..Default::default()
+        });
+        replace.apply_person(&mut person, None);
+        assert_eq!(person.alt, Some(vec!["B".into(), "C".into()]));
+    }
+
+    #[test]
+    fn an_encrypted_person_s_names_and_links_match_by_their_text() {
+        let key = redseat_crypto::derive_text_key("secret");
+        let encrypt = |text: &str| redseat_crypto::encrypt_text(&key, text).unwrap();
+        let mut person = Person {
+            id: "alice".into(),
+            alt: Some(vec![encrypt("Al"), encrypt("Ally")]),
+            socials: Some(vec![link(&encrypt("instagram"), &encrypt("alice"))]),
+            ..Default::default()
+        };
+        person_update(PersonChange {
+            add_alts: Some(vec!["Al".into()]),
+            remove_alts: Some(vec!["Ally".into()]),
+            remove_socials: Some(vec![link("instagram", "alice")]),
+            ..Default::default()
+        })
+        .apply_person(&mut person, Some(&key));
+        let alts = person.alt.unwrap();
+        assert_eq!(alts.len(), 1, "added once, removed by its text");
+        assert_eq!(redseat_crypto::decrypt_text(&key, &alts[0]).unwrap(), "Al");
+        assert_eq!(person.socials, Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_person_s_update_replaces_an_older_one_of_values_it_sets_too() {
+        let values = |name: Option<&str>, bio: Option<&str>| {
+            person_update(PersonChange {
+                name: name.map(Into::into),
+                bio: bio.map(Into::into),
+                ..Default::default()
+            })
+        };
+        assert!(values(Some("B"), None).replaces(&values(Some("A"), None)));
+        assert!(values(Some("B"), Some("b")).replaces(&values(Some("A"), None)));
+        // The older one's bio would be lost.
+        assert!(!values(Some("B"), None).replaces(&values(Some("A"), Some("a"))));
+        // Other names added or removed stay, in order.
+        let add = person_update(PersonChange {
+            add_alts: Some(vec!["Al".into()]),
+            ..Default::default()
+        });
+        assert!(!add.replaces(&add));
+        assert!(!values(Some("B"), None).replaces(&add));
+        assert!(add.replaces(&values(None, None)));
+        let pasted = person_update(PersonChange {
+            name: Some("B".into()),
+            add_social_url: Some("https://example.com".into()),
+            ..Default::default()
+        });
+        assert!(!values(Some("C"), None).replaces(&pasted));
+        // Another person, or another action: kept.
+        let other = Action::PersonUpdate {
+            person: "bob".into(),
+            data: Box::new(PersonChange {
+                name: Some("C".into()),
+                ..Default::default()
+            }),
+        };
+        assert!(!other.replaces(&values(Some("A"), None)));
     }
 }

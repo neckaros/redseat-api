@@ -22,11 +22,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::actions::{
-    Action, ActionCounts, ActionStatus, MAX_ATTEMPTS, QueuedAction, RebasedUndo, Undo, rebase,
+    Action, ActionCounts, ActionStatus, MAX_ATTEMPTS, PersonChange, QueuedAction, RebasedUndo,
+    Undo, rebase,
 };
 use super::store::{Changes, Removal, SyncKind, TitleRating, Written};
 use super::{Inner, MAX_RETRY_DELAY, Mirror, MirrorEvent, RETRY_DELAY};
 use crate::client::now_ms;
+use crate::crypto::Key;
 use crate::error::{Error, ErrorKind, Result};
 use crate::library::{LibraryApi, MediaItem};
 use crate::types::ItemWithRelations;
@@ -34,6 +36,8 @@ use crate::types::book::Book;
 use crate::types::episode::Episode;
 use crate::types::media::Media;
 use crate::types::movie::Movie;
+use crate::types::person::{Person, PersonForUpdate};
+use rs_plugin_common_interfaces::url::RsLink;
 
 /// Actions sent in one request at most: deletions, or one change of several medias.
 pub const BATCH: usize = 100;
@@ -79,16 +83,18 @@ impl Queue {
     /// media whose deletion waits becomes what discarding the deletion puts back, when
     /// newer than the one kept: the sync goes past it meanwhile. Returns the deletions
     /// changed, to store, and the other actions' undo against what the server sent: to
-    /// keep for the items the copy takes ([`Queue::accept`]).
+    /// keep for the items the copy takes ([`Queue::accept`]). `key`: the library's
+    /// text key, when encrypted and set.
     pub(super) fn rebase(
         &self,
         library: &str,
         changes: &mut Changes,
         sent: &[i64],
+        key: Option<&Key>,
     ) -> (Vec<QueuedAction>, Vec<RebasedUndo>) {
         let mut state = self.lock();
         let waiting = state.actions.iter().filter(|a| !sent.contains(&a.id));
-        let rebased = rebase(waiting, library, changes);
+        let rebased = rebase(waiting, library, changes, key);
         let mut changed = Vec::new();
         for (id, media) in rebased.left_out {
             let Some(action) = state.actions.iter_mut().find(|a| a.id == id) else {
@@ -290,8 +296,11 @@ struct Items {
     episodes: HashMap<String, Episode>,
     books: HashMap<String, ItemWithRelations<Book>>,
     ratings: HashMap<String, TitleRating>,
+    people: HashMap<String, Person>,
     changed: HashSet<(SyncKind, String)>,
     removed: Vec<Removal>,
+    /// The library's text key, when encrypted and set: names compared as texts.
+    key: Option<Key>,
 }
 
 impl Items {
@@ -300,7 +309,10 @@ impl Items {
         library: &str,
         ids: HashMap<SyncKind, Vec<String>>,
     ) -> Result<Self> {
-        let mut items = Items::default();
+        let mut items = Items {
+            key: inner.text_key_of(library),
+            ..Default::default()
+        };
         for (kind, ids) in ids {
             match kind {
                 SyncKind::Medias => {
@@ -328,6 +340,11 @@ impl Items {
                 SyncKind::Ratings => {
                     for rating in inner.stored::<TitleRating>(library, kind, ids).await? {
                         items.ratings.insert(rating.id.clone(), rating);
+                    }
+                }
+                SyncKind::People => {
+                    for person in inner.stored::<Person>(library, kind, ids).await? {
+                        items.people.insert(person.id.clone(), person);
                     }
                 }
                 _ => {}
@@ -372,6 +389,7 @@ impl Items {
             SyncKind::Movies => action.apply_movie(&mut self.movies.get_mut(&id)?.item, at),
             SyncKind::Episodes => action.apply_episode(self.episodes.get_mut(&id)?, at),
             SyncKind::Books => action.apply_book(self.books.get_mut(&id)?),
+            SyncKind::People => action.apply_person(self.people.get_mut(&id)?, self.key.as_ref()),
             // A title the copy has no rating of gets one: undone, it goes.
             SyncKind::Ratings => match self.ratings.get_mut(&id) {
                 Some(rating) => action.apply_rating(rating),
@@ -412,6 +430,10 @@ impl Items {
                 Some(book) => undo.undo_book(book),
                 None => return,
             },
+            (SyncKind::People, undo) => match self.people.get_mut(&id) {
+                Some(person) => undo.undo_person(person),
+                None => return,
+            },
             (SyncKind::Ratings, Undo::Rating(before)) => match before {
                 Some(before) => match self.ratings.get_mut(&id) {
                     Some(rating) => rating.rating = f64::from(before),
@@ -442,8 +464,10 @@ impl Items {
             episodes,
             books,
             ratings,
+            people,
             changed,
             removed,
+            key: _,
         } = self;
         let changed = |kind, id: &String| changed.contains(&(kind, id.clone()));
         Changes {
@@ -466,6 +490,10 @@ impl Items {
             ratings: (ratings.into_iter())
                 .filter(|(id, _)| changed(SyncKind::Ratings, id))
                 .map(|(_, rating)| rating)
+                .collect(),
+            people: (people.into_iter())
+                .filter(|(id, _)| changed(SyncKind::People, id))
+                .map(|(_, person)| person)
                 .collect(),
             removed,
             ..Default::default()
@@ -603,7 +631,12 @@ impl Inner {
                         replaced.push(old.id);
                     }
                     let old_undo = old.undo.as_ref().and_then(Undo::from_json);
-                    if old.action.name() == action.name() {
+                    if let (Some(Undo::Person(newer)), Some(Undo::Person(older))) =
+                        (undo.as_mut(), old_undo.clone())
+                    {
+                        // Only its values: another update made meanwhile keeps its own.
+                        newer.keep_older(older);
+                    } else if old.action.name() == action.name() {
                         undo = old_undo.or(undo);
                     } else if let (Some(Undo::Media { media }), Some(old_undo)) =
                         (undo.as_mut(), old_undo)
@@ -1083,6 +1116,15 @@ impl Inner {
                     ..Default::default()
                 });
             }
+            // Written like a book's answer: before the action goes.
+            Action::PersonUpdate { person, data } => {
+                let update = self.person_to_send(api, person, data).await?;
+                let person = api.update_person(person, &update).await?;
+                return Ok(Answers {
+                    people: vec![person],
+                    ..Default::default()
+                });
+            }
             action => {
                 let mut update = action.media_update().ok_or_else(|| {
                     Error::transport(format!("cannot send a {} action", action.name()))
@@ -1115,6 +1157,83 @@ impl Inner {
         Ok(redseat_crypto::encrypt_text(&key, &name)?)
     }
 
+    /// The text key of `library`, when it is encrypted and its passphrase set.
+    pub(super) fn text_key_of(&self, library: &str) -> Option<Key> {
+        self.lock().text_keys.get(library).copied()
+    }
+
+    /// A person's update as the server takes it. In an encrypted library the server
+    /// cannot tell an encrypted name or link from another: the person is read from
+    /// the server, the change made on it by text (in the server's order: replaced,
+    /// added, removed) and the other names and links sent as whole lists, what it adds
+    /// encrypted (a pasted URL read first, `parse_url`). Sent again after an answer
+    /// lost, it finds them there and adds nothing twice.
+    async fn person_to_send(
+        &self,
+        api: &LibraryApi,
+        id: &str,
+        change: &PersonChange,
+    ) -> Result<PersonForUpdate> {
+        let mut update = change.update();
+        if !api.is_encrypted() {
+            return Ok(update);
+        }
+        let key = self
+            .text_key_of(api.id())
+            .ok_or(Error::PassphraseRequired)?;
+        let encrypt = |text: &str| -> Result<String> { self.text_to_send(api, text.to_owned()) };
+        if let Some(name) = update.name.take() {
+            update.name = Some(encrypt(&name)?);
+        }
+        let alts =
+            change.alt.is_some() || change.add_alts.is_some() || change.remove_alts.is_some();
+        let socials = change.add_socials.is_some()
+            || change.remove_socials.is_some()
+            || change.add_social_url.is_some();
+        update.add_alts = None;
+        update.remove_alts = None;
+        update.add_socials = None;
+        update.remove_socials = None;
+        update.add_social_url = None;
+        if !alts && !socials {
+            return Ok(update);
+        }
+        let mut person = api.get_person(id).await?.ok_or_else(|| Error::NotFound {
+            message: format!("no person {id} on the server"),
+            path: None,
+        })?;
+        let mut change = change.clone();
+        if let Some(url) = change.add_social_url.take() {
+            let link = api.parse_url(&url).await?;
+            change.add_socials.get_or_insert_with(Vec::new).push(link);
+        }
+        let added = change.apply(&mut person, Some(&key));
+        if alts {
+            let replaced = change.alt.is_some();
+            let alt = (person.alt.unwrap_or_default().into_iter())
+                .map(|alt| match replaced || added.added_alts.contains(&alt) {
+                    true => encrypt(&alt),
+                    false => Ok(alt),
+                })
+                .collect::<Result<_>>()?;
+            update.alt = Some(alt);
+        }
+        if socials {
+            let links = (person.socials.unwrap_or_default().into_iter())
+                .map(|link| match added.added_socials.contains(&link) {
+                    true => Ok(RsLink {
+                        platform: encrypt(&link.platform)?,
+                        id: encrypt(&link.id)?,
+                        ..link
+                    }),
+                    false => Ok(link),
+                })
+                .collect::<Result<_>>()?;
+            update.socials = Some(links);
+        }
+        Ok(update)
+    }
+
     /// Removes actions the server has: the medias it answered are written to the copy
     /// (their relations as the copy has them), and the book it answered (with its
     /// relations, the user's watched date as the copy has it), with the actions still
@@ -1125,13 +1244,15 @@ impl Inner {
             medias: answers,
             books,
             ratings,
+            people,
         } = answers;
         let written = {
             let _write = self.viewing.write.lock().await;
-            // The server's rating, without the actions still waiting: `rebase` makes
-            // them again.
+            // The server's rating and person, without the actions still waiting:
+            // `rebase` makes them again.
             let mut changes = Changes {
                 ratings,
+                people,
                 ..Default::default()
             };
             if !books.is_empty() {
@@ -1188,7 +1309,9 @@ impl Inner {
                     });
                 }
             }
-            let (mut changed, undos) = self.queue.rebase(library, &mut changes, ids);
+            let key = self.text_key_of(library);
+            let (mut changed, undos) =
+                (self.queue).rebase(library, &mut changes, ids, key.as_ref());
             let current = self.current(library, &changes, &undos).await?;
             changed.extend(self.queue.accept(&current, undos));
             let generation = self.generation(library).await?;
@@ -1221,10 +1344,12 @@ impl Inner {
     }
 }
 
-/// What the server answered a batch: the medias changed, the book, or the rating.
+/// What the server answered a batch: the medias changed, the book, the rating, or the
+/// person.
 #[derive(Default)]
 struct Answers {
     medias: Vec<Media>,
     books: Vec<ItemWithRelations<Book>>,
     ratings: Vec<TitleRating>,
+    people: Vec<Person>,
 }

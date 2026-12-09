@@ -670,3 +670,41 @@ async fn creates_a_relation_on_the_server_when_connected() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn a_person_s_page_reads_the_copy() {
+    use crate::app::PersonChange;
+    use crate::app::person::PersonWorks;
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, _) = open(&dir).await;
+    connect(&copy, &fake);
+    synced(&copy, "photos").await;
+
+    let page = copy.person_page("photos", "alice").await.unwrap().unwrap();
+    assert_eq!(page.name, "Alice");
+    let PersonWorks::Photos { count, recent } = &page.works else {
+        panic!("a photos library shows photos: {:?}", page.works);
+    };
+    assert_eq!(*count, 1);
+    assert_eq!(recent[0].item.id, "m1");
+    assert_eq!(copy.person_page("photos", "nobody").await.unwrap(), None);
+
+    // A link to a URL opens at once, without the server.
+    let link = rs_plugin_common_interfaces::url::RsLink {
+        platform: "link".into(),
+        id: "https://example.com/alice".into(),
+        ..Default::default()
+    };
+    let url = copy.social_url("photos", &link).await.unwrap();
+    assert_eq!(url, "https://example.com/alice");
+
+    // Changed: the page shows it at once.
+    let change = PersonChange {
+        name: Some("Alicia".into()),
+        ..Default::default()
+    };
+    copy.update_person("photos", "alice", change).await.unwrap();
+    let page = copy.person_page("photos", "alice").await.unwrap().unwrap();
+    assert_eq!(page.name, "Alicia");
+}

@@ -77,7 +77,8 @@ pub(crate) struct FakeServer {
     pub(crate) hold_searches: std::sync::atomic::AtomicBool,
     searches: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<crate::Result<RawEvent>>>>,
     /// The next requests of the user's changes (every method but GET) fail in turn
-    /// with these statuses; 0 is a lost connection, 200 goes through.
+    /// with these statuses; 0 is a lost connection, 1 one lost after the server made
+    /// the change, 200 goes through.
     pub(crate) action_errors: Mutex<VecDeque<u16>>,
     /// Changes (every method but GET) of this path wait on `gate`, then are answered.
     held: Mutex<Option<String>>,
@@ -515,6 +516,36 @@ impl FakeServer {
             book["modified"] = json!(next);
             return Ok(json_response(book.clone()));
         }
+        // A person's update (`PATCH /people/:id`), as the server applies it: answered
+        // with the person.
+        if request.method == crate::transport::Method::Patch
+            && let ["people", id] = &path[2..]
+        {
+            let Some(crate::transport::Body::Json(body)) = &request.body else {
+                panic!("no body in {request:?}");
+            };
+            let update: crate::types::person::PersonForUpdate =
+                serde_json::from_value(body.clone()).unwrap();
+            let library = (state.libraries.iter_mut())
+                .find(|l| l.info["id"] == path[1])
+                .unwrap();
+            let next = library.people.iter().map(modified).max().unwrap_or(0) + 1;
+            let stored = (library.people.iter_mut())
+                .find(|p| item_id(p) == *id)
+                .ok_or_else(|| crate::Error::from_status(404, Some(&request.path), b""))?;
+            let mut person: Person = serde_json::from_value(stored.clone()).unwrap();
+            update_person(&mut person, update);
+            person.modified = next as u64;
+            *stored = to_value(&person);
+            return Ok(json_response(stored.clone()));
+        }
+        // A URL read into a link: none of the fake's plugins knows one, so a `link`.
+        if path.get(2..) == Some(&["plugins", "url", "parse"][..]) {
+            let url = param(request, "url").unwrap_or_default();
+            return Ok(json_response(
+                json!({"platform": "link", "type": null, "id": url}),
+            ));
+        }
         // A person, tag, series, movie or book created: kept with a new id.
         if request.method == crate::transport::Method::Post
             && let [kind @ ("people" | "tags" | "series" | "movies" | "books")] = &path[2..]
@@ -573,6 +604,10 @@ impl FakeServer {
         let value = match &path[2..] {
             ["tags"] => list(&library.tags, request),
             ["people"] => list(&library.people, request),
+            ["people", id] => (library.people.iter())
+                .find(|p| item_id(p) == *id)
+                .cloned()
+                .ok_or_else(|| crate::Error::from_status(404, Some(&request.path), b""))?,
             ["series"] => list(&library.series, request),
             ["movies"] => list(&library.movies, request),
             ["series", "episodes"] => list(&library.episodes, request),
@@ -669,9 +704,13 @@ impl Transport for FakeServer {
             && let Some(status) =
                 (self.action_errors.lock().unwrap().pop_front()).filter(|status| *status != 200)
         {
-            self.state.lock().unwrap().requests.push(request.clone());
+            if status == 1 {
+                let _ = self.answer(&request);
+            } else {
+                self.state.lock().unwrap().requests.push(request.clone());
+            }
             return Err(match status {
-                0 => crate::Error::Network {
+                0 | 1 => crate::Error::Network {
                     message: "connection lost".into(),
                     path: Some(request.path.clone()),
                 },
@@ -736,6 +775,62 @@ impl Transport for FakeServer {
             |mut receiver| async move { receiver.recv().await.map(|item| (item, receiver)) },
         )))
     }
+}
+
+/// Applies a person's update as the server does: all the other names (or links)
+/// replaced, then those added (once), then those removed; a pasted URL becomes a
+/// `link`.
+fn update_person(person: &mut Person, mut update: crate::types::person::PersonForUpdate) {
+    fn lists<T: PartialEq>(
+        list: &mut Option<Vec<T>>,
+        replace: Option<Vec<T>>,
+        add: Option<Vec<T>>,
+        remove: Option<Vec<T>>,
+    ) {
+        if replace.is_some() {
+            *list = replace;
+        }
+        if let Some(add) = add {
+            let list = list.get_or_insert_with(Vec::new);
+            for value in add {
+                if !list.contains(&value) {
+                    list.push(value);
+                }
+            }
+        }
+        if let (Some(remove), Some(list)) = (remove, list.as_mut()) {
+            list.retain(|value| !remove.contains(value));
+        }
+    }
+    if let Some(name) = update.name {
+        person.name = name;
+    }
+    person.kind = update.kind.or(person.kind.take());
+    person.bio = update.bio.or(person.bio.take());
+    person.birthday = update.birthday.or(person.birthday);
+    person.death = update.death.or(person.death);
+    person.gender = update.gender.or(person.gender.take());
+    person.country = update.country.or(person.country.take());
+    lists(
+        &mut person.alt,
+        update.alt,
+        update.add_alts,
+        update.remove_alts,
+    );
+    if let Some(url) = update.add_social_url.take() {
+        let link = rs_plugin_common_interfaces::url::RsLink {
+            platform: "link".into(),
+            id: url,
+            ..Default::default()
+        };
+        update.add_socials.get_or_insert_with(Vec::new).push(link);
+    }
+    lists(
+        &mut person.socials,
+        update.socials,
+        update.add_socials,
+        update.remove_socials,
+    );
 }
 
 /// Applies a media update to a media of the fake server, as the server does.
@@ -2921,6 +3016,386 @@ async fn a_title_s_rating_syncs_changes_at_once_and_goes_to_the_server() {
     }
     assert_eq!(rating(ElementType::Movie, "film").await, Some(4.0));
     assert_eq!(rating(ElementType::Book, "novel").await, None);
+}
+
+#[tokio::test]
+async fn a_person_s_update_syncs_changes_at_once_and_goes_to_the_server() {
+    use super::actions::PersonChange;
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let person = async || mirror.person(lib(), "alice").await.unwrap().unwrap();
+    let update = |data: PersonChange| Action::PersonUpdate {
+        person: "alice".into(),
+        data: Box::new(data),
+    };
+
+    // Offline: in the copy at once, told as a change of the person.
+    mirror.disconnect();
+    let mut events = mirror.subscribe();
+    let edit = update(PersonChange {
+        name: Some("Alicia".into()),
+        add_alts: Some(vec!["Al".into()]),
+        add_social_url: Some("https://example.com/alicia".into()),
+        ..Default::default()
+    });
+    mirror.queue(lib(), vec![edit]).await.unwrap();
+    let edited = person().await;
+    assert_eq!(edited.name, "Alicia");
+    assert_eq!(edited.alt, Some(vec!["Al".into()]));
+    assert_eq!(edited.socials, None, "a pasted URL waits for the server");
+    loop {
+        if let MirrorEvent::Changed { changes, .. } = events.recv().await.unwrap() {
+            assert!(changes[&SyncKind::People].updated.contains("alice"));
+            break;
+        }
+    }
+
+    // A newer value of the same fields only: the older one goes, its undo kept.
+    let bio = |bio: &str| {
+        update(PersonChange {
+            bio: Some(bio.into()),
+            ..Default::default()
+        })
+    };
+    mirror.queue(lib(), vec![bio("First")]).await.unwrap();
+    mirror.queue(lib(), vec![bio("Second")]).await.unwrap();
+    assert_eq!(mirror.actions(None).len(), 2, "the edit and the last bio");
+    assert_eq!(person().await.bio.as_deref(), Some("Second"));
+
+    // Discarded: the person as before.
+    for action in mirror.actions(None) {
+        mirror.discard(action.id).await.unwrap();
+    }
+    let back = person().await;
+    assert_eq!(
+        (back.name.as_str(), back.alt, back.bio),
+        ("Alice", None, None)
+    );
+
+    // Connected, queued again and held on its way, then the server's person changes
+    // meanwhile (a live event, then a sync): the edit stays on top of it.
+    let before = synced_at(mirror, "lib");
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", before).await;
+    *setup.fake.held.lock().unwrap() = Some("/libraries/lib/people/alice".into());
+    let gate = setup.fake.gate.lock().await;
+    let edit = update(PersonChange {
+        name: Some("Alicia".into()),
+        country: Some("FR".into()),
+        add_social_url: Some("https://example.com/alicia".into()),
+        ..Default::default()
+    });
+    mirror.queue(lib(), vec![edit]).await.unwrap();
+    let mut live = person().await;
+    (live.name, live.bio, live.modified) = ("Alice B.".into(), Some("Live".into()), 20);
+    setup.fake.send_event(
+        "people",
+        "people",
+        json!({"library": "lib", "people": [{"action": "updated", "person": live}]}),
+    );
+    until("the event is applied", async || {
+        person().await.bio.as_deref() == Some("Live")
+    })
+    .await;
+    let rebased = person().await;
+    assert_eq!(
+        (rebased.name.as_str(), rebased.country.as_deref()),
+        ("Alicia", Some("FR"))
+    );
+    setup.fake.edit("lib", |library| {
+        library.people[0]["modified"] = json!(30);
+        library.people[0]["gender"] = json!("female");
+    });
+    sync_again(mirror, "lib").await;
+    let rebased = person().await;
+    assert_eq!(rebased.modified, 30, "the server's change is in");
+    assert_eq!(rebased.name, "Alicia", "and the user's stays");
+
+    // Then sent: the server's answer is written.
+    drop(gate);
+    sent(mirror).await;
+    let patch = (changes_sent(&setup.fake).into_iter())
+        .find(|(_, path, _)| path == "/libraries/lib/people/alice")
+        .unwrap();
+    assert_eq!(patch.0, crate::transport::Method::Patch);
+    let set: Vec<(&String, &Value)> = (patch.2.as_object().unwrap().iter())
+        .filter(|(_, value)| !value.is_null())
+        .collect();
+    assert_eq!(
+        set,
+        [
+            (
+                &"addSocialUrl".to_owned(),
+                &json!("https://example.com/alicia")
+            ),
+            (&"country".to_owned(), &json!("FR")),
+            (&"name".to_owned(), &json!("Alicia")),
+        ]
+    );
+    let answered = person().await;
+    assert_eq!(answered.modified, 31);
+    assert_eq!(
+        (answered.name.as_str(), answered.bio.as_deref()),
+        ("Alicia", None)
+    );
+    let socials = answered.socials.unwrap();
+    assert_eq!(
+        socials[0].id, "https://example.com/alicia",
+        "read by the server"
+    );
+}
+
+#[tokio::test]
+async fn a_replaced_person_s_update_leaves_the_others_undo_right() {
+    use super::actions::PersonChange;
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.disconnect();
+    let person = async || mirror.person(lib(), "alice").await.unwrap().unwrap();
+    let update = |name: Option<&str>, bio: Option<&str>| Action::PersonUpdate {
+        person: "alice".into(),
+        data: Box::new(PersonChange {
+            name: name.map(Into::into),
+            bio: bio.map(Into::into),
+            ..Default::default()
+        }),
+    };
+    let is_name = |action: &QueuedAction| match &action.action {
+        Action::PersonUpdate { data, .. } => data.name.is_some(),
+        _ => false,
+    };
+
+    // A name, a bio, then another name: the first name goes.
+    for edit in [
+        update(Some("Alicia"), None),
+        update(None, Some("Bio")),
+        update(Some("Ally"), None),
+    ] {
+        mirror.queue(lib(), vec![edit]).await.unwrap();
+    }
+    assert_eq!(mirror.actions(None).len(), 2, "the bio and the last name");
+    let name = (mirror.actions(None).into_iter()).find(is_name).unwrap();
+    mirror.discard(name.id).await.unwrap();
+    let back = person().await;
+    assert_eq!(
+        (back.name.as_str(), back.bio.as_deref()),
+        ("Alice", Some("Bio"))
+    );
+    for action in mirror.actions(None) {
+        mirror.discard(action.id).await.unwrap();
+    }
+    let back = person().await;
+    assert_eq!((back.name.as_str(), back.bio), ("Alice", None));
+
+    // Again, the bio discarded first.
+    for edit in [
+        update(Some("Alicia"), None),
+        update(None, Some("Bio")),
+        update(Some("Ally"), None),
+    ] {
+        mirror.queue(lib(), vec![edit]).await.unwrap();
+    }
+    let bio = (mirror.actions(None).into_iter())
+        .find(|action| !is_name(action))
+        .unwrap();
+    mirror.discard(bio.id).await.unwrap();
+    let back = person().await;
+    assert_eq!((back.name.as_str(), back.bio.as_deref()), ("Ally", None));
+    for action in mirror.actions(None) {
+        mirror.discard(action.id).await.unwrap();
+    }
+    assert_eq!(person().await.name, "Alice");
+
+    // A name replaced by a name and a bio: both put back.
+    mirror
+        .queue(lib(), vec![update(Some("Alicia"), None)])
+        .await
+        .unwrap();
+    mirror
+        .queue(lib(), vec![update(Some("Ally"), Some("Bio"))])
+        .await
+        .unwrap();
+    assert_eq!(mirror.actions(None).len(), 1);
+    for action in mirror.actions(None) {
+        mirror.discard(action.id).await.unwrap();
+    }
+    let back = person().await;
+    assert_eq!((back.name.as_str(), back.bio), ("Alice", None));
+}
+
+#[tokio::test]
+async fn an_encrypted_person_s_names_go_encrypted() {
+    use super::actions::PersonChange;
+    use rs_plugin_common_interfaces::url::RsLink;
+    let text_key = redseat_crypto::derive_text_key("secret");
+    let encrypt = |text: &str| redseat_crypto::encrypt_text(&text_key, text).unwrap();
+    let decrypt = |text: &str| redseat_crypto::decrypt_text(&text_key, text).unwrap();
+    let library = FakeLibrary {
+        info: library_info("lib", true),
+        people: vec![to_value(Person {
+            id: "alice".into(),
+            name: encrypt("Alice"),
+            alt: Some(vec![encrypt("Ally"), encrypt("Al")]),
+            socials: Some(vec![RsLink {
+                platform: encrypt("instagram"),
+                id: encrypt("alice"),
+                ..Default::default()
+            }]),
+            modified: 10,
+            ..Default::default()
+        })],
+        ..Default::default()
+    };
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.set_passphrase(lib(), "secret").await.unwrap();
+
+    let edit = Action::PersonUpdate {
+        person: "alice".into(),
+        data: Box::new(PersonChange {
+            name: Some("Alicia".into()),
+            add_alts: Some(vec!["Al".into(), "Lissa".into()]),
+            remove_alts: Some(vec!["Ally".into()]),
+            remove_socials: Some(vec![RsLink {
+                platform: "instagram".into(),
+                id: "alice".into(),
+                ..Default::default()
+            }]),
+            add_social_url: Some("https://example.com/alicia".into()),
+            ..Default::default()
+        }),
+    };
+    mirror.queue(lib(), vec![edit]).await.unwrap();
+    sent(mirror).await;
+    setup.fake.edit("lib", |library| {
+        let person: Person = serde_json::from_value(library.people[0].clone()).unwrap();
+        assert_ne!(person.name, "Alicia");
+        assert_eq!(decrypt(&person.name), "Alicia");
+        let alts: Vec<String> = person.alt.unwrap().iter().map(|a| decrypt(a)).collect();
+        assert_eq!(alts, ["Al", "Lissa"], "removed as stored, not added twice");
+        let socials = person.socials.unwrap();
+        assert_eq!(socials.len(), 1, "removed as stored");
+        assert_eq!(decrypt(&socials[0].platform), "link");
+        assert_eq!(decrypt(&socials[0].id), "https://example.com/alicia");
+    });
+}
+
+#[tokio::test]
+async fn an_encrypted_person_s_names_go_replaced_added_then_removed() {
+    use super::actions::PersonChange;
+    let text_key = redseat_crypto::derive_text_key("secret");
+    let encrypt = |text: &str| redseat_crypto::encrypt_text(&text_key, text).unwrap();
+    let decrypt = |text: &str| redseat_crypto::decrypt_text(&text_key, text).unwrap();
+    let library = FakeLibrary {
+        info: library_info("lib", true),
+        people: vec![to_value(Person {
+            id: "alice".into(),
+            name: encrypt("Alice"),
+            alt: Some(vec![encrypt("Ally"), encrypt("Al")]),
+            modified: 10,
+            ..Default::default()
+        })],
+        ..Default::default()
+    };
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.set_passphrase(lib(), "secret").await.unwrap();
+    let server_alts = || {
+        let mut alts = Vec::new();
+        setup.fake.edit("lib", |library| {
+            let person: Person = serde_json::from_value(library.people[0].clone()).unwrap();
+            alts = person
+                .alt
+                .unwrap_or_default()
+                .iter()
+                .map(|a| decrypt(a))
+                .collect();
+        });
+        alts
+    };
+    let update = |data: PersonChange| Action::PersonUpdate {
+        person: "alice".into(),
+        data: Box::new(data),
+    };
+
+    // All replaced, then one it had added again: it stays.
+    let edit = update(PersonChange {
+        alt: Some(Vec::new()),
+        add_alts: Some(vec!["Al".into()]),
+        ..Default::default()
+    });
+    mirror.queue(lib(), vec![edit]).await.unwrap();
+    sent(mirror).await;
+    assert_eq!(server_alts(), ["Al"]);
+
+    // Added then removed: not there.
+    let edit = update(PersonChange {
+        add_alts: Some(vec!["Lissa".into(), "Bo".into(), "Bo".into()]),
+        remove_alts: Some(vec!["Lissa".into()]),
+        ..Default::default()
+    });
+    mirror.queue(lib(), vec![edit]).await.unwrap();
+    sent(mirror).await;
+    assert_eq!(server_alts(), ["Al", "Bo"]);
+}
+
+#[tokio::test]
+async fn an_encrypted_person_s_update_sent_again_adds_nothing_twice() {
+    use super::actions::PersonChange;
+    let text_key = redseat_crypto::derive_text_key("secret");
+    let encrypt = |text: &str| redseat_crypto::encrypt_text(&text_key, text).unwrap();
+    let decrypt = |text: &str| redseat_crypto::decrypt_text(&text_key, text).unwrap();
+    let library = FakeLibrary {
+        info: library_info("lib", true),
+        people: vec![to_value(Person {
+            id: "alice".into(),
+            name: encrypt("Alice"),
+            alt: Some(vec![encrypt("Ally")]),
+            modified: 10,
+            ..Default::default()
+        })],
+        ..Default::default()
+    };
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.set_passphrase(lib(), "secret").await.unwrap();
+
+    // The server makes the change, its answer is lost: the action is sent again.
+    setup.fake.action_errors.lock().unwrap().push_back(1);
+    let edit = Action::PersonUpdate {
+        person: "alice".into(),
+        data: Box::new(PersonChange {
+            add_alts: Some(vec!["Al".into()]),
+            add_social_url: Some("https://example.com/alicia".into()),
+            ..Default::default()
+        }),
+    };
+    mirror.queue(lib(), vec![edit]).await.unwrap();
+    until("sent again", async || {
+        let patches = (changes_sent(&setup.fake).into_iter())
+            .filter(|(_, path, _)| path == "/libraries/lib/people/alice")
+            .count();
+        patches == 2 && mirror.actions(None).is_empty()
+    })
+    .await;
+    setup.fake.edit("lib", |library| {
+        let person: Person = serde_json::from_value(library.people[0].clone()).unwrap();
+        let alts: Vec<String> = person.alt.unwrap().iter().map(|a| decrypt(a)).collect();
+        assert_eq!(alts, ["Ally", "Al"], "added once");
+        let socials = person.socials.unwrap();
+        assert_eq!(socials.len(), 1, "added once");
+        assert_eq!(decrypt(&socials[0].id), "https://example.com/alicia");
+    });
 }
 
 #[tokio::test]

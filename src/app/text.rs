@@ -39,6 +39,31 @@ pub fn day(millis: i64) -> String {
     }
 }
 
+/// A description in paragraphs: its lines trimmed and joined, a blank line between
+/// paragraphs, quotes around all of it taken off.
+pub fn paragraphs(text: &str) -> Vec<String> {
+    let text = text.trim();
+    let quoted = (text.strip_prefix('"').and_then(|t| t.strip_suffix('"')))
+        .filter(|inner| !inner.contains('"'));
+    let text = quoted.unwrap_or(text);
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() {
+            if !current.is_empty() {
+                paragraphs.push(current.join(" "));
+                current.clear();
+            }
+        } else {
+            current.push(line);
+        }
+    }
+    if !current.is_empty() {
+        paragraphs.push(current.join(" "));
+    }
+    paragraphs
+}
+
 /// How long before `now` `millis` was (both Unix milliseconds): "just now",
 /// "5 minutes ago", "3 hours ago", "2 days ago", then the day: "Mar 3, 2021".
 pub fn ago(millis: i64, now: i64) -> String {

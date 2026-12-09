@@ -60,6 +60,11 @@ impl Reveal for Person {
     fn reveal(&mut self, key: &Key) {
         text(key, &mut self.name);
         texts(key, &mut self.alt);
+        // The web app encrypts a link's platform and id.
+        for link in self.socials.iter_mut().flatten() {
+            text(key, &mut link.platform);
+            text(key, &mut link.id);
+        }
     }
 }
 
@@ -201,5 +206,31 @@ mod tests {
         let stored = other.name.clone();
         other.reveal(&redseat_crypto::derive_text_key("other"));
         assert_eq!(other.name, stored);
+    }
+
+    #[test]
+    fn decrypts_a_person_s_names_and_links() {
+        use crate::types::person::Person;
+        use rs_plugin_common_interfaces::url::RsLink;
+        let key = redseat_crypto::derive_text_key("secret");
+        let encrypt = |text: &str| redseat_crypto::encrypt_text(&key, text).unwrap();
+        let mut person = Person {
+            name: encrypt("Alice"),
+            alt: Some(vec![encrypt("Al")]),
+            socials: Some(vec![RsLink {
+                platform: encrypt("instagram"),
+                id: encrypt("alice"),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        person.reveal(&key);
+        assert_eq!(person.name, "Alice");
+        assert_eq!(person.alt, Some(vec!["Al".to_owned()]));
+        let link = &person.socials.unwrap()[0];
+        assert_eq!(
+            (link.platform.as_str(), link.id.as_str()),
+            ("instagram", "alice")
+        );
     }
 }

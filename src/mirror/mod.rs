@@ -53,7 +53,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use tokio::sync::{Notify, broadcast};
 
-pub use actions::{Action, ActionCounts, ActionStatus, MAX_ATTEMPTS, QueuedAction};
+pub use actions::{Action, ActionCounts, ActionStatus, MAX_ATTEMPTS, PersonChange, QueuedAction};
 pub use queue::BATCH;
 pub use reads::{Related, RelatedEpisode};
 #[cfg(not(target_arch = "wasm32"))]

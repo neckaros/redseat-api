@@ -23,7 +23,7 @@ use crate::types::element_type::ElementType;
 use crate::types::episode::Episode;
 use crate::types::media::FileType;
 use crate::types::movie::Movie;
-use crate::types::person::Person;
+use crate::types::person::{Person, PersonWithRoles};
 use crate::types::serie::{Serie, SerieStatus};
 use crate::types::tag::Tag;
 
@@ -343,6 +343,8 @@ struct Entry {
     genres: Vec<String>,
     /// The ids of its cast and crew.
     people: Vec<String>,
+    /// Its cast and crew with their roles in it, as its details give them.
+    credits: Vec<PersonWithRoles>,
     /// A file can be played: a movie with a media, a show with an episode's.
     available: bool,
     /// A show's episodes in order, specials (season 0) last.
@@ -377,6 +379,7 @@ impl Catalog {
             .map(|movie| Entry {
                 genres: tag_ids(movie.relations.as_ref()),
                 people: person_ids(movie.relations.as_ref()),
+                credits: credits(movie.relations.as_ref()),
                 available: links.movies.contains(&movie.item.id),
                 title: Title::Movie(movie.item),
                 episodes: Vec::new(),
@@ -545,6 +548,29 @@ impl Catalog {
     /// or a token.
     pub fn person(&self, id: &str) -> Option<&Person> {
         self.people.get(id)
+    }
+
+    /// The titles `person` is in the cast or crew of, the latest released first, as
+    /// poster tiles, each with their credit in it (`None` when the title names them
+    /// without details).
+    pub fn credits(&self, person: &str) -> Vec<(Tile, Option<PersonWithRoles>)> {
+        let search = TitleSearch {
+            text: String::new(),
+            relations: vec![NamedRelation {
+                relation: Relation::Person(person.to_owned()),
+                name: String::new(),
+            }],
+        };
+        let tiles = self.search(TitleSort::Released, WatchedFilter::All, &search);
+        (tiles.into_iter())
+            .map(|tile| {
+                let credit = (self.entries.iter())
+                    .find(|e| e.title.id() == tile.title.id())
+                    .and_then(|e| e.credits.iter().find(|c| c.person.id == person))
+                    .cloned();
+                (tile, credit)
+            })
+            .collect()
     }
 
     /// Whether the user watched it all: a movie marked watched, a show whose aired
@@ -1084,6 +1110,7 @@ fn show_entry(
     Entry {
         genres: tag_ids(serie.relations.as_ref()),
         people: person_ids(serie.relations.as_ref()),
+        credits: credits(serie.relations.as_ref()),
         available,
         title: Title::Show(serie.item),
         episodes,
@@ -1135,6 +1162,13 @@ fn person_ids(relations: Option<&crate::types::Relations>) -> Vec<String> {
     ids.sort();
     ids.dedup();
     ids
+}
+
+/// A title's cast and crew with their roles, as its details give them.
+fn credits(relations: Option<&crate::types::Relations>) -> Vec<PersonWithRoles> {
+    relations
+        .and_then(|r| r.people_details.clone())
+        .unwrap_or_default()
 }
 
 /// The cast and crew the titles' details name, by id.
