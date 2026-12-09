@@ -521,6 +521,8 @@ pub fn book_access(library: &ServerLibraryForRead) -> BookAccess {
 pub struct BookPage {
     pub book: Book,
     pub authors: Vec<Person>,
+    /// Its characters: the people it names apart from its authors, in the book's order.
+    pub characters: Vec<Person>,
     /// Its series, and its place in it ("Book 2") when known.
     pub series: Option<SeriesPlace>,
     /// "2012 · Fantasy, Mystery · 480 pages".
@@ -669,6 +671,10 @@ pub fn book_page(
     let authors: Vec<Person> = (entry.authors.iter())
         .filter_map(|id| shelf.people.get(id).cloned())
         .collect();
+    let characters: Vec<Person> = (people_ids.iter())
+        .filter(|id| !entry.authors.contains(id))
+        .filter_map(|id| shelf.people.get(id).cloned())
+        .collect();
     let series = (book.serie_ref.as_ref())
         .and_then(|id| shelf.series.get(id))
         .map(|serie| SeriesPlace {
@@ -759,6 +765,7 @@ pub fn book_page(
         chips,
         rating: None,
         authors,
+        characters,
         series,
         meta: meta.join(" · "),
         genres,
