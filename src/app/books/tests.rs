@@ -487,6 +487,11 @@ fn a_books_page_has_chips_and_its_add_field_offers_what_it_lacks() {
         ],
         "its characters too, to remove them"
     );
+    let names = |people: &[Person]| -> Vec<String> {
+        people.iter().map(|person| person.name.clone()).collect()
+    };
+    assert_eq!(names(&page.authors), ["Jim Butcher"]);
+    assert_eq!(names(&page.characters), ["Harry Dresden"]);
 
     let names = Names::new(
         people(),
