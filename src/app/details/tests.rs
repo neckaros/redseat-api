@@ -276,7 +276,7 @@ fn choices(typed: &str, media: &MediaItem, generated: bool) -> Vec<(RelationKind
 }
 
 #[test]
-fn the_add_field_offers_what_the_media_lacks() {
+fn the_add_field_marks_what_the_media_has() {
     let bare = MediaItem::default();
     let found = |kind: RelationKind, name: &str| (kind, name.to_owned());
     assert_eq!(
@@ -311,17 +311,27 @@ fn the_add_field_offers_what_the_media_lacks() {
         [found(RelationKind::Person, "Élodie")]
     );
 
-    // What the media has is left out, but a tag below 100 % is offered to validate.
+    // What the media has is there, marked present, but a tag below 100 % is offered
+    // to validate.
     let media = photo();
-    let offered = choices("a", &media, true);
-    assert!(!offered.contains(&found(RelationKind::Person, "Alice")));
-    assert!(!offered.contains(&found(RelationKind::Movie, "Alien")));
+    let present = |typed: &str, generated: bool| -> Vec<(RelationKind, String, bool)> {
+        (add_choices(typed, &names(), &media, generated, 2).into_iter())
+            .map(|c| (c.kind, c.name, c.present))
+            .collect()
+    };
+    let offered = present("a", true);
+    assert!(offered.contains(&(RelationKind::Person, "Alice".into(), true)));
+    assert!(offered.contains(&(RelationKind::Movie, "Alien".into(), true)));
     assert!(
-        offered.contains(&found(RelationKind::Tag, "alpine")),
+        offered.contains(&(RelationKind::Tag, "alpine".into(), false)),
         "90 %"
     );
-    assert!(!choices("beach", &media, false).contains(&found(RelationKind::Tag, "beach")));
-    assert!(choices("cat", &media, false).contains(&found(RelationKind::Tag, "cat")));
+    assert!(present("beach", false).contains(&(RelationKind::Tag, "beach".into(), true)));
+    assert!(present("cat", false).contains(&(RelationKind::Tag, "cat".into(), false)));
+    assert!(
+        (add_choices("al", &names(), &bare, true, 5).iter()).all(|c| !c.present),
+        "a bare media has nothing"
+    );
     let cat = add_choices("cat", &names(), &bare, false, 5);
     assert_eq!(cat[0].detail.as_deref(), Some("/animals"));
 }

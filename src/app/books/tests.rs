@@ -449,7 +449,7 @@ fn a_book_s_type_is_named_on_its_page_unless_generic() {
 }
 
 #[test]
-fn a_books_page_has_chips_and_its_add_field_offers_what_it_lacks() {
+fn a_books_page_has_chips_and_its_add_field_marks_what_it_has() {
     use crate::app::details::{self, Names, RelationKind};
     use crate::mirror::Action;
 
@@ -504,18 +504,32 @@ fn a_books_page_has_chips_and_its_add_field_offers_what_it_lacks() {
         Vec::new(),
         Vec::new(),
     );
-    let offered = |typed: &str| -> Vec<String> {
+    // What the book has is there, marked present.
+    let offered = |typed: &str| -> Vec<(String, bool)> {
         (details::book_add_choices(typed, &names, &page.chips, 5).into_iter())
-            .map(|c| c.name)
+            .map(|c| (c.name, c.present))
+            .collect()
+    };
+    let of = |list: &[(&str, bool)]| -> Vec<(String, bool)> {
+        list.iter()
+            .map(|(name, present)| (name.to_string(), *present))
             .collect()
     };
     assert_eq!(
         offered("dresden"),
-        ["Dresden Files"],
+        of(&[("Harry Dresden", true), ("Dresden Files", false)]),
         "Harry is on the book"
     );
-    assert_eq!(offered("sand"), ["Brandon Sanderson"]);
-    assert_eq!(offered("c"), ["Crime"], "the Cinder Spires is its series");
+    assert_eq!(offered("sand"), of(&[("Brandon Sanderson", false)]));
+    assert_eq!(
+        offered("c"),
+        of(&[
+            ("Jim Butcher", true),
+            ("Crime", false),
+            ("The Cinder Spires", true)
+        ]),
+        "the Cinder Spires is its series"
+    );
     assert!(offered(" ").is_empty());
 
     assert_eq!(

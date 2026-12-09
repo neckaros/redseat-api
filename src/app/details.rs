@@ -159,7 +159,7 @@ impl Names {
                 .map(|(id, p)| choice(RelationKind::Person, id, p.name, None))
                 .collect();
         }
-        ranked(RelationKind::Person, people, typed, limit)
+        ranked(RelationKind::Person, people, typed, limit, |_| false)
     }
 
     /// The names of every item of `kind`.
@@ -581,6 +581,8 @@ pub struct AddChoice {
     pub name: String,
     /// A tag's path.
     pub detail: Option<String>,
+    /// Already set on the media or the book: shown so it can be seen, not added again.
+    pub present: bool,
 }
 
 fn choice(kind: RelationKind, id: &str, name: &str, detail: Option<String>) -> AddChoice {
@@ -589,16 +591,18 @@ fn choice(kind: RelationKind, id: &str, name: &str, detail: Option<String>) -> A
         id: id.to_owned(),
         name: name.to_owned(),
         detail,
+        present: false,
     }
 }
 
 /// The items that the words of `typed` find ([`words_rank`]), the best first, then by
-/// name, `limit` at most.
+/// name, `limit` at most; those `present` says are set marked so.
 fn ranked<'a>(
     kind: RelationKind,
     items: impl Iterator<Item = (&'a str, Candidate<'a>)>,
     typed: &str,
     limit: usize,
+    present: impl Fn(&str) -> bool,
 ) -> Vec<AddChoice> {
     let words: Vec<&str> = typed.split_whitespace().collect();
     let found = items
@@ -607,7 +611,10 @@ fn ranked<'a>(
             let detail = (candidate.path)
                 .filter(|p| !p.is_empty() && *p != "/")
                 .map(str::to_owned);
-            let item = choice(kind, id, candidate.name, detail);
+            let item = AddChoice {
+                present: present(id),
+                ..choice(kind, id, candidate.name, detail)
+            };
             Some(Found::new(&candidate, rank, item))
         })
         .collect();
@@ -619,7 +626,8 @@ fn ranked<'a>(
 /// each in a name or another name, or a tag's path, without case or accents: "cloth
 /// sk" finds the tag "skirt" in "/cloth"), `per_kind` of each, in that kind order
 /// ([`best`]: the best first, tags then by their full path). What
-/// the media has is left out, except its tags below 100 % (adding one validates it).
+/// the media has is marked [`AddChoice::present`], except its tags below 100 % (adding
+/// one validates it).
 /// Generated tags only with `generated` (the generated tags shown). Nothing typed:
 /// nothing.
 pub fn add_choices(
@@ -660,15 +668,15 @@ pub fn add_choices(
     choices.extend(ranked(
         RelationKind::Person,
         (names.people.list.iter())
-            .filter(|p| !people.contains(&p.id.as_str()))
             .map(|p| (p.id.as_str(), Candidate::new(&p.name, p.alt.as_ref()))),
         typed,
         per_kind,
+        |id| people.contains(&id),
     ));
     choices.extend(ranked(
         RelationKind::Tag,
         (names.tags.list.iter())
-            .filter(|t| (generated || !t.generated) && !tags.contains(&t.id.as_str()))
+            .filter(|t| generated || !t.generated)
             .map(|t| {
                 let candidate = Candidate {
                     path: Some(&t.path),
@@ -678,30 +686,29 @@ pub fn add_choices(
             }),
         typed,
         per_kind,
+        |id| tags.contains(&id),
     ));
     choices.extend(ranked(
         RelationKind::Serie,
         (names.series.list.iter())
-            .filter(|s| !series.contains(&s.id.as_str()))
             .map(|s| (s.id.as_str(), Candidate::new(&s.name, s.alt.as_ref()))),
         typed,
         per_kind,
+        |id| series.contains(&id),
     ));
     choices.extend(ranked(
         RelationKind::Movie,
-        (names.movies.list.iter())
-            .filter(|m| !movies.contains(&m.id))
-            .map(|m| (m.id.as_str(), Candidate::new(&m.name, None))),
+        (names.movies.list.iter()).map(|m| (m.id.as_str(), Candidate::new(&m.name, None))),
         typed,
         per_kind,
+        |id| movies.iter().any(|m| m == id),
     ));
     choices.extend(ranked(
         RelationKind::Book,
-        (names.books.list.iter())
-            .filter(|b| !books.contains(&b.id))
-            .map(|b| (b.id.as_str(), Candidate::new(&b.name, None))),
+        (names.books.list.iter()).map(|b| (b.id.as_str(), Candidate::new(&b.name, None))),
         typed,
         per_kind,
+        |id| books.iter().any(|b| b == id),
     ));
     choices
 }
@@ -798,7 +805,7 @@ pub fn paste_tags_action(media: &str, tags: &[MediaItemReference]) -> Action {
 
 /// What a book's "Add" field offers for `typed`: the people, tags and series that the
 /// words typed find, like [`add_choices`], `per_kind` of each. What the book has
-/// (its `chips`) is left out; a series replaces the book's own.
+/// (its `chips`) is marked [`AddChoice::present`]; a series replaces the book's own.
 pub fn book_add_choices(
     typed: &str,
     names: &Names,
@@ -813,32 +820,31 @@ pub fn book_add_choices(
     choices.extend(ranked(
         RelationKind::Person,
         (names.people.list.iter())
-            .filter(|p| !has(RelationKind::Person, &p.id))
             .map(|p| (p.id.as_str(), Candidate::new(&p.name, p.alt.as_ref()))),
         typed,
         per_kind,
+        |id| has(RelationKind::Person, id),
     ));
     choices.extend(ranked(
         RelationKind::Tag,
-        (names.tags.list.iter())
-            .filter(|t| !t.generated && !has(RelationKind::Tag, &t.id))
-            .map(|t| {
-                let candidate = Candidate {
-                    path: Some(&t.path),
-                    ..Candidate::new(&t.name, t.alt.as_ref())
-                };
-                (t.id.as_str(), candidate)
-            }),
+        (names.tags.list.iter()).filter(|t| !t.generated).map(|t| {
+            let candidate = Candidate {
+                path: Some(&t.path),
+                ..Candidate::new(&t.name, t.alt.as_ref())
+            };
+            (t.id.as_str(), candidate)
+        }),
         typed,
         per_kind,
+        |id| has(RelationKind::Tag, id),
     ));
     choices.extend(ranked(
         RelationKind::Serie,
         (names.series.list.iter())
-            .filter(|s| !has(RelationKind::Serie, &s.id))
             .map(|s| (s.id.as_str(), Candidate::new(&s.name, s.alt.as_ref()))),
         typed,
         per_kind,
+        |id| has(RelationKind::Serie, id),
     ));
     choices
 }
