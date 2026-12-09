@@ -75,8 +75,8 @@ pub mod uploads;
 
 #[cfg(feature = "mirror")]
 pub use crate::mirror::{
-    Action, ActionCounts, ActionStatus, ItemIds, ItemImage, PersonChange, QueuedAction, Related,
-    RelatedEpisode, SyncKind,
+    Action, ActionCounts, ActionStatus, BookChange, ItemIds, ItemImage, PersonChange, QueuedAction,
+    Related, RelatedEpisode, SyncKind,
 };
 #[cfg(feature = "mirror")]
 pub use server::{

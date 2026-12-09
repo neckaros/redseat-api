@@ -503,6 +503,24 @@ impl FakeServer {
                 }
                 None => {}
             }
+            // Its values, as the server sets them.
+            let values = serde_json::to_value(crate::types::book::BookForUpdate {
+                name: update.name.clone(),
+                kind: update.kind.clone(),
+                chapter: update.chapter,
+                year: update.year,
+                overview: update.overview.clone(),
+                lang: update.lang.clone(),
+                isbn13: update.isbn13.clone(),
+                volume: update.volume.filter(|_| update.serie_ref.is_none()),
+                ..Default::default()
+            })
+            .unwrap();
+            for (field, value) in values.as_object().unwrap() {
+                if !value.is_null() && !field.ends_with("Lookup") {
+                    book[field] = value.clone();
+                }
+            }
             update_media(
                 book,
                 &crate::types::media::MediaForUpdate {
@@ -2719,6 +2737,61 @@ async fn a_book_s_tags_people_and_series_change_in_the_copy_then_on_the_server()
     let copy = mirror.book(lib(), "book").await.unwrap().unwrap().item;
     assert_eq!(copy.serie_ref.as_deref(), Some("show"), "put back");
     assert_eq!(copy.volume, Some(2.0));
+}
+
+#[tokio::test]
+async fn a_book_s_values_change_in_the_copy_then_on_the_server() {
+    use crate::mirror::BookChange;
+    use crate::types::book::BookType;
+    let setup = setup(vec![catalog_library("books")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let update = |change: BookChange| Action::BookUpdate {
+        book: "book".into(),
+        data: Box::new(change),
+    };
+    let before = mirror.book(lib(), "book").await.unwrap().unwrap().item;
+
+    // A manga read left to right: Comic.
+    let comic = update(BookChange {
+        kind: Some(BookType::Comic),
+        year: Some(2001),
+        ..Default::default()
+    });
+    assert_eq!(comic.describe(), "Update book");
+    mirror.queue(lib(), vec![comic]).await.unwrap();
+    let copy = mirror.book(lib(), "book").await.unwrap().unwrap().item;
+    assert_eq!(copy.kind, Some(BookType::Comic), "in the copy at once");
+    assert_eq!(copy.year, Some(2001));
+    until("the change is sent", async || {
+        mirror.pending(None).total() == 0
+    })
+    .await;
+    setup.fake.edit("lib", |library| {
+        assert_eq!(library.books[0]["type"], "comic");
+        assert_eq!(library.books[0]["year"], 2001);
+    });
+
+    // Offline, a newer change of the same values replaces the older; discarded, the
+    // book is as it was.
+    mirror.disconnect();
+    let renamed = |name: &str| {
+        update(BookChange {
+            name: Some(name.into()),
+            ..Default::default()
+        })
+    };
+    mirror.queue(lib(), vec![renamed("One")]).await.unwrap();
+    mirror.queue(lib(), vec![renamed("Two")]).await.unwrap();
+    assert_eq!(mirror.actions(None).len(), 1, "replaced");
+    let copy = mirror.book(lib(), "book").await.unwrap().unwrap().item;
+    assert_eq!(copy.name, "Two");
+    let action = mirror.actions(None).pop().unwrap();
+    mirror.discard(action.id).await.unwrap();
+    let copy = mirror.book(lib(), "book").await.unwrap().unwrap().item;
+    assert_eq!(copy.name, before.name, "put back");
+    assert_eq!(copy.kind, Some(BookType::Comic), "the change sent stays");
 }
 
 #[tokio::test]

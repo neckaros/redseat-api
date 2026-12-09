@@ -1106,7 +1106,8 @@ impl Inner {
             | Action::BookRemoveTags { book, .. }
             | Action::BookAddPeople { book, .. }
             | Action::BookRemovePeople { book, .. }
-            | Action::BookSerie { book, .. }) => {
+            | Action::BookSerie { book, .. }
+            | Action::BookUpdate { book, .. }) => {
                 let update = action.book_update().ok_or_else(|| {
                     Error::transport(format!("cannot send a {} action", action.name()))
                 })?;
