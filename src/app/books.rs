@@ -160,6 +160,8 @@ struct Entry {
     book: Book,
     /// Its authors' ids, in the book's order.
     authors: Vec<String>,
+    /// Its characters' ids.
+    characters: Vec<String>,
     /// Its tags' ids: its genres.
     genres: Vec<String>,
     available: bool,
@@ -169,8 +171,13 @@ struct Entry {
 impl Entry {
     fn new(book: ItemWithRelations<Book>, links: &FileLinks) -> Entry {
         let files = links.books.get(&book.item.id);
+        let authors = author_ids(book.relations.as_ref());
+        let characters = (person_ids(book.relations.as_ref()).into_iter())
+            .filter(|id| !authors.contains(id))
+            .collect();
         Entry {
-            authors: author_ids(book.relations.as_ref()),
+            authors,
+            characters,
             genres: tag_ids(book.relations.as_ref()),
             available: files.is_some_and(|files| !files.is_empty()),
             reading: files.and_then(|files| reading(&book.item, files)),
@@ -287,6 +294,30 @@ impl Bookshelf {
                 })
             })
             .collect();
+        self.sort(&mut entries, order);
+        entries.into_iter().map(|e| self.tile(e)).collect()
+    }
+
+    /// The books `person` wrote or is a character of, the latest published first,
+    /// each with what they are in it: `Author` or `Character`.
+    pub fn credits(&self, person: &str) -> Vec<(BookTile, PersonType)> {
+        let mut entries: Vec<&Entry> = (self.entries.iter())
+            .filter(|e| e.authors.iter().chain(&e.characters).any(|id| id == person))
+            .collect();
+        self.sort(&mut entries, BookSort::Published);
+        (entries.into_iter())
+            .map(|e| {
+                let role = if e.authors.iter().any(|id| id == person) {
+                    PersonType::Author
+                } else {
+                    PersonType::Character
+                };
+                (self.tile(e), role)
+            })
+            .collect()
+    }
+
+    fn sort(&self, entries: &mut [&Entry], order: BookSort) {
         let name = |e: &&Entry| e.book.name.to_lowercase();
         match order {
             BookSort::Title => entries.sort_by_cached_key(name),
@@ -317,7 +348,6 @@ impl Bookshelf {
                 )
             }),
         }
-        entries.into_iter().map(|e| self.tile(e)).collect()
     }
 
     /// What a search field offers for what was typed: the authors, genres and series
@@ -769,7 +799,7 @@ pub fn book_page(
         series,
         meta: meta.join(" · "),
         genres,
-        overview: paragraphs(book.overview.as_deref().unwrap_or_default()),
+        overview: text::paragraphs(book.overview.as_deref().unwrap_or_default()),
         read,
         progress: reading.map(|r| r.ratio),
         reading: (reading.and_then(|r| r.page))
@@ -917,31 +947,6 @@ fn file_format(mimetype: &str, name: &str, kind: &FileType) -> Option<String> {
     let extension = name.rsplit_once('.')?.1;
     (extension.len() <= 5 && extension.chars().all(|c| c.is_ascii_alphanumeric()))
         .then(|| extension.to_uppercase())
-}
-
-/// A description in paragraphs: its lines trimmed and joined, a blank line between
-/// paragraphs, quotes around all of it taken off.
-fn paragraphs(text: &str) -> Vec<String> {
-    let text = text.trim();
-    let quoted = (text.strip_prefix('"').and_then(|t| t.strip_suffix('"')))
-        .filter(|inner| !inner.contains('"'));
-    let text = quoted.unwrap_or(text);
-    let mut paragraphs: Vec<String> = Vec::new();
-    let mut current: Vec<&str> = Vec::new();
-    for line in text.lines().map(str::trim) {
-        if line.is_empty() {
-            if !current.is_empty() {
-                paragraphs.push(current.join(" "));
-                current.clear();
-            }
-        } else {
-            current.push(line);
-        }
-    }
-    if !current.is_empty() {
-        paragraphs.push(current.join(" "));
-    }
-    paragraphs
 }
 
 impl ServerCopy {

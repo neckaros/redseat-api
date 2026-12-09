@@ -127,7 +127,8 @@ impl Inner {
         generation: i64,
         mut changes: Changes,
     ) -> Result<()> {
-        let (mut changed, undos) = self.queue.rebase(library, &mut changes, &[]);
+        let key = self.text_key_of(library);
+        let (mut changed, undos) = (self.queue).rebase(library, &mut changes, &[], key.as_ref());
         let current = self.current(library, &changes, &undos).await?;
         changed.extend(self.queue.accept(&current, undos));
         let removals = changes.removed.clone();
@@ -187,6 +188,10 @@ impl Inner {
         }
         for rating in &changes.ratings {
             sent.insert((SyncKind::Ratings, rating.id.clone()), rating.modified);
+        }
+        for person in &changes.people {
+            let modified = i64::try_from(person.modified).unwrap_or(i64::MAX);
+            sent.insert((SyncKind::People, person.id.clone()), modified);
         }
         let mut wanted: HashMap<SyncKind, Vec<String>> = HashMap::new();
         for (_, kind, item, _) in undos {

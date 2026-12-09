@@ -493,7 +493,7 @@ fn tag_label(confidence: Option<u16>, path: Option<&str>) -> Option<String> {
 }
 
 /// The web app's `linkString`: a link's host (without `www.`), else its platform.
-fn origin(link: &RsLink) -> Origin {
+pub(crate) fn origin(link: &RsLink) -> Origin {
     let id = link.id.trim();
     if link.platform != "link" || id.is_empty() {
         return Origin {

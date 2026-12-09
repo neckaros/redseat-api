@@ -22,11 +22,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::actions::{
-    Action, ActionCounts, ActionStatus, MAX_ATTEMPTS, QueuedAction, RebasedUndo, Undo, rebase,
+    Action, ActionCounts, ActionStatus, MAX_ATTEMPTS, PersonChange, QueuedAction, RebasedUndo,
+    Undo, rebase, same_link, same_text,
 };
 use super::store::{Changes, Removal, SyncKind, TitleRating, Written};
 use super::{Inner, MAX_RETRY_DELAY, Mirror, MirrorEvent, RETRY_DELAY};
 use crate::client::now_ms;
+use crate::crypto::Key;
 use crate::error::{Error, ErrorKind, Result};
 use crate::library::{LibraryApi, MediaItem};
 use crate::types::ItemWithRelations;
@@ -34,6 +36,8 @@ use crate::types::book::Book;
 use crate::types::episode::Episode;
 use crate::types::media::Media;
 use crate::types::movie::Movie;
+use crate::types::person::{Person, PersonForUpdate};
+use rs_plugin_common_interfaces::url::RsLink;
 
 /// Actions sent in one request at most: deletions, or one change of several medias.
 pub const BATCH: usize = 100;
@@ -79,16 +83,18 @@ impl Queue {
     /// media whose deletion waits becomes what discarding the deletion puts back, when
     /// newer than the one kept: the sync goes past it meanwhile. Returns the deletions
     /// changed, to store, and the other actions' undo against what the server sent: to
-    /// keep for the items the copy takes ([`Queue::accept`]).
+    /// keep for the items the copy takes ([`Queue::accept`]). `key`: the library's
+    /// text key, when encrypted and set.
     pub(super) fn rebase(
         &self,
         library: &str,
         changes: &mut Changes,
         sent: &[i64],
+        key: Option<&Key>,
     ) -> (Vec<QueuedAction>, Vec<RebasedUndo>) {
         let mut state = self.lock();
         let waiting = state.actions.iter().filter(|a| !sent.contains(&a.id));
-        let rebased = rebase(waiting, library, changes);
+        let rebased = rebase(waiting, library, changes, key);
         let mut changed = Vec::new();
         for (id, media) in rebased.left_out {
             let Some(action) = state.actions.iter_mut().find(|a| a.id == id) else {
@@ -290,8 +296,11 @@ struct Items {
     episodes: HashMap<String, Episode>,
     books: HashMap<String, ItemWithRelations<Book>>,
     ratings: HashMap<String, TitleRating>,
+    people: HashMap<String, Person>,
     changed: HashSet<(SyncKind, String)>,
     removed: Vec<Removal>,
+    /// The library's text key, when encrypted and set: names compared as texts.
+    key: Option<Key>,
 }
 
 impl Items {
@@ -300,7 +309,10 @@ impl Items {
         library: &str,
         ids: HashMap<SyncKind, Vec<String>>,
     ) -> Result<Self> {
-        let mut items = Items::default();
+        let mut items = Items {
+            key: inner.text_key_of(library),
+            ..Default::default()
+        };
         for (kind, ids) in ids {
             match kind {
                 SyncKind::Medias => {
@@ -328,6 +340,11 @@ impl Items {
                 SyncKind::Ratings => {
                     for rating in inner.stored::<TitleRating>(library, kind, ids).await? {
                         items.ratings.insert(rating.id.clone(), rating);
+                    }
+                }
+                SyncKind::People => {
+                    for person in inner.stored::<Person>(library, kind, ids).await? {
+                        items.people.insert(person.id.clone(), person);
                     }
                 }
                 _ => {}
@@ -372,6 +389,7 @@ impl Items {
             SyncKind::Movies => action.apply_movie(&mut self.movies.get_mut(&id)?.item, at),
             SyncKind::Episodes => action.apply_episode(self.episodes.get_mut(&id)?, at),
             SyncKind::Books => action.apply_book(self.books.get_mut(&id)?),
+            SyncKind::People => action.apply_person(self.people.get_mut(&id)?, self.key.as_ref()),
             // A title the copy has no rating of gets one: undone, it goes.
             SyncKind::Ratings => match self.ratings.get_mut(&id) {
                 Some(rating) => action.apply_rating(rating),
@@ -412,6 +430,10 @@ impl Items {
                 Some(book) => undo.undo_book(book),
                 None => return,
             },
+            (SyncKind::People, undo) => match self.people.get_mut(&id) {
+                Some(person) => undo.undo_person(person),
+                None => return,
+            },
             (SyncKind::Ratings, Undo::Rating(before)) => match before {
                 Some(before) => match self.ratings.get_mut(&id) {
                     Some(rating) => rating.rating = f64::from(before),
@@ -442,8 +464,10 @@ impl Items {
             episodes,
             books,
             ratings,
+            people,
             changed,
             removed,
+            key: _,
         } = self;
         let changed = |kind, id: &String| changed.contains(&(kind, id.clone()));
         Changes {
@@ -466,6 +490,10 @@ impl Items {
             ratings: (ratings.into_iter())
                 .filter(|(id, _)| changed(SyncKind::Ratings, id))
                 .map(|(_, rating)| rating)
+                .collect(),
+            people: (people.into_iter())
+                .filter(|(id, _)| changed(SyncKind::People, id))
+                .map(|(_, person)| person)
                 .collect(),
             removed,
             ..Default::default()
@@ -1083,6 +1111,18 @@ impl Inner {
                     ..Default::default()
                 });
             }
+            // Written like a book's answer: before the action goes.
+            Action::PersonUpdate { person, data } => {
+                let before = (batch[0].undo.as_ref())
+                    .and_then(Undo::from_json)
+                    .and_then(|undo| undo.person().cloned());
+                let update = self.person_to_send(api, data, before.as_ref()).await?;
+                let person = api.update_person(person, &update).await?;
+                return Ok(Answers {
+                    people: vec![person],
+                    ..Default::default()
+                });
+            }
             action => {
                 let mut update = action.media_update().ok_or_else(|| {
                     Error::transport(format!("cannot send a {} action", action.name()))
@@ -1115,6 +1155,76 @@ impl Inner {
         Ok(redseat_crypto::encrypt_text(&key, &name)?)
     }
 
+    /// The text key of `library`, when it is encrypted and its passphrase set.
+    pub(super) fn text_key_of(&self, library: &str) -> Option<Key> {
+        self.lock().text_keys.get(library).copied()
+    }
+
+    /// A person's change as the server takes it. In an encrypted library the names and
+    /// the links' platform and id are encrypted; a name or a link to remove is sent as
+    /// `before` (the person as the server last sent it, the action's undo) keeps it,
+    /// and one it has already is not added again; a pasted URL is read by the server's
+    /// plugins first, and its link added encrypted.
+    async fn person_to_send(
+        &self,
+        api: &LibraryApi,
+        change: &PersonChange,
+        before: Option<&Person>,
+    ) -> Result<PersonForUpdate> {
+        let mut update = change.update();
+        if !api.is_encrypted() {
+            return Ok(update);
+        }
+        let key = self
+            .text_key_of(api.id())
+            .ok_or(Error::PassphraseRequired)?;
+        let encrypt = |text: &str| -> Result<String> { self.text_to_send(api, text.to_owned()) };
+        let encrypt_link = |link: &RsLink| -> Result<RsLink> {
+            Ok(RsLink {
+                platform: encrypt(&link.platform)?,
+                id: encrypt(&link.id)?,
+                ..link.clone()
+            })
+        };
+        let alts = before.and_then(|p| p.alt.clone()).unwrap_or_default();
+        let socials = before.and_then(|p| p.socials.clone()).unwrap_or_default();
+        if let Some(name) = update.name.take() {
+            update.name = Some(encrypt(&name)?);
+        }
+        if let Some(alt) = update.alt.take() {
+            update.alt = Some(alt.iter().map(|a| encrypt(a)).collect::<Result<_>>()?);
+        }
+        if let Some(added) = update.add_alts.take() {
+            let added = (added.iter())
+                .filter(|alt| !alts.iter().any(|stored| same_text(Some(&key), stored, alt)))
+                .map(|alt| encrypt(alt))
+                .collect::<Result<Vec<_>>>()?;
+            update.add_alts = Some(added);
+        }
+        if let Some(removed) = update.remove_alts.take() {
+            update.remove_alts = Some(stored_matches(&alts, &removed, |stored, alt| {
+                same_text(Some(&key), stored, alt)
+            }));
+        }
+        let mut added = update.add_socials.take().unwrap_or_default();
+        if let Some(url) = update.add_social_url.take() {
+            added.push(api.parse_url(&url).await?);
+        }
+        if !added.is_empty() {
+            let added = (added.iter())
+                .filter(|link| !socials.iter().any(|s| same_link(Some(&key), s, link)))
+                .map(encrypt_link)
+                .collect::<Result<Vec<_>>>()?;
+            update.add_socials = Some(added);
+        }
+        if let Some(removed) = update.remove_socials.take() {
+            update.remove_socials = Some(stored_matches(&socials, &removed, |stored, link| {
+                same_link(Some(&key), stored, link)
+            }));
+        }
+        Ok(update)
+    }
+
     /// Removes actions the server has: the medias it answered are written to the copy
     /// (their relations as the copy has them), and the book it answered (with its
     /// relations, the user's watched date as the copy has it), with the actions still
@@ -1125,13 +1235,15 @@ impl Inner {
             medias: answers,
             books,
             ratings,
+            people,
         } = answers;
         let written = {
             let _write = self.viewing.write.lock().await;
-            // The server's rating, without the actions still waiting: `rebase` makes
-            // them again.
+            // The server's rating and person, without the actions still waiting:
+            // `rebase` makes them again.
             let mut changes = Changes {
                 ratings,
+                people,
                 ..Default::default()
             };
             if !books.is_empty() {
@@ -1188,7 +1300,9 @@ impl Inner {
                     });
                 }
             }
-            let (mut changed, undos) = self.queue.rebase(library, &mut changes, ids);
+            let key = self.text_key_of(library);
+            let (mut changed, undos) =
+                (self.queue).rebase(library, &mut changes, ids, key.as_ref());
             let current = self.current(library, &changes, &undos).await?;
             changed.extend(self.queue.accept(&current, undos));
             let generation = self.generation(library).await?;
@@ -1221,10 +1335,30 @@ impl Inner {
     }
 }
 
-/// What the server answered a batch: the medias changed, the book, or the rating.
+/// What the server answered a batch: the medias changed, the book, the rating, or the
+/// person.
 #[derive(Default)]
 struct Answers {
     medias: Vec<Media>,
     books: Vec<ItemWithRelations<Book>>,
     ratings: Vec<TitleRating>,
+    people: Vec<Person>,
+}
+
+/// What to send to remove `wanted` from `stored`: the stored values that match one
+/// (as the server keeps them), and those that match none as they are.
+fn stored_matches<T: Clone>(
+    stored: &[T],
+    wanted: &[T],
+    matches: impl Fn(&T, &T) -> bool,
+) -> Vec<T> {
+    let mut sent = Vec::new();
+    for value in wanted {
+        let found: Vec<&T> = stored.iter().filter(|s| matches(s, value)).collect();
+        if found.is_empty() {
+            sent.push(value.clone());
+        }
+        sent.extend(found.into_iter().cloned());
+    }
+    sent
 }

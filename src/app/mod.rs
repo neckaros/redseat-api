@@ -34,6 +34,8 @@
 //!   `mirror`) the server's conversions as they go.
 //! - [`uploads`]: the files the server adds to its libraries as they go: downloaded
 //!   from a link or a source, or sent by a device.
+//! - [`person`]: a person's page: their names, life, bio and links, and the photos,
+//!   titles or books of theirs the library holds; changing them.
 //!
 //! The state is read, not pushed: an app reads what it shows, and reads it again when
 //! a [`Change`] says it changed. That fits every UI: an Exact source observes a topic,
@@ -58,6 +60,8 @@ pub mod library_settings;
 pub mod lookup;
 pub mod overview;
 #[cfg(feature = "mirror")]
+pub mod person;
+#[cfg(feature = "mirror")]
 mod reveal;
 #[cfg(feature = "mirror")]
 mod server;
@@ -71,8 +75,8 @@ pub mod uploads;
 
 #[cfg(feature = "mirror")]
 pub use crate::mirror::{
-    Action, ActionCounts, ActionStatus, ItemIds, ItemImage, QueuedAction, Related, RelatedEpisode,
-    SyncKind,
+    Action, ActionCounts, ActionStatus, ItemIds, ItemImage, PersonChange, QueuedAction, Related,
+    RelatedEpisode, SyncKind,
 };
 #[cfg(feature = "mirror")]
 pub use server::{

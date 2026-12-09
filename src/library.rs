@@ -44,6 +44,7 @@ use rs_plugin_common_interfaces::lookup::{
     RsLookupSerieFilter, RsLookupTagFilter, SearchResultGroup, SseLookupSearchEvent,
 };
 use rs_plugin_common_interfaces::request::{RsGroupDownload, RsRequest};
+use rs_plugin_common_interfaces::url::RsLink;
 use rs_plugin_common_interfaces::video::{VideoConvertPlugin, VideoConvertRequest};
 
 /// The results of a search that the server runs through several sources (plugins): one
@@ -517,6 +518,20 @@ impl LibraryApi {
     pub async fn get_face_image(&self, face_id: &str) -> Result<Vec<u8>> {
         self.client
             .run(calls::get_face_image(self.id(), face_id))
+            .await
+    }
+
+    /// The faces given to a person, in every media of the library.
+    pub async fn get_person_faces(&self, person_id: &str) -> Result<Vec<FaceEmbedding>> {
+        self.client
+            .run(calls::get_person_faces(self.id(), person_id))
+            .await
+    }
+
+    /// Deletes a face (its person loses it; the media keeps its other faces).
+    pub async fn delete_face(&self, face_id: &str) -> Result<()> {
+        self.client
+            .run(calls::delete_face(self.id(), face_id))
             .await
     }
 
@@ -1434,6 +1449,19 @@ impl LibraryApi {
             .await
     }
 
+    /// The address a link points to, made by the library's URL plugins: a person's
+    /// social link (`instagram` and an account) becomes its page's URL. `NotFound`
+    /// when no plugin knows its platform.
+    pub async fn expand_link(&self, link: &RsLink) -> Result<String> {
+        self.client.run(calls::expand_link(self.id(), link)?).await
+    }
+
+    /// A link read from a URL by the library's URL plugins (its platform and id). A
+    /// URL no plugin knows comes back as a `link` with the URL as its id.
+    pub async fn parse_url(&self, url: &str) -> Result<RsLink> {
+        self.client.run(calls::parse_url(self.id(), url)).await
+    }
+
     /// A URL that streams what the request URL `url` gives, through the server and
     /// its plugins, that anyone can open for 6 hours without the user's token: for a
     /// player. Needs an HTTP transport.
@@ -1565,6 +1593,7 @@ pub mod calls {
     use crate::types::view_progress::ViewProgressLigh;
     use crate::types::watched::WatchedLight;
     use rs_plugin_common_interfaces::request::{RsGroupDownload, RsRequest};
+    use rs_plugin_common_interfaces::url::RsLink;
     use rs_plugin_common_interfaces::video::{VideoConvertPlugin, VideoConvertRequest};
 
     /// `GET <path>` of the library with the fields of `query` as parameters, read as
@@ -1767,6 +1796,19 @@ pub mod calls {
     pub fn get_face_image(library: &str, face_id: &str) -> Call<Vec<u8>> {
         let rest = format!("/people/faces/{}/image", path_segment(face_id));
         Call::bytes(Request::get(library_path(library, &rest)))
+    }
+
+    /// [`super::LibraryApi::get_person_faces`].
+    pub fn get_person_faces(library: &str, person_id: &str) -> Call<Vec<FaceEmbedding>> {
+        Call::json(Request::get(item_path(
+            library, "people", person_id, "/faces",
+        )))
+    }
+
+    /// [`super::LibraryApi::delete_face`]. The server's answer (a status) is not read.
+    pub fn delete_face(library: &str, face_id: &str) -> Call<()> {
+        let rest = format!("/people/faces/{}", path_segment(face_id));
+        Call::empty(Request::delete(library_path(library, &rest)))
     }
 
     /// [`super::LibraryApi::predict_media_tags`]: with `tag=true`, the server adds the
@@ -2379,6 +2421,17 @@ pub mod calls {
         Call::empty(Request::delete(item_path(
             library, "channels", channel_id, "/hls",
         )))
+    }
+
+    /// [`super::LibraryApi::expand_link`]: the server answers the URL as a JSON text.
+    pub fn expand_link(library: &str, link: &RsLink) -> Result<Call<String>> {
+        let path = library_path(library, "/plugins/url/expand");
+        Ok(Call::json(with_json(Request::post(path), link)?))
+    }
+
+    /// [`super::LibraryApi::parse_url`].
+    pub fn parse_url(library: &str, url: &str) -> Call<RsLink> {
+        Call::json(Request::get(library_path(library, "/plugins/url/parse")).query("url", url))
     }
 
     /// [`super::LibraryApi::process_request`].
@@ -3329,6 +3382,85 @@ mod tests {
             "/libraries/lib%201/people/faces/unassign",
             &[],
             Some(serde_json::json!({"faceIds": ["f1"]})),
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_and_deletes_a_person_s_faces() {
+        let fake = FakeTransport::new(|request| {
+            Ok(match request.method {
+                Method::Get => FakeTransport::json(serde_json::json!([
+                    {"id": "f1", "embedding": [0.5], "mediaRef": "m1", "confidence": 0.92,
+                     "bbox": {"x1": 0.0, "y1": 0.0, "x2": 1.0, "y2": 1.0},
+                     "pose": null, "personId": "p 1"}
+                ])),
+                _ => FakeTransport::json(serde_json::json!({"status": "deleted"})),
+            })
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        let faces = api.get_person_faces("p 1").await.unwrap();
+        assert_eq!(faces[0].media_ref.as_deref(), Some("m1"));
+        assert_eq!(faces[0].person_id.as_deref(), Some("p 1"));
+        api.delete_face("f 1").await.unwrap();
+
+        let requests = fake.requests();
+        let lib = "/libraries/lib%201/people";
+        assert_sent(
+            &requests[0],
+            Method::Get,
+            &format!("{lib}/p%201/faces"),
+            &[],
+            None,
+        );
+        assert_sent(
+            &requests[1],
+            Method::Delete,
+            &format!("{lib}/faces/f%201"),
+            &[],
+            None,
+        );
+    }
+
+    #[tokio::test]
+    async fn expands_and_parses_links_through_plugins() {
+        let fake = FakeTransport::new(|request| {
+            Ok(FakeTransport::json(match request.method {
+                Method::Post => serde_json::json!("https://www.instagram.com/alice"),
+                _ => serde_json::json!({"platform": "instagram", "type": "profile",
+                    "id": "alice"}),
+            }))
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        let link = RsLink {
+            platform: "instagram".into(),
+            id: "alice".into(),
+            ..Default::default()
+        };
+        let url = api.expand_link(&link).await.unwrap();
+        assert_eq!(url, "https://www.instagram.com/alice");
+        let parsed = api
+            .parse_url("https://www.instagram.com/alice")
+            .await
+            .unwrap();
+        assert_eq!(
+            (parsed.platform.as_str(), parsed.id.as_str()),
+            ("instagram", "alice")
+        );
+
+        let requests = fake.requests();
+        assert_sent(
+            &requests[0],
+            Method::Post,
+            "/libraries/lib%201/plugins/url/expand",
+            &[],
+            Some(serde_json::json!({"platform": "instagram", "type": null, "id": "alice"})),
+        );
+        assert_sent(
+            &requests[1],
+            Method::Get,
+            "/libraries/lib%201/plugins/url/parse",
+            &[("url", "https://www.instagram.com/alice")],
+            None,
         );
     }
 

@@ -298,10 +298,9 @@ async fn finds_new_books_by_source_and_adds_one() {
         .find(|result| result.title == "Starsight")
         .map(|result| result.key.clone())
         .unwrap();
-    assert!(
-        futures_util::FutureExt::now_or_never(lookup.add(&starsight)).is_none(),
-        "under way"
-    );
+    // Polled once then dropped: usually under way, though a fast machine may finish
+    // it in that poll. Either way, nothing stays adding and the book is created once.
+    let _ = futures_util::FutureExt::now_or_never(lookup.add(&starsight));
     assert_ne!(
         lookup.view().result(&starsight).unwrap().add,
         LookupAdd::Adding

@@ -2,9 +2,10 @@
 
 use std::collections::HashMap;
 
-use super::{BookShelfKind, BookSort, Bookshelf, ReadFilter, book_page, paragraphs};
+use super::{BookShelfKind, BookSort, Bookshelf, ReadFilter, book_page};
 use crate::app::catalog::TitleSearch;
 use crate::app::filter::{NamedRelation, Relation};
+use crate::app::text::paragraphs;
 use crate::library::MediaItem;
 use crate::mirror::{BookFile, FileLinks};
 use crate::types::book::Book;
