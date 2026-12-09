@@ -6,7 +6,10 @@ use std::time::Duration;
 use crate::client::RedseatClient;
 use crate::error::Result;
 use crate::library::LibraryApi;
+use crate::types::backup::{Backup, BackupForAdd, BackupForUpdate, BackupWithStatus};
+use crate::types::credential::Credential;
 use crate::types::library::{ServerLibraryForAdd, ServerLibraryForRead};
+use crate::types::plugin::{Plugin, PluginForInstall, PluginForUpdate};
 use crate::types::watched::Watched;
 
 /// Calls on a whole server.
@@ -64,6 +67,97 @@ impl ServerApi {
             .await
     }
 
+    // --- Backups (the server's admins)
+
+    /// The backups, each with the status of its last or current run.
+    pub async fn get_backups(&self) -> Result<Vec<BackupWithStatus>> {
+        self.client.run(calls::get_backups()).await
+    }
+
+    /// Creates a backup and returns it. Its schedule starts at once.
+    pub async fn add_backup(&self, backup: &BackupForAdd) -> Result<Backup> {
+        self.client.run(calls::add_backup(backup)?).await
+    }
+
+    /// Changes a backup and returns it.
+    pub async fn update_backup(&self, backup: &str, update: &BackupForUpdate) -> Result<Backup> {
+        self.client.run(calls::update_backup(backup, update)?).await
+    }
+
+    /// Deletes a backup's settings. The files it stored stay where they are.
+    pub async fn remove_backup(&self, backup: &str) -> Result<()> {
+        self.client.run(calls::remove_backup(backup)).await
+    }
+
+    /// Runs a backup now. The `backups` events tell how it goes.
+    pub async fn start_backup(&self, backup: &str) -> Result<()> {
+        self.client.run(calls::start_backup(backup)).await
+    }
+
+    // --- Plugins (the server's admins)
+
+    /// The plugins: those installed, then the files of the plugins folder not
+    /// installed (`installed` false, their id is their file).
+    pub async fn get_plugins(&self) -> Result<Vec<Plugin>> {
+        self.client.run(calls::get_plugins()).await
+    }
+
+    /// Installs a plugin file of the plugins folder and returns the plugin.
+    pub async fn install_plugin(&self, plugin: &PluginForInstall) -> Result<Plugin> {
+        self.client.run(calls::install_plugin(plugin)?).await
+    }
+
+    /// Changes an installed plugin (its libraries, credential, parameters) and
+    /// returns it.
+    pub async fn update_plugin(&self, plugin: &str, update: &PluginForUpdate) -> Result<Plugin> {
+        self.client.run(calls::update_plugin(plugin, update)?).await
+    }
+
+    /// Uninstalls a plugin: its file stays in the plugins folder.
+    pub async fn uninstall_plugin(&self, plugin: &str) -> Result<()> {
+        self.client.run(calls::uninstall_plugin(plugin)).await
+    }
+
+    /// Deletes a plugin file that is not installed (`plugin` is its id, its file).
+    pub async fn delete_plugin_file(&self, plugin: &str) -> Result<()> {
+        self.client.run(calls::delete_plugin_file(plugin)).await
+    }
+
+    /// Reads the plugins folder again.
+    pub async fn reload_plugins(&self) -> Result<()> {
+        self.client.run(calls::reload_plugins()).await
+    }
+
+    /// Loads an installed plugin's file again and returns the plugin.
+    pub async fn reload_plugin(&self, plugin: &str) -> Result<Plugin> {
+        self.client.run(calls::reload_plugin(plugin)).await
+    }
+
+    /// Downloads the latest release of an installed plugin from its repository and
+    /// returns the plugin.
+    pub async fn update_plugin_from_repo(&self, plugin: &str) -> Result<Plugin> {
+        self.client
+            .run(calls::update_plugin_from_repo(plugin))
+            .await
+    }
+
+    /// Downloads a plugin's latest release from its GitHub repository into the
+    /// plugins folder.
+    pub async fn add_plugin_from_repo(&self, url: &str) -> Result<()> {
+        self.client.run(calls::add_plugin_from_repo(url)).await
+    }
+
+    /// Adds a plugin file (`.wasm`, or a `.zip` of one) to the plugins folder. The
+    /// server lists it once the plugins are read again ([`Self::reload_plugins`]).
+    pub async fn upload_plugin(&self, file_name: &str, data: Vec<u8>) -> Result<()> {
+        self.client.run(calls::upload_plugin(file_name, data)).await
+    }
+
+    /// The credentials kept by the server (the server's admins).
+    pub async fn get_credentials(&self) -> Result<Vec<Credential>> {
+        self.client.run(calls::get_credentials()).await
+    }
+
     /// A [`LibraryApi`] for `library`.
     pub fn library(&self, library: ServerLibraryForRead) -> LibraryApi {
         LibraryApi::new(self.client.clone(), library)
@@ -78,9 +172,17 @@ pub mod calls {
     use crate::call::Call;
     use crate::error::{Error, Result};
     use crate::library::path_segment;
-    use crate::transport::Request;
+    use crate::transport::{Body, Request};
+    use crate::types::backup::{Backup, BackupForAdd, BackupForUpdate, BackupWithStatus};
+    use crate::types::credential::Credential;
     use crate::types::library::{ServerLibraryForAdd, ServerLibraryForRead};
+    use crate::types::plugin::{Plugin, PluginForInstall, PluginForUpdate, PluginRepoAdd};
     use crate::types::watched::Watched;
+
+    fn body(value: &impl serde::Serialize) -> Result<serde_json::Value> {
+        serde_json::to_value(value)
+            .map_err(|e| Error::transport(format!("invalid request body: {e}")))
+    }
 
     /// [`super::ServerApi::get_libraries`].
     pub fn get_libraries() -> Call<Vec<ServerLibraryForRead>> {
@@ -123,6 +225,130 @@ pub mod calls {
         };
         Call::empty(Request::post(path).json(serde_json::json!({ "library": library })))
     }
+    /// [`super::ServerApi::get_backups`].
+    pub fn get_backups() -> Call<Vec<BackupWithStatus>> {
+        Call::json(Request::get("/backups"))
+    }
+
+    /// [`super::ServerApi::add_backup`].
+    pub fn add_backup(backup: &BackupForAdd) -> Result<Call<Backup>> {
+        Ok(Call::json(Request::post("/backups").json(body(backup)?)))
+    }
+
+    /// [`super::ServerApi::update_backup`].
+    pub fn update_backup(backup: &str, update: &BackupForUpdate) -> Result<Call<Backup>> {
+        let path = format!("/backups/{}", path_segment(backup));
+        Ok(Call::json(Request::patch(path).json(body(update)?)))
+    }
+
+    /// [`super::ServerApi::remove_backup`].
+    pub fn remove_backup(backup: &str) -> Call<()> {
+        Call::empty(Request::delete(format!(
+            "/backups/{}",
+            path_segment(backup)
+        )))
+    }
+
+    /// [`super::ServerApi::start_backup`].
+    pub fn start_backup(backup: &str) -> Call<()> {
+        Call::empty(Request::get(format!(
+            "/backups/{}/start",
+            path_segment(backup)
+        )))
+    }
+
+    /// [`super::ServerApi::get_plugins`].
+    pub fn get_plugins() -> Call<Vec<Plugin>> {
+        Call::json(Request::get("/plugins"))
+    }
+
+    /// [`super::ServerApi::install_plugin`].
+    pub fn install_plugin(plugin: &PluginForInstall) -> Result<Call<Plugin>> {
+        Ok(Call::json(
+            Request::post("/plugins/install").json(body(plugin)?),
+        ))
+    }
+
+    /// [`super::ServerApi::update_plugin`].
+    pub fn update_plugin(plugin: &str, update: &PluginForUpdate) -> Result<Call<Plugin>> {
+        let path = format!("/plugins/{}", path_segment(plugin));
+        Ok(Call::json(Request::patch(path).json(body(update)?)))
+    }
+
+    /// [`super::ServerApi::uninstall_plugin`].
+    pub fn uninstall_plugin(plugin: &str) -> Call<()> {
+        Call::empty(Request::delete(format!(
+            "/plugins/{}",
+            path_segment(plugin)
+        )))
+    }
+
+    /// [`super::ServerApi::delete_plugin_file`].
+    pub fn delete_plugin_file(plugin: &str) -> Call<()> {
+        Call::empty(Request::delete(format!(
+            "/plugins/{}/file",
+            path_segment(plugin)
+        )))
+    }
+
+    /// [`super::ServerApi::reload_plugins`].
+    pub fn reload_plugins() -> Call<()> {
+        Call::empty(Request::get("/plugins/reload"))
+    }
+
+    /// [`super::ServerApi::reload_plugin`].
+    pub fn reload_plugin(plugin: &str) -> Call<Plugin> {
+        Call::json(Request::get(format!(
+            "/plugins/{}/reload",
+            path_segment(plugin)
+        )))
+    }
+
+    /// [`super::ServerApi::update_plugin_from_repo`].
+    pub fn update_plugin_from_repo(plugin: &str) -> Call<Plugin> {
+        Call::json(Request::get(format!(
+            "/plugins/{}/reporefresh",
+            path_segment(plugin)
+        )))
+    }
+
+    /// [`super::ServerApi::add_plugin_from_repo`].
+    pub fn add_plugin_from_repo(url: &str) -> Call<()> {
+        let repo = PluginRepoAdd {
+            url: url.trim().to_owned(),
+        };
+        Call::empty(Request::post("/plugins/upload/repo").json(serde_json::json!(repo)))
+    }
+
+    /// [`super::ServerApi::upload_plugin`]: the file as a `multipart/form-data` part
+    /// named `file`.
+    pub fn upload_plugin(file_name: &str, data: Vec<u8>) -> Call<()> {
+        let mut boundary = "redseat-plugin-upload".to_owned();
+        while data
+            .windows(boundary.len())
+            .any(|window| window == boundary.as_bytes())
+        {
+            boundary.push('x');
+        }
+        let name = file_name.replace(['"', '\r', '\n'], "_");
+        let mut multipart = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .into_bytes();
+        multipart.extend_from_slice(&data);
+        multipart.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let mut request = Request::post("/plugins/upload");
+        request.body = Some(Body::Bytes {
+            content_type: format!("multipart/form-data; boundary={boundary}"),
+            data: multipart,
+        });
+        Call::empty(request)
+    }
+
+    /// [`super::ServerApi::get_credentials`].
+    pub fn get_credentials() -> Call<Vec<Credential>> {
+        Call::json(Request::get("/credentials"))
+    }
 }
 
 #[cfg(test)]
@@ -154,6 +380,64 @@ mod tests {
         assert_eq!(requests[1].method, Method::Post);
         assert_eq!(requests[1].path, "/users/me/unhidelibrary");
         assert_eq!(requests[1].body, body);
+    }
+
+    #[tokio::test]
+    async fn backup_and_plugin_calls() {
+        let fake =
+            FakeTransport::new(|_| Ok(FakeTransport::json(serde_json::json!({"data": "ok"}))));
+        let client = crate::RedseatClient::new(ClientOptions::new(fake.clone()));
+        client.set_token(ServerToken {
+            token: "t".into(),
+            expires: i64::MAX,
+        });
+        let server = ServerApi::new(client);
+        server.start_backup("b/1").await.unwrap();
+        server.remove_backup("b").await.unwrap();
+        server.uninstall_plugin("p").await.unwrap();
+        server.delete_plugin_file("plugin_x.wasm").await.unwrap();
+        server
+            .add_plugin_from_repo(" https://github.com/a/b ")
+            .await
+            .unwrap();
+        server
+            .upload_plugin("my \"plugin\".wasm", b"\0asm".to_vec())
+            .await
+            .unwrap();
+
+        let requests = fake.requests();
+        let calls: Vec<_> = (requests.iter())
+            .map(|r| (r.method, r.path.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                (Method::Get, "/backups/b%2F1/start"),
+                (Method::Delete, "/backups/b"),
+                (Method::Delete, "/plugins/p"),
+                (Method::Delete, "/plugins/plugin_x.wasm/file"),
+                (Method::Post, "/plugins/upload/repo"),
+                (Method::Post, "/plugins/upload"),
+            ]
+        );
+        assert_eq!(
+            requests[4].body,
+            Some(Body::Json(
+                serde_json::json!({"url": "https://github.com/a/b"})
+            ))
+        );
+        let Some(Body::Bytes { content_type, data }) = &requests[5].body else {
+            panic!("not a multipart body");
+        };
+        assert_eq!(
+            content_type,
+            "multipart/form-data; boundary=redseat-plugin-upload"
+        );
+        let data = String::from_utf8_lossy(data);
+        assert!(data.starts_with(
+            "--redseat-plugin-upload\r\nContent-Disposition: form-data; name=\"file\"; filename=\"my _plugin_.wasm\"\r\n"
+        ));
+        assert!(data.ends_with("\0asm\r\n--redseat-plugin-upload--\r\n"));
     }
 
     #[tokio::test]

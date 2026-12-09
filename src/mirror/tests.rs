@@ -4740,6 +4740,38 @@ async fn hands_on_library_status_and_embedding_progress() {
     assert_eq!(progress.unwrap().processed, 1);
 }
 
+#[tokio::test]
+async fn hands_on_backup_events() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let mut events = mirror.subscribe();
+
+    setup.fake.send_event(
+        "backups",
+        "backups",
+        json!({"action": "updated", "backup": {"backup": {"id": "b", "name": "NAS",
+            "source": "PathProvider", "path": "/b", "size": 0, "maxVersions": 1,
+            "maxDatabaseVersions": 3}, "status": null}}),
+    );
+    setup.fake.send_event(
+        "backups-files",
+        "backupsFiles",
+        json!({"backup": "b", "file": "m", "id": "f", "status": "inProgress", "progress": 5}),
+    );
+    let (mut backup, mut file) = (None, None);
+    while backup.is_none() || file.is_none() {
+        match events.recv().await.unwrap() {
+            MirrorEvent::Backup(message) => backup = Some(message),
+            MirrorEvent::BackupFile(progress) => file = Some(progress),
+            _ => {}
+        }
+    }
+    assert_eq!(backup.unwrap().backup.backup.name, "NAS");
+    assert_eq!(file.unwrap().progress, 5);
+}
+
 #[test]
 fn a_book_s_series_set_after_its_removal_does_not_replace_it() {
     let serie = |serie: Option<&str>, volume: Option<f64>| Action::BookSerie {

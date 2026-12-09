@@ -78,6 +78,7 @@ use crate::events::ServerEvent;
 use crate::library::{LibraryApi, MediaItem, MediaPage, decrypt_media_data};
 use crate::server::ServerApi;
 use crate::types::ItemWithRelations;
+use crate::types::backup::{BackupFileProgress, BackupMessage};
 use crate::types::book::Book;
 use crate::types::embedding::EmbeddingProgressMessage;
 use crate::types::episode::Episode;
@@ -224,6 +225,12 @@ pub enum MirrorEvent {
     /// A background embedding pass moved on, as the server told it: the copy keeps
     /// nothing of it.
     EmbeddingProgress(EmbeddingProgressMessage),
+    /// A backup was added, changed, deleted, or its run moved on (the server's
+    /// `backups` event, to its admins). See [`app::backups`](crate::app::backups)
+    /// (feature `app`).
+    Backup(Box<BackupMessage>),
+    /// A file of a backup's run moved on (the server's `backups-files` event).
+    BackupFile(Box<BackupFileProgress>),
 }
 
 /// The state of a mirror, at once.
@@ -1414,6 +1421,12 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
                                 }
                                 Ok(ServerEvent::EmbeddingProgress(message)) => {
                                     inner.emit(MirrorEvent::EmbeddingProgress(message));
+                                }
+                                Ok(ServerEvent::Backups(message)) => {
+                                    inner.emit(MirrorEvent::Backup(message));
+                                }
+                                Ok(ServerEvent::BackupsFiles(progress)) => {
+                                    inner.emit(MirrorEvent::BackupFile(Box::new(progress)));
                                 }
                                 Ok(event) => {
                                     let _ = inner.apply_event(event).await;
