@@ -1349,7 +1349,7 @@ fn rating(rating: Option<f32>, votes: Option<u64>) -> Option<String> {
     })
 }
 
-fn status_label(status: &SerieStatus) -> Option<String> {
+pub(super) fn status_label(status: &SerieStatus) -> Option<String> {
     Some(
         match status {
             SerieStatus::Returning => "Returning series",

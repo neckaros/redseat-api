@@ -318,3 +318,210 @@ async fn finds_new_books_by_source_and_adds_one() {
     assert!(lookup.view().groups.is_empty());
     assert!(!lookup.view().searching);
 }
+
+#[tokio::test]
+async fn a_person_s_search_asks_the_sources_by_a_person_filter() {
+    let dir = TempDir::new();
+    let mut library = sample_library("lib");
+    library.info["type"] = json!("books");
+    let fake = FakeServer::new(vec![library]);
+    *fake.search_events.lock().unwrap() = vec![source(
+        "ol",
+        "open_library",
+        vec![found("ol:1", "Skyward", false, None)],
+        Some("page2"),
+    )];
+    let copy = ServerCopy::open(MirrorOptions::new(dir.0.join("mirror.db")), |_: &_| {})
+        .await
+        .unwrap();
+    let server = Arc::clone(&fake);
+    copy.connect(async move { Ok::<_, Error>(server_api(server)) });
+    until("connected", async || {
+        copy.mirror().library_api("lib").is_some()
+    })
+    .await;
+
+    let lookup = Lookup::new(copy.clone(), "lib", LookupKind::Book, || {});
+    let person = Person {
+        id: "local-sanderson".into(),
+        name: "Brandon Sanderson".into(),
+        imdb: Some("nm1".into()),
+        ..Default::default()
+    };
+    lookup.search_person(&person);
+    until("searched", async || !lookup.view().searching).await;
+    let view = lookup.view();
+    assert_eq!(view.query, "Brandon Sanderson");
+    assert_eq!(view.summary, "1 result from 1 source");
+
+    // More of a source asks it by the same person.
+    lookup.more("ol");
+    until("more", async || !lookup.view().groups[0].loading_more).await;
+    let asked = fake.searches_asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2);
+    for request in &asked {
+        let param = |key: &str| {
+            (request.query.iter())
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(param("name"), None, "no name: the person filter only");
+        let filters: Value = serde_json::from_str(&param("filters").unwrap()).unwrap();
+        assert_eq!(
+            filters["people"],
+            json!([{"name": "Brandon Sanderson", "ids": {"imdb": "nm1"}}]),
+            "their name and their ids in the sources, not the library's own"
+        );
+    }
+    assert_eq!(
+        (asked[1].query.iter())
+            .find(|(k, _)| k == "pageKey")
+            .map(|(_, v)| v.as_str()),
+        Some("page2")
+    );
+
+    // A typed search afterwards searches by name again.
+    lookup.search("skyward");
+    until("searched", async || !lookup.view().searching).await;
+    let asked = fake.searches_asked.lock().unwrap().clone();
+    let last = &asked[2].query;
+    assert!(last.iter().any(|(k, v)| k == "name" && v == "skyward"));
+    assert!(!last.iter().any(|(k, _)| k == "filters"));
+}
+
+#[tokio::test]
+async fn a_person_s_movies_found_are_marked_owned_and_added() {
+    use crate::types::movie::Movie;
+    let dir = TempDir::new();
+    let mut library = sample_library("lib");
+    library.info["type"] = json!("movies");
+    library.movies[0]["imdb"] = json!("tt1");
+    let fake = FakeServer::new(vec![library]);
+    let server = Arc::downgrade(&fake);
+    *fake.plugins.lock().unwrap() = Some(Arc::new(move |request: &crate::transport::Request| {
+        if request.method != Method::Post || request.path != "/libraries/lib/movies" {
+            return None;
+        }
+        let Some(Body::Json(sent)) = &request.body else {
+            return None;
+        };
+        let mut created = sent.clone();
+        created["id"] = json!("new-film");
+        created["modified"] = json!(10_000);
+        created["added"] = json!(10_000);
+        server
+            .upgrade()?
+            .edit("lib", |library| library.movies.push(created.clone()));
+        Some(Ok(Response {
+            status: 200,
+            headers: Vec::new(),
+            body: created.to_string().into_bytes(),
+        }))
+    }));
+    let movie = |id: &str, name: &str, imdb: &str| {
+        let movie = Movie {
+            id: id.into(),
+            name: name.into(),
+            year: Some(2019),
+            duration: Some(125),
+            imdb: Some(imdb.into()),
+            ..Default::default()
+        };
+        json!({
+            "metadata": {"movie": movie},
+            "relations": {
+                "extImages": [{"type": "poster", "url": {"url": format!("https://posters.test/{id}.jpg")}}],
+            },
+        })
+    };
+    *fake.search_events.lock().unwrap() = vec![source(
+        "tmdb",
+        "tmdb",
+        vec![
+            movie("tmdb:1", "Film", "tt1"),
+            movie("tmdb:2", "New Film", "tt2"),
+        ],
+        None,
+    )];
+    let copy = ServerCopy::open(MirrorOptions::new(dir.0.join("mirror.db")), |_: &_| {})
+        .await
+        .unwrap();
+    let server = Arc::clone(&fake);
+    copy.connect(async move { Ok::<_, Error>(server_api(server)) });
+    until("the movies in the copy", async || {
+        !copy.movies("lib").await.unwrap_or_default().is_empty()
+    })
+    .await;
+
+    let lookup = Lookup::new(copy.clone(), "lib", LookupKind::Movie, || {});
+    lookup.search_person(&Person {
+        id: "alice".into(),
+        name: "Alice".into(),
+        ..Default::default()
+    });
+    until("searched", async || !lookup.view().searching).await;
+    let view = lookup.view();
+    assert_eq!(view.summary, "2 results from 1 source");
+    let asked = fake.searches_asked.lock().unwrap().clone();
+    assert_eq!(asked[0].path, "/libraries/lib/movies/searchstream");
+    let results = &view.groups[0].results;
+    let owned = results.iter().find(|r| r.title == "Film").unwrap();
+    assert_eq!(owned.existing.as_deref(), Some("film"), "same IMDb id");
+    let new = results.iter().find(|r| r.title == "New Film").unwrap();
+    assert_eq!(new.existing, None);
+    assert_eq!(new.meta, "2019 · 2h 5m");
+    assert_eq!(new.subtitle, "");
+    assert!(new.poster.is_some());
+    assert!(
+        lookup.found_page(&new.key).await.is_err(),
+        "a movie found has no page"
+    );
+
+    // Added as its source gave it: the server completes it.
+    assert_eq!(lookup.add(&new.key).await.unwrap(), "new-film");
+    assert!(copy.movie("lib", "new-film").await.unwrap().is_some());
+    assert_eq!(
+        lookup.view().result(&new.key).unwrap().add,
+        LookupAdd::Added("new-film".into())
+    );
+    let posted: Vec<_> = (fake.requests().into_iter())
+        .filter(|r| r.method == Method::Post && r.path == "/libraries/lib/movies")
+        .collect();
+    assert_eq!(posted.len(), 1);
+    let Some(Body::Json(sent)) = &posted[0].body else {
+        panic!("a JSON body");
+    };
+    assert_eq!(sent["name"], "New Film");
+    assert!(sent.get("relations").is_none());
+    // Again: its id, not added twice.
+    assert_eq!(lookup.add(&new.key).await.unwrap(), "new-film");
+}
+
+#[test]
+fn a_library_s_kind_and_the_user_s_role_say_what_it_searches_online() {
+    use super::lookup_kind;
+    use crate::types::library::ServerLibraryForRead;
+    let library = |kind: &str, crypt: bool, roles: Value| -> ServerLibraryForRead {
+        serde_json::from_value(json!({"id": "lib", "name": "Lib", "source": "PathProvider",
+            "type": kind, "crypt": crypt, "roles": roles}))
+        .unwrap()
+    };
+    assert_eq!(
+        lookup_kind(&library("books", false, json!(null))),
+        Some(LookupKind::Book)
+    );
+    assert_eq!(
+        lookup_kind(&library("movies", false, json!(["write"]))),
+        Some(LookupKind::Movie)
+    );
+    assert_eq!(
+        lookup_kind(&library("shows", false, json!(["admin"]))),
+        Some(LookupKind::Show)
+    );
+    assert_eq!(lookup_kind(&library("photos", false, json!(null))), None);
+    assert_eq!(
+        lookup_kind(&library("movies", false, json!(["read"]))),
+        None
+    );
+    assert_eq!(lookup_kind(&library("movies", true, json!(null))), None);
+}
