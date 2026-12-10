@@ -18,6 +18,10 @@
 //! - [`library_settings`]: a library's page in a server's settings: its fields and
 //!   the change they make, maintenance, media embeddings, password protection,
 //!   stats, deleting it, and a new library.
+//! - [`backups`]: a server's backups in its settings: their cards, live status and
+//!   files, when they run, and the form that creates or changes one.
+//! - [`plugins`]: a server's plugins in its settings: their cards, the changes their
+//!   buttons make, their parameters, and adding one from its repository.
 //! - [`text`]: what the screens say: durations, sizes, times ago, the sync's
 //!   progress, cloud errors.
 //! - [`tracks`]: a video's audio and subtitle tracks: their labels and the ones to
@@ -46,6 +50,7 @@
 //! on the tokio runtime it is called in, and [`ServerCopy::with_mirror`] takes the
 //! app's [`Runtime`](crate::mirror::Runtime), as the mirror does.
 
+pub mod backups;
 #[cfg(feature = "mirror")]
 pub mod books;
 #[cfg(feature = "mirror")]
@@ -61,6 +66,7 @@ pub mod lookup;
 pub mod overview;
 #[cfg(feature = "mirror")]
 pub mod person;
+pub mod plugins;
 #[cfg(feature = "mirror")]
 mod reveal;
 #[cfg(feature = "mirror")]

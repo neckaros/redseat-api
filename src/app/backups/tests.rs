@@ -1,0 +1,288 @@
+use super::*;
+
+fn backup(id: &str, name: &str) -> Backup {
+    Backup {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        source: FOLDER_SOURCE.to_owned(),
+        plugin: None,
+        credentials: None,
+        library: Some("lib".to_owned()),
+        path: "/Backups".to_owned(),
+        schedule: Some("0 2 * * *".to_owned()),
+        filter: None,
+        last: None,
+        password: None,
+        size: 2048,
+        max_versions: 1,
+        max_database_versions: 3,
+    }
+}
+
+fn status(id: &str, status: BackupStatus, current: u64) -> BackupProcessStatus {
+    BackupProcessStatus {
+        library: Some("lib".to_owned()),
+        backup: id.to_owned(),
+        status,
+        time: 0,
+        total: 10,
+        current,
+        total_size: 4096,
+        current_size: 1024,
+        estimated_remaining_seconds: Some(300),
+    }
+}
+
+fn message(
+    action: ElementAction,
+    backup: Backup,
+    status: Option<BackupProcessStatus>,
+) -> BackupMessage {
+    BackupMessage {
+        action,
+        backup: BackupWithStatus { backup, status },
+    }
+}
+
+fn file(id: &str, name: Option<&str>, status: BackupStatus, progress: u64) -> BackupFileProgress {
+    BackupFileProgress {
+        name: name.map(str::to_owned),
+        backup: "b".to_owned(),
+        library: None,
+        file: format!("media-{id}"),
+        id: id.to_owned(),
+        size: Some(100),
+        status,
+        progress,
+        error: None,
+        estimated_remaining_seconds: None,
+    }
+}
+
+#[test]
+fn schedules_read_as_the_form_shows_them() {
+    let daily = Schedule::parse(Some("30 2 * * *"));
+    assert_eq!(
+        (daily.frequency, daily.time.as_str()),
+        (Frequency::Daily, "02:30")
+    );
+    assert_eq!(daily.describe(), "Every day at 02:30 UTC");
+
+    let weekly = Schedule::parse(Some("0 4 * * 7"));
+    assert_eq!((weekly.frequency, weekly.weekday), (Frequency::Weekly, 0));
+    assert_eq!(weekly.describe(), "Every Sunday at 04:00 UTC");
+
+    let monthly = Schedule::parse(Some("0 3 15 * *"));
+    assert_eq!((monthly.frequency, monthly.day), (Frequency::Monthly, 15));
+
+    // What the presets can't show stays as typed.
+    for cron in ["0 3 31 * *", "*/5 * * * *", "0 3 * 1 *", "nonsense"] {
+        let custom = Schedule::parse(Some(cron));
+        assert_eq!(custom.frequency, Frequency::Custom, "{cron}");
+        assert_eq!(custom.cron, cron);
+    }
+    assert_eq!(Schedule::parse(None).frequency, Frequency::Manual);
+    assert_eq!(Schedule::parse(Some("  ")).describe(), "Manual only");
+}
+
+#[test]
+fn schedules_make_the_server_s_cron() {
+    let mut schedule = Schedule {
+        frequency: Frequency::Weekly,
+        time: "23:05".to_owned(),
+        weekday: 1,
+        ..Schedule::default()
+    };
+    assert_eq!(schedule.cron().as_deref(), Some("5 23 * * 1"));
+    schedule.frequency = Frequency::Monthly;
+    schedule.day = 28;
+    assert_eq!(schedule.cron().as_deref(), Some("5 23 28 * *"));
+    schedule.frequency = Frequency::Manual;
+    assert_eq!(schedule.cron(), None);
+
+    schedule.frequency = Frequency::Daily;
+    schedule.time = "25:00".to_owned();
+    assert!(schedule.error().is_some());
+
+    schedule.frequency = Frequency::Custom;
+    schedule.cron = " 0  2 *  * MON-FRI ".to_owned();
+    assert_eq!(schedule.error(), None);
+    assert_eq!(schedule.cron().as_deref(), Some("0 2 * * MON-FRI"));
+}
+
+#[test]
+fn cron_checks_its_fields() {
+    for valid in ["0 2 * * *", "*/15 0-6 1,15 JAN-MAR ?", "59 23 31 12 7"] {
+        assert_eq!(cron_error(valid), None, "{valid}");
+    }
+    assert!(cron_error("0 2 * *").unwrap().contains("five"));
+    assert_eq!(cron_error("60 2 * * *"), Some("Minutes go from 0 to 59."));
+    assert_eq!(cron_error("0 2 * 13 *"), Some("Months go from 1 to 12."));
+    assert_eq!(cron_error("0 5-2 * * *"), Some("Hours go from 0 to 23."));
+    assert!(cron_error("*/0 * * * *").unwrap().contains("steps"));
+    assert!(cron_error("1/2/3 * * * *").unwrap().contains("steps"));
+}
+
+#[test]
+fn a_new_backup_s_request() {
+    let mut form = BackupForm::new();
+    assert!(!form.is_valid());
+    assert_eq!(form.error(Field::Name), Some("Type a name."));
+    assert_eq!(form.choice_error(), Some("Choose a library."));
+
+    form.name = " NAS ".to_owned();
+    form.library = Some("lib".to_owned());
+    form.schedule.frequency = Frequency::Daily;
+    assert!(form.is_valid());
+    let request = form.request();
+    assert_eq!(request.name, "NAS");
+    assert_eq!(request.source, "PathProvider");
+    assert_eq!(request.library.as_deref(), Some("lib"));
+    assert_eq!(request.schedule.as_deref(), Some("0 2 * * *"));
+    assert_eq!(
+        (request.max_versions, request.max_database_versions),
+        (1, 3)
+    );
+    assert_eq!(request.password, None);
+
+    // A server backup has no library nor media versions.
+    form.scope = Scope::Server;
+    form.max_versions = "0".to_owned();
+    assert!(form.is_valid());
+    assert_eq!(form.request().library, None);
+
+    // A plugin's needs the plugin; its credential goes with it.
+    form.destination = Destination::Plugin;
+    assert_eq!(form.choice_error(), Some("Choose a storage plugin."));
+    form.plugin = Some("p".to_owned());
+    form.credentials = Some("c".to_owned());
+    let request = form.request();
+    assert_eq!(request.source, "PluginProvider");
+    assert_eq!(
+        (request.plugin.as_deref(), request.credentials.as_deref()),
+        (Some("p"), Some("c"))
+    );
+    form.destination = Destination::Folder;
+    assert_eq!(
+        (form.request().plugin, form.request().credentials),
+        (None, None)
+    );
+
+    form.encrypt = true;
+    assert_eq!(form.error(Field::Password), Some("Type a password."));
+    form.password = "secret".to_owned();
+    assert_eq!(form.request().password.as_deref(), Some("secret"));
+}
+
+#[test]
+fn a_backup_s_update_holds_what_changed() {
+    let saved = backup("b", "NAS");
+    let form = BackupForm::of(&saved);
+    assert_eq!(form.schedule.frequency, Frequency::Daily);
+    assert_eq!(form.update(&saved).map(|_| ()), None);
+
+    let mut form = form;
+    form.name = "Cloud".to_owned();
+    form.schedule.frequency = Frequency::Manual;
+    form.max_database_versions = "5".to_owned();
+    let update = form.update(&saved).unwrap();
+    assert_eq!(update.name.as_deref(), Some("Cloud"));
+    assert_eq!(update.schedule, Some(None));
+    assert_eq!(update.max_database_versions, Some(5));
+    assert_eq!(
+        (update.path, update.source, update.max_versions),
+        (None, None, None)
+    );
+}
+
+#[test]
+fn events_keep_the_list() {
+    let mut backups = Backups::new(vec![BackupWithStatus {
+        backup: backup("b", "NAS"),
+        status: None,
+    }]);
+    backups.apply(&message(ElementAction::Added, backup("a", "Attic"), None));
+    let names: Vec<_> = backups
+        .list()
+        .iter()
+        .map(|b| b.backup.name.clone())
+        .collect();
+    assert_eq!(names, ["Attic", "NAS"]);
+
+    let running = status("b", BackupStatus::InProgress, 3);
+    backups.apply(&message(
+        ElementAction::Updated,
+        backup("b", "NAS"),
+        Some(running),
+    ));
+    // A change without a status keeps the one known.
+    backups.saved(backup("b", "NAS 2"));
+    let b = backups.get("b").unwrap();
+    assert_eq!(b.backup.name, "NAS 2");
+    assert!(BackupView::new(b).running());
+
+    backups.apply(&message(ElementAction::Deleted, backup("a", "Attic"), None));
+    assert!(backups.get("a").is_none());
+}
+
+#[test]
+fn a_run_s_files_latest_first() {
+    let mut backups = Backups::default();
+    for i in 0..12 {
+        backups.file(file(
+            &i.to_string(),
+            Some("photo.jpg"),
+            BackupStatus::InProgress,
+            0,
+        ));
+    }
+    let files = backups.files("b");
+    assert_eq!(files.len(), 10);
+    // A light event keeps the name known.
+    backups.file(file("11", None, BackupStatus::InProgress, 50));
+    assert_eq!(
+        backups.files("b")[0],
+        ("photo.jpg".to_owned(), "50%".to_owned())
+    );
+    backups.file(file("11", None, BackupStatus::Done, 100));
+    assert_eq!(backups.files("b")[0].1, "100 bytes");
+    backups.file(file("10", None, BackupStatus::Error, 0));
+    assert_eq!(backups.files("b")[1].1, "Failed");
+
+    // A new run starts with no files.
+    backups.apply(&message(
+        ElementAction::Updated,
+        backup("b", "NAS"),
+        Some(status("b", BackupStatus::InProgress, 0)),
+    ));
+    assert!(backups.files("b").is_empty());
+}
+
+#[test]
+fn a_card_says_how_it_goes() {
+    let mut with = BackupWithStatus {
+        backup: backup("b", "NAS"),
+        status: Some(status("b", BackupStatus::InProgress, 3)),
+    };
+    let view = BackupView::new(&with);
+    assert_eq!(view.kind(), "Library backup");
+    assert_eq!(view.badge(), ("In progress", Tone::Info));
+    assert_eq!(view.progress(), Some(0.25));
+    assert_eq!(
+        view.progress_text().as_deref(),
+        Some("3 of 10 files · 1.0 KB of 4.0 KB · about 5m left")
+    );
+    assert_eq!(view.schedule(), "Every day at 02:00 UTC");
+    assert_eq!(view.last(0), "Never");
+    assert_eq!(view.stored(), "2.0 KB");
+    assert_eq!(view.encryption(true), "Library encrypted");
+    assert_eq!(view.destination(&[]), "Folder on the server");
+
+    with.status = Some(status("b", BackupStatus::Error, 0));
+    with.backup.password = Some("x".to_owned());
+    let view = BackupView::new(&with);
+    assert_eq!(view.badge(), ("Failed", Tone::Danger));
+    assert!(view.error().is_some());
+    assert_eq!(view.progress(), None);
+    assert_eq!(view.encryption(false), "Encrypted");
+}
