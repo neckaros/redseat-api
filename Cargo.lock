@@ -1231,7 +1231,7 @@ dependencies = [
 
 [[package]]
 name = "redseat-api"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1358,9 +1358,9 @@ dependencies = [
 
 [[package]]
 name = "rs-plugin-common-interfaces"
-version = "0.52.0"
+version = "0.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f509b138c00f1aa127461db054fda77722fa8b7792429379a9658aa40f68f4c"
+checksum = "a725843ce7efc4cc98cb2bba5ac970f264b80d23c74723be3afda0647d9fc6db"
 dependencies = [
  "base64 0.22.1",
  "regex",

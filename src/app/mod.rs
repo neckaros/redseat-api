@@ -30,7 +30,8 @@
 //!   or handed to a mobile OS downloader), and copies saved where the user chose.
 //! - [`sources`]: a movie's or an episode's files found online by the server's
 //!   plugins: grouped, ranked, played or added to the library, or the best one that
-//!   works played or added (Play Best, Add Best).
+//!   works played or added (Play Best, Add Best); and a person's media (what they
+//!   posted), added tagged with them.
 //! - [`lookup`]: new titles found online by the library's metadata sources (books
 //!   for now), by source, and adding one with its tags, people and series.
 //! - [`convert`]: video conversions: the editor's fields, their checks and the
