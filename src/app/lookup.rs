@@ -1,17 +1,19 @@
 //! Titles found online by a library's metadata sources (the server's lookup plugins),
-//! to add one to the library: "Add book".
+//! to add one to the library: "Add book", and a person's page.
 //!
-//! [`Lookup`] searches what the user types ([`Lookup::search`]) and holds what it
-//! found, grouped by source in the order they answer, the exact matches of each
-//! source first (`match_type`), and more results of a source on demand
-//! ([`Lookup::more`]). Each result has its title, its authors, a meta line and a
-//! poster ([`Lookup::poster`]); one the library has already is marked with its id
-//! ([`LookupResult::existing`]). [`Lookup::add`] creates the title with its tags,
-//! people and series (made when the library lacks them) and gives its id once the local copy has it.
+//! [`Lookup`] searches what the user types ([`Lookup::search`]), or a person's titles
+//! ([`Lookup::search_person`]: a person's page), and holds what it found, grouped by
+//! source in the order they answer, the exact matches of each source first
+//! (`match_type`), and more results of a source on demand ([`Lookup::more`]). Each
+//! result has its title, its authors (a book), a meta line and a poster
+//! ([`Lookup::poster`]); one the library has already is marked with its id
+//! ([`LookupResult::existing`]). [`Lookup::add`] creates the title (a book with its
+//! tags, people and series, made when the library lacks them) and gives its id once
+//! the local copy has it.
 //!
-//! Books only for now: movies and shows take the same state later
-//! ([`LookupKind`]). The app reads [`Lookup::view`] and reads it again when the
-//! listener is called.
+//! Books, movies or shows ([`LookupKind`]); a found title's page
+//! ([`Lookup::found_page`]) is a book's only. The app reads [`Lookup::view`] and reads
+//! it again when the listener is called.
 
 #[cfg(test)]
 mod tests;
@@ -25,18 +27,24 @@ use tokio::sync::Notify;
 
 use super::ServerCopy;
 use super::books::{BookPage, book_page, book_type_label};
+use super::catalog::status_label;
 use super::sources::source_label;
+use super::text;
 use crate::error::{Error, Result};
 use crate::library::LibraryApi;
 use crate::mirror::FileLinks;
 use crate::mirror::runtime::{Task, spawn};
 use crate::types::ItemWithRelations;
 use crate::types::book::Book;
+use crate::types::library::{LibraryType, ServerLibraryForRead};
 use crate::types::media::MediaItemReference;
+use crate::types::movie::Movie;
+use crate::types::person::Person;
 use crate::types::rs_ids::RsIds;
+use crate::types::serie::Serie;
 use rs_plugin_common_interfaces::lookup::{
     RsLookupBook, RsLookupMatchType, RsLookupMetadataResult, RsLookupMetadataResultWrapper,
-    SearchResultGroup,
+    RsLookupMovie, RsLookupPersonFilter, RsLookupSerie, SearchResultGroup,
 };
 use rs_plugin_common_interfaces::request::RsRequest;
 
@@ -44,6 +52,23 @@ use rs_plugin_common_interfaces::request::RsRequest;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LookupKind {
     Book,
+    Movie,
+    Show,
+}
+
+/// What a library's user may search online and add: its kind of titles, with the
+/// write role, not in an encrypted library ([`super::books::BookAccess::lookup`]'s
+/// rule). `None` for a library of photos, or without that access.
+pub fn lookup_kind(library: &ServerLibraryForRead) -> Option<LookupKind> {
+    if !super::books::book_access(library).lookup {
+        return None;
+    }
+    match library.kind {
+        LibraryType::Books => Some(LookupKind::Book),
+        LibraryType::Movies => Some(LookupKind::Movie),
+        LibraryType::Shows => Some(LookupKind::Show),
+        _ => None,
+    }
 }
 
 /// Where adding a result stands.
@@ -63,9 +88,9 @@ pub struct LookupResult {
     /// Unique in the view.
     pub key: String,
     pub title: String,
-    /// Its authors: "Brandon Sanderson, Jim Butcher".
+    /// A book's authors: "Brandon Sanderson, Jim Butcher".
     pub subtitle: String,
-    /// "2012 · Manga · 480 pages".
+    /// "2012 · Manga · 480 pages", "2019 · 2h 5m", "2008 · Ended".
     pub meta: String,
     pub overview: Option<String>,
     /// The source found it by its id or its exact name.
@@ -75,7 +100,26 @@ pub struct LookupResult {
     /// The library has it already: its id.
     pub existing: Option<String>,
     pub add: LookupAdd,
-    item: ItemWithRelations<Book>,
+    item: Found,
+}
+
+/// The title a result found, as its source gave it.
+#[derive(Debug, Clone, PartialEq)]
+enum Found {
+    Book(ItemWithRelations<Book>),
+    Movie(Movie),
+    Show(Serie),
+}
+
+impl Found {
+    /// Its ids in its sources.
+    fn ids(&self) -> HashSet<String> {
+        match self {
+            Found::Book(book) => external_ids(&book.item),
+            Found::Movie(movie) => title_ids(movie.clone().into()),
+            Found::Show(serie) => title_ids(serie.clone().into()),
+        }
+    }
 }
 
 /// What one source found.
@@ -94,7 +138,7 @@ pub struct LookupGroup {
 /// What a search shows.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct LookupView {
-    /// What was searched; empty before a search.
+    /// What was searched (a person's search: their name); empty before a search.
     pub query: String,
     pub searching: bool,
     /// The search failed.
@@ -112,12 +156,12 @@ impl LookupView {
             .find(|result| result.key == key)
     }
 
-    /// The results naming one of `ids`: the library's book `book`.
-    fn mark_existing(&mut self, book: &str, ids: &HashSet<String>) {
+    /// The results naming one of `ids`: the library's title `title`.
+    fn mark_existing(&mut self, title: &str, ids: &HashSet<String>) {
         let results = (self.groups.iter_mut()).flat_map(|group| group.results.iter_mut());
         for result in results {
-            if result.existing.is_none() && !external_ids(&result.item.item).is_disjoint(ids) {
-                result.existing = Some(book.to_owned());
+            if result.existing.is_none() && !result.item.ids().is_disjoint(ids) {
+                result.existing = Some(title.to_owned());
             }
         }
     }
@@ -140,7 +184,7 @@ struct Shared {
     kind: LookupKind,
     listener: Arc<dyn Fn() + Send + Sync>,
     state: Mutex<State>,
-    /// Told when an add ends: an add of the same book waits for it.
+    /// Told when an add ends: an add of the same title waits for it.
     added: Notify,
 }
 
@@ -150,9 +194,12 @@ struct State {
     tasks: Vec<Task>,
     /// Bumped by each new search: an older one's results do not land.
     generation: u64,
+    /// A person's search: the person the sources search titles of, in place of
+    /// `view.query`.
+    person: Option<RsLookupPersonFilter>,
     /// The external ids of the library's titles, by id, read at each search.
     owned: Vec<(String, HashSet<String>)>,
-    /// The external ids of the books being added.
+    /// The external ids of the titles being added.
     adding: Vec<HashSet<String>>,
 }
 
@@ -222,9 +269,28 @@ impl Lookup {
     /// Searches `typed` (spaces around left out) from scratch, stopping the search
     /// under way. Nothing typed: back to nothing searched.
     pub fn search(&self, typed: &str) {
-        let query = typed.trim().to_owned();
+        self.start(typed.trim().to_owned(), None);
+    }
+
+    /// Searches the titles of `person` from scratch, stopping the search under way:
+    /// the sources search by a person filter (their name and ids, any role) instead
+    /// of a name. [`LookupView::query`] is their name.
+    pub fn search_person(&self, person: &Person) {
+        // Their ids in the sources: the library's own means nothing to them.
+        let mut ids: RsIds = person.clone().into();
+        ids.remove("redseat");
+        let filter = RsLookupPersonFilter {
+            name: Some(person.name.clone()),
+            ids: (!ids.is_empty()).then_some(ids),
+            role: None,
+        };
+        self.start(person.name.trim().to_owned(), Some(filter));
+    }
+
+    fn start(&self, query: String, person: Option<RsLookupPersonFilter>) {
         let generation = {
             let mut state = lock(&self.shared.state);
+            state.person = person;
             for task in state.tasks.drain(..) {
                 task.abort();
             }
@@ -268,13 +334,17 @@ impl Lookup {
         let api = shared.api();
         let copy = shared.copy.clone();
         let library = shared.library.clone();
-        let query = lock(&shared.state).view.query.clone();
+        let kind = shared.kind;
+        let (query, person) = {
+            let state = lock(&shared.state);
+            (state.view.query.clone(), state.person.clone())
+        };
         let future = async move {
             let result = async {
                 let api = api?;
                 if source.is_none() {
                     // What the library has, to mark it.
-                    let owned = owned_books(&copy, &library).await;
+                    let owned = owned_titles(&copy, &library, kind).await;
                     let Some(shared) = weak.upgrade() else {
                         return Ok(());
                     };
@@ -284,13 +354,38 @@ impl Lookup {
                     }
                     state.owned = owned;
                 }
-                let lookup = RsLookupBook {
-                    name: Some(query),
-                    page_key,
-                    ..Default::default()
-                };
+                let name = person.is_none().then_some(query);
+                let people = person.map(|person| vec![person]);
                 let sources: Vec<String> = source.iter().cloned().collect();
-                let mut stream = api.search_books_stream(&lookup, &sources).await?;
+                let mut stream = match kind {
+                    LookupKind::Book => {
+                        let lookup = RsLookupBook {
+                            name,
+                            people,
+                            page_key,
+                            ..Default::default()
+                        };
+                        api.search_books_stream(&lookup, &sources).await?
+                    }
+                    LookupKind::Movie => {
+                        let lookup = RsLookupMovie {
+                            name,
+                            people,
+                            page_key,
+                            ..Default::default()
+                        };
+                        api.search_movies_stream(&lookup, &sources).await?
+                    }
+                    LookupKind::Show => {
+                        let lookup = RsLookupSerie {
+                            name,
+                            people,
+                            page_key,
+                            ..Default::default()
+                        };
+                        api.search_series_stream(&lookup, &sources).await?
+                    }
+                };
                 while let Some(event) = stream.next().await {
                     let event = event?;
                     let Some(shared) = weak.upgrade() else {
@@ -353,12 +448,13 @@ impl Lookup {
         self.shared.api()?.process_request_bytes(&request).await
     }
 
-    /// Adds a result to the library with its tags, people and series (made when the
-    /// library lacks them), and gives its id once the copy has it. One the library has already, or added
-    /// before, gives its id without adding it again. The result's
-    /// [`LookupResult::add`] follows it.
+    /// Adds a result to the library (a book with its tags, people and series, made
+    /// when the library lacks them; a movie or a show as its source gives it, the
+    /// server completing it), and gives its id once the copy has it. One the library
+    /// has already, or added before, gives its id without adding it again. The
+    /// result's [`LookupResult::add`] follows it.
     pub async fn add(&self, key: &str) -> Result<String> {
-        // The same book being added from another source: this one waits for it, then
+        // The same title being added from another source: this one waits for it, then
         // opens it (or adds it, if that add failed).
         let (item, ids) = loop {
             let ended = self.shared.added.notified();
@@ -373,7 +469,7 @@ impl Lookup {
                     return Ok(id.clone());
                 }
                 result.add = LookupAdd::Adding;
-                let ids = external_ids(&result.item.item);
+                let ids = result.item.ids();
                 let free = !adding.iter().any(|other| !other.is_disjoint(&ids));
                 if free {
                     adding.push(ids.clone());
@@ -392,7 +488,7 @@ impl Lookup {
             self.shared.tell();
             ended.await;
         };
-        // Dropped before it ends: the book is free for another add.
+        // Dropped before it ends: the title is free for another add.
         let under_way = UnderWay {
             shared: &self.shared,
             key,
@@ -405,28 +501,50 @@ impl Lookup {
             // name: not in an encrypted library ([`super::books::BookAccess::lookup`]).
             if api.is_encrypted() {
                 return Err(Error::transport(
-                    "Books found online can't be added to an encrypted library yet.",
+                    "Titles found online can't be added to an encrypted library yet.",
                 ));
             }
-            // The server answers with the library's book when it has it already.
-            let book = match whole(&api, &item).await {
-                Some(full) if !RsIds::is_id(&full.item.id) => full,
-                full => {
-                    let book = full.map_or_else(|| item.clone(), |full| completed(full, &item));
-                    // Its id is the source's: the server keeps it among its ids.
-                    api.create_book(&book, true, true, true).await?
+            let (id, created_ids) = match &item {
+                Found::Book(item) => {
+                    // The server answers with the library's book when it has it already.
+                    let book = match whole(&api, item).await {
+                        Some(full) if !RsIds::is_id(&full.item.id) => full,
+                        full => {
+                            let book =
+                                full.map_or_else(|| item.clone(), |full| completed(full, item));
+                            // Its id is the source's: the server keeps it among its ids.
+                            api.create_book(&book, true, true, true).await?
+                        }
+                    };
+                    (book.item.id.clone(), external_ids(&book.item))
+                }
+                Found::Movie(movie) => {
+                    let movie = ItemWithRelations {
+                        item: movie.clone(),
+                        relations: None,
+                    };
+                    let created = api.create_movie(&movie).await?.item;
+                    (created.id.clone(), title_ids(created.into()))
+                }
+                Found::Show(serie) => {
+                    let serie = ItemWithRelations {
+                        item: serie.clone(),
+                        relations: None,
+                    };
+                    let created = api.create_serie(&serie).await?.item;
+                    (created.id.clone(), title_ids(created.into()))
                 }
             };
-            // The library has it now, before the copy does: the same book from another
+            // The library has it now, before the copy does: the same title from another
             // source, on this page or the next ones, opens it instead of adding it
             // again, even if this add is given up on while it waits for the copy.
-            self.owns(&ids, &book);
-            self.in_copy(&book.item.id).await;
-            Ok::<_, Error>(book)
+            self.owns(&ids, &id, created_ids);
+            self.in_copy(&id).await;
+            Ok::<_, Error>(id)
         }
         .await;
         let outcome = match &created {
-            Ok(book) => LookupAdd::Added(book.item.id.clone()),
+            Ok(id) => LookupAdd::Added(id.clone()),
             Err(error) => LookupAdd::Failed(error.to_string()),
         };
         let mut state = lock(&self.shared.state);
@@ -436,32 +554,36 @@ impl Lookup {
         drop(state);
         // An add waiting for this one goes on.
         drop(under_way);
-        created.map(|book| book.item.id)
+        created
     }
 
-    /// The library has `book`, found with `ids`: the results naming one of its ids are
-    /// its.
-    fn owns(&self, ids: &HashSet<String>, book: &ItemWithRelations<Book>) {
+    /// The library has the title `id`, found with `ids`, created with `created`: the
+    /// results naming one of these ids are its.
+    fn owns(&self, ids: &HashSet<String>, id: &str, created: HashSet<String>) {
         let mut ids = ids.clone();
-        ids.extend(external_ids(&book.item));
+        ids.extend(created);
         if ids.is_empty() {
             return;
         }
         let mut state = lock(&self.shared.state);
-        state.view.mark_existing(&book.item.id, &ids);
-        state.owned.push((book.item.id.clone(), ids));
+        state.view.mark_existing(id, &ids);
+        state.owned.push((id.to_owned(), ids));
     }
 
     /// A result's page before it is added, as the library's book page shows it (its
     /// authors, series, tags, facts; no files): what its source gives of it, the one
     /// [`Self::add`] adds. Its book's id is the source's (`ol:2`): the server searches
-    /// its files by it, which can be previewed, not added (they join a book).
+    /// its files by it, which can be previewed, not added (they join a book). A book's
+    /// only: a movie or a show found has no page.
     pub async fn found_page(&self, key: &str) -> Result<BookPage> {
         let item = {
             let state = lock(&self.shared.state);
             let result = (state.view.result(key))
                 .ok_or_else(|| Error::malformed("this result is gone", None))?;
-            result.item.clone()
+            match &result.item {
+                Found::Book(item) => item.clone(),
+                _ => return Err(Error::malformed("only a book found has a page", None)),
+            }
         };
         let api = self.shared.api()?;
         let book = match whole(&api, &item).await {
@@ -471,7 +593,7 @@ impl Lookup {
         Ok(found_page(book))
     }
 
-    /// Waits until the copy has a book just created (the server's event, or the sync
+    /// Waits until the copy has a title just created (the server's event, or the sync
     /// asked here, brings it), [`IN_COPY_WAIT`] at most: its page reads it there.
     async fn in_copy(&self, id: &str) {
         let (copy, library) = (&self.shared.copy, &self.shared.library);
@@ -479,7 +601,12 @@ impl Lookup {
         let runtime = copy.runtime();
         let tries = IN_COPY_WAIT.as_millis() / IN_COPY_STEP.as_millis();
         for _ in 0..tries {
-            if copy.book(library, id).await.ok().flatten().is_some() {
+            let there = match self.shared.kind {
+                LookupKind::Book => copy.book(library, id).await.ok().flatten().is_some(),
+                LookupKind::Movie => copy.movie(library, id).await.ok().flatten().is_some(),
+                LookupKind::Show => copy.serie(library, id).await.ok().flatten().is_some(),
+            };
+            if there {
                 return;
             }
             runtime.sleep(IN_COPY_STEP).await;
@@ -487,8 +614,6 @@ impl Lookup {
     }
 }
 
-/// The book its source gave by id, with what only the search gave (a cover, its
-/// authors) when it lacks it.
 /// An add under way, of the result `key`: dropped (ended, or the caller gave up on
 /// it), its result is no longer marked as being added, and with `ids` (the add that
 /// reserved its book) an add of the same book waiting for it goes on. Never dropped
@@ -559,6 +684,8 @@ fn found_page(mut book: ItemWithRelations<Book>) -> BookPage {
     book_page(book, Vec::new(), &tags, people, series, Vec::new(), &links)
 }
 
+/// The book its source gave by id, with what only the search gave (a cover, its
+/// authors) when it lacks it.
 fn completed(
     mut full: ItemWithRelations<Book>,
     found: &ItemWithRelations<Book>,
@@ -579,19 +706,37 @@ fn completed(
     full
 }
 
-/// How long [`Lookup::add`] waits for the copy to have the book it created, and how
+/// How long [`Lookup::add`] waits for the copy to have the title it created, and how
 /// often it looks.
 const IN_COPY_WAIT: Duration = Duration::from_secs(5);
 const IN_COPY_STEP: Duration = Duration::from_millis(100);
 
-/// The external ids of the library's books, by id. Nothing when the copy cannot be
-/// read: no result is marked.
-async fn owned_books(copy: &ServerCopy, library: &str) -> Vec<(String, HashSet<String>)> {
-    let books = copy.books(library).await.unwrap_or_default();
-    (books.into_iter())
-        .map(|book| (book.item.id.clone(), external_ids(&book.item)))
+/// The external ids of the library's titles of `kind`, by id. Nothing when the copy
+/// cannot be read: no result is marked.
+async fn owned_titles(
+    copy: &ServerCopy,
+    library: &str,
+    kind: LookupKind,
+) -> Vec<(String, HashSet<String>)> {
+    let owned: Vec<(String, HashSet<String>)> = match kind {
+        LookupKind::Book => (copy.books(library).await.unwrap_or_default().into_iter())
+            .map(|book| (book.item.id.clone(), external_ids(&book.item)))
+            .collect(),
+        LookupKind::Movie => (copy.movies(library).await.unwrap_or_default().into_iter())
+            .map(|movie| (movie.item.id.clone(), title_ids(movie.item.into())))
+            .collect(),
+        LookupKind::Show => (copy.series(library).await.unwrap_or_default().into_iter())
+            .map(|serie| (serie.item.id.clone(), title_ids(serie.item.into())))
+            .collect(),
+    };
+    (owned.into_iter())
         .filter(|(_, ids)| !ids.is_empty())
         .collect()
+}
+
+/// A movie's or a show's ids in its sources ("imdb:…", "tmdb:…").
+fn title_ids(ids: RsIds) -> HashSet<String> {
+    ids.as_all_external_ids().into_iter().collect()
 }
 
 /// A book's ids in its sources ("isbn13:…"), not its place in a series.
@@ -639,55 +784,79 @@ fn lookup_result(
     owned: &[(String, HashSet<String>)],
     found: RsLookupMetadataResultWrapper,
 ) -> Option<LookupResult> {
-    let RsLookupMetadataResult::Book(book) = found.metadata else {
-        return None;
-    };
     let relations = found.relations.unwrap_or_default();
-    let ids = external_ids(&book);
+    let mut meta = Vec::new();
+    let mut authors = Vec::new();
+    let (id, title, year, overview, item) = match found.metadata {
+        RsLookupMetadataResult::Book(book) => {
+            authors = (relations.people_details.iter().flatten())
+                .map(|credit| credit.person.name.clone())
+                .filter(|name| !name.trim().is_empty())
+                .collect();
+            meta.extend(book.year.map(|year| year.to_string()));
+            meta.extend(book.kind.as_ref().and_then(book_type_label));
+            meta.extend((book.pages.filter(|p| *p > 0)).map(|p| match p {
+                1 => "1 page".to_owned(),
+                p => format!("{p} pages"),
+            }));
+            let item = Found::Book(ItemWithRelations {
+                item: book.clone(),
+                relations: Some(relations.clone()),
+            });
+            let year = book.year.map(|year| year.to_string());
+            (book.id, book.name, year, book.overview, item)
+        }
+        RsLookupMetadataResult::Movie(movie) => {
+            meta.extend(movie.year.map(|year| year.to_string()));
+            meta.extend((movie.duration.filter(|d| *d > 0)).map(|d| text::runtime(u64::from(d))));
+            let year = movie.year.map(|year| year.to_string());
+            let (id, name, overview) =
+                (movie.id.clone(), movie.name.clone(), movie.overview.clone());
+            (id, name, year, overview, Found::Movie(movie))
+        }
+        RsLookupMetadataResult::Serie(serie) => {
+            meta.extend(serie.year.map(|year| year.to_string()));
+            meta.extend(serie.status.as_ref().and_then(status_label));
+            let year = serie.year.map(|year| year.to_string());
+            let (id, name, overview) =
+                (serie.id.clone(), serie.name.clone(), serie.overview.clone());
+            (id, name, year, overview, Found::Show(serie))
+        }
+        _ => return None,
+    };
+    let ids = item.ids();
     let existing = (owned.iter())
         .find(|(_, owned)| !owned.is_disjoint(&ids))
         .map(|(id, _)| id.clone());
-    let authors: Vec<&str> = (relations.people_details.iter().flatten())
-        .map(|credit| credit.person.name.as_str())
-        .filter(|name| !name.trim().is_empty())
-        .collect();
-    let mut meta = Vec::new();
-    meta.extend(book.year.map(|year| year.to_string()));
-    meta.extend(book.kind.as_ref().and_then(book_type_label));
-    meta.extend((book.pages.filter(|p| *p > 0)).map(|p| match p {
-        1 => "1 page".to_owned(),
-        p => format!("{p} pages"),
-    }));
     let poster = (relations.ext_images.iter().flatten())
         .next()
         .map(|image| image.url.clone());
-    // The source's id, else its name: the same book again on a later page is one.
-    let key = match book.id.is_empty() {
-        true => format!("{source}|{}|{:?}", book.name, book.year),
-        false => format!("{source}|{}", book.id),
+    // The source's id, else its name: the same title again on a later page is one.
+    let key = match id.is_empty() {
+        true => format!("{source}|{title}|{year:?}"),
+        false => format!("{source}|{id}"),
     };
     Some(LookupResult {
         key,
-        title: book.name.clone(),
+        title,
         subtitle: authors.join(", "),
         meta: meta.join(" · "),
-        overview: book.overview.clone().filter(|o| !o.trim().is_empty()),
+        overview: overview.filter(|o| !o.trim().is_empty()),
         exact: found.match_type.is_some_and(|m| {
             matches!(m, RsLookupMatchType::ExactId | RsLookupMatchType::ExactText)
         }),
         poster,
         existing,
         add: LookupAdd::Idle,
-        item: ItemWithRelations {
-            item: book,
-            relations: Some(relations),
-        },
+        item,
     })
 }
 
 fn summary(view: &LookupView, kind: LookupKind) -> String {
     let what = match kind {
         LookupKind::Book => "books",
+        LookupKind::Movie => "movies",
+        LookupKind::Show => "shows",
     };
     let count: usize = view.groups.iter().map(|g| g.results.len()).sum();
     let sources = view.groups.len();

@@ -23,7 +23,7 @@ pub(crate) struct FakeLibrary {
     tags: Vec<Value>,
     people: Vec<Value>,
     series: Vec<Value>,
-    movies: Vec<Value>,
+    pub(crate) movies: Vec<Value>,
     episodes: Vec<Value>,
     pub(crate) books: Vec<Value>,
     deleted: Vec<RsDeleted>,
@@ -73,6 +73,8 @@ pub(crate) struct FakeServer {
     pub(crate) plugins: Mutex<Option<PluginRoutes>>,
     /// The events of each search stream (`/searchstream`), sent as `results` events.
     pub(crate) search_events: Mutex<Vec<Value>>,
+    /// The search streams asked, in order.
+    pub(crate) searches_asked: Mutex<Vec<EventRequest>>,
     /// Search streams stay open after their events, until [`Self::end_searches`].
     pub(crate) hold_searches: std::sync::atomic::AtomicBool,
     searches: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<crate::Result<RawEvent>>>>,
@@ -776,6 +778,7 @@ impl Transport for FakeServer {
 
     async fn subscribe(&self, request: EventRequest) -> crate::Result<RawEventStream> {
         if request.path.ends_with("/searchstream") {
+            self.searches_asked.lock().unwrap().push(request);
             return Ok(self.search());
         }
         self.subscriptions
