@@ -1,5 +1,6 @@
 //! Files of a movie, an episode or a book found online by the library's sources (the
-//! server's plugins), as the gallery apps show them: "Find more sources".
+//! server's plugins), as the gallery apps show them: "Find more sources". Also a
+//! person's media: the photos and videos they posted, found from their links.
 //!
 //! [`Sources`] runs a search ([`Sources::new`]) and holds what it found, grouped by
 //! source in the order they answer, each result with its name, size and quality
@@ -21,6 +22,10 @@
 //! them, and a source of several files picks the book's file (an EPUB, a PDF, a
 //! comic archive...), the largest first.
 //!
+//! A person's media are added tagged with them, not played either: each result is a
+//! post (its picture, [`Sources::thumb`], its day and caption), and a post of several
+//! files (a carousel) adds them all, or the one chosen.
+//!
 //! The app reads [`Sources::view`] and reads it again when the listener is called.
 //! The rules, wording and tiers are the gallery's (`packages/core/src/utils/
 //! source-ranking.ts` and `source-selection.ts`).
@@ -39,7 +44,8 @@ use super::text;
 use crate::error::{Error, Result};
 use crate::library::LibraryApi;
 use crate::mirror::runtime::{Task, spawn};
-use crate::types::media::{FileEpisode, Media, MediaForUpdate};
+use crate::types::library::{LibraryType, ServerLibraryForRead};
+use crate::types::media::{FileEpisode, Media, MediaForUpdate, MediaItemReference};
 use rs_plugin_common_interfaces::RsFileType;
 use rs_plugin_common_interfaces::lookup::{RsLookupMatchType, SseLookupSearchEvent};
 use rs_plugin_common_interfaces::request::{
@@ -56,6 +62,8 @@ pub enum SourceTarget {
         number: u32,
     },
     Book(String),
+    /// A person's media (saved in the library): what they posted.
+    Person(String),
 }
 
 impl From<Playable> for SourceTarget {
@@ -77,10 +85,18 @@ impl From<Playable> for SourceTarget {
 
 impl SourceTarget {
     /// Whether its files play from a source (a movie's, an episode's): a book's are
-    /// added to the library to be read.
+    /// added to the library to be read, a person's to be kept.
     pub fn plays(&self) -> bool {
-        !matches!(self, SourceTarget::Book(_))
+        !matches!(self, SourceTarget::Book(_) | SourceTarget::Person(_))
     }
+}
+
+/// Whether a library's user may add a person's media found online
+/// ([`SourceTarget::Person`]): a library of photos, with the rule of every title
+/// found online ([`super::books::BookAccess::lookup`]: the write role, not an
+/// encrypted library).
+pub fn person_media(library: &ServerLibraryForRead) -> bool {
+    library.kind == LibraryType::Photos && super::books::book_access(library).lookup
 }
 
 /// A video's quality class, best first in the default order.
@@ -223,6 +239,14 @@ pub struct SourceResult {
     pub exact: bool,
     /// A pack of several downloads: it is added as a whole, never played.
     pub pack: bool,
+    /// A photo, a video, or an album of several (a post): its source's word.
+    pub kind: Option<RsFileType>,
+    /// When it was made (a post's day): "Dec 7, 2026".
+    pub date: Option<String>,
+    /// Its caption, as its source gave it.
+    pub description: Option<String>,
+    /// It has a small picture: [`Sources::thumb`].
+    pub thumb: bool,
     pub action: SourceAction,
     download: RsGroupDownload,
     request: RsRequest,
@@ -545,8 +569,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Sources {
-    /// Searches the sources of `target`, a movie, an episode or a book of `library`,
-    /// at once. `listener` is called on each change, on the copy's runtime.
+    /// Searches the sources of `target`, a movie, an episode, a book or a person of
+    /// `library`, at once. `listener` is called on each change, on the copy's runtime.
     pub fn new(
         copy: ServerCopy,
         library: &str,
@@ -628,6 +652,10 @@ impl Sources {
                     }
                     SourceTarget::Book(book) => {
                         api.search_book_medias_stream(book, None, &sources, page_key.as_deref())
+                            .await?
+                    }
+                    SourceTarget::Person(person) => {
+                        api.search_person_medias_stream(person, None, &sources, page_key.as_deref())
                             .await?
                     }
                     SourceTarget::Episode {
@@ -767,6 +795,26 @@ impl Sources {
         };
         let task = spawn(self.shared.copy.runtime().as_ref(), Box::pin(future));
         lock(&self.shared.state).tasks.push(task);
+    }
+
+    /// A result's small picture ([`SourceResult::thumb`]), through the server and its
+    /// plugins: a post's, even of several files.
+    pub async fn thumb(&self, key: &str) -> Result<Vec<u8>> {
+        let request = self
+            .request(key)
+            .ok_or_else(|| Error::malformed("this result is gone", None))?;
+        let url = (request.thumbnail_url.clone())
+            .ok_or_else(|| Error::malformed("this result has no picture", None))?;
+        let thumb = RsRequest {
+            url,
+            mime: None,
+            filename: None,
+            files: None,
+            selected_file: None,
+            status: RsRequestStatus::Unprocessed,
+            ..request
+        };
+        self.api()?.process_request_bytes(&thumb).await
     }
 
     /// A picture of a source, whole ([`PreviewKind::Image`]), through the server and
@@ -1219,6 +1267,10 @@ fn source_result(download: RsGroupDownload) -> SourceResult {
         instant: request.instant == Some(true),
         exact: download.match_type == Some(RsLookupMatchType::ExactId),
         pack,
+        kind: request.kind.clone(),
+        date: request.created.map(text::day),
+        description: (request.description.clone()).filter(|d| !d.trim().is_empty()),
+        thumb: request.thumbnail_url.is_some(),
         action: SourceAction::Idle,
         download,
         request,
@@ -1550,12 +1602,14 @@ fn is_video_file(file: &RsRequestFiles) -> bool {
 pub fn sort_files(files: &[RsRequestFiles], target: &SourceTarget) -> Vec<SourceFile> {
     let episode = match target {
         SourceTarget::Episode { season, number, .. } => Some((*season, *number)),
-        SourceTarget::Movie(_) | SourceTarget::Book(_) => None,
+        SourceTarget::Movie(_) | SourceTarget::Book(_) | SourceTarget::Person(_) => None,
     };
     let book = matches!(target, SourceTarget::Book(_));
+    // A person's post: every file, in its order.
+    let person = matches!(target, SourceTarget::Person(_));
     let wanted = |file: &RsRequestFiles| match book {
         true => is_book_file(file),
-        false => is_video_file(file),
+        false => person || is_video_file(file),
     };
     let mut files: Vec<(usize, &RsRequestFiles, bool)> = (files.iter().enumerate())
         .map(|(ix, file)| {
@@ -1564,9 +1618,11 @@ pub fn sort_files(files: &[RsRequestFiles], target: &SourceTarget) -> Vec<Source
             (ix, file, matches)
         })
         .collect();
-    files.sort_by_key(|(ix, file, matches)| {
-        (!matches, !wanted(file), std::cmp::Reverse(file.size), *ix)
-    });
+    if !person {
+        files.sort_by_key(|(ix, file, matches)| {
+            (!matches, !wanted(file), std::cmp::Reverse(file.size), *ix)
+        });
+    }
     (files.into_iter())
         .map(|(_, file, matches)| {
             let mut details = Vec::new();
@@ -1601,6 +1657,8 @@ fn best_file(files: &[RsRequestFiles], target: &SourceTarget) -> Option<String> 
             let file = files.iter().find(|f| f.name == first.name)?;
             is_video_file(file).then(|| first.name.clone())
         }
+        // A post's files are all its: they are added together, or one chosen.
+        SourceTarget::Person(_) => None,
     }
 }
 
@@ -1684,13 +1742,25 @@ async fn add_request(
     request: RsRequest,
     target: &SourceTarget,
 ) -> Result<SourceAction> {
-    Ok(match resolve_add(api, request, target).await? {
+    Ok(match resolve_add(api, request.clone(), target).await? {
         AddStep::Prepare(request) => {
             prepare(api, request, target).await?;
             SourceAction::Preparing
         }
         AddStep::Save(request) => {
             save(api, &request, target).await?;
+            SourceAction::Added
+        }
+        // A person's post of several files: every one, in its order.
+        AddStep::ChooseFile(files) if matches!(target, SourceTarget::Person(_)) => {
+            for file in files {
+                let mut one = request.clone();
+                one.selected_file = Some(file.name);
+                match Box::pin(add_request(api, one, target)).await? {
+                    SourceAction::Added | SourceAction::Preparing => {}
+                    other => return Ok(other),
+                }
+            }
             SourceAction::Added
         }
         AddStep::ChooseFile(files) => SourceAction::ChooseFile(files),
@@ -1792,6 +1862,7 @@ async fn save(api: &LibraryApi, request: &RsRequest, target: &SourceTarget) -> R
             api.add_searched_episode_media(serie, *season, *number, request)
                 .await?
         }
+        SourceTarget::Person(person) => api.add_searched_person_media(person, request).await?,
     };
     Ok(())
 }
@@ -1805,9 +1876,16 @@ async fn prepare(api: &LibraryApi, mut request: RsRequest, target: &SourceTarget
 }
 
 /// Names the title a request's file joins once the server downloads it: a movie, a
-/// book, or an episode (its series as the album, with its season and number).
+/// book, or an episode (its series as the album, with its season and number); or the
+/// person it is tagged with.
 fn link_to(request: &mut RsRequest, target: &SourceTarget) {
     match target {
+        SourceTarget::Person(person) => {
+            let people = request.people.get_or_insert_with(Vec::new);
+            if !people.contains(person) {
+                people.push(person.clone());
+            }
+        }
         SourceTarget::Movie(movie) => request.movie = Some(movie.clone()),
         SourceTarget::Book(book) => {
             request.book = Some(FileEpisode {
@@ -1832,13 +1910,22 @@ fn link_to(request: &mut RsRequest, target: &SourceTarget) {
     }
 }
 
-/// A pack added to a movie, an episode or a book: every file linked to it.
+/// A pack added to a movie, an episode, a book or a person: every file linked to it.
 fn pack_for(download: &RsGroupDownload, target: &SourceTarget) -> RsGroupDownload {
     let mut group = download.clone();
     let mut infos = group.infos.take().unwrap_or_default();
     match target {
         SourceTarget::Movie(movie) => infos.movie = Some(movie.clone()),
         SourceTarget::Book(book) => infos.book = Some(book.clone()),
+        SourceTarget::Person(person) => {
+            let people = infos.add_people.get_or_insert_with(Vec::new);
+            if !people.iter().any(|item| &item.id == person) {
+                people.push(MediaItemReference {
+                    id: person.clone(),
+                    conf: Some(100),
+                });
+            }
+        }
         SourceTarget::Episode {
             serie,
             season,

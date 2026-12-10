@@ -1132,3 +1132,144 @@ fn a_pack_of_pages_and_a_video_can_be_previewed_not_a_book_s_file() {
     );
     assert!(previews("book.epub").is_empty());
 }
+
+#[test]
+fn a_persons_post_keeps_its_files_in_order_and_picks_none() {
+    let files = [file("a_1.jpg", 0), file("a_2.mp4", 0), file("a_3.jpg", 0)];
+    let person = SourceTarget::Person("p".into());
+    let names: Vec<String> = (sort_files(&files, &person).into_iter())
+        .map(|file| file.name)
+        .collect();
+    assert_eq!(names, ["a_1.jpg", "a_2.mp4", "a_3.jpg"]);
+    assert_eq!(best_file(&files, &person), None);
+    assert!(!person.plays());
+}
+
+#[test]
+fn a_persons_post_shows_its_day_caption_and_picture() {
+    use rs_plugin_common_interfaces::RsFileType;
+
+    let post = RsRequest {
+        url: "https://www.instagram.com/p/A1/".into(),
+        kind: Some(RsFileType::Album),
+        // 2026-12-07
+        created: Some(1_796_601_600_000),
+        description: Some("Two pictures".into()),
+        thumbnail_url: Some("https://cdn.example.com/a1_640.jpg".into()),
+        ..Default::default()
+    };
+    let mut view = SourcesView::default();
+    apply(&mut view, event("instagram", vec![post], None));
+    let result = &view.groups[0].results[0];
+    assert_eq!(result.kind, Some(RsFileType::Album));
+    assert_eq!(
+        result.date.as_deref(),
+        Some(crate::app::text::day(1_796_601_600_000).as_str())
+    );
+    assert_eq!(result.description.as_deref(), Some("Two pictures"));
+    assert!(result.thumb);
+    assert!(
+        result.previews().is_empty(),
+        "an album is not previewed whole"
+    );
+}
+
+#[tokio::test]
+async fn a_persons_post_of_several_files_adds_them_all_tagged() {
+    use std::sync::{Arc, Mutex};
+
+    use rs_plugin_common_interfaces::request::RsRequestStatus;
+
+    use super::add_request;
+    use crate::client::{ClientOptions, RedseatClient};
+    use crate::cloud::ServerToken;
+    use crate::library::LibraryApi;
+    use crate::test_support::FakeTransport;
+    use crate::transport::Body;
+    use crate::types::media::Media;
+
+    let added = Arc::new(Mutex::new(Vec::new()));
+    let fake = FakeTransport::new({
+        let added = Arc::clone(&added);
+        move |request| {
+            let Some(Body::Json(body)) = &request.body else {
+                panic!("a JSON body");
+            };
+            let mut sent: RsRequest = serde_json::from_value(body.clone()).unwrap();
+            Ok(match request.path.as_str() {
+                // The post's link resolves to its files, then to the one chosen.
+                "/libraries/lib/plugins/requests/process" => {
+                    match &sent.selected_file {
+                        None => {
+                            sent.status = RsRequestStatus::NeedFileSelection;
+                            sent.files = Some(vec![file("a_1.jpg", 0), file("a_2.mp4", 0)]);
+                        }
+                        Some(name) => {
+                            sent.status = RsRequestStatus::FinalPublic;
+                            sent.url = format!("https://cdn.example.com/{name}");
+                        }
+                    }
+                    FakeTransport::json(serde_json::to_value(&sent).unwrap())
+                }
+                "/libraries/lib/people/p1/search" => {
+                    assert_eq!(sent.status, RsRequestStatus::FinalPublic);
+                    assert_eq!(sent.people, Some(vec!["p1".to_owned()]));
+                    added.lock().unwrap().push(sent.url.clone());
+                    FakeTransport::json(serde_json::to_value(Media::default()).unwrap())
+                }
+                path => panic!("unexpected {path}"),
+            })
+        }
+    });
+    let client = RedseatClient::new(ClientOptions::new(Arc::clone(&fake) as _));
+    client.set_token(ServerToken {
+        token: "t".into(),
+        expires: i64::MAX,
+    });
+    let library = serde_json::from_value(serde_json::json!({
+        "id": "lib", "name": "Photos", "source": "PathProvider", "type": "photos"
+    }))
+    .unwrap();
+    let api = LibraryApi::new(client, library);
+    // A post link is permanent: no permanent link is asked.
+    let post = RsRequest {
+        url: "https://www.instagram.com/p/A1/".into(),
+        permanent: true,
+        people: Some(vec!["p1".into()]),
+        ..Default::default()
+    };
+    let target = SourceTarget::Person("p1".into());
+    let action = add_request(&api, post, &target).await.unwrap();
+    assert_eq!(action, SourceAction::Added);
+    assert_eq!(
+        *added.lock().unwrap(),
+        [
+            "https://cdn.example.com/a_1.jpg",
+            "https://cdn.example.com/a_2.mp4"
+        ]
+    );
+}
+
+#[test]
+fn a_persons_media_are_found_in_a_photos_library_one_can_add_to() {
+    use super::person_media;
+    use crate::types::library::{LibraryRole, LibraryType, ServerLibraryForRead};
+
+    let library = |kind, roles, crypt| ServerLibraryForRead {
+        kind,
+        roles,
+        crypt,
+        ..Default::default()
+    };
+    assert!(person_media(&library(LibraryType::Photos, None, None)));
+    let writer = Some(vec![LibraryRole::Write]);
+    assert!(person_media(&library(LibraryType::Photos, writer, None)));
+    let reader = Some(vec![LibraryRole::Read]);
+    assert!(!person_media(&library(LibraryType::Photos, reader, None)));
+    assert!(!person_media(&library(
+        LibraryType::Photos,
+        None,
+        Some(true)
+    )));
+    assert!(!person_media(&library(LibraryType::Movies, None, None)));
+}

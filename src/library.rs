@@ -1411,6 +1411,39 @@ impl LibraryApi {
             .await
     }
 
+    /// Searches the library's sources (plugins) for media of a person: photos and
+    /// videos they posted, found from their links (an Instagram profile...). Like
+    /// [`Self::search_movie_medias_stream`]; every result is tagged with the person.
+    /// Add one with [`Self::add_searched_person_media`].
+    pub async fn search_person_medias_stream(
+        &self,
+        person_id: &str,
+        name: Option<&str>,
+        sources: &[String],
+        page_key: Option<&str>,
+    ) -> Result<SearchStream<SseLookupSearchEvent>> {
+        let query = search_params(&[("name", name), ("pageKey", page_key)], sources);
+        self.search_stream(self.item_path("people", person_id, "/searchstream"), query)
+            .await
+    }
+
+    /// Adds a file found by [`Self::search_person_medias_stream`] to the library,
+    /// tagged with the person (saved in the library): the server downloads
+    /// `request` and returns the media created.
+    pub async fn add_searched_person_media(
+        &self,
+        person_id: &str,
+        request: &RsRequest,
+    ) -> Result<Media> {
+        self.client
+            .run(calls::add_searched_person_media(
+                self.id(),
+                person_id,
+                request,
+            )?)
+            .await
+    }
+
     /// Runs a request through the library's plugins and returns it processed: a link
     /// turned into a direct one, a status that says what to do next
     /// ([`RsRequest::status`])...
@@ -2308,6 +2341,15 @@ pub mod calls {
         request: &RsRequest,
     ) -> Result<Call<Media>> {
         post_searched_media(item_path(library, "movies", movie_id, "/search"), request)
+    }
+
+    /// [`super::LibraryApi::add_searched_person_media`].
+    pub fn add_searched_person_media(
+        library: &str,
+        person_id: &str,
+        request: &RsRequest,
+    ) -> Result<Call<Media>> {
+        post_searched_media(item_path(library, "people", person_id, "/search"), request)
     }
 
     /// [`super::LibraryApi::get_episodes`].
@@ -4379,6 +4421,50 @@ mod tests {
                 pairs(&[("source", "plugin-1")])
             )
         );
+    }
+
+    #[tokio::test]
+    async fn searches_and_adds_media_of_a_person() {
+        let event = results_event(serde_json::json!({
+            "sourceId": "instagram", "sourceName": "instagram",
+            "results": [{"request": {"url": "https://www.instagram.com/p/A1/",
+                "people": ["p 1"], "permanent": true}}],
+            "downloads": [{"group": false,
+                "requests": [{"url": "https://www.instagram.com/p/A1/", "people": ["p 1"]}],
+                "infos": {"addPeople": [{"id": "p 1", "conf": 100}]}}]
+        }));
+        let (api, fake) = api_streaming(vec![event]);
+        let stream = api.search_person_medias_stream("p 1", None, &[], None);
+        let items: Vec<_> = stream.await.unwrap().collect().await;
+        let found = items[0].as_ref().unwrap();
+        assert_eq!(
+            found.results[0].request.people,
+            Some(vec!["p 1".to_owned()])
+        );
+        assert!(found.results[0].request.permanent);
+        assert_eq!(
+            subscribed(&fake),
+            (
+                "/libraries/lib%201/people/p%201/searchstream".to_owned(),
+                Vec::new()
+            )
+        );
+
+        let fake = FakeTransport::new(|_| Ok(FakeTransport::json(media_json("m1", 100))));
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        let request = RsRequest {
+            url: "https://cdn.example.com/a1.jpg".into(),
+            ..Default::default()
+        };
+        let media = api
+            .add_searched_person_media("p 1", &request)
+            .await
+            .unwrap();
+        assert_eq!(media.id, "m1");
+        let sent = &fake.requests()[0];
+        assert_eq!(sent.method, Method::Post);
+        assert_eq!(sent.path, "/libraries/lib%201/people/p%201/search");
+        assert_eq!(sent.timeout, Some(DOWNLOAD_TIMEOUT));
     }
 
     #[tokio::test]
