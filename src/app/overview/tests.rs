@@ -190,6 +190,7 @@ mod connection {
         });
         let connection = Connection::of(&server, &copy);
         assert_eq!(connection.route, Some(Route::LocalNetwork));
-        assert_eq!(connection.status, "Connected · Direct · local network");
+        // The route has its own row: the status does not repeat it.
+        assert_eq!(connection.status, "Connected");
     }
 }

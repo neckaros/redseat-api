@@ -105,7 +105,8 @@ impl Route {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Connection {
     pub connected: bool,
-    /// "Connected · Direct · local network", "Connecting…", "Offline", "Not connected".
+    /// "Connected", "Connecting…", "Offline", "Not connected"; the way it goes is
+    /// [`Self::route`].
     pub status: String,
     /// While connected: the way it goes.
     pub route: Option<Route>,
@@ -126,13 +127,9 @@ impl Connection {
             .then(|| copy.base())
             .flatten()
             .map(|base| Route::of(server, &base.url));
-        let status = match route {
-            Some(route) => format!("{status} · {}", route.label()),
-            None => status.to_owned(),
-        };
         Connection {
             connected,
-            status,
+            status: status.to_owned(),
             route,
         }
     }
