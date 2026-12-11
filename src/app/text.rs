@@ -261,6 +261,53 @@ pub fn cloud_error(error: &Error) -> String {
     }
 }
 
+/// Said when the cloud no longer knows the saved session.
+pub const SESSION_EXPIRED: &str = "Your session expired. Sign in again.";
+
+/// Why the Google sign-in cannot start in a desktop build without a Google client.
+pub const GOOGLE_NOT_CONFIGURED: &str = "This build has no Google sign-in client: it was \
+     built without the JSON file of a Google OAuth client of type \"Desktop app\" \
+     (REDSEAT_GOOGLE_CLIENT_FILE).";
+
+/// Why the Google sign-in cannot start: the Google client built in does not read.
+pub fn google_client_invalid(error: &dyn std::fmt::Display) -> String {
+    format!("The Google client embedded in this build is invalid: {error}")
+}
+
+/// The Google step of a sign-in (the browser, the code's exchange) failed.
+pub fn google_error(error: &Error) -> String {
+    format!("The Google sign-in failed. ({error})")
+}
+
+/// The saved session token could not be read from the credential store.
+pub fn session_unreadable(error: &str) -> String {
+    format!("The saved session could not be read ({error}).")
+}
+
+/// The saved session could not be checked with the cloud, and there is no user known
+/// to start offline with.
+pub fn restore_failed(error: &Error) -> String {
+    match error.kind() {
+        ErrorKind::Network | ErrorKind::Timeout => cloud_error(error),
+        _ => format!("The Redseat cloud could not check your session. ({error})"),
+    }
+}
+
+/// The cloud did not list the user's servers.
+pub fn servers_failed(error: &Error) -> String {
+    format!("Cannot list your servers: {error}")
+}
+
+/// Signed in, but the credential store did not keep the session token.
+pub fn session_not_kept(error: &str) -> String {
+    format!("The session is not kept for the next start ({error}).")
+}
+
+/// Signed out, but the credential store still holds the session token.
+pub fn session_not_forgotten(error: &str) -> String {
+    format!("The saved session could not be forgotten ({error}).")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

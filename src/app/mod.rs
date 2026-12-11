@@ -7,7 +7,12 @@
 //!   sync's progress), its medias in the grid's order, the names of its people and
 //!   tags, where its files are, and the user's changes (offline too, through the
 //!   copy's action queue: what waits, what failed, retry and discard).
-//! - [`TokenStore`]: the cloud session token between runs.
+//! - [`account`]: the user's account: restoring the saved session (offline too, with
+//!   the user known from the last run), the Google sign-in, signing out, the user's
+//!   servers, and the session token the server connections use.
+//! - [`TokenStore`]: the cloud session token between runs, and the stores the apps
+//!   share ([`MemoryTokenStore`], `FileTokenStore`, `KeyringTokenStore` with feature
+//!   `keyring`).
 //! - [`details`]: a media's details panel: its info rows, dates, place, relations as
 //!   chips, what its "Add" field offers, its faces, what the user may change, and the
 //!   queue actions of its chips.
@@ -54,6 +59,7 @@
 //! on the tokio runtime it is called in, and [`ServerCopy::with_mirror`] takes the
 //! app's [`Runtime`](crate::mirror::Runtime), as the mirror does.
 
+pub mod account;
 pub mod backups;
 #[cfg(feature = "mirror")]
 pub mod books;
@@ -99,4 +105,8 @@ pub use server::{
     BIG_SYNC, BURST, Change, FIRST_WAIT, Ids, LibraryView, MAX_IDS, OnChange, Reach, ServerCopy,
     grid_query, media_file_url, sort_libraries, thumb_url,
 };
-pub use tokens::TokenStore;
+#[cfg(not(target_arch = "wasm32"))]
+pub use tokens::FileTokenStore;
+#[cfg(all(feature = "keyring", not(target_arch = "wasm32")))]
+pub use tokens::KeyringTokenStore;
+pub use tokens::{MemoryTokenStore, TokenStore};

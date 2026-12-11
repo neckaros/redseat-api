@@ -39,6 +39,9 @@ photos = ["app", "dep:image", "dep:fast_image_resize", "dep:rayon"]
 heic = ["photos", "dep:heic-rs"]
 # AVIF photos in the decoder (pure Rust, on rav1d). `avif-decode` needs Rust 1.98.
 avif = ["photos", "dep:avif-decode", "dep:bytemuck"]
+# The OS credential store as a `TokenStore` (`app::KeyringTokenStore`, native only):
+# Windows Credential Manager, the Keychain. On Linux the app picks `keyring`'s backend.
+keyring = ["app", "dep:keyring"]
 
 [dependencies]
 # Shared with the server, so client and server compile against the same types and crypto.
@@ -77,6 +80,14 @@ rayon = { version = "1", optional = true }
 heic-rs = { version = "0.1.5", optional = true }
 avif-decode = { version = "3", default-features = false, optional = true }
 bytemuck = { version = "1", optional = true }
+# Feature `keyring`, with the OS's own store below (the version both apps use).
+keyring = { version = "3", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"], optional = true }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+keyring = { version = "3", features = ["apple-native"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 futures-timer = { version = "3.0.3", features = ["wasm-bindgen"], optional = true }

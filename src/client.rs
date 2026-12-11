@@ -238,8 +238,20 @@ impl RedseatClient {
         session_token: impl Into<String>,
         connect: crate::http::ConnectOptions,
     ) -> Result<Self> {
-        let transport = crate::http::HttpTransport::connect(server, connect).await?;
         let source = Arc::new(CloudTokenSource::new(cloud, session_token));
+        Self::connect_http_with(server, source, connect).await
+    }
+
+    /// [`Self::connect_http`] with server tokens from `source`: one shared by every
+    /// server, such as the account's (`app::account::Account::token_source`),
+    /// so a new sign-in reaches the connections already open.
+    #[cfg(feature = "http")]
+    pub async fn connect_http_with(
+        server: &crate::cloud::CloudServer,
+        source: Arc<dyn ServerTokenSource>,
+        connect: crate::http::ConnectOptions,
+    ) -> Result<Self> {
+        let transport = crate::http::HttpTransport::connect(server, connect).await?;
         Ok(Self::new(
             ClientOptions::new(Arc::new(transport)).with_token_source(server.id.clone(), source),
         ))
