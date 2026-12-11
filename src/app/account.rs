@@ -806,21 +806,23 @@ impl Account {
                 return false;
             }
         };
-        // Checked, saved and signed in under the persist lock, which a sign-out or a
-        // cancel holds while it raises the epoch: either comes first and this saves
-        // nothing, or comes after and finds the user signed in. The listener is told
-        // once the lock is released.
+        // Checked, saved and signed in holding the state lock throughout, which every
+        // action replacing this one takes to raise the epoch (restore, another sign-in,
+        // cancel, sign-out): it either came first and this saves nothing, or comes
+        // after and finds the user signed in. The persist lock orders the save with a
+        // sign-out's clear. The token store call is short; the listener is told once
+        // both locks are released.
         let mut changes = Vec::new();
         {
             let _persist = self.persist();
-            if self.lock().epoch != epoch {
+            let mut state = self.lock();
+            if state.epoch != epoch {
                 return false;
             }
             // Signed in for this run even if the store does not keep the token.
             let warning = (self.inner.store.save(&session.token))
                 .err()
                 .map(|error| text::session_not_kept(&error));
-            let mut state = self.lock();
             self.inner.tokens.set_session_token(session.token.clone());
             state.token = Some(session.token.clone());
             state.warning = warning;
