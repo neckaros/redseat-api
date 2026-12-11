@@ -270,6 +270,12 @@ impl State {
 
     /// Records a file, forgetting the media's other versions; gives the files to
     /// remove.
+    /// Whether a download of `key` came too late: another version of its media is
+    /// wanted, not this one. Recorded, it would replace the file the viewer shows.
+    fn superseded(&self, key: &Key) -> bool {
+        !self.wanted.contains(key) && self.wanted.iter().any(|other| other.same_media(key))
+    }
+
     fn insert(&mut self, key: Key, entry: Entry) -> Vec<PathBuf> {
         let older: Vec<Key> = (self.files.keys())
             .filter(|other| other.same_media(&key) && **other != key)
@@ -613,7 +619,10 @@ async fn keep(shared: &Shared, job: &Job, bytes: Vec<u8>, ext: &str) -> bool {
     // written at a path about to be removed.
     let _publish = shared.publish.lock().await;
     let path = job.key.path(&shared.dir, ext);
-    let current = lock(&shared.state).session == job.session;
+    let current = {
+        let state = lock(&shared.state);
+        state.session == job.session && !state.superseded(&job.key)
+    };
     let written = if current {
         write_atomic(&path, &bytes).await
     } else {
@@ -623,7 +632,7 @@ async fn keep(shared: &Shared, job: &Job, bytes: Vec<u8>, ext: &str) -> bool {
         let mut state = lock(&shared.state);
         done(&mut state, job);
         match written {
-            Ok(()) if state.session == job.session => {
+            Ok(()) if current && !state.superseded(&job.key) => {
                 let used = state.tick();
                 let entry = Entry {
                     path: path.clone(),
@@ -635,8 +644,14 @@ async fn keep(shared: &Shared, job: &Job, bytes: Vec<u8>, ext: &str) -> bool {
                 removed.extend(state.evict(shared.options.max_bytes));
                 (removed, true)
             }
+            // Superseded while it was written: the file goes, unless a download of
+            // the same version recorded it.
+            Ok(()) if current => {
+                let recorded = state.files.values().any(|entry| entry.path == path);
+                (if recorded { Vec::new() } else { vec![path] }, false)
+            }
             // Cleared before the write (the publish lock keeps the session from
-            // changing after it): nothing was written.
+            // changing after it) or superseded: nothing was written.
             Ok(()) => (Vec::new(), false),
             Err(error) => {
                 (state.failed).insert(

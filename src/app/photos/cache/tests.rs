@@ -348,6 +348,54 @@ async fn files_past_the_bound_go_sparing_the_wanted_ones() {
     .await;
 }
 
+/// Fetches through the copy once `open` is told.
+struct Held {
+    copy: FromCopy,
+    open: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl Fetch for Held {
+    async fn fetch(&self, library: &str, media: &Media) -> Fetched {
+        self.open.notified().await;
+        self.copy.fetch(library, media).await
+    }
+}
+
+#[tokio::test]
+async fn an_older_version_landing_last_leaves_the_wanted_one() {
+    let setup = Setup::new(vec![("m1", jpeg(1, 1, 1, 100))]).await;
+    let photos = setup.photos(FullPhotosOptions::default()).await;
+    let old = setup.media("m1").await;
+    let new = Media {
+        md5: Some("new".into()),
+        ..old.clone()
+    };
+    // The old version's download waits; the media changes meanwhile and the new one
+    // lands first.
+    let held = Arc::new(Held {
+        copy: FromCopy(setup.copy.clone()),
+        open: tokio::sync::Notify::new(),
+    });
+    let slow: Arc<dyn Fetch> = held.clone();
+    photos.want_from("s", slow, "photos", std::slice::from_ref(&old), true);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    photos.want("s", &setup.copy, "photos", std::slice::from_ref(&new), true);
+    let (shown, _) = present(&photos, &new).await;
+
+    held.open.notify_one();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        present(&photos, &new).await.0,
+        shown,
+        "the wanted one stays"
+    );
+    assert!(shown.exists());
+    assert_eq!(photos.lookup("s", "photos", &old), FullPhoto::Missing);
+    assert_eq!(photos.usage().1, 1);
+    assert_eq!(files_under(&setup.folder()).len(), 1, "the old file went");
+}
+
 #[tokio::test]
 async fn files_kept_past_the_bound_go_once_no_longer_wanted() {
     let setup = Setup::new(vec![
