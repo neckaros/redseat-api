@@ -35,6 +35,7 @@ use crate::types::media_progress::RsMediaProgress;
 use crate::types::media_rating::RsMediaRating;
 use crate::types::movie::{Movie, MovieForUpdate, MovieQuery};
 use crate::types::person::{PeopleQuery, Person, PersonForAdd, PersonForUpdate, PersonWithRoles};
+use crate::types::person_follow::PersonFollow;
 use crate::types::plugin_convert_queue::PluginConvertQueueItem;
 use crate::types::request_processing::RsRequestProcessing;
 use crate::types::serie::{Serie, SerieForUpdate, SerieQuery};
@@ -1427,6 +1428,31 @@ impl LibraryApi {
             .await
     }
 
+    /// The lookup plugins the person (saved in the library) is followed on.
+    pub async fn get_person_follows(&self, person_id: &str) -> Result<Vec<PersonFollow>> {
+        self.client
+            .run(calls::get_person_follows(self.id(), person_id))
+            .await
+    }
+
+    /// Follows the person (saved in the library) on a lookup plugin, a source id of
+    /// [`Self::search_person_medias_stream`]: the server checks it once a day and adds
+    /// what it finds new, tagged with them; what it finds now counts as seen. Following
+    /// again answers the same follow. The server tells its checks with
+    /// [`crate::events::ServerEvent::PersonFollows`].
+    pub async fn follow_person(&self, person_id: &str, plugin: &str) -> Result<PersonFollow> {
+        self.client
+            .run(calls::follow_person(self.id(), person_id, plugin)?)
+            .await
+    }
+
+    /// Stops following the person on the plugin of `follow_id`.
+    pub async fn unfollow_person(&self, person_id: &str, follow_id: &str) -> Result<PersonFollow> {
+        self.client
+            .run(calls::unfollow_person(self.id(), person_id, follow_id))
+            .await
+    }
+
     /// Adds a file found by [`Self::search_person_medias_stream`] to the library,
     /// tagged with the person (saved in the library): the server downloads
     /// `request` and returns the media created.
@@ -1619,6 +1645,7 @@ pub mod calls {
     use crate::types::person::{
         PeopleQuery, Person, PersonForAdd, PersonForUpdate, PersonWithRoles,
     };
+    use crate::types::person_follow::{PersonFollow, PersonFollowForAdd};
     use crate::types::plugin_convert_queue::PluginConvertQueueItem;
     use crate::types::request_processing::RsRequestProcessing;
     use crate::types::serie::{Serie, SerieForUpdate, SerieQuery};
@@ -2350,6 +2377,34 @@ pub mod calls {
         request: &RsRequest,
     ) -> Result<Call<Media>> {
         post_searched_media(item_path(library, "people", person_id, "/search"), request)
+    }
+
+    /// [`super::LibraryApi::get_person_follows`].
+    pub fn get_person_follows(library: &str, person_id: &str) -> Call<Vec<PersonFollow>> {
+        Call::json(Request::get(item_path(
+            library, "people", person_id, "/follows",
+        )))
+    }
+
+    /// [`super::LibraryApi::follow_person`].
+    pub fn follow_person(
+        library: &str,
+        person_id: &str,
+        plugin: &str,
+    ) -> Result<Call<PersonFollow>> {
+        let body = PersonFollowForAdd {
+            plugin: plugin.to_owned(),
+        };
+        let path = item_path(library, "people", person_id, "/follows");
+        Ok(Call::json(with_json(Request::post(path), &body)?))
+    }
+
+    /// [`super::LibraryApi::unfollow_person`].
+    pub fn unfollow_person(library: &str, person_id: &str, follow_id: &str) -> Call<PersonFollow> {
+        let tail = format!("/follows/{}", path_segment(follow_id));
+        Call::json(Request::delete(item_path(
+            library, "people", person_id, &tail,
+        )))
     }
 
     /// [`super::LibraryApi::get_episodes`].
@@ -4465,6 +4520,45 @@ mod tests {
         assert_eq!(sent.method, Method::Post);
         assert_eq!(sent.path, "/libraries/lib%201/people/p%201/search");
         assert_eq!(sent.timeout, Some(DOWNLOAD_TIMEOUT));
+    }
+
+    #[tokio::test]
+    async fn follows_unfollows_and_lists_the_follows_of_a_person() {
+        let follow = serde_json::json!({"id": "f 1", "person": "p 1", "plugin": "ig",
+            "created": 1, "added": 2, "failures": 0});
+        let answer = follow.clone();
+        let fake = FakeTransport::new(move |request| {
+            Ok(FakeTransport::json(match request.method {
+                Method::Get => serde_json::json!([answer]),
+                _ => answer.clone(),
+            }))
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+
+        let follows = api.get_person_follows("p 1").await.unwrap();
+        assert_eq!(follows[0].added, 2);
+        let followed = api.follow_person("p 1", "ig").await.unwrap();
+        assert_eq!(followed.id, "f 1");
+        api.unfollow_person("p 1", "f 1").await.unwrap();
+
+        let sent = fake.requests();
+        assert_eq!(
+            sent.iter()
+                .map(|r| (r.method, r.path.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (Method::Get, "/libraries/lib%201/people/p%201/follows"),
+                (Method::Post, "/libraries/lib%201/people/p%201/follows"),
+                (
+                    Method::Delete,
+                    "/libraries/lib%201/people/p%201/follows/f%201"
+                ),
+            ]
+        );
+        let Some(Body::Json(body)) = &sent[1].body else {
+            panic!("a JSON body")
+        };
+        assert_eq!(body, &serde_json::json!({"plugin": "ig"}));
     }
 
     #[tokio::test]
