@@ -6,6 +6,7 @@
 //! kept in line with the server's `person_queue` events, which the copy hands over
 //! ([`MirrorEvent::PersonQueue`]).
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use tokio::sync::broadcast::error::RecvError;
@@ -61,6 +62,57 @@ struct State {
     loaded: bool,
     /// Why the last read failed.
     error: Option<String>,
+    /// Counts the events and reads applied: what an answer is older than.
+    seq: u64,
+    /// The `seq` of each queued item's last event.
+    touched: HashMap<String, u64>,
+    /// The `seq` of the last read.
+    read_at: u64,
+}
+
+impl State {
+    /// Applies a `person_queue` event.
+    fn apply(&mut self, message: PersonQueueMessage) {
+        self.seq += 1;
+        for change in message.items {
+            match change.action {
+                ElementAction::Deleted => {
+                    self.touched.remove(&change.item.id);
+                    self.items.retain(|item| item.id != change.item.id);
+                }
+                _ => {
+                    self.touched.insert(change.item.id.clone(), self.seq);
+                    put(&mut self.items, change.item);
+                }
+            }
+        }
+    }
+
+    /// Takes the queue the server read.
+    fn read(&mut self, items: Vec<PersonQueued>) {
+        self.seq += 1;
+        self.read_at = self.seq;
+        self.touched
+            .retain(|id, _| items.iter().any(|item| &item.id == id));
+        self.items = items;
+    }
+
+    /// Applies an import's answer, asked at `asked`: an item it names that is gone
+    /// since (imported, dismissed) or changed since (failed) keeps what the events
+    /// said; all of them once the queue was read again meanwhile.
+    fn answered(&mut self, asked: u64, importing: Vec<PersonQueued>) {
+        if self.read_at > asked {
+            return;
+        }
+        for item in importing {
+            let changed = self.touched.get(&item.id).is_some_and(|seq| *seq > asked);
+            if let Some(known) = self.items.iter_mut().find(|known| known.id == item.id)
+                && !changed
+            {
+                *known = item;
+            }
+        }
+    }
 }
 
 impl Drop for Shared {
@@ -127,12 +179,10 @@ impl PersonQueue {
         if ids.is_empty() {
             return Ok(());
         }
+        let asked = lock(&self.shared.state).seq;
         let importing = self.shared.api()?.import_person_queued(ids).await?;
-        self.shared.change(|items| {
-            for item in importing {
-                put(items, item);
-            }
-        });
+        lock(&self.shared.state).answered(asked, importing);
+        self.shared.tell();
         Ok(())
     }
 
@@ -177,7 +227,8 @@ impl PersonQueue {
                 };
                 match event {
                     Ok(MirrorEvent::PersonQueue(message)) if message.library == shared.library => {
-                        shared.change(|items| apply(items, message));
+                        lock(&shared.state).apply(message);
+                        shared.tell();
                     }
                     Ok(MirrorEvent::Connection(ConnectionState::Connected))
                     | Err(RecvError::Lagged(_)) => shared.read().await,
@@ -210,7 +261,7 @@ impl Shared {
             let mut state = lock(&self.state);
             match read {
                 Ok(items) => {
-                    state.items = items;
+                    state.read(items);
                     state.loaded = true;
                     state.error = None;
                 }
@@ -251,16 +302,6 @@ fn thumb_request(item: &PersonQueued) -> Option<RsRequest> {
         status: RsRequestStatus::Unprocessed,
         ..post.unwrap_or_default()
     })
-}
-
-/// Applies a `person_queue` event: deleted items leave, the others are put in.
-fn apply(items: &mut Vec<PersonQueued>, message: PersonQueueMessage) {
-    for change in message.items {
-        match change.action {
-            ElementAction::Deleted => items.retain(|item| item.id != change.item.id),
-            _ => put(items, change.item),
-        }
-    }
 }
 
 /// Puts an item in, in place of the one known.
@@ -357,24 +398,56 @@ mod tests {
 
     #[test]
     fn applies_the_server_events() {
-        let mut items = vec![item("a", "p", 1, None), item("b", "p", 2, None)];
+        let mut state = State::default();
+        state.read(vec![item("a", "p", 1, None), item("b", "p", 2, None)]);
         let change = |action, item| PersonQueuedWithAction { action, item };
         let mut importing = item("a", "p", 1, None);
         importing.importing = true;
-        apply(
-            &mut items,
-            PersonQueueMessage {
-                library: "lib".into(),
-                items: vec![
-                    change(ElementAction::Updated, importing),
-                    change(ElementAction::Deleted, item("b", "p", 2, None)),
-                    change(ElementAction::Added, item("c", "q", 3, None)),
-                ],
-            },
-        );
-        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        state.apply(PersonQueueMessage {
+            library: "lib".into(),
+            items: vec![
+                change(ElementAction::Updated, importing),
+                change(ElementAction::Deleted, item("b", "p", 2, None)),
+                change(ElementAction::Added, item("c", "q", 3, None)),
+            ],
+        });
+        let ids: Vec<&str> = state.items.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, ["a", "c"]);
-        assert!(items[0].importing);
+        assert!(state.items[0].importing);
+    }
+
+    #[test]
+    fn an_import_answer_leaves_what_events_said_since() {
+        let message = |action, item| PersonQueueMessage {
+            library: "lib".into(),
+            items: vec![PersonQueuedWithAction { action, item }],
+        };
+        let importing = |id: &str| PersonQueued {
+            importing: true,
+            ..item(id, "p", 1, None)
+        };
+        let mut state = State::default();
+        state.read(["a", "b", "c"].map(|id| item(id, "p", 1, None)).to_vec());
+        let asked = state.seq;
+        // Before the answer: "a" imported, "b" failed.
+        state.apply(message(ElementAction::Deleted, item("a", "p", 1, None)));
+        let failed = PersonQueued {
+            last_error: Some("gone".into()),
+            ..item("b", "p", 1, None)
+        };
+        state.apply(message(ElementAction::Updated, failed));
+        state.answered(asked, ["a", "b", "c"].map(importing).to_vec());
+        let ids: Vec<&str> = state.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["b", "c"]);
+        assert!(!state.items[0].importing);
+        assert_eq!(state.items[0].last_error.as_deref(), Some("gone"));
+        assert!(state.items[1].importing);
+
+        // Read again meanwhile: the read is newer than the answer.
+        let asked = state.seq;
+        state.read(vec![item("c", "p", 1, None)]);
+        state.answered(asked, vec![importing("c")]);
+        assert!(!state.items[0].importing);
     }
 }
 
