@@ -555,14 +555,24 @@ impl Account {
             })
         });
         if expired && outcome.is_some() {
-            self.forget_saved_token();
+            // The expiry raised the epoch by one, under the check that it was `epoch`.
+            self.forget_saved_token(epoch + 1);
         }
         outcome
     }
 
-    /// Forgets the saved token, a failure kept as the warning.
-    fn forget_saved_token(&self) {
-        if let Err(error) = self.inner.store.clear() {
+    /// Forgets the saved token of an expired session, a failure kept as the warning.
+    /// Only while `epoch` is current, under the persist lock: a newer sign-in that
+    /// saved its token keeps it.
+    fn forget_saved_token(&self, epoch: u64) {
+        let cleared = {
+            let _persist = self.persist();
+            if self.lock().epoch != epoch {
+                return;
+            }
+            self.inner.store.clear()
+        };
+        if let Err(error) = cleared {
             let warning = text::session_not_forgotten(&error);
             self.update(|state, changes| {
                 state.warning = Some(warning);
@@ -609,9 +619,11 @@ impl Account {
         };
         let listed = self.inner.cloud.list_servers(&token).await;
         let ended = matches!(&listed, Err(error) if error.kind() == ErrorKind::Unauthorized);
+        // The epoch the session ended at, to forget its saved token.
+        let mut expired = None;
         let applied = self.update(|state, changes| {
             if state.epoch != epoch || state.listing != listing {
-                return false;
+                return None;
             }
             match listed {
                 Ok(servers) => {
@@ -627,6 +639,7 @@ impl Account {
                 }
                 Err(_) if ended => {
                     state.epoch += 1;
+                    expired = Some(state.epoch);
                     self.inner.tokens.set_session_token(String::new());
                     state.sign_out(Some(text::SESSION_EXPIRED.to_owned()), changes);
                 }
@@ -642,10 +655,10 @@ impl Account {
                     state.set_servers(servers, changes);
                 }
             }
-            true
+            Some(expired)
         });
-        if ended && applied {
-            self.forget_saved_token();
+        if let Some(Some(epoch)) = applied {
+            self.forget_saved_token(epoch);
         }
     }
 

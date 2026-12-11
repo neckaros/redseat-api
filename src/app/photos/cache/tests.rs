@@ -349,6 +349,40 @@ async fn files_past_the_bound_go_sparing_the_wanted_ones() {
 }
 
 #[tokio::test]
+async fn files_kept_past_the_bound_go_once_no_longer_wanted() {
+    let setup = Setup::new(vec![
+        ("m1", jpeg(1, 1, 1, 1000)),
+        ("m2", jpeg(1, 1, 1, 1000)),
+        ("m3", jpeg(1, 1, 1, 1000)),
+    ])
+    .await;
+    let photos = setup
+        .photos(FullPhotosOptions {
+            max_bytes: 2500,
+            ..Default::default()
+        })
+        .await;
+    let all = [
+        setup.media("m1").await,
+        setup.media("m2").await,
+        setup.media("m3").await,
+    ];
+    photos.want("s", &setup.copy, "photos", &all, true);
+    for media in &all {
+        present(&photos, media).await;
+    }
+    assert_eq!(photos.usage().1, 3, "the wanted ones stay");
+
+    // The viewer closes: nothing is wanted, nothing downloads, and the bound holds.
+    photos.want("s", &setup.copy, "photos", &[], true);
+    assert_eq!(photos.usage().1, 2);
+    until("file removed", async || {
+        files_under(&setup.folder()).len() == 2
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn clearing_all_drops_a_download_under_way() {
     let setup = Setup::new(vec![("m1", jpeg(1, 1, 1, 100)), ("m2", jpeg(1, 1, 1, 100))]).await;
     let photos = setup.photos(FullPhotosOptions::default()).await;

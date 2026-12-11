@@ -449,6 +449,9 @@ impl FullPhotos {
         {
             let mut state = lock(&self.shared.state);
             state.wanted = keys.iter().cloned().collect();
+            // Files kept over the bound while they were wanted go once they are not.
+            let evicted = state.evict(self.shared.options.max_bytes);
+            remove_evicted(&self.shared, evicted);
             let State { queue, wanted, .. } = &mut *state;
             queue.retain(|job| wanted.contains(&job.key));
             if !can_download {
@@ -665,6 +668,27 @@ async fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Removes files in the background.
+/// Removes evicted files in the background, under the publish lock: a file asked
+/// again and written meanwhile at the same path (recorded again) stays.
+fn remove_evicted(shared: &Arc<Shared>, paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    let shared = Arc::clone(shared);
+    shared.runtime.clone().spawn(async move {
+        let _publish = shared.publish.lock().await;
+        let gone: Vec<PathBuf> = {
+            let state = lock(&shared.state);
+            (paths.into_iter())
+                .filter(|path| !state.files.values().any(|entry| entry.path == *path))
+                .collect()
+        };
+        for path in gone {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    });
+}
+
 fn remove_files(runtime: &tokio::runtime::Handle, paths: Vec<PathBuf>) {
     if !paths.is_empty() {
         runtime.spawn_blocking(move || {
