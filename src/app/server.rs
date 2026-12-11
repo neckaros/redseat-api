@@ -1205,6 +1205,7 @@ async fn follow(
                 | MirrorEvent::LibraryStatus(_)
                 | MirrorEvent::EmbeddingProgress(_)
                 | MirrorEvent::PersonFollows(_)
+                | MirrorEvent::PersonQueue(_)
                 | MirrorEvent::Backup(_)
                 | MirrorEvent::BackupFile(_),
             ) => continue,

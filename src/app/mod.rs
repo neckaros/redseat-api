@@ -67,6 +67,10 @@ pub mod lookup;
 pub mod overview;
 #[cfg(feature = "mirror")]
 pub mod person;
+#[cfg(feature = "mirror")]
+pub mod person_follows;
+#[cfg(feature = "mirror")]
+pub mod person_queue;
 pub mod plugins;
 #[cfg(feature = "mirror")]
 mod reveal;

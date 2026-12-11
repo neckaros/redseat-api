@@ -35,7 +35,7 @@ use crate::types::media_progress::RsMediaProgress;
 use crate::types::media_rating::RsMediaRating;
 use crate::types::movie::{Movie, MovieForUpdate, MovieQuery};
 use crate::types::person::{PeopleQuery, Person, PersonForAdd, PersonForUpdate, PersonWithRoles};
-use crate::types::person_follow::PersonFollow;
+use crate::types::person_follow::{PersonFollow, PersonFollowMode, PersonQueued};
 use crate::types::plugin_convert_queue::PluginConvertQueueItem;
 use crate::types::request_processing::RsRequestProcessing;
 use crate::types::serie::{Serie, SerieForUpdate, SerieQuery};
@@ -1435,14 +1435,45 @@ impl LibraryApi {
             .await
     }
 
-    /// Follows the person (saved in the library) on a lookup plugin, a source id of
-    /// [`Self::search_person_medias_stream`]: the server checks it once a day and adds
-    /// what it finds new, tagged with them; what it finds now counts as seen. Following
-    /// again answers the same follow. The server tells its checks with
-    /// [`crate::events::ServerEvent::PersonFollows`].
-    pub async fn follow_person(&self, person_id: &str, plugin: &str) -> Result<PersonFollow> {
+    /// Follows the person (saved in the library) on a plugin: a source id of
+    /// [`Self::search_person_medias_stream`] in a library of photos, of the person's
+    /// titles search (Found Online) in a library of books, movies or shows. The server
+    /// checks it once a day: what it finds new is queued (`mode` `Queue`, see
+    /// [`Self::get_person_queue`]) or added at once (`Import`); what it finds now
+    /// counts as seen. Following again answers the same follow, in the mode asked. The
+    /// server tells its checks with [`crate::events::ServerEvent::PersonFollows`].
+    pub async fn follow_person(
+        &self,
+        person_id: &str,
+        plugin: &str,
+        mode: PersonFollowMode,
+    ) -> Result<PersonFollow> {
         self.client
-            .run(calls::follow_person(self.id(), person_id, plugin)?)
+            .run(calls::follow_person(self.id(), person_id, plugin, mode)?)
+            .await
+    }
+
+    /// The library's people import queue: what follows found, waiting for the user to
+    /// import or dismiss it, oldest found first. The server tells its changes with
+    /// [`crate::events::ServerEvent::PersonQueue`].
+    pub async fn get_person_queue(&self) -> Result<Vec<PersonQueued>> {
+        self.client.run(calls::get_person_queue(self.id())).await
+    }
+
+    /// Imports queued items, one after the other in the background: the items being
+    /// imported (those importing already left out). Each one is removed from the
+    /// queue once imported, or stays with why it failed.
+    pub async fn import_person_queued(&self, ids: &[String]) -> Result<Vec<PersonQueued>> {
+        self.client
+            .run(calls::person_queue(self.id(), "import", ids)?)
+            .await
+    }
+
+    /// Takes queued items out of the queue, but those being imported: the items
+    /// dismissed. They stay seen: no check queues them again.
+    pub async fn dismiss_person_queued(&self, ids: &[String]) -> Result<Vec<PersonQueued>> {
+        self.client
+            .run(calls::person_queue(self.id(), "dismiss", ids)?)
             .await
     }
 
@@ -1645,7 +1676,9 @@ pub mod calls {
     use crate::types::person::{
         PeopleQuery, Person, PersonForAdd, PersonForUpdate, PersonWithRoles,
     };
-    use crate::types::person_follow::{PersonFollow, PersonFollowForAdd};
+    use crate::types::person_follow::{
+        PersonFollow, PersonFollowForAdd, PersonFollowMode, PersonQueueIds, PersonQueued,
+    };
     use crate::types::plugin_convert_queue::PluginConvertQueueItem;
     use crate::types::request_processing::RsRequestProcessing;
     use crate::types::serie::{Serie, SerieForUpdate, SerieQuery};
@@ -2391,11 +2424,30 @@ pub mod calls {
         library: &str,
         person_id: &str,
         plugin: &str,
+        mode: PersonFollowMode,
     ) -> Result<Call<PersonFollow>> {
         let body = PersonFollowForAdd {
             plugin: plugin.to_owned(),
+            mode,
         };
         let path = item_path(library, "people", person_id, "/follows");
+        Ok(Call::json(with_json(Request::post(path), &body)?))
+    }
+
+    /// [`super::LibraryApi::get_person_queue`].
+    pub fn get_person_queue(library: &str) -> Call<Vec<PersonQueued>> {
+        Call::json(Request::get(library_path(library, "/people/queue")))
+    }
+
+    /// [`super::LibraryApi::import_person_queued`] (`action` `import`) and
+    /// [`super::LibraryApi::dismiss_person_queued`] (`dismiss`).
+    pub fn person_queue(
+        library: &str,
+        action: &str,
+        ids: &[String],
+    ) -> Result<Call<Vec<PersonQueued>>> {
+        let body = PersonQueueIds { ids: ids.to_vec() };
+        let path = library_path(library, &format!("/people/queue/{action}"));
         Ok(Call::json(with_json(Request::post(path), &body)?))
     }
 
@@ -4537,7 +4589,10 @@ mod tests {
 
         let follows = api.get_person_follows("p 1").await.unwrap();
         assert_eq!(follows[0].added, 2);
-        let followed = api.follow_person("p 1", "ig").await.unwrap();
+        let followed = api
+            .follow_person("p 1", "ig", PersonFollowMode::Queue)
+            .await
+            .unwrap();
         assert_eq!(followed.id, "f 1");
         api.unfollow_person("p 1", "f 1").await.unwrap();
 
@@ -4558,7 +4613,38 @@ mod tests {
         let Some(Body::Json(body)) = &sent[1].body else {
             panic!("a JSON body")
         };
-        assert_eq!(body, &serde_json::json!({"plugin": "ig"}));
+        assert_eq!(body, &serde_json::json!({"plugin": "ig", "mode": "queue"}));
+    }
+
+    #[tokio::test]
+    async fn lists_imports_and_dismisses_the_people_queue() {
+        let item = serde_json::json!({"id": "q1", "person": "p1", "follow": "f1",
+            "plugin": "ig", "key": "https://www.instagram.com/p/A/", "found": 1,
+            "content": {"type": "requests", "requests": [{"url": "https://www.instagram.com/p/A/"}]}});
+        let fake = FakeTransport::new(move |_| Ok(FakeTransport::json(serde_json::json!([item]))));
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+
+        let queue = api.get_person_queue().await.unwrap();
+        assert_eq!(queue[0].key, "https://www.instagram.com/p/A/");
+        let ids = vec!["q1".to_owned()];
+        api.import_person_queued(&ids).await.unwrap();
+        api.dismiss_person_queued(&ids).await.unwrap();
+
+        let sent = fake.requests();
+        assert_eq!(
+            sent.iter()
+                .map(|r| (r.method, r.path.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (Method::Get, "/libraries/lib%201/people/queue"),
+                (Method::Post, "/libraries/lib%201/people/queue/import"),
+                (Method::Post, "/libraries/lib%201/people/queue/dismiss"),
+            ]
+        );
+        let Some(Body::Json(body)) = &sent[2].body else {
+            panic!("a JSON body")
+        };
+        assert_eq!(body, &serde_json::json!({"ids": ["q1"]}));
     }
 
     #[tokio::test]
