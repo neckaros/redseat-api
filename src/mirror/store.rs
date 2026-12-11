@@ -270,6 +270,7 @@ pub type Written = BTreeMap<SyncKind, ItemIds>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThumbRecord {
     pub library: String,
+    /// Its key: a media's id, or an item image's key (`person.<id>`...).
     pub media: String,
     /// Bytes on disk.
     pub size: u64,
@@ -419,8 +420,18 @@ pub trait MirrorStore: crate::transport::MaybeSend {
 
     /// A cached thumbnail, marked as just used.
     async fn thumb(&self, library: &str, media: &str) -> Result<Option<ThumbRecord>>;
+    /// The cached thumbnails of a library among `medias` (keys), in any order; with
+    /// `used`, marked as just used. One query, for a page of a grid.
+    async fn thumbs(
+        &self,
+        library: &str,
+        medias: Vec<String>,
+        used: bool,
+    ) -> Result<Vec<ThumbRecord>>;
     async fn put_thumb(&self, record: ThumbRecord) -> Result<()>;
     async fn remove_thumbs(&self, library: &str, medias: Vec<String>) -> Result<()>;
+    /// Removes the record of every cached thumbnail.
+    async fn clear_thumbs(&self) -> Result<()>;
     /// The total size of the cached thumbnails.
     async fn thumbs_size(&self) -> Result<u64>;
     /// The least recently used thumbnails to remove so the total fits in `limit`.

@@ -1,8 +1,8 @@
 [package]
 name = "redseat-api"
-version = "0.37.0"
+version = "0.38.0"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.98"
 description = "Rust client for Redseat media servers"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/neckaros/redseat-api"
@@ -31,6 +31,17 @@ sqlite = ["mirror", "dep:rusqlite"]
 # dependency. With `mirror`, also a server through its local copy (`ServerCopy`: the
 # connection, libraries, a library's count and sync, changes by kind).
 app = []
+# Photos (native only, nothing on wasm): a decoder shared by the apps (bytes to RGBA or
+# BGRA pixels: EXIF orientation, Display P3 turned to sRGB, scaled down, JPEG encoding)
+# and, with `mirror`, `FullPhotos`, the full-size photo cache on disk.
+photos = ["app", "dep:image", "dep:fast_image_resize", "dep:rayon"]
+# HEIC photos in the decoder (pure Rust).
+heic = ["photos", "dep:heic-rs"]
+# AVIF photos in the decoder (pure Rust, on rav1d). `avif-decode` needs Rust 1.98.
+avif = ["photos", "dep:avif-decode", "dep:bytemuck"]
+# The OS credential store as a `TokenStore` (`app::KeyringTokenStore`, native only):
+# Windows Credential Manager, the Keychain. On Linux the app picks `keyring`'s backend.
+keyring = ["app", "dep:keyring"]
 
 [dependencies]
 # Shared with the server, so client and server compile against the same types and crypto.
@@ -59,6 +70,24 @@ getrandom = { version = "0.3.4", optional = true }
 webbrowser = { version = "1.0", optional = true }
 # The version Expo's Exact host links (one SQLite per build): change it when Exact's changes.
 rusqlite = { version = "0.41", features = ["bundled"], optional = true }
+# Feature `photos` (the versions GPUI uses, so an app builds one copy). JPEG is decoded
+# and encoded (the cache's displayable copies).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"], optional = true }
+# Scaling huge photos down (SIMD, on rayon's threads).
+fast_image_resize = { version = "6.1", features = ["rayon"], optional = true }
+# The Display P3 to sRGB pass, by row bands.
+rayon = { version = "1", optional = true }
+heic-rs = { version = "0.1.5", optional = true }
+avif-decode = { version = "3", default-features = false, optional = true }
+bytemuck = { version = "1", optional = true }
+# Feature `keyring`, with the OS's own store below (the version both apps use).
+keyring = { version = "3", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"], optional = true }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+keyring = { version = "3", features = ["apple-native"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 futures-timer = { version = "3.0.3", features = ["wasm-bindgen"], optional = true }

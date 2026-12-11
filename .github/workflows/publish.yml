@@ -23,6 +23,9 @@ jobs:
           components: clippy, rustfmt
       - name: Cache build
         uses: Swatinem/rust-cache@v2
+      # `avif` (avif-decode → rav1d) assembles its decoder with nasm.
+      - name: Install nasm
+        run: sudo apt-get update && sudo apt-get install -y nasm
       - name: Check formatting
         run: cargo fmt --check
       - name: Test all features
