@@ -56,6 +56,28 @@ struct State {
     changing: HashSet<String>,
     /// What checks added since [`PersonFollows::take_added`] last asked.
     added: usize,
+    /// Counts the events and reads applied: what an answer is older than.
+    seq: u64,
+    /// The `seq` of each source's last event.
+    touched: HashMap<String, u64>,
+    /// The `seq` of the last read.
+    read_at: u64,
+}
+
+impl State {
+    /// Applies the server's answer to a change of `source`'s follow asked at `asked`
+    /// (its follow, or none): unless an event about it, or a read, came since, which
+    /// says newer.
+    fn answered(&mut self, asked: u64, source: &str, follow: Option<PersonFollow>) {
+        let changed = self.touched.get(source).is_some_and(|seq| *seq > asked);
+        if changed || self.read_at > asked {
+            return;
+        }
+        match follow {
+            Some(follow) => self.follows.insert(source.to_owned(), follow),
+            None => self.follows.remove(source),
+        };
+    }
 }
 
 impl Drop for Shared {
@@ -115,7 +137,10 @@ impl PersonFollows {
         let Some(change) = self.start_change(source) else {
             return Ok(());
         };
-        let follow = lock(&self.shared.state).follows.get(source).cloned();
+        let (follow, asked) = {
+            let state = lock(&self.shared.state);
+            (state.follows.get(source).cloned(), state.seq)
+        };
         self.shared.tell();
         let person = &self.shared.person;
         let changed = match self.shared.api() {
@@ -126,17 +151,8 @@ impl PersonFollows {
             },
             Err(error) => Err(error),
         };
-        {
-            let mut state = lock(&self.shared.state);
-            match &changed {
-                Ok(Some(follow)) => {
-                    state.follows.insert(source.to_owned(), follow.clone());
-                }
-                Ok(None) => {
-                    state.follows.remove(source);
-                }
-                Err(_) => {}
-            }
+        if let Ok(answer) = &changed {
+            lock(&self.shared.state).answered(asked, source, answer.clone());
         }
         // Told once the change ends.
         drop(change);
@@ -207,9 +223,13 @@ impl Shared {
             return;
         };
         if let Ok(follows) = api.get_person_follows(&self.person).await {
-            lock(&self.state).follows = (follows.into_iter())
+            let mut state = lock(&self.state);
+            state.seq += 1;
+            state.read_at = state.seq;
+            state.follows = (follows.into_iter())
                 .map(|follow| (follow.plugin.clone(), follow))
                 .collect();
+            drop(state);
             self.tell();
         }
     }
@@ -227,11 +247,13 @@ impl Shared {
 /// Applies a `person_follows` event: the person's follows as it says, and what its
 /// checks added.
 fn apply(state: &mut State, person: &str, message: PersonFollowsMessage) {
+    state.seq += 1;
     for change in message.follows {
         let follow = change.follow;
         if follow.person != person {
             continue;
         }
+        state.touched.insert(follow.plugin.clone(), state.seq);
         state.added += change.added.len();
         match change.action {
             ElementAction::Deleted => {
@@ -252,6 +274,37 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use crate::types::person_follow::PersonFollowWithAction;
+
+    #[test]
+    fn a_change_s_answer_leaves_what_events_said_since() {
+        let follow = |mode| PersonFollow {
+            id: "f1".into(),
+            person: "p1".into(),
+            plugin: "ig".into(),
+            mode,
+            ..Default::default()
+        };
+        let event = |action, follow| PersonFollowsMessage {
+            library: "lib".into(),
+            follows: vec![PersonFollowWithAction {
+                action,
+                follow,
+                added: vec![],
+            }],
+        };
+        let mut state = State::default();
+        // Answered with no event meanwhile: the answer.
+        let asked = state.seq;
+        state.answered(asked, "ig", Some(follow(PersonFollowMode::Queue)));
+        assert_eq!(state.follows["ig"].mode, PersonFollowMode::Queue);
+
+        // Another app stopped it before this answer came: stopped.
+        let asked = state.seq;
+        let stopped = event(ElementAction::Deleted, follow(PersonFollowMode::Queue));
+        apply(&mut state, "p1", stopped);
+        state.answered(asked, "ig", Some(follow(PersonFollowMode::Import)));
+        assert!(!state.follows.contains_key("ig"));
+    }
 
     #[test]
     fn applies_the_events_of_the_person() {
