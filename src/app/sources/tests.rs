@@ -1172,6 +1172,98 @@ fn a_persons_post_shows_its_day_caption_and_picture() {
         result.previews().is_empty(),
         "an album is not previewed whole"
     );
+    assert!(result.album(), "its files are: album_previews");
+}
+
+#[tokio::test]
+async fn an_album_s_pictures_and_videos_are_previewed_each() {
+    use std::sync::{Arc, Mutex};
+
+    use rs_plugin_common_interfaces::RsFileType;
+    use rs_plugin_common_interfaces::request::RsRequestStatus;
+
+    use super::album_previews;
+    use crate::client::{ClientOptions, RedseatClient};
+    use crate::cloud::ServerToken;
+    use crate::library::LibraryApi;
+    use crate::test_support::FakeTransport;
+    use crate::transport::Body;
+
+    let asked = Arc::new(Mutex::new(0));
+    let fake = FakeTransport::new({
+        let asked = Arc::clone(&asked);
+        move |request| {
+            let Some(Body::Json(body)) = &request.body else {
+                panic!("a JSON body");
+            };
+            assert_eq!(request.path, "/libraries/lib/plugins/requests/process");
+            *asked.lock().unwrap() += 1;
+            // The album resolves to its files, as any source of several does.
+            let mut sent: RsRequest = serde_json::from_value(body.clone()).unwrap();
+            sent.status = RsRequestStatus::NeedFileSelection;
+            sent.files = Some(vec![
+                file("a_0.jpg", 0),
+                file("a_1.mp4", 0),
+                file("notes.txt", 0),
+            ]);
+            Ok(FakeTransport::json(serde_json::to_value(&sent).unwrap()))
+        }
+    });
+    let client = RedseatClient::new(ClientOptions::new(Arc::clone(&fake) as _));
+    client.set_token(ServerToken {
+        token: "t".into(),
+        expires: i64::MAX,
+    });
+    let library = serde_json::from_value(serde_json::json!({
+        "id": "lib", "name": "Photos", "source": "PathProvider", "type": "photos"
+    }))
+    .unwrap();
+    let api = LibraryApi::new(client, library);
+    let album = RsRequest {
+        url: "https://www.instagram.com/p/A1/".into(),
+        kind: Some(RsFileType::Album),
+        thumbnail_url: Some("https://cdn.example.com/a1_320.jpg".into()),
+        ..Default::default()
+    };
+
+    let previews = album_previews(&api, album.clone()).await.unwrap();
+    let shown: Vec<(&str, PreviewKind, Option<&str>, Option<&str>)> = (previews.iter())
+        .map(|p| {
+            (
+                p.name.as_str(),
+                p.kind,
+                p.request.selected_file.as_deref(),
+                p.request.thumbnail_url.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("a_0.jpg", PreviewKind::Image, Some("a_0.jpg"), None),
+            (
+                "a_1.mp4",
+                PreviewKind::Video,
+                Some("a_1.mp4"),
+                Some("https://cdn.example.com/a1_320.jpg")
+            ),
+        ],
+        "each picture and video, chosen by its file, the album's picture a video's stand-in"
+    );
+    assert_ne!(previews[0].id, previews[1].id);
+    assert_eq!(
+        previews[0].request.url, album.url,
+        "loaded through the album's link"
+    );
+    assert_eq!(*asked.lock().unwrap(), 1);
+
+    // Files its source listed already: nothing is asked.
+    let listed = RsRequest {
+        files: Some(vec![file("b_0.jpg", 0), file("b_1.jpg", 0)]),
+        ..album
+    };
+    assert_eq!(album_previews(&api, listed).await.unwrap().len(), 2);
+    assert_eq!(*asked.lock().unwrap(), 1);
 }
 
 #[tokio::test]
