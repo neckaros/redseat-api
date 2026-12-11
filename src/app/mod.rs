@@ -71,6 +71,8 @@ pub mod person;
 pub mod person_follows;
 #[cfg(feature = "mirror")]
 pub mod person_queue;
+#[cfg(all(feature = "photos", not(target_arch = "wasm32")))]
+pub mod photos;
 pub mod plugins;
 #[cfg(feature = "mirror")]
 mod reveal;
