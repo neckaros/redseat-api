@@ -13,7 +13,7 @@
 //! - Reads: [`Mirror::medias`], [`Mirror::medias_at`], [`Mirror::count_medias`],
 //!   [`Mirror::media`], [`Mirror::tags`]..., one item by id ([`Mirror::person`]...),
 //!   what a media is linked to ([`Mirror::related`]), and [`Mirror::thumb`], from the
-//!   disk cache.
+//!   disk cache (its file: [`Mirror::thumb_file`], [`Mirror::cached_thumb_files`]).
 //! - [`Mirror::subscribe`]: what changed, and the sync progress.
 //! - [`Mirror::queue`]: the user's changes ([`Action`]: deletions, tags, people, series,
 //!   names, ratings, what was watched), in the copy at once, sent to the server when it
@@ -396,6 +396,13 @@ impl Mirror {
         } = parts;
         let libraries = store.libraries().await?;
         let actions = store.actions().await?;
+        // A cache holding no bytes is emptied whole: files no record describes (an
+        // older mirror's, named without their version, whose records a migration
+        // forgot; a lost database's) are never left to fill the disk.
+        if store.thumbs_size().await? == 0 {
+            thumbs.clear().await;
+            store.clear_thumbs().await?;
+        }
         let (events, _) = broadcast::channel(1024);
         let statuses = libraries
             .iter()
@@ -826,6 +833,50 @@ impl Mirror {
             Some(key) if encrypted => decrypt_media_data(&key, media, &data),
             _ => Ok(data),
         }
+    }
+
+    /// The file of a media's thumbnail, as [`Self::thumb`] gets it (from the disk cache,
+    /// or fetched and cached), without reading it: for an app that shows images by
+    /// path. A new thumbnail on the server (its `thumbv`) is a new file and the older
+    /// one is removed, so an app that keys images by path sees the change. A file can
+    /// go later (the cache's size limit, a newer version, [`Self::clear_thumbs`]): ask
+    /// again when one fails to open.
+    ///
+    /// `None` when no file can stand for it: in an encrypted library (its thumbnails
+    /// stay encrypted on disk: use [`Self::thumb`]), with a [`ThumbStore`] without
+    /// files ([`ThumbStore::has_paths`]), or when it could not be stored.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn thumb_file(&self, library: &str, media: &Media) -> Result<Option<PathBuf>> {
+        if self.inner.library(library).is_some_and(|l| l.is_crypted()) {
+            return Ok(None);
+        }
+        self.inner.thumb_file(library, media).await
+    }
+
+    /// The files of the thumbnails of `medias` already cached at their current
+    /// version, in the order of `medias`, without fetching any: a grid's page at once,
+    /// in one store query. A missing or outdated one is `None` (fetch it with
+    /// [`Self::thumb_file`]), and so is every one in an encrypted library.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn cached_thumb_files(
+        &self,
+        library: &str,
+        medias: &[Media],
+    ) -> Result<Vec<Option<PathBuf>>> {
+        if self.inner.library(library).is_some_and(|l| l.is_crypted()) {
+            return Ok(vec![None; medias.len()]);
+        }
+        self.inner.cached_thumb_files(library, medias).await
+    }
+
+    /// Removes every cached thumbnail and image (files and records) of this open
+    /// mirror, as when the user signs out. One being fetched meanwhile is stored once
+    /// it arrives.
+    pub async fn clear_thumbs(&self) -> Result<()> {
+        let thumbs = &self.inner.thumbs;
+        let _publishing = thumbs.publish_all().await;
+        thumbs.clear().await;
+        self.inner.store.clear_thumbs().await
     }
 
     /// A small image of a person (their portrait), a series, a movie or a book (its

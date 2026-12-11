@@ -114,6 +114,12 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE ratings (library TEXT NOT NULL, id TEXT NOT NULL, name TEXT,
         modified INTEGER NOT NULL, gen INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (library, id));
     ",
+    // 5: thumbnail files named by their version (`<key>-<version>`): the records of the
+    // older files, named by key alone, are forgotten. The mirror empties a cache without
+    // records when it opens (`Mirror::with_parts`): those files go with it.
+    "
+    DELETE FROM thumbs;
+    ",
 ];
 
 const MEDIA_LINK_TABLES: [&str; 5] = [
@@ -1381,6 +1387,43 @@ impl MirrorStore for SqliteStore {
         .await
     }
 
+    async fn thumbs(
+        &self,
+        library: &str,
+        medias: Vec<String>,
+        used: bool,
+    ) -> Result<Vec<ThumbRecord>> {
+        if medias.is_empty() {
+            return Ok(Vec::new());
+        }
+        let library = library.to_owned();
+        self.write(move |tx| {
+            let mut records = Vec::with_capacity(medias.len());
+            // Well under SQLite's limit on bound values.
+            for chunk in medias.chunks(500) {
+                let marks = vec!["?"; chunk.len()].join(",");
+                let values = || std::iter::once(&library).chain(chunk);
+                if used {
+                    let sql = format!(
+                        "UPDATE thumbs SET accessed = {} WHERE library = ? AND media IN ({marks})",
+                        now_ms()
+                    );
+                    tx.prepare(&sql)?.execute(params_from_iter(values()))?;
+                }
+                let sql = format!(
+                    "SELECT library, media, size, version FROM thumbs                      WHERE library = ? AND media IN ({marks})"
+                );
+                let mut statement = tx.prepare(&sql)?;
+                let rows = statement.query_map(params_from_iter(values()), thumb_record)?;
+                for record in rows {
+                    records.push(record?);
+                }
+            }
+            Ok(records)
+        })
+        .await
+    }
+
     async fn put_thumb(&self, record: ThumbRecord) -> Result<()> {
         self.write(move |tx| {
             if !library_stored(tx, &record.library)? {
@@ -1413,6 +1456,11 @@ impl MirrorStore for SqliteStore {
             Ok(())
         })
         .await
+    }
+
+    async fn clear_thumbs(&self) -> Result<()> {
+        self.write(|tx| tx.execute("DELETE FROM thumbs", []).map(|_| ()))
+            .await
     }
 
     async fn thumbs_size(&self) -> Result<u64> {

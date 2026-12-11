@@ -2,11 +2,14 @@
 //! `syncLibraryContent`, `runLibraryMediaSync`, `syncDeletedItems` (`sync.ts`) and
 //! `process*Events` (`sse-sync.ts`).
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::store::{
     Changes, ItemIds, Removal, SyncKind, SyncState, ThumbRecord, TitleRating, Written,
 };
+use super::thumbs::stored_name;
 use super::{Inner, LibrarySyncState, MirrorEvent, OVERLAP_MS, PAGE_SIZE, SyncProgress};
 use crate::client::now_ms;
 use crate::error::{Error, Result};
@@ -307,8 +310,11 @@ impl Inner {
         if medias.is_empty() {
             return Ok(());
         }
-        for media in &medias {
-            self.thumbs.remove(library, media).await;
+        let records = (self.store.thumbs(library, medias.clone(), false)).await?;
+        for record in &records {
+            (self.thumbs)
+                .remove(library, &record.media, &record.version)
+                .await;
         }
         self.store.remove_thumbs(library, medias).await
     }
@@ -746,9 +752,103 @@ impl Inner {
         .await
     }
 
+    /// The file of a media's thumbnail as stored on the server: from the disk cache,
+    /// or fetched and cached. `None` when it could not be stored, or the thumbnail
+    /// store has no files.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) async fn thumb_file(
+        self: &Arc<Self>,
+        library: &str,
+        media: &Media,
+    ) -> Result<Option<PathBuf>> {
+        if !self.thumbs.has_paths() {
+            return Ok(None);
+        }
+        let (key, version) = (media.id.as_str(), thumb_version(media));
+        if let Some(path) = self.cached_file(library, key, &version).await? {
+            return Ok(Some(path));
+        }
+        let fetching = self.thumbs.fetch_lock(library, key);
+        let _fetching = fetching.lock().await;
+        // Another caller may have fetched it meanwhile.
+        if let Some(path) = self.cached_file(library, key, &version).await? {
+            return Ok(Some(path));
+        }
+        let fetch = |api: LibraryApi| async move { api.get_thumb_raw(key).await };
+        let (_, stored) = (self.fetch_image(library, key, version.clone(), fetch)).await?;
+        if !stored {
+            return Ok(None);
+        }
+        // Gone already when the cache's limit is smaller than it.
+        Ok(self.thumbs.path(library, key, &version).await)
+    }
+
+    /// The files of the thumbnails of `medias` cached at their current version, in
+    /// order, without fetching any: one store query for all of them.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) async fn cached_thumb_files(
+        &self,
+        library: &str,
+        medias: &[Media],
+    ) -> Result<Vec<Option<PathBuf>>> {
+        let mut files = vec![None; medias.len()];
+        if medias.is_empty() || !self.thumbs.has_paths() {
+            return Ok(files);
+        }
+        let ids = medias.iter().map(|media| media.id.clone()).collect();
+        let records: std::collections::HashMap<String, String> =
+            (self.store.thumbs(library, ids, true).await?.into_iter())
+                .map(|record| (record.media, record.version))
+                .collect();
+        let current: Vec<(usize, String)> = (medias.iter().enumerate())
+            .map(|(index, media)| (index, thumb_version(media)))
+            .filter(|(index, version)| records.get(&medias[*index].id) == Some(version))
+            .collect();
+        let thumbs: Vec<(&str, &str)> = (current.iter())
+            .map(|(index, version)| (medias[*index].id.as_str(), version.as_str()))
+            .collect();
+        let paths = self.thumbs.paths(library, &thumbs).await;
+        for ((index, _), path) in current.iter().zip(paths) {
+            files[*index] = path;
+        }
+        Ok(files)
+    }
+
+    /// The file of the image of `key` cached at `version`, when it is there.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn cached_file(
+        &self,
+        library: &str,
+        key: &str,
+        version: &str,
+    ) -> Result<Option<PathBuf>> {
+        match self.store.thumb(library, key).await? {
+            Some(record) if record.version == version => {
+                Ok(self.thumbs.path(library, key, version).await)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The bytes of the image of `key` cached at `version`, when they are there.
+    async fn cached_bytes(
+        &self,
+        library: &str,
+        key: &str,
+        version: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        match self.store.thumb(library, key).await? {
+            Some(record) if record.version == version => {
+                Ok(self.thumbs.read(library, key, version).await)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// An image cached with the thumbnails under `key` (a media's id, or a key of
     /// [`super::ItemImage`]): from the disk when its record has `version`, or else
-    /// fetched with `fetch` and cached, within the cache's size limit.
+    /// fetched with `fetch` and cached, within the cache's size limit. Two callers
+    /// asking for the same one at once download it once.
     pub(super) async fn cached_image<F, Fut>(
         self: &Arc<Self>,
         library: &str,
@@ -760,57 +860,112 @@ impl Inner {
         F: FnOnce(LibraryApi) -> Fut,
         Fut: std::future::Future<Output = Result<Vec<u8>>>,
     {
-        if let Some(record) = self.store.thumb(library, key).await?
-            && record.version == version
-            && let Some(data) = self.thumbs.read(library, key).await
-        {
+        if let Some(data) = self.cached_bytes(library, key, &version).await? {
             return Ok(data);
         }
+        let fetching = self.thumbs.fetch_lock(library, key);
+        let _fetching = fetching.lock().await;
+        // Another caller may have fetched it meanwhile.
+        if let Some(data) = self.cached_bytes(library, key, &version).await? {
+            return Ok(data);
+        }
+        Ok(self.fetch_image(library, key, version, fetch).await?.0)
+    }
+
+    /// Fetches an image with `fetch` and caches it, within the cache's size limit: its
+    /// bytes, and whether they were stored.
+    async fn fetch_image<F, Fut>(
+        &self,
+        library: &str,
+        key: &str,
+        version: String,
+        fetch: F,
+    ) -> Result<(Vec<u8>, bool)>
+    where
+        F: FnOnce(LibraryApi) -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<u8>>>,
+    {
         let api = self.api(library).ok_or_else(super::not_connected)?;
         let data = fetch(api).await?;
         // A thumbnail that cannot be cached (its file is locked, the disk is full...)
         // is still shown; its record keeps describing what is on disk, and the next
         // read downloads it again.
-        if self
-            .publish_thumb(library, key, version, &data)
-            .await
-            .is_ok()
-        {
+        let stored = (self.publish_thumb(library, key, version, &data).await).is_ok();
+        if stored {
             self.evict_thumbs().await?;
         }
-        Ok(data)
+        Ok((data, stored))
     }
 
-    /// Stores a downloaded thumbnail and its version record as one step per media.
-    /// Two downloads of different versions can finish in any order; without the lock,
-    /// one's file and the other's record could end up together, and old bytes would
-    /// pass for the current version. With it, the last publication wins whole: if that
-    /// is the older version, the next read of the current one sees the mismatch and
-    /// downloads again.
+    /// Stores a downloaded thumbnail and its version record as one step per media,
+    /// then removes the file of the version it replaces (its name differs: see
+    /// [`stored_name`]). Two downloads of different versions can finish in any order;
+    /// without the lock, one's file and the other's record could end up together, and
+    /// old bytes would pass for the current version. With it, the last publication wins
+    /// whole: if that is the older version, the next read of the current one sees the
+    /// mismatch and downloads again.
     pub(super) async fn publish_thumb(
         &self,
         library: &str,
-        media: &str,
+        key: &str,
         version: String,
         data: &[u8],
     ) -> Result<()> {
-        let _publishing = self.thumbs.publish_lock(library, media).lock().await;
-        self.thumbs.write(library, media, data).await?;
-        self.store
+        let _publishing = self.thumbs.publish_lock(library, key).lock().await;
+        let previous = (self
+            .store
+            .thumbs(library, vec![key.to_owned()], false)
+            .await?)
+            .pop()
+            .map(|record| record.version);
+        // Whether this file is another one than the previous version's.
+        let new_file = (previous.as_ref())
+            .is_none_or(|old| stored_name(key, old) != stored_name(key, &version));
+        self.thumbs.write(library, key, &version, data).await?;
+        let recorded = self
+            .store
             .put_thumb(ThumbRecord {
                 library: library.to_owned(),
-                media: media.to_owned(),
+                media: key.to_owned(),
                 size: data.len() as u64,
-                version,
+                version: version.clone(),
             })
-            .await
+            .await;
+        match recorded {
+            Ok(()) => {
+                if new_file && let Some(old) = previous {
+                    self.thumbs.remove(library, key, &old).await;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                // No record describes it: it would stay forever. The previous record
+                // still describes the previous file.
+                if new_file {
+                    self.thumbs.remove(library, key, &version).await;
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Removes the least recently used thumbnails past the size limit.
     async fn evict_thumbs(&self) -> Result<()> {
         let over = self.store.thumbs_over(self.options.thumbs_limit).await?;
         for record in over {
-            self.thumbs.remove(&record.library, &record.media).await;
+            let _publishing = (self.thumbs.publish_lock(&record.library, &record.media))
+                .lock()
+                .await;
+            // Published again meanwhile: another version, with its own file, kept.
+            let current = (self.store)
+                .thumbs(&record.library, vec![record.media.clone()], false)
+                .await?;
+            if current.first().map(|current| &current.version) != Some(&record.version) {
+                continue;
+            }
+            (self.thumbs)
+                .remove(&record.library, &record.media, &record.version)
+                .await;
             self.store
                 .remove_thumbs(&record.library, vec![record.media])
                 .await?;
@@ -830,9 +985,8 @@ impl Inner {
             if media.iv.is_none() {
                 continue;
             }
-            if let Some(record) = self.store.thumb(library, &media.id).await?
-                && record.version == thumb_version(&media)
-                && let Some(data) = self.thumbs.read(library, &media.id).await
+            if let Some(data) =
+                (self.cached_bytes(library, &media.id, &thumb_version(&media))).await?
             {
                 return Ok(Some((media, data)));
             }

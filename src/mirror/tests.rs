@@ -1739,9 +1739,29 @@ async fn a_thumbnail_record_always_describes_the_stored_bytes() {
         publication.await.unwrap().unwrap();
     }
     let record = inner.store.thumb("lib", "m1").await.unwrap().unwrap();
-    let data = inner.thumbs.read("lib", "m1").await.unwrap();
+    let data = inner
+        .thumbs
+        .read("lib", "m1", &record.version)
+        .await
+        .unwrap();
     assert_eq!(data, record.version.repeat(4096).into_bytes());
     assert_eq!(record.size, data.len() as u64);
+    // The other version's file went with its record.
+    let folder = setup.path.parent().unwrap().join("thumbs").join("lib");
+    assert_eq!(files_in(&folder), [format!("m1-{}", record.version)]);
+}
+
+/// The names of the files in a folder, sorted.
+fn files_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .map(|entries| {
+            (entries.flatten())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
 }
 
 fn many_series(count: usize) -> Vec<Value> {
@@ -2087,8 +2107,8 @@ async fn evicts_the_least_recently_used_thumbnails() {
     assert_eq!(mirror.thumb(lib(), &m3).await.unwrap(), vec![3u8; 10]);
     assert_eq!(mirror.thumbs_size().await.unwrap(), 20);
     let thumbs = setup.path.parent().unwrap().join("thumbs").join("lib");
-    assert!(thumbs.join("m1").exists());
-    assert!(!thumbs.join("m2").exists());
+    assert!(thumbs.join("m1-0_10").exists());
+    assert!(!thumbs.join("m2-0_10").exists());
     assert_eq!(mirror.thumb(lib(), &m2).await.unwrap(), vec![2u8; 10]);
     assert_eq!(thumb_requests(), 4);
 
@@ -2203,7 +2223,7 @@ async fn eviction_skips_the_empty_entries_of_items_without_an_image() {
     // It freed nothing: m1 went instead, and the cache fits.
     assert_eq!(mirror.thumbs_size().await.unwrap(), 20);
     let thumbs = setup.path.parent().unwrap().join("thumbs").join("lib");
-    assert!(!thumbs.join("m1").exists());
+    assert!(!thumbs.join("m1-0_10").exists());
     // And it still answers without asking.
     let asked = image_requests();
     assert_eq!(
@@ -2245,8 +2265,18 @@ async fn keeps_encrypted_thumbnails_encrypted_and_decrypts_them_on_read() {
     mirror.set_passphrase(lib(), "secret").await.unwrap();
     assert!(mirror.library_api(lib()).unwrap().has_passphrase());
     assert_eq!(mirror.thumb(lib(), &e1).await.unwrap(), plain);
-    let on_disk = std::fs::read(setup.path.parent().unwrap().join("thumbs/lib/e1")).unwrap();
+    let name = format!("thumbs/lib/e1-0_{}", encrypted.len());
+    let on_disk = std::fs::read(setup.path.parent().unwrap().join(name)).unwrap();
     assert_eq!(on_disk, encrypted);
+    // Its file holds the encrypted bytes: no path for it.
+    assert_eq!(mirror.thumb_file(lib(), &e1).await.unwrap(), None);
+    assert_eq!(
+        mirror
+            .cached_thumb_files(lib(), std::slice::from_ref(&e1))
+            .await
+            .unwrap(),
+        [None]
+    );
 
     // Offline, the passphrase is checked on the cached thumbnail.
     mirror.disconnect();
@@ -2317,6 +2347,184 @@ async fn prefetches_thumbnails_of_the_priority_library() {
     );
 }
 
+fn image_requests(fake: &FakeServer) -> usize {
+    (fake.requests().iter())
+        .filter(|r| r.path.ends_with("/image"))
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_thumbnail_version_is_a_new_file_and_the_old_one_goes() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let m1 = mirror.media(lib(), "m1").await.unwrap().unwrap().item;
+
+    // Asked at once by several callers: downloaded once.
+    let asked = (0..8).map(|_| mirror.thumb_file(lib(), &m1));
+    let files = futures_util::future::join_all(asked).await;
+    let first = files[0].as_ref().unwrap().clone().unwrap();
+    assert!(
+        files
+            .iter()
+            .all(|f| f.as_ref().unwrap().as_ref() == Some(&first))
+    );
+    assert_eq!(image_requests(&setup.fake), 1);
+    assert!(first.ends_with("thumbs/lib/m1-0_10"), "{first:?}");
+    assert_eq!(std::fs::read(&first).unwrap(), vec![1u8; 10]);
+    // From the cache now, bytes too.
+    assert_eq!(
+        mirror.thumb_file(lib(), &m1).await.unwrap(),
+        Some(first.clone())
+    );
+    assert_eq!(mirror.thumb(lib(), &m1).await.unwrap(), vec![1u8; 10]);
+    assert_eq!(image_requests(&setup.fake), 1);
+
+    // A new thumbnail: a new file, the older one removed.
+    let mut changed = m1.clone();
+    changed.thumbv = Some(2);
+    let second = mirror.thumb_file(lib(), &changed).await.unwrap().unwrap();
+    assert_eq!(image_requests(&setup.fake), 2);
+    assert!(second.ends_with("thumbs/lib/m1-2_10"), "{second:?}");
+    assert!(second.exists());
+    assert!(!first.exists());
+    assert_eq!(mirror.thumb(lib(), &changed).await.unwrap(), vec![1u8; 10]);
+    assert_eq!(image_requests(&setup.fake), 2);
+    assert_eq!(mirror.thumbs_size().await.unwrap(), 10);
+
+    // A file removed behind the mirror's back is fetched again.
+    std::fs::remove_file(&second).unwrap();
+    assert_eq!(
+        mirror
+            .cached_thumb_files(lib(), std::slice::from_ref(&changed))
+            .await
+            .unwrap(),
+        [None]
+    );
+    let again = mirror.thumb_file(lib(), &changed).await.unwrap();
+    assert_eq!(again, Some(second));
+    assert_eq!(image_requests(&setup.fake), 3);
+}
+
+#[tokio::test]
+async fn cached_thumb_files_reads_a_page_without_fetching() {
+    let setup = setup(vec![sample_library("lib")], |o| o.thumbs_limit = 25).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let media = async |id: &str| mirror.media(lib(), id).await.unwrap().unwrap().item;
+    let (m1, m2, m3) = (media("m1").await, media("m2").await, media("m3").await);
+
+    mirror.thumb(lib(), &m1).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let p2 = mirror.thumb_file(lib(), &m2).await.unwrap().unwrap();
+    let p1 = p2.with_file_name("m1-0_10");
+    let mut stale = m2.clone();
+    stale.thumbv = Some(5);
+    let page = [m1.clone(), stale, m3.clone(), m2.clone()];
+    assert_eq!(
+        mirror.cached_thumb_files(lib(), &page).await.unwrap(),
+        [Some(p1.clone()), None, None, Some(p2.clone())]
+    );
+    assert_eq!(mirror.cached_thumb_files(lib(), &[]).await.unwrap(), []);
+    // Nothing fetched.
+    assert_eq!(image_requests(&setup.fake), 2);
+
+    // A read marks them used: m1, read last, stays past the limit; m2 goes.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    mirror
+        .cached_thumb_files(lib(), std::slice::from_ref(&m1))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    mirror.thumb(lib(), &m3).await.unwrap();
+    assert!(p1.exists());
+    assert!(!p2.exists());
+    assert_eq!(
+        mirror.cached_thumb_files(lib(), &[m2, m1]).await.unwrap(),
+        [None, Some(p1)]
+    );
+}
+
+#[tokio::test]
+async fn clears_the_thumbnails_of_an_open_mirror() {
+    let mut library = sample_library("lib");
+    library.thumbs.insert("person.alice".into(), vec![7u8; 5]);
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let m1 = mirror.media(lib(), "m1").await.unwrap().unwrap().item;
+    let alice = mirror.person(lib(), "alice").await.unwrap().unwrap();
+    let file = mirror.thumb_file(lib(), &m1).await.unwrap().unwrap();
+    (mirror.item_image(lib(), ItemImage::Person(&alice)))
+        .await
+        .unwrap();
+    assert_eq!(mirror.thumbs_size().await.unwrap(), 15);
+
+    mirror.clear_thumbs().await.unwrap();
+    assert_eq!(mirror.thumbs_size().await.unwrap(), 0);
+    assert!(!file.exists());
+    assert_eq!(
+        files_in(&setup.path.parent().unwrap().join("thumbs/lib")),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        mirror
+            .cached_thumb_files(lib(), std::slice::from_ref(&m1))
+            .await
+            .unwrap(),
+        [None]
+    );
+    // Asked again, fetched again.
+    assert_eq!(mirror.thumb_file(lib(), &m1).await.unwrap(), Some(file));
+    assert_eq!(
+        (mirror.item_image(lib(), ItemImage::Person(&alice)))
+            .await
+            .unwrap(),
+        Some(vec![7u8; 5])
+    );
+    assert_eq!(image_requests(&setup.fake), 4);
+}
+
+#[tokio::test]
+async fn removes_the_unversioned_thumbnails_of_an_older_mirror_at_open() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    setup.mirror.connect(server_api(setup.fake.clone()));
+    synced(&setup.mirror, "lib", None).await;
+    let m1 = setup.mirror.media(lib(), "m1").await.unwrap().unwrap().item;
+    setup.mirror.thumb(lib(), &m1).await.unwrap();
+    let Setup {
+        _dir,
+        path,
+        fake,
+        mirror,
+    } = setup;
+    mirror.disconnect();
+    drop(mirror);
+    // The aborted tasks let go of the database.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // As an older mirror left it: schema 4, a file named by the media alone, and its
+    // record.
+    let folder = path.parent().unwrap().join("thumbs").join("lib");
+    std::fs::rename(folder.join("m1-0_10"), folder.join("m1")).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.pragma_update(None, "user_version", 4).unwrap();
+    drop(conn);
+
+    let mirror = Mirror::open(MirrorOptions::new(&path)).await.unwrap();
+    assert_eq!(mirror.thumbs_size().await.unwrap(), 0);
+    assert!(!folder.join("m1").exists());
+    // Fetched again under its versioned name.
+    mirror.connect(server_api(fake.clone()));
+    synced(&mirror, "lib", None).await;
+    let file = mirror.thumb_file(lib(), &m1).await.unwrap().unwrap();
+    assert_eq!(files_in(&folder), ["m1-0_10"]);
+    assert_eq!(std::fs::read(file).unwrap(), vec![1u8; 10]);
+}
+
 /// Thumbnails in memory.
 #[derive(Default)]
 struct MemoryThumbs(Mutex<HashMap<(String, String), Vec<u8>>>);
@@ -2341,6 +2549,10 @@ impl ThumbStore for MemoryThumbs {
 
     async fn remove_library(&self, library: &str) {
         self.0.lock().unwrap().retain(|(l, _), _| l != library);
+    }
+
+    async fn clear(&self) {
+        self.0.lock().unwrap().clear();
     }
 }
 
@@ -2393,8 +2605,17 @@ async fn runs_on_the_storage_and_the_runtime_it_is_given() {
     // Thumbnails go to the given store, and are read back from it offline.
     let m1 = mirror.media(lib(), "m1").await.unwrap().unwrap().item;
     assert_eq!(mirror.thumb(lib(), &m1).await.unwrap(), vec![1u8; 10]);
-    let key = ("lib".to_owned(), "m1".to_owned());
+    let key = ("lib".to_owned(), "m1-0_10".to_owned());
     assert_eq!(thumbs.0.lock().unwrap().get(&key), Some(&vec![1u8; 10]));
+    // Without files, no paths.
+    assert_eq!(mirror.thumb_file(lib(), &m1).await.unwrap(), None);
+    assert_eq!(
+        mirror
+            .cached_thumb_files(lib(), std::slice::from_ref(&m1))
+            .await
+            .unwrap(),
+        [None]
+    );
     assert!(!path.parent().unwrap().join("thumbs").exists());
     mirror.disconnect();
     assert_eq!(mirror.thumb(lib(), &m1).await.unwrap(), vec![1u8; 10]);
