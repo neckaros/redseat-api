@@ -283,6 +283,55 @@ impl SourceResult {
         };
         requests.into_iter().filter_map(source_preview).collect()
     }
+
+    /// An album: a post of several files, which its source lists once it is opened.
+    /// [`Sources::album_previews`] gives them.
+    pub fn album(&self) -> bool {
+        !self.pack && self.kind == Some(RsFileType::Album)
+    }
+}
+
+/// The previews of an album ([`SourceResult::album`]): one per picture or video among
+/// its files, in order. Its files are the ones its source listed, else the server
+/// resolves it once (`NeedFileSelection` and `files`, as any plugin answers a source
+/// of several files). Each file then loads through the server, chosen by
+/// `selected_file`.
+async fn album_previews(api: &LibraryApi, request: RsRequest) -> Result<Vec<SourcePreview>> {
+    let files = match request.files.clone().filter(|files| !files.is_empty()) {
+        Some(files) => files,
+        None => (api.process_request(&request).await?.files).unwrap_or_default(),
+    };
+    Ok(files
+        .into_iter()
+        .filter_map(|file| album_file(&request, file))
+        .collect())
+}
+
+fn album_file(album: &RsRequest, file: RsRequestFiles) -> Option<SourcePreview> {
+    let one = RsRequest {
+        selected_file: Some(file.name.clone()),
+        filename: Some(file.name.clone()),
+        mime: file.mime,
+        kind: None,
+        files: None,
+        thumbnail_url: None,
+        ..album.clone()
+    };
+    let kind = preview_kind(&one)?;
+    // A video's stand-in is the album's picture; a picture is its own.
+    let thumbnail_url = match kind {
+        PreviewKind::Video => album.thumbnail_url.clone(),
+        PreviewKind::Image => None,
+    };
+    Some(SourcePreview {
+        id: format!("{}#{}", album.url, file.name),
+        name: file.name,
+        kind,
+        request: RsRequest {
+            thumbnail_url,
+            ..one
+        },
+    })
 }
 
 fn source_preview(request: &RsRequest) -> Option<SourcePreview> {
@@ -849,6 +898,15 @@ impl Sources {
             Playable_::Play(url) => Ok(url),
             _ => Err(Error::malformed("This video can’t be previewed.", None)),
         }
+    }
+
+    /// The pictures and videos of an album ([`SourceResult::album`]), in order: asks
+    /// the server for its files when its source did not list them.
+    pub async fn album_previews(&self, key: &str) -> Result<Vec<SourcePreview>> {
+        let Some(request) = self.request(key) else {
+            return Ok(vec![]);
+        };
+        album_previews(&self.api()?, request).await
     }
 
     /// Puts a result back to Play and Add to Library (after a failure, or to leave
