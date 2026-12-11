@@ -15,10 +15,15 @@
 //! Days are the user's: the app gives where a local day starts in its time zone
 //! (`day_start`), since a day's start depends on the zone and its daylight saving.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use time::{Date, Month};
 
 use crate::types::media::{FileType, MediaQuery, RsSort, SqlOrder};
+use crate::types::person::Person;
+use crate::types::serie::Serie;
+use crate::types::tag::Tag;
 
 /// What the grid is sorted by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -172,6 +177,17 @@ pub enum Relation {
     Serie(String),
 }
 
+impl Relation {
+    /// The group a search field shows it under: "People", "Tags", "Series".
+    pub fn group(&self) -> &'static str {
+        match self {
+            Relation::Person(_) => "People",
+            Relation::Tag(_) => "Tags",
+            Relation::Serie(_) => "Series",
+        }
+    }
+}
+
 /// A relation with its name, as its token reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamedRelation {
@@ -283,6 +299,114 @@ pub fn suggestions(
         shown.extend(best(found, per_kind));
     }
     shown
+}
+
+/// The people, tags and series of a library, as a grid's filters offer them: the
+/// inspector's lists, the search field's suggestions (by name, other names and a tag's
+/// folders) and the names of the tokens. [`Self::read`] reads them from the copy, once
+/// at the grid's opening and again when they change.
+#[derive(Debug, Clone, Default)]
+pub struct LibraryRelations {
+    people: Vec<Person>,
+    tags: Vec<Tag>,
+    series: Vec<Serie>,
+    choices: Vec<Suggestible>,
+    names: HashMap<Relation, String>,
+}
+
+impl LibraryRelations {
+    pub fn new(people: Vec<Person>, tags: Vec<Tag>, series: Vec<Serie>) -> Self {
+        let choice = |relation: Relation, name: &str, alt: Option<&Vec<String>>| Suggestible {
+            named: NamedRelation {
+                relation,
+                name: name.to_owned(),
+            },
+            alt: alt.cloned().unwrap_or_default(),
+            path: None,
+        };
+        let choices: Vec<Suggestible> = (people.iter())
+            .map(|p| choice(Relation::Person(p.id.clone()), &p.name, p.alt.as_ref()))
+            .chain(tags.iter().map(|t| Suggestible {
+                path: Some(t.path.clone()),
+                ..choice(Relation::Tag(t.id.clone()), &t.name, t.alt.as_ref())
+            }))
+            .chain(
+                (series.iter())
+                    .map(|s| choice(Relation::Serie(s.id.clone()), &s.name, s.alt.as_ref())),
+            )
+            .collect();
+        let names = (choices.iter())
+            .map(|c| (c.named.relation.clone(), c.named.name.clone()))
+            .collect();
+        LibraryRelations {
+            people,
+            tags,
+            series,
+            choices,
+            names,
+        }
+    }
+
+    /// The library's people, tags and series, from its copy (offline too).
+    #[cfg(feature = "mirror")]
+    pub async fn read(copy: &super::ServerCopy, library: &str) -> crate::error::Result<Self> {
+        let people = copy.people(library).await?;
+        let tags = copy.tags(library).await?;
+        let series = copy.series(library).await?;
+        Ok(Self::new(
+            people,
+            tags,
+            series.into_iter().map(|s| s.item).collect(),
+        ))
+    }
+
+    pub fn people(&self) -> &[Person] {
+        &self.people
+    }
+
+    pub fn tags(&self) -> &[Tag] {
+        &self.tags
+    }
+
+    pub fn series(&self) -> &[Serie] {
+        &self.series
+    }
+
+    /// None at all: the library has no people, tags or series.
+    pub fn is_empty(&self) -> bool {
+        self.choices.is_empty()
+    }
+
+    /// What a search field offers for what was typed ([`suggestions`]).
+    pub fn suggestions(
+        &self,
+        typed: &str,
+        picked: &[NamedRelation],
+        per_kind: usize,
+    ) -> Vec<NamedRelation> {
+        suggestions(typed, &self.choices, picked, per_kind)
+    }
+
+    /// A relation's current name.
+    pub fn name(&self, relation: &Relation) -> Option<&str> {
+        self.names.get(relation).map(String::as_str)
+    }
+
+    /// Gives the filter's relations their current names: a token reads a renamed
+    /// person's, tag's or series' new name (the query, by id, stays the same). Whether
+    /// a name changed.
+    pub fn rename(&self, filter: &mut MediaFilter) -> bool {
+        let mut changed = false;
+        for named in &mut filter.relations {
+            if let Some(name) = self.names.get(&named.relation)
+                && *name != named.name
+            {
+                named.name.clone_from(name);
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
 /// An item searched: its name, its other names and, for a tag, its path.
@@ -419,6 +543,27 @@ fn month_label(month: Month) -> &'static str {
 pub fn utc_day_start(day: Date) -> Option<i64> {
     let seconds = day.midnight().assume_utc().unix_timestamp();
     seconds.checked_mul(1000)
+}
+
+/// Where a day starts in the system's time zone, in ms: `day_start` for an app that
+/// shows the user's days. A midnight in a daylight saving gap (clocks going from 00:00
+/// to 01:00) moves past it, to the day's first valid time.
+#[cfg(feature = "local-time")]
+pub fn local_day_start(day: Date) -> Option<i64> {
+    day_start_in(day, jiff::tz::TimeZone::system())
+}
+
+#[cfg(feature = "local-time")]
+fn day_start_in(day: Date, zone: jiff::tz::TimeZone) -> Option<i64> {
+    let date = jiff::civil::Date::new(
+        i16::try_from(day.year()).ok()?,
+        i8::try_from(u8::from(day.month())).ok()?,
+        i8::try_from(day.day()).ok()?,
+    )
+    .ok()?;
+    // Midnight, a gap resolved forward ("compatible").
+    let start = date.to_zoned_datetime(zone).ok()?;
+    Some(start.timestamp().as_millisecond())
 }
 
 /// Bounds of a number, both included; either may be open.
@@ -628,6 +773,75 @@ mod tests {
             relation,
             name: name.to_owned(),
         }
+    }
+
+    #[test]
+    fn library_relations_suggest_and_rename() {
+        let person = crate::types::person::Person {
+            id: "p1".into(),
+            name: "Élodie Martin".into(),
+            alt: Some(vec!["Lodie".into()]),
+            ..Default::default()
+        };
+        let tag = crate::types::tag::Tag {
+            id: "t1".into(),
+            name: "skirt".into(),
+            parent: None,
+            kind: None,
+            alt: None,
+            thumb: None,
+            params: None,
+            modified: 0,
+            added: 0,
+            generated: false,
+            path: "/cloth".into(),
+            otherids: None,
+        };
+        let serie = crate::types::serie::Serie {
+            id: "s1".into(),
+            name: "Lodge Stories".into(),
+            ..Default::default()
+        };
+        let relations = super::LibraryRelations::new(vec![person], vec![tag], vec![serie]);
+        let found = |typed: &str| -> Vec<String> {
+            (relations.suggestions(typed, &[], 5).into_iter())
+                .map(|n| n.name)
+                .collect()
+        };
+        // Another name, then a series; a tag by its folder.
+        assert_eq!(found("lod"), ["Élodie Martin", "Lodge Stories"]);
+        assert_eq!(found("cloth sk"), ["skirt"]);
+        assert_eq!(Relation::Tag("t1".into()).group(), "Tags");
+        assert_eq!(
+            relations.name(&Relation::Serie("s1".into())),
+            Some("Lodge Stories")
+        );
+        // A token reads the current name.
+        let mut filter = MediaFilter {
+            relations: vec![named(Relation::Person("p1".into()), "Elodie")],
+            ..Default::default()
+        };
+        assert!(relations.rename(&mut filter));
+        assert_eq!(filter.relations[0].name, "Élodie Martin");
+        assert!(!relations.rename(&mut filter));
+    }
+
+    #[cfg(feature = "local-time")]
+    #[test]
+    fn a_local_day_starts_at_its_first_valid_time() {
+        let ms = |t: &str| t.parse::<jiff::Timestamp>().unwrap().as_millisecond();
+        let santiago = || jiff::tz::TimeZone::get("America/Santiago").unwrap();
+        let day = |d| Date::from_calendar_date(2026, Month::September, d).unwrap();
+        // Chile's clocks go from 00:00 to 01:00 on 6 September 2026: the day starts at
+        // 01:00 (UTC-3); the day before at midnight (UTC-4).
+        assert_eq!(
+            super::day_start_in(day(6), santiago()),
+            Some(ms("2026-09-06T04:00:00Z"))
+        );
+        assert_eq!(
+            super::day_start_in(day(5), santiago()),
+            Some(ms("2026-09-05T04:00:00Z"))
+        );
     }
 
     fn march(day: u8) -> Date {
