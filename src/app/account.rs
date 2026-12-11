@@ -806,44 +806,52 @@ impl Account {
                 return false;
             }
         };
-        // Checked and saved under the persist lock, which a sign-out holds while it
-        // clears the store and raises the epoch: a sign-out never misses this token.
-        let saved = {
+        // Checked, saved and signed in under the persist lock, which a sign-out or a
+        // cancel holds while it raises the epoch: either comes first and this saves
+        // nothing, or comes after and finds the user signed in. The listener is told
+        // once the lock is released.
+        let mut changes = Vec::new();
+        {
             let _persist = self.persist();
             if self.lock().epoch != epoch {
                 return false;
             }
-            self.inner.store.save(&session.token)
-        };
-        // Signed in for this run even if the store does not keep the token.
-        let warning = saved.err().map(|error| text::session_not_kept(&error));
-        self.update(|state, changes| {
-            if state.epoch != epoch {
-                return false;
-            }
+            // Signed in for this run even if the store does not keep the token.
+            let warning = (self.inner.store.save(&session.token))
+                .err()
+                .map(|error| text::session_not_kept(&error));
+            let mut state = self.lock();
             self.inner.tokens.set_session_token(session.token.clone());
             state.token = Some(session.token.clone());
             state.warning = warning;
-            state.remember_user(&session.user, changes);
+            state.remember_user(&session.user, &mut changes);
             let phase = Phase::In {
                 session,
                 offline: false,
             };
-            state.set_phase(phase, changes);
-            state.set_servers(Servers::Loading, changes);
-            true
-        })
+            state.set_phase(phase, &mut changes);
+            state.set_servers(Servers::Loading, &mut changes);
+        }
+        self.tell(changes);
+        true
     }
 
     /// Stops a sign-in under way ([`Phase::signing_in`]): signed out, without a message.
     /// Its future ends without changing anything more.
     pub fn cancel(&self) {
-        self.update(|state, changes| {
+        // Under the persist lock: a sign-in saving its token meanwhile finishes first
+        // (then there is nothing to cancel) or sees it was cancelled and saves nothing.
+        // The listener is told once the lock is released.
+        let mut changes = Vec::new();
+        {
+            let _persist = self.persist();
+            let mut state = self.lock();
             if state.phase.signing_in() {
                 state.begin();
-                state.set_phase(Phase::out(), changes);
+                state.set_phase(Phase::out(), &mut changes);
             }
-        });
+        }
+        self.tell(changes);
     }
 
     /// Signs out at once, from any phase (also Sign in again from
