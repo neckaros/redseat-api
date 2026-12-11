@@ -336,6 +336,10 @@ impl FakeServer {
         if path == ["users", "me", "hidelibrary"] || path == ["users", "me", "unhidelibrary"] {
             return Ok(json_response(serde_json::json!({"ok": true})));
         }
+        // The people import queue: empty, its changes come as `person_queue` events.
+        if path.len() == 4 && path[2..] == ["people", "queue"] {
+            return Ok(json_response(serde_json::json!([])));
+        }
         let filter = || -> MediaQuery {
             param(request, "filter")
                 .map_or_else(MediaQuery::default, |f| serde_json::from_str(f).unwrap())

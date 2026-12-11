@@ -88,7 +88,7 @@ use crate::types::library::{LibraryStatusMessage, ServerLibraryForRead};
 use crate::types::media::{ConvertMessage, Media, MediaQuery, UploadProgressMessage};
 use crate::types::movie::Movie;
 use crate::types::person::Person;
-use crate::types::person_follow::PersonFollowsMessage;
+use crate::types::person_follow::{PersonFollowsMessage, PersonQueueMessage};
 use crate::types::serie::Serie;
 use crate::types::tag::Tag;
 use runtime::Task;
@@ -230,6 +230,10 @@ pub enum MirrorEvent {
     /// server's `person_follows` event, with the medias a check added): the copy keeps
     /// nothing of it, the medias come as their own changes.
     PersonFollows(PersonFollowsMessage),
+    /// The people import queue changed (the server's `person_queue` event): the copy
+    /// keeps nothing of it. See [`app::person_queue`](crate::app::person_queue)
+    /// (feature `app`).
+    PersonQueue(PersonQueueMessage),
     /// A backup was added, changed, deleted, or its run moved on (the server's
     /// `backups` event, to its admins). See [`app::backups`](crate::app::backups)
     /// (feature `app`).
@@ -1429,6 +1433,9 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
                                 }
                                 Ok(ServerEvent::PersonFollows(message)) => {
                                     inner.emit(MirrorEvent::PersonFollows(message));
+                                }
+                                Ok(ServerEvent::PersonQueue(message)) => {
+                                    inner.emit(MirrorEvent::PersonQueue(message));
                                 }
                                 Ok(ServerEvent::Backups(message)) => {
                                     inner.emit(MirrorEvent::Backup(message));

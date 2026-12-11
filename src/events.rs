@@ -18,7 +18,7 @@ use crate::types::{
     media_rating::MediasRatingMessage,
     movie::MoviesMessage,
     person::PeopleMessage,
-    person_follow::PersonFollowsMessage,
+    person_follow::{PersonFollowsMessage, PersonQueueMessage},
     request_processing::RequestProcessingMessage,
     serie::SeriesMessage,
     tag::TagMessage,
@@ -76,6 +76,9 @@ pub enum ServerEvent {
     /// `person_follows`: people followed on a lookup plugin, followed, unfollowed or
     /// checked (with the medias a check added).
     PersonFollows(PersonFollowsMessage),
+    /// `person_queue`: the people import queue changed: items queued, being imported
+    /// or failing to (`Updated`), imported or dismissed (`Deleted`).
+    PersonQueue(PersonQueueMessage),
     /// Any other event, with its payload unwrapped but not typed: events newer than
     /// this crate.
     Other { name: String, data: Value },
@@ -106,6 +109,7 @@ pub mod names {
     pub const REQUEST_PROCESSING: &str = "request_processing";
     pub const EMBEDDING_PROGRESS: &str = "embedding_progress";
     pub const PERSON_FOLLOWS: &str = "person_follows";
+    pub const PERSON_QUEUE: &str = "person_queue";
 }
 
 impl ServerEvent {
@@ -135,6 +139,7 @@ impl ServerEvent {
             ServerEvent::MediaRating(_) => MEDIA_RATING,
             ServerEvent::EmbeddingProgress(_) => EMBEDDING_PROGRESS,
             ServerEvent::PersonFollows(_) => PERSON_FOLLOWS,
+            ServerEvent::PersonQueue(_) => PERSON_QUEUE,
             ServerEvent::Other { name, .. } => name,
         }
     }
@@ -159,6 +164,7 @@ impl ServerEvent {
             ServerEvent::MediaRating(m) => Some(&m.library),
             ServerEvent::EmbeddingProgress(m) => Some(&m.library),
             ServerEvent::PersonFollows(m) => Some(&m.library),
+            ServerEvent::PersonQueue(m) => Some(&m.library),
             ServerEvent::Other { data, .. } => data.get("library").and_then(Value::as_str),
             _ => None,
         }
@@ -199,6 +205,7 @@ impl ServerEvent {
             MEDIA_RATING => ServerEvent::MediaRating(typed(&raw.event, data)?),
             EMBEDDING_PROGRESS => ServerEvent::EmbeddingProgress(typed(&raw.event, data)?),
             PERSON_FOLLOWS => ServerEvent::PersonFollows(typed(&raw.event, data)?),
+            PERSON_QUEUE => ServerEvent::PersonQueue(typed(&raw.event, data)?),
             _ => ServerEvent::Other {
                 name: raw.event.clone(),
                 data,
@@ -234,6 +241,7 @@ fn wrapper_key(event: &str) -> Option<&'static str> {
         REQUEST_PROCESSING => "requestProcessing",
         EMBEDDING_PROGRESS => "embeddingProgress",
         PERSON_FOLLOWS => "personFollows",
+        PERSON_QUEUE => "personQueue",
         _ => return None,
     })
 }
@@ -369,6 +377,19 @@ mod tests {
         .unwrap();
         assert!(matches!(event, ServerEvent::PersonFollows(ref m) if m.follows[0].added == ["m1"]));
         assert_eq!(event.name(), "person_follows");
+        assert_eq!(event.library_id(), Some("lib1"));
+
+        let event = ServerEvent::from_raw(&raw(
+            "person_queue",
+            serde_json::json!({"personQueue": {"library": "lib1", "items": [{
+                "action": "deleted",
+                "item": {"id": "q1", "person": "p1", "follow": "f1", "plugin": "ig",
+                    "key": "k", "found": 1, "content": {"type": "requests", "requests": []}}}]}}),
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(matches!(event, ServerEvent::PersonQueue(ref m) if m.items[0].item.id == "q1"));
+        assert_eq!(event.name(), "person_queue");
         assert_eq!(event.library_id(), Some("lib1"));
     }
 
