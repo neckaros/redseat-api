@@ -41,6 +41,9 @@
 //!   from a link or a source, or sent by a device.
 //! - [`person`]: a person's page: their names, life, bio and links, and the photos,
 //!   titles or books of theirs the library holds; changing them.
+//! - [`photos`] (feature `photos`, native): a photo decoder (HEIC and AVIF with their
+//!   features, orientation, Display P3 to sRGB, scaling, JPEG encoding) and, with
+//!   `mirror`, the viewers' full-size photos kept on disk ([`photos::FullPhotos`]).
 //!
 //! The state is read, not pushed: an app reads what it shows, and reads it again when
 //! a [`Change`] says it changed. That fits every UI: an Exact source observes a topic,

@@ -194,8 +194,8 @@ pub(crate) trait Fetch: Send + Sync {
     async fn fetch(&self, library: &str, media: &Media) -> Fetched;
 }
 
-/// Fetches with the copy's connection: [`LibraryApi::get_media`]
-/// (crate::LibraryApi::get_media) with [`full_query`], decrypted in an encrypted
+/// Fetches with the copy's connection:
+/// [`LibraryApi::get_media`](crate::LibraryApi::get_media) with [`full_query`], decrypted in an encrypted
 /// library. The client renews a token refused with a 401 itself; a 403 is tried once
 /// more with a new token.
 pub(crate) struct FromCopy(pub(crate) ServerCopy);

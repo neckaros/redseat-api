@@ -37,7 +37,7 @@ app = []
 photos = ["app", "dep:image", "dep:fast_image_resize", "dep:rayon"]
 # HEIC photos in the decoder (pure Rust).
 heic = ["photos", "dep:heic-rs"]
-# AVIF photos in the decoder (pure Rust, on rav1d).
+# AVIF photos in the decoder (pure Rust, on rav1d). `avif-decode` needs Rust 1.98.
 avif = ["photos", "dep:avif-decode", "dep:bytemuck"]
 
 [dependencies]

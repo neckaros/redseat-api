@@ -1,5 +1,5 @@
 //! Photos (feature `photos`, native only): a decoder the apps share, and (with
-//! `mirror`) [`FullPhotos`], the full-size photos of the viewers kept on disk.
+//! `mirror`) `FullPhotos`, the full-size photos of the viewers kept on disk.
 //!
 //! The decoder is pure: bytes in, pixels out ([`decode`]), in RGBA or BGRA
 //! ([`PixelLayout`], GPUI keeps BGRA). JPEG, PNG, WebP, GIF (its first frame), BMP and
@@ -328,8 +328,8 @@ fn exif_orientation(tiff: &[u8]) -> Option<u16> {
     })
 }
 
-/// The query a viewer asks a photo's full file with ([`LibraryApi::get_media`]
-/// (crate::LibraryApi::get_media)). The server converts what an app cannot decode
+/// The query a viewer asks a photo's full file with
+/// ([`LibraryApi::get_media`](crate::LibraryApi::get_media)). The server converts what an app cannot decode
 /// (RAW...) to WebP (`unsupportedMime=all`), slowly; it cannot in an encrypted
 /// (`crypted`) library, where the file comes as it is. HEIC and HEIF come as they are
 /// when the app decodes them (`decodes_heic`), and AVIF when this build decodes it
