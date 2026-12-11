@@ -15,8 +15,16 @@
 //! [`is_avif`]) read the first bytes only. [`full_query`] is the query a viewer asks
 //! a photo's full file with.
 
+#[cfg(feature = "mirror")]
+mod cache;
 #[cfg(test)]
 mod tests;
+
+#[cfg(feature = "mirror")]
+pub use cache::{
+    CONCURRENT, DEFAULT_MAX_BYTES, DISPLAYABLE_MAX_PIXELS, DISPLAYABLE_QUALITY, FullPhoto,
+    FullPhotos, FullPhotosOptions, OnFullPhoto, StoreMode, version_key,
+};
 
 use std::io::Cursor;
 use std::sync::LazyLock;
