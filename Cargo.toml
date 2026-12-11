@@ -1,6 +1,6 @@
 [package]
 name = "redseat-api"
-version = "0.38.0"
+version = "0.39.0"
 edition = "2024"
 rust-version = "1.98"
 description = "Rust client for Redseat media servers"
@@ -42,8 +42,11 @@ avif = ["photos", "dep:avif-decode", "dep:bytemuck"]
 # The OS credential store as a `TokenStore` (`app::KeyringTokenStore`, native only):
 # Windows Credential Manager, the Keychain. On Linux the app picks `keyring`'s backend.
 keyring = ["app", "dep:keyring"]
+# Days in the system's time zone for the filters (`app::filter::local_day_start`, with jiff).
+local-time = ["app", "dep:jiff"]
 
 [dependencies]
+jiff = { version = "1.0", optional = true }
 # Shared with the server, so client and server compile against the same types and crypto.
 rs-plugin-common-interfaces = "0.57.0"
 redseat-crypto = { version = "0.2.2", default-features = false }
