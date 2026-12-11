@@ -314,6 +314,10 @@ struct Shared {
     /// Ordered delivery to the [`OnFullPhoto`] listener on the runtime.
     events: mpsc::UnboundedSender<(String, String)>,
     state: Mutex<State>,
+    /// Held while a file is written and recorded, and while [`FullPhotos::clear_all`]
+    /// starts a session and empties the folder: a download of an older session
+    /// then never writes, nor removes a file of the new one.
+    publish: tokio::sync::Mutex<()>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -385,6 +389,7 @@ impl FullPhotos {
                 runtime,
                 events,
                 state: Mutex::new(state),
+                publish: tokio::sync::Mutex::new(()),
             }),
         })
     }
@@ -481,6 +486,7 @@ impl FullPhotos {
     /// Sign-out: the queue is dropped, the downloads under way keep nothing, and every
     /// file goes, the folder with them.
     pub async fn clear_all(&self) {
+        let _publish = self.shared.publish.lock().await;
         {
             let mut state = lock(&self.shared.state);
             let session = state.session.wrapping_add(1);
@@ -591,6 +597,9 @@ async fn prepare(
 /// Writes a file and records it, unless [`FullPhotos::clear_all`] came meanwhile.
 /// Whether to tell the listener.
 async fn keep(shared: &Shared, job: &Job, bytes: Vec<u8>, ext: &str) -> bool {
+    // Until the evicted files are gone too: a file asked again meanwhile would be
+    // written at a path about to be removed.
+    let _publish = shared.publish.lock().await;
     let path = job.key.path(&shared.dir, ext);
     let current = lock(&shared.state).session == job.session;
     let written = if current {
@@ -614,8 +623,9 @@ async fn keep(shared: &Shared, job: &Job, bytes: Vec<u8>, ext: &str) -> bool {
                 removed.extend(state.evict(shared.options.max_bytes));
                 (removed, true)
             }
-            // Cleared meanwhile: nothing stays.
-            Ok(()) => (vec![path], false),
+            // Cleared before the write (the publish lock keeps the session from
+            // changing after it): nothing was written.
+            Ok(()) => (Vec::new(), false),
             Err(error) => {
                 (state.failed).insert(
                     job.key.clone(),

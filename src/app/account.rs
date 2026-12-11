@@ -199,6 +199,9 @@ struct Inner {
     store: Arc<dyn TokenStore>,
     tokens: Arc<CloudTokenSource>,
     state: Mutex<State>,
+    /// Held while the token store is written with the epoch checked or raised: a
+    /// sign-in replaced by a sign-out then never saves its token after the clear.
+    persist: Mutex<()>,
     listener: Listener,
 }
 
@@ -308,6 +311,7 @@ impl Account {
                     #[cfg(all(feature = "desktop-auth", not(target_arch = "wasm32")))]
                     canceller: None,
                 }),
+                persist: Mutex::new(()),
                 listener: Arc::new(listener),
             }),
         }
@@ -328,10 +332,23 @@ impl Account {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn persist(&self) -> MutexGuard<'_, ()> {
+        self.inner
+            .persist
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Changes the state with `change`, then tells the listener, the lock released.
     fn update<R>(&self, change: impl FnOnce(&mut State, &mut Vec<AccountChange>) -> R) -> R {
         let mut changes = Vec::new();
         let result = change(&mut self.lock(), &mut changes);
+        self.tell(changes);
+        result
+    }
+
+    /// Tells the listener of `changes`, each once, no lock held.
+    fn tell(&self, changes: Vec<AccountChange>) {
         let mut told = Vec::with_capacity(changes.len());
         for change in changes {
             if !told.contains(&change) {
@@ -339,7 +356,6 @@ impl Account {
                 (self.inner.listener)(change);
             }
         }
-        result
     }
 
     /// The cloud client.
@@ -777,13 +793,17 @@ impl Account {
                 return false;
             }
         };
-        if self.lock().epoch != epoch {
-            return false;
-        }
+        // Checked and saved under the persist lock, which a sign-out holds while it
+        // clears the store and raises the epoch: a sign-out never misses this token.
+        let saved = {
+            let _persist = self.persist();
+            if self.lock().epoch != epoch {
+                return false;
+            }
+            self.inner.store.save(&session.token)
+        };
         // Signed in for this run even if the store does not keep the token.
-        let warning = (self.inner.store.save(&session.token))
-            .err()
-            .map(|error| text::session_not_kept(&error));
+        let warning = saved.err().map(|error| text::session_not_kept(&error));
         self.update(|state, changes| {
             if state.epoch != epoch {
                 return false;
@@ -821,19 +841,25 @@ impl Account {
     /// own caches (local copies, thumbnails, full-size photos) then.
     #[must_use = "the session is revoked on the cloud only when the future runs"]
     pub fn sign_out(&self) -> impl std::future::Future<Output = ()> + use<> {
-        let warning = (self.inner.store.clear())
-            .err()
-            .map(|error| text::session_not_forgotten(&error));
-        let token = self.update(|state, changes| {
+        // The store cleared and the epoch raised under the persist lock: a sign-in
+        // still under way then sees it was replaced before it saves its token.
+        let mut changes = Vec::new();
+        let token = {
+            let _persist = self.persist();
+            let warning = (self.inner.store.clear())
+                .err()
+                .map(|error| text::session_not_forgotten(&error));
+            let mut state = self.lock();
             state.begin();
             let token = state.token.take();
             if state.warning != warning {
                 state.warning = warning;
                 changes.push(AccountChange::Phase);
             }
-            state.sign_out(None, changes);
+            state.sign_out(None, &mut changes);
             token
-        });
+        };
+        self.tell(changes);
         self.inner.tokens.set_session_token(String::new());
         let cloud = self.inner.cloud.clone();
         async move {
