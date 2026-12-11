@@ -36,6 +36,19 @@ struct Shared {
     follow: Mutex<Option<Task>>,
 }
 
+/// A source's follow being changed: no longer once dropped, and the listener told.
+struct Changing<'a> {
+    shared: &'a Shared,
+    source: String,
+}
+
+impl Drop for Changing<'_> {
+    fn drop(&mut self) {
+        lock(&self.shared.state).changing.remove(&self.source);
+        self.shared.tell();
+    }
+}
+
 #[derive(Default)]
 struct State {
     follows: HashMap<String, PersonFollow>,
@@ -99,13 +112,10 @@ impl PersonFollows {
     /// Follows a source in `mode` (changing the mode of its follow), or stops (`None`).
     /// Once at a time per source: `Ok` at once while it changes.
     pub async fn set(&self, source: &str, mode: Option<PersonFollowMode>) -> Result<()> {
-        let follow = {
-            let mut state = lock(&self.shared.state);
-            if !state.changing.insert(source.to_owned()) {
-                return Ok(());
-            }
-            state.follows.get(source).cloned()
+        let Some(change) = self.start_change(source) else {
+            return Ok(());
         };
+        let follow = lock(&self.shared.state).follows.get(source).cloned();
         self.shared.tell();
         let person = &self.shared.person;
         let changed = match self.shared.api() {
@@ -118,7 +128,6 @@ impl PersonFollows {
         };
         {
             let mut state = lock(&self.shared.state);
-            state.changing.remove(source);
             match &changed {
                 Ok(Some(follow)) => {
                     state.follows.insert(source.to_owned(), follow.clone());
@@ -129,8 +138,21 @@ impl PersonFollows {
                 Err(_) => {}
             }
         }
-        self.shared.tell();
+        // Told once the change ends.
+        drop(change);
         changed.map(|_| ())
+    }
+
+    /// Marks a source as changing, until the guard is dropped (the change ended, or
+    /// given up on: its future dropped). None when it is changing already.
+    fn start_change(&self, source: &str) -> Option<Changing<'_>> {
+        lock(&self.shared.state)
+            .changing
+            .insert(source.to_owned())
+            .then(|| Changing {
+                shared: &self.shared,
+                source: source.to_owned(),
+            })
     }
 
     /// Reads the follows from the server, applies their events, and reads them again
@@ -270,5 +292,29 @@ mod tests {
             },
         );
         assert!(!state.follows.contains_key("ig"));
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod live {
+    use super::PersonFollows;
+    use crate::app::ServerCopy;
+    use crate::mirror::MirrorOptions;
+    use crate::mirror::tests::TempDir;
+
+    #[tokio::test]
+    async fn a_change_given_up_on_ends() {
+        let dir = TempDir::new();
+        let copy = ServerCopy::open(MirrorOptions::new(dir.0.join("mirror.db")), |_: &_| {})
+            .await
+            .unwrap();
+        let follows = PersonFollows::open(copy, "lib", "p1", || {});
+        // Its future dropped while the server is asked: the guard goes with it.
+        let change = follows.start_change("ig").expect("not changing yet");
+        assert!(follows.changing("ig"));
+        assert!(follows.start_change("ig").is_none(), "once at a time");
+        drop(change);
+        assert!(!follows.changing("ig"));
+        assert!(follows.start_change("ig").is_some());
     }
 }
