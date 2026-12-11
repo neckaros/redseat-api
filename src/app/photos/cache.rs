@@ -375,7 +375,16 @@ impl FullPhotos {
             removed.extend(state.insert(key, entry));
         }
         removed.extend(state.evict(options.max_bytes));
-        remove_files(&runtime, removed);
+        // Gone before the cache is handed out: a photo asked again at once and written
+        // at a path removed later would be recorded without its file.
+        if !removed.is_empty() {
+            let removal = runtime.spawn_blocking(move || {
+                for path in removed {
+                    let _ = std::fs::remove_file(path);
+                }
+            });
+            let _ = removal.await;
+        }
         let (events, mut received) = mpsc::unbounded_channel::<(String, String)>();
         runtime.spawn(async move {
             while let Some((server, library)) = received.recv().await {
@@ -687,16 +696,6 @@ fn remove_evicted(shared: &Arc<Shared>, paths: Vec<PathBuf>) {
             let _ = tokio::fs::remove_file(path).await;
         }
     });
-}
-
-fn remove_files(runtime: &tokio::runtime::Handle, paths: Vec<PathBuf>) {
-    if !paths.is_empty() {
-        runtime.spawn_blocking(move || {
-            for path in paths {
-                let _ = std::fs::remove_file(path);
-            }
-        });
-    }
 }
 
 /// A file found in the folder: its key, path, bytes and size.

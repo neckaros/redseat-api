@@ -870,10 +870,11 @@ impl Account {
                 changes.push(AccountChange::Phase);
             }
             state.sign_out(None, &mut changes);
+            // Under the state lock, as a sign-in sets it: one finishing next keeps its own.
+            self.inner.tokens.set_session_token(String::new());
             token
         };
         self.tell(changes);
-        self.inner.tokens.set_session_token(String::new());
         let cloud = self.inner.cloud.clone();
         async move {
             if let Some(token) = token {
