@@ -570,7 +570,7 @@ impl Inner {
                 return if action == ElementAction::Deleted {
                     self.remove_library(&library.id).await
                 } else {
-                    self.put_library(library).await
+                    self.keep_library(library).await
                 };
             }
             ServerEvent::Medias(message) => {

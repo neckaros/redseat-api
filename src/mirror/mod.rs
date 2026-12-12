@@ -84,7 +84,7 @@ use crate::types::embedding::EmbeddingProgressMessage;
 use crate::types::episode::Episode;
 use crate::types::external_images::ImageType;
 use crate::types::image::{ImageRequestOptions, ImageSize};
-use crate::types::library::{LibraryStatusMessage, ServerLibraryForRead};
+use crate::types::library::{LibraryStatusMessage, LibraryType, ServerLibraryForRead};
 use crate::types::media::{ConvertMessage, Media, MediaQuery, UploadProgressMessage};
 use crate::types::movie::Movie;
 use crate::types::person::Person;
@@ -112,6 +112,30 @@ pub struct MirrorOptions {
     /// How many thumbnails of the priority library to fetch ahead after it synced
     /// (the most recently added medias). 0: none, thumbnails are fetched when asked.
     pub prefetch_thumbs: usize,
+    /// The server's libraries this mirror keeps (default: every one). The others are
+    /// never listed, synced or written; one that stops matching (hidden, encrypted) is
+    /// removed with its data.
+    pub libraries: LibraryFilter,
+}
+
+/// Which of the server's libraries a mirror keeps. The default keeps every one.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LibraryFilter {
+    /// The library types kept; empty: every type.
+    pub kinds: Vec<LibraryType>,
+    /// Leaves out encrypted libraries (`crypt`).
+    pub skip_crypt: bool,
+    /// Leaves out the libraries the user hid (`hidden`).
+    pub skip_hidden: bool,
+}
+
+impl LibraryFilter {
+    /// Whether the mirror keeps `library`.
+    pub fn keeps(&self, library: &ServerLibraryForRead) -> bool {
+        (self.kinds.is_empty() || self.kinds.contains(&library.kind))
+            && !(self.skip_crypt && library.crypt == Some(true))
+            && !(self.skip_hidden && library.hidden)
+    }
 }
 
 impl MirrorOptions {
@@ -121,6 +145,7 @@ impl MirrorOptions {
             thumbs_limit: DEFAULT_THUMBS_LIMIT,
             concurrency: 2,
             prefetch_thumbs: 0,
+            libraries: LibraryFilter::default(),
         }
     }
 
@@ -394,7 +419,12 @@ impl Mirror {
             thumbs,
             runtime,
         } = parts;
-        let libraries = store.libraries().await?;
+        // Those the filter leaves out (it changed since the last run) go with their data.
+        let mut libraries = store.libraries().await?;
+        for library in libraries.iter().filter(|l| !options.libraries.keeps(l)) {
+            store.remove_library(&library.id).await?;
+        }
+        libraries.retain(|l| options.libraries.keeps(l));
         let actions = store.actions().await?;
         // A cache holding no bytes is emptied whole: files no record describes (an
         // older mirror's, named without their version, whose records a migration
@@ -636,7 +666,7 @@ impl Mirror {
         server.set_library_hidden(library, hidden).await?;
         if let Some(mut stored) = self.inner.library(library) {
             stored.hidden = hidden;
-            self.inner.put_library(stored).await?;
+            self.inner.keep_library(stored).await?;
         }
         Ok(())
     }
@@ -1246,7 +1276,8 @@ impl Inner {
 
     /// Updates the library list from the server.
     async fn refresh_libraries(self: &Arc<Self>, server: &ServerApi, epoch: u64) -> Result<()> {
-        let libraries = server.get_libraries().await?;
+        let mut libraries = server.get_libraries().await?;
+        libraries.retain(|l| self.options.libraries.keeps(l));
         let removed = self.store.set_libraries(libraries.clone()).await?;
         {
             let mut state = self.lock();
@@ -1285,6 +1316,18 @@ impl Inner {
         }
         self.emit(MirrorEvent::Libraries);
         Ok(())
+    }
+
+    /// Adds or updates one library, or removes it (and its data) when the filter
+    /// leaves it out now.
+    async fn keep_library(&self, library: ServerLibraryForRead) -> Result<()> {
+        if self.options.libraries.keeps(&library) {
+            self.put_library(library).await
+        } else if self.library(&library.id).is_some() {
+            self.remove_library(&library.id).await
+        } else {
+            Ok(())
+        }
     }
 
     /// Adds or updates one library (a live event).

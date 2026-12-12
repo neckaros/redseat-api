@@ -5065,3 +5065,145 @@ fn a_person_removed_from_a_book_comes_back_with_their_credit() {
     undo.undo_book(&mut book);
     assert_eq!(book.relations.unwrap().people_details.unwrap(), [alice]);
 }
+
+fn library_with(id: &str, change: impl FnOnce(&mut Value)) -> FakeLibrary {
+    let mut library = sample_library(id);
+    change(&mut library.info);
+    library
+}
+
+fn library_paths(fake: &FakeServer, library: &str) -> usize {
+    let prefix = format!("/libraries/{library}/");
+    fake.requests()
+        .iter()
+        .filter(|r| r.path.starts_with(&prefix))
+        .count()
+}
+
+#[test]
+fn the_library_filter_matches_types_encryption_and_hidden() {
+    let library = |kind: LibraryType, crypt: Option<bool>, hidden: bool| ServerLibraryForRead {
+        kind,
+        crypt,
+        hidden,
+        ..serde_json::from_value(library_info("l", false)).unwrap()
+    };
+    assert!(LibraryFilter::default().keeps(&library(LibraryType::Photos, Some(true), true)));
+    let tv = LibraryFilter {
+        kinds: vec![LibraryType::Movies, LibraryType::Shows],
+        skip_crypt: true,
+        skip_hidden: true,
+    };
+    assert!(tv.keeps(&library(LibraryType::Movies, None, false)));
+    assert!(tv.keeps(&library(LibraryType::Shows, Some(false), false)));
+    assert!(!tv.keeps(&library(LibraryType::Photos, None, false)));
+    assert!(!tv.keeps(&library(LibraryType::Movies, Some(true), false)));
+    assert!(!tv.keeps(&library(LibraryType::Shows, None, true)));
+}
+
+#[tokio::test]
+async fn libraries_the_filter_leaves_out_are_never_listed_or_synced() {
+    let libraries = vec![
+        sample_library("lib"),
+        library_with("sec", |info| info["crypt"] = json!(true)),
+        library_with("hid", |info| info["hidden"] = json!(true)),
+    ];
+    let setup = setup(libraries, |options| {
+        options.libraries.skip_crypt = true;
+        options.libraries.skip_hidden = true;
+    })
+    .await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    tokio::time::timeout(Duration::from_secs(10), mirror.wait_idle())
+        .await
+        .expect("timed out waiting for idle");
+
+    let ids: Vec<String> = mirror
+        .libraries()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|l| l.id)
+        .collect();
+    assert_eq!(ids, ["lib"]);
+    assert_eq!(library_paths(&setup.fake, "sec"), 0);
+    assert_eq!(library_paths(&setup.fake, "hid"), 0);
+    // Their live events are not applied.
+    setup.fake.send_event(
+        "medias",
+        "medias",
+        json!({"library": "hid", "medias": [{"action": "added", "media": media("m9", 900, json!({}))}]}),
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(mirror.media("hid", "m9").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_library_that_stops_matching_the_filter_is_removed_with_its_data() {
+    let setup = setup(
+        vec![sample_library("lib"), sample_library("old")],
+        |options| {
+            options.libraries.skip_hidden = true;
+        },
+    )
+    .await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "old", None).await;
+    synced(mirror, "lib", None).await;
+    until("the event stream", async || setup.fake.has_event_stream()).await;
+
+    // Hidden on another device: the server's event.
+    let mut hidden = library_info("old", false);
+    hidden["hidden"] = json!(true);
+    setup.fake.send_event(
+        "library",
+        "library",
+        json!({"action": "updated", "library": hidden}),
+    );
+    until("the library removal", async || {
+        mirror.libraries().await.unwrap().len() == 1
+    })
+    .await;
+    assert_eq!(mirror.count("old", SyncKind::Medias).await.unwrap(), 0);
+
+    // Hidden here.
+    mirror.set_library_hidden(lib(), true).await.unwrap();
+    assert!(mirror.libraries().await.unwrap().is_empty());
+    assert_eq!(mirror.count("lib", SyncKind::Medias).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_new_filter_removes_the_stored_libraries_it_leaves_out() {
+    let libraries = vec![
+        sample_library("lib"),
+        library_with("hid", |info| info["hidden"] = json!(true)),
+    ];
+    let setup = setup(libraries, |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "hid", None).await;
+    synced(mirror, "lib", None).await;
+    let Setup {
+        _dir, path, mirror, ..
+    } = setup;
+    mirror.disconnect();
+    drop(mirror);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut options = MirrorOptions::new(&path);
+    options.libraries.skip_hidden = true;
+    let offline = Mirror::open(options).await.unwrap();
+    let ids: Vec<String> = offline
+        .libraries()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|l| l.id)
+        .collect();
+    assert_eq!(ids, ["lib"]);
+    assert_eq!(offline.count("hid", SyncKind::Medias).await.unwrap(), 0);
+    assert_eq!(offline.count("lib", SyncKind::Medias).await.unwrap(), 3);
+}
