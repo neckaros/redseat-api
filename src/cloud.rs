@@ -159,13 +159,13 @@ impl CloudClient {
     }
 
     /// A client of [`DEFAULT_CLOUD_URL`] over HTTP.
-    #[cfg(feature = "http")]
+    #[cfg(feature = "http-core")]
     pub fn http() -> Result<Self> {
         Self::http_with_url(DEFAULT_CLOUD_URL)
     }
 
     /// A client of the cloud at `base_url` over HTTP.
-    #[cfg(feature = "http")]
+    #[cfg(feature = "http-core")]
     pub fn http_with_url(base_url: &str) -> Result<Self> {
         Ok(Self::new(Arc::new(crate::http::HttpTransport::new(
             base_url,

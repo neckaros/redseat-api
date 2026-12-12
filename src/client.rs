@@ -231,7 +231,7 @@ impl RedseatClient {
     /// Connects to `server` over HTTP: picks its best address (see
     /// [`crate::http::HttpTransport::connect`]) and gets server tokens from the cloud
     /// with the user's session.
-    #[cfg(feature = "http")]
+    #[cfg(feature = "http-core")]
     pub async fn connect_http(
         server: &crate::cloud::CloudServer,
         cloud: CloudClient,
@@ -245,7 +245,7 @@ impl RedseatClient {
     /// [`Self::connect_http`] with server tokens from `source`: one shared by every
     /// server, such as the account's (`app::account::Account::token_source`),
     /// so a new sign-in reaches the connections already open.
-    #[cfg(feature = "http")]
+    #[cfg(feature = "http-core")]
     pub async fn connect_http_with(
         server: &crate::cloud::CloudServer,
         source: Arc<dyn ServerTokenSource>,

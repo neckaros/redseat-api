@@ -37,6 +37,7 @@ jobs:
           cargo check --locked --no-default-features --features mirror
           cargo check --locked --no-default-features --features app
           cargo check --locked --no-default-features --features app,mirror
+          cargo check --locked --no-default-features --features http-core,app,mirror
       - name: Verify package contents
         run: cargo publish --dry-run --locked
 

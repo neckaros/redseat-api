@@ -20,7 +20,7 @@
 //! `redseat-crypto` ([`crypto`]).
 //!
 //! ```no_run
-//! # #[cfg(feature = "http")]
+//! # #[cfg(feature = "http-core")]
 //! # async fn run(google_id_token: &str) -> redseat_api::Result<()> {
 //! use redseat_api::{CloudClient, RedseatClient, ServerApi};
 //! use redseat_api::types::media::MediaQuery;
@@ -74,7 +74,7 @@ pub mod server;
 pub mod sse;
 pub mod transport;
 
-#[cfg(feature = "http")]
+#[cfg(feature = "http-core")]
 pub mod http;
 
 #[cfg(all(feature = "desktop-auth", not(target_arch = "wasm32")))]

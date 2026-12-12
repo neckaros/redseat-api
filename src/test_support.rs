@@ -72,7 +72,7 @@ impl FakeTransport {
 
 /// A local HTTP server: answers every connection with `response` and sends each
 /// request it received (head and body).
-#[cfg(feature = "http")]
+#[cfg(feature = "http-core")]
 pub async fn serve_http(
     response: impl AsRef<[u8]> + Send + Sync + 'static,
 ) -> (

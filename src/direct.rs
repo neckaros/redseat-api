@@ -230,7 +230,7 @@ impl Default for ProbeOptions {
 /// soon as every more preferred candidate (earlier in the list) has failed, or after
 /// `preference_window` otherwise; the best success so far is used. `None` when none
 /// answers before `timeout`. Port of `probeDirectCandidates`.
-#[cfg(feature = "http")]
+#[cfg(feature = "http-core")]
 pub async fn probe_candidates_with<F, Fut>(
     candidates: &[DirectCandidate],
     options: ProbeOptions,
@@ -425,7 +425,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "http")]
+    #[cfg(feature = "http-core")]
     mod probe {
         use super::*;
         use std::time::Duration;

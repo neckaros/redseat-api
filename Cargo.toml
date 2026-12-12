@@ -1,6 +1,6 @@
 [package]
 name = "redseat-api"
-version = "0.40.0"
+version = "0.41.0"
 edition = "2024"
 rust-version = "1.98"
 description = "Rust client for Redseat media servers"
@@ -9,8 +9,14 @@ repository = "https://github.com/neckaros/redseat-api"
 
 [features]
 default = ["http", "desktop-auth"]
-# HTTP + SSE transport (reqwest with rustls), the cloud client and the server address choice.
-http = ["dep:reqwest", "dep:futures-timer", "js"]
+# HTTP + SSE transport (reqwest with rustls), the cloud client and the server address choice,
+# with aws-lc as rustls' crypto provider.
+http = ["http-core", "reqwest/rustls"]
+# `http` without a crypto provider: the app installs rustls' process default before the
+# first client (`rustls::crypto::ring::default_provider().install_default()`), e.g. ring
+# on Android, where aws-lc crashes on some devices. Certificates are still checked with
+# the platform's trust store (rustls-platform-verifier).
+http-core = ["dep:reqwest", "dep:futures-timer", "js"]
 # On wasm32, the browser's clock and random numbers (through wasm-bindgen). Without it,
 # the app gives both: `set_clock`, and a getrandom backend (`getrandom_backend="custom"`).
 # No effect on other targets.
@@ -60,7 +66,7 @@ time = { version = "0.3.41", default-features = false, features = ["std", "parsi
 url = "2.5"
 # `gzip` and `zstd`: JSON answers come compressed from servers that compress them. On wasm
 # reqwest leaves them out, the browser decompresses.
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "charset", "system-proxy", "stream", "gzip", "zstd"], optional = true }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "charset", "system-proxy", "stream", "gzip", "zstd"], optional = true }
 # On every target: the mirror's channels and locks. The native features are below.
 tokio = { version = "1.47", default-features = false, features = ["sync"], optional = true }
 
