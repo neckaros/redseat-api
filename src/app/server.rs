@@ -145,6 +145,7 @@ type Listener = Arc<dyn Fn(&Change)>;
 
 /// How the copy reaches its server.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum Reach {
     /// [`ServerCopy::connect`] was not called, or [`ServerCopy::disconnect`] was.
     Disconnected,
