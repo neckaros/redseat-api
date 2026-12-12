@@ -5173,6 +5173,19 @@ async fn a_library_that_stops_matching_the_filter_is_removed_with_its_data() {
     mirror.set_library_hidden(lib(), true).await.unwrap();
     assert!(mirror.libraries().await.unwrap().is_empty());
     assert_eq!(mirror.count("lib", SyncKind::Medias).await.unwrap(), 0);
+
+    // Shown again: back from the server's list, and synced.
+    mirror.set_library_hidden(lib(), false).await.unwrap();
+    let ids: Vec<String> = mirror
+        .libraries()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|l| l.id)
+        .collect();
+    assert_eq!(ids, ["lib"]);
+    synced(mirror, "lib", None).await;
+    assert_eq!(mirror.count("lib", SyncKind::Medias).await.unwrap(), 3);
 }
 
 #[tokio::test]
@@ -5186,12 +5199,19 @@ async fn a_new_filter_removes_the_stored_libraries_it_leaves_out() {
     mirror.connect(server_api(setup.fake.clone()));
     synced(mirror, "hid", None).await;
     synced(mirror, "lib", None).await;
+    // A thumbnail of each cached: the cache is not empty, so opening keeps it.
+    for library in ["lib", "hid"] {
+        let m1 = mirror.media(library, "m1").await.unwrap().unwrap().item;
+        mirror.thumb(library, &m1).await.unwrap();
+    }
     let Setup {
         _dir, path, mirror, ..
     } = setup;
     mirror.disconnect();
     drop(mirror);
     tokio::time::sleep(Duration::from_millis(200)).await;
+    let thumbs = path.parent().unwrap().join("thumbs");
+    assert!(thumbs.join("hid").exists());
 
     let mut options = MirrorOptions::new(&path);
     options.libraries.skip_hidden = true;
@@ -5206,4 +5226,6 @@ async fn a_new_filter_removes_the_stored_libraries_it_leaves_out() {
     assert_eq!(ids, ["lib"]);
     assert_eq!(offline.count("hid", SyncKind::Medias).await.unwrap(), 0);
     assert_eq!(offline.count("lib", SyncKind::Medias).await.unwrap(), 3);
+    assert!(!thumbs.join("hid").exists());
+    assert!(thumbs.join("lib").exists());
 }

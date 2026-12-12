@@ -423,6 +423,7 @@ impl Mirror {
         let mut libraries = store.libraries().await?;
         for library in libraries.iter().filter(|l| !options.libraries.keeps(l)) {
             store.remove_library(&library.id).await?;
+            thumbs.remove_library(&library.id).await;
         }
         libraries.retain(|l| options.libraries.keeps(l));
         let actions = store.actions().await?;
@@ -667,6 +668,13 @@ impl Mirror {
         if let Some(mut stored) = self.inner.library(library) {
             stored.hidden = hidden;
             self.inner.keep_library(stored).await?;
+        } else if !hidden {
+            // Left out while hidden (`LibraryFilter::skip_hidden`): read from the server,
+            // which sends no event for it.
+            let listed = server.get_libraries().await?;
+            if let Some(found) = listed.into_iter().find(|l| l.id == library) {
+                self.inner.keep_library(found).await?;
+            }
         }
         Ok(())
     }
