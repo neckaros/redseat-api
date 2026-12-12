@@ -499,6 +499,17 @@ pub(super) fn codec_name(codec: &str) -> Option<String> {
     Some(name.to_owned())
 }
 
+/// An audio track's format, as its label ends: codec and channel layout ("Dolby
+/// Digital Plus 5.1", "AAC Stereo"); `None` when neither is known. For a row that
+/// shows the format alone (a player's info), so it reads like the track menus.
+pub fn audio_format(codec: Option<&str>, channels: Option<u32>) -> Option<String> {
+    let parts: Vec<String> = [codec.and_then(codec_name), channels.and_then(channels_name)]
+        .into_iter()
+        .flatten()
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
 fn channels_name(channels: u32) -> Option<String> {
     Some(match channels {
         0 => return None,
@@ -531,20 +542,10 @@ pub fn track_label(kind: TrackKind, details: &TrackDetails, index: usize) -> Str
         },
     };
     match kind {
-        TrackKind::Audio => {
-            let format: Vec<String> = [
-                details.codec.as_deref().and_then(codec_name),
-                details.channels.and_then(channels_name),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            if format.is_empty() {
-                name
-            } else {
-                format!("{name} · {}", format.join(" "))
-            }
-        }
+        TrackKind::Audio => match audio_format(details.codec.as_deref(), details.channels) {
+            Some(format) => format!("{name} · {format}"),
+            None => name,
+        },
         TrackKind::Subtitle => {
             let flags: Vec<&str> = [
                 is_forced(details).then_some("Forced"),
@@ -853,6 +854,17 @@ mod tests {
             "Commentary"
         );
         assert_eq!(audio_label(None, None, None, None), "Audio 3");
+    }
+
+    #[test]
+    fn the_audio_format_alone_reads_like_the_label() {
+        assert_eq!(
+            audio_format(Some("eac3"), Some(6)).as_deref(),
+            Some("Dolby Digital Plus 5.1")
+        );
+        assert_eq!(audio_format(Some("aac"), None).as_deref(), Some("AAC"));
+        assert_eq!(audio_format(None, Some(2)).as_deref(), Some("Stereo"));
+        assert_eq!(audio_format(Some(" "), Some(0)), None);
     }
 
     #[test]
