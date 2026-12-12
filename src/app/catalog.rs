@@ -17,7 +17,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use crate::library::MediaItem;
-use crate::mirror::FileLinks;
+use crate::mirror::{FileLinks, ItemImage};
 use crate::types::ItemWithRelations;
 use crate::types::element_type::ElementType;
 use crate::types::episode::Episode;
@@ -127,9 +127,111 @@ impl Title {
 
     /// What it is, over its name on a featured title or a page: "Movie" or "TV Show".
     pub fn eyebrow(&self) -> &'static str {
+        self.kind().eyebrow()
+    }
+
+    pub fn kind(&self) -> TitleKind {
         match self {
-            Title::Movie(_) => "Movie",
-            Title::Show(_) => "TV Show",
+            Title::Movie(_) => TitleKind::Movie,
+            Title::Show(_) => TitleKind::Show,
+        }
+    }
+
+    /// Its poster, background and card ([`ServerCopy::mirror`]'s `artwork`).
+    pub fn image(&self) -> ItemImage {
+        match self {
+            Title::Movie(movie) => ItemImage::from(movie),
+            Title::Show(serie) => ItemImage::from(serie),
+        }
+    }
+}
+
+/// A movie or a show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TitleKind {
+    Movie,
+    Show,
+}
+
+impl TitleKind {
+    /// What it is, over its name on a featured title or a page: "Movie" or "TV Show".
+    pub fn eyebrow(self) -> &'static str {
+        match self {
+            TitleKind::Movie => "Movie",
+            TitleKind::Show => "TV Show",
+        }
+    }
+}
+
+/// What a tile or a featured title shows of a movie or a show: enough to draw it, and
+/// to open its page by id ([`ServerCopy::movie_page`], [`ServerCopy::show_page`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TitleSummary {
+    pub kind: TitleKind,
+    pub id: String,
+    pub name: String,
+    pub year: Option<u16>,
+    /// Its poster, background and card.
+    pub image: ItemImage,
+}
+
+impl TitleSummary {
+    /// What it is, over its name on a featured title: "Movie" or "TV Show".
+    pub fn eyebrow(&self) -> &'static str {
+        self.kind.eyebrow()
+    }
+}
+
+impl From<&Title> for TitleSummary {
+    fn from(title: &Title) -> Self {
+        TitleSummary {
+            kind: title.kind(),
+            id: title.id().to_owned(),
+            name: title.name().to_owned(),
+            year: title.year(),
+            image: title.image(),
+        }
+    }
+}
+
+/// What a landscape card shows of an episode (Up next).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EpisodeSummary {
+    pub serie: String,
+    pub season: u32,
+    pub number: u32,
+    pub name: Option<String>,
+    /// The user watched it.
+    pub watched: bool,
+    /// Its still.
+    pub image: ItemImage,
+}
+
+impl EpisodeSummary {
+    /// Its id among the series' episodes, as [`Episode::id`].
+    pub fn id(&self) -> String {
+        format!("{}x{}x{}", self.serie, self.season, self.number)
+    }
+
+    /// What Play plays for it.
+    pub fn playable(&self) -> Playable {
+        Playable::Episode {
+            serie: self.serie.clone(),
+            season: self.season,
+            number: self.number,
+        }
+    }
+}
+
+impl From<&Episode> for EpisodeSummary {
+    fn from(episode: &Episode) -> Self {
+        EpisodeSummary {
+            serie: episode.serie.clone(),
+            season: episode.season,
+            number: episode.number,
+            name: episode.name.clone(),
+            watched: is_watched(episode.watched),
+            image: ItemImage::from(episode),
         }
     }
 }
@@ -196,9 +298,9 @@ pub enum ShelfKind {
 /// A title on a shelf, in a grid or featured.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tile {
-    pub title: Title,
+    pub title: TitleSummary,
     /// The episode a landscape card is about (Up next).
-    pub episode: Option<Episode>,
+    pub episode: Option<EpisodeSummary>,
     /// Under the name: the year on a poster; "12 min left", "S2, E5 · Next episode"
     /// on a landscape card.
     pub subtitle: String,
@@ -225,7 +327,9 @@ pub struct Shelf {
 /// A title the home's billboard shows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Featured {
-    pub title: Title,
+    pub title: TitleSummary,
+    /// What it is about, when the server has it.
+    pub overview: Option<String>,
     /// "2019 · Drama, Crime · 2h 5m" (or "3 seasons").
     pub meta: String,
     /// Its IMDb rating, "7.8", for a chip beside the meta line.
@@ -565,7 +669,7 @@ impl Catalog {
         (tiles.into_iter())
             .map(|tile| {
                 let credit = (self.entries.iter())
-                    .find(|e| e.title.id() == tile.title.id())
+                    .find(|e| e.title.id() == tile.title.id)
                     .and_then(|e| e.credits.iter().find(|c| c.person.id == person))
                     .cloned();
                 (tile, credit)
@@ -593,7 +697,7 @@ impl Catalog {
             Title::Show(_) => (false, None),
         };
         Tile {
-            title: entry.title.clone(),
+            title: TitleSummary::from(&entry.title),
             episode: None,
             subtitle: (entry.title.year())
                 .map(|year| year.to_string())
@@ -632,7 +736,7 @@ impl Catalog {
                 available: true,
                 play: Some(movie_play(&movie)),
                 episode: None,
-                title: entry.title.clone(),
+                title: TitleSummary::from(&entry.title),
             })
             .collect();
 
@@ -662,7 +766,8 @@ impl Catalog {
                     imdb: imdb(entry.title.imdb_rating()),
                     progress: movie_progress(&movie),
                     play: Some(movie_play(&movie)),
-                    title: entry.title.clone(),
+                    overview: entry.title.overview().map(str::to_owned),
+                    title: TitleSummary::from(&entry.title),
                 })
             })
             .collect();
@@ -717,7 +822,8 @@ impl Catalog {
                 imdb: imdb(entry.title.imdb_rating()),
                 progress: None,
                 play: self.show_play(entry),
-                title: entry.title.clone(),
+                overview: entry.title.overview().map(str::to_owned),
+                title: TitleSummary::from(&entry.title),
             })
             .collect();
         Home { featured, shelves }
@@ -732,13 +838,13 @@ impl Catalog {
             None => "Next episode".to_owned(),
         };
         Tile {
-            title: entry.title.clone(),
+            title: TitleSummary::from(&entry.title),
             subtitle: format!("{} · {state}", episode_label(episode)),
             progress,
             watched: false,
             available: true,
             play: Some(episode_play(episode)),
-            episode: Some(episode.clone()),
+            episode: Some(EpisodeSummary::from(episode)),
         }
     }
 

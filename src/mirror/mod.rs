@@ -920,7 +920,7 @@ impl Mirror {
     /// A small image of a person (their portrait), a series, a movie or a book (its
     /// poster), or an episode (its still), for a list or a picker: [`Self::artwork`] of its
     /// [`ImageType::Poster`] at [`ImageSize::Thumb`].
-    pub async fn item_image(&self, library: &str, item: ItemImage<'_>) -> Result<Option<Vec<u8>>> {
+    pub async fn item_image(&self, library: &str, item: &ItemImage) -> Result<Option<Vec<u8>>> {
         (self.artwork(library, item, ImageType::Poster, Some(ImageSize::Thumb))).await
     }
 
@@ -945,11 +945,11 @@ impl Mirror {
     pub async fn artwork(
         &self,
         library: &str,
-        item: ItemImage<'_>,
+        item: &ItemImage,
         kind: ImageType,
         size: Option<ImageSize>,
     ) -> Result<Option<Vec<u8>>> {
-        let person = matches!(item, ItemImage::Person(_));
+        let person = matches!(item, ItemImage::Person { .. });
         let options = ImageRequestOptions {
             size: size.clone(),
             // A person has one portrait, the server's without a kind: asked as a
@@ -959,11 +959,11 @@ impl Mirror {
             // the other apps; a person without a portrait shows initials instead.
             defaulting: !person,
         };
-        let mut version = item.version();
-        if let ItemImage::Episode(episode) = &item {
+        let mut version = item.version().to_owned();
+        if let ItemImage::Episode { serie, .. } = item {
             // Without a still, the server gives the series' card or background: a new
             // one of those is another image too.
-            if let Some(serie) = self.serie(library, &episode.serie).await? {
+            if let Some(serie) = self.serie(library, serie).await? {
                 let serie = &serie.item;
                 version = format!("{version}.{}.{}", serie.cardv, serie.backgroundv);
             }
@@ -976,13 +976,16 @@ impl Mirror {
                 version,
                 |api| async move {
                     let image = match item {
-                        ItemImage::Person(person) => {
-                            api.get_person_image(&person.id, &options).await
-                        }
-                        ItemImage::Serie(serie) => api.get_serie_image(&serie.id, &options).await,
-                        ItemImage::Movie(movie) => api.get_movie_image(&movie.id, &options).await,
-                        ItemImage::Book(book) => api.get_book_image(&book.id, &options).await,
-                        ItemImage::Episode(episode) => {
+                        ItemImage::Person { id, .. } => api.get_person_image(id, &options).await,
+                        ItemImage::Serie { id, .. } => api.get_serie_image(id, &options).await,
+                        ItemImage::Movie { id, .. } => api.get_movie_image(id, &options).await,
+                        ItemImage::Book { id, .. } => api.get_book_image(id, &options).await,
+                        ItemImage::Episode {
+                            serie,
+                            season,
+                            number,
+                            ..
+                        } => {
                             let ImageRequestOptions { size, .. } = options;
                             // The server reads no kind for an episode: its still.
                             let options = ImageRequestOptions {
@@ -990,13 +993,7 @@ impl Mirror {
                                 kind: None,
                                 defaulting: true,
                             };
-                            (api.get_episode_image(
-                                &episode.serie,
-                                episode.season,
-                                episode.number,
-                                &options,
-                            ))
-                            .await
+                            (api.get_episode_image(serie, *season, *number, &options)).await
                         }
                     };
                     match image {
@@ -1016,41 +1013,96 @@ impl Mirror {
     }
 }
 
-/// An item with images of its own, for [`Mirror::item_image`] and [`Mirror::artwork`].
-#[derive(Clone, Copy, Debug)]
-pub enum ItemImage<'a> {
+/// An item with images of its own, for [`Mirror::item_image`] and [`Mirror::artwork`]:
+/// which item, and the version of its images. Built from the item
+/// (`ItemImage::from(&movie)`) or from a summary that carries one, so the version
+/// rule is written once, here.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ItemImage {
     /// A person's portrait.
-    Person(&'a Person),
+    Person { id: String, version: String },
     /// A series' poster, background or card.
-    Serie(&'a Serie),
+    Serie { id: String, version: String },
     /// A movie's poster, background or card.
-    Movie(&'a Movie),
-    /// An episode's still.
-    Episode(&'a Episode),
+    Movie { id: String, version: String },
+    /// An episode's still: its series, season and number.
+    Episode {
+        serie: String,
+        season: u32,
+        number: u32,
+        version: String,
+    },
     /// A book's cover (its poster).
-    Book(&'a Book),
+    Book { id: String, version: String },
 }
 
-impl ItemImage<'_> {
-    /// The version of its image of `kind`: raised by the server with each new one.
-    /// A series' or a movie's follows all three of its images: without the one asked,
-    /// the server gives another (`defaulting`), so a new one of any may change it.
-    fn version(&self) -> String {
+impl From<&Person> for ItemImage {
+    fn from(person: &Person) -> Self {
+        // `.1`: asked without a kind since; one cached before was asked as a poster,
+        // and may be a stale file the server kept beside the portrait.
+        ItemImage::Person {
+            id: person.id.clone(),
+            version: format!("{}.1", person.posterv),
+        }
+    }
+}
+
+/// A series' or a movie's version follows all three of its images: without the one
+/// asked, the server gives another (`defaulting`), so a new one of any may change it.
+fn three_images(posterv: u64, backgroundv: u64, cardv: u64) -> String {
+    format!("{posterv}.{backgroundv}.{cardv}")
+}
+
+impl From<&Serie> for ItemImage {
+    fn from(serie: &Serie) -> Self {
+        ItemImage::Serie {
+            id: serie.id.clone(),
+            version: three_images(serie.posterv, serie.backgroundv, serie.cardv),
+        }
+    }
+}
+
+impl From<&Movie> for ItemImage {
+    fn from(movie: &Movie) -> Self {
+        ItemImage::Movie {
+            id: movie.id.clone(),
+            version: three_images(movie.posterv, movie.backgroundv, movie.cardv),
+        }
+    }
+}
+
+impl From<&Episode> for ItemImage {
+    fn from(episode: &Episode) -> Self {
+        // No version of its own: a change of the episode may bring a new still.
+        ItemImage::Episode {
+            serie: episode.serie.clone(),
+            season: episode.season,
+            number: episode.number,
+            version: episode.modified.to_string(),
+        }
+    }
+}
+
+impl From<&Book> for ItemImage {
+    fn from(book: &Book) -> Self {
+        // No version of its own either: a cover uploaded alone shows once the book
+        // changes again (a metadata refresh brings both).
+        ItemImage::Book {
+            id: book.id.clone(),
+            version: book.modified.to_string(),
+        }
+    }
+}
+
+impl ItemImage {
+    /// The version of its images: raised by the server with each new one.
+    pub fn version(&self) -> &str {
         match self {
-            // `.1`: asked without a kind since; one cached before was asked as a
-            // poster, and may be a stale file the server kept beside the portrait.
-            ItemImage::Person(person) => format!("{}.1", person.posterv),
-            ItemImage::Serie(serie) => {
-                format!("{}.{}.{}", serie.posterv, serie.backgroundv, serie.cardv)
-            }
-            ItemImage::Movie(movie) => {
-                format!("{}.{}.{}", movie.posterv, movie.backgroundv, movie.cardv)
-            }
-            // No version of its own: a change of the episode may bring a new still.
-            ItemImage::Episode(episode) => episode.modified.to_string(),
-            // No version of its own either: a cover uploaded alone shows once the book
-            // changes again (a metadata refresh brings both).
-            ItemImage::Book(book) => book.modified.to_string(),
+            ItemImage::Person { version, .. }
+            | ItemImage::Serie { version, .. }
+            | ItemImage::Movie { version, .. }
+            | ItemImage::Episode { version, .. }
+            | ItemImage::Book { version, .. } => version,
         }
     }
 
@@ -1058,20 +1110,27 @@ impl ItemImage<'_> {
     /// A poster at the thumbnail size keeps the key it always had.
     fn key(&self, kind: &ImageType, size: &Option<ImageSize>) -> String {
         let item = match self {
-            ItemImage::Person(person) => format!("person.{}", person.id),
-            ItemImage::Serie(serie) => format!("serie.{}", serie.id),
-            ItemImage::Movie(movie) => format!("movie.{}", movie.id),
-            ItemImage::Episode(episode) => format!("episode.{}", episode.id()),
-            ItemImage::Book(book) => format!("book.{}", book.id),
+            ItemImage::Person { id, .. } => format!("person.{id}"),
+            ItemImage::Serie { id, .. } => format!("serie.{id}"),
+            ItemImage::Movie { id, .. } => format!("movie.{id}"),
+            ItemImage::Episode {
+                serie,
+                season,
+                number,
+                ..
+            } => format!("episode.{serie}x{season}x{number}"),
+            ItemImage::Book { id, .. } => format!("book.{id}"),
         };
         let size = match size {
             Some(size) => size.to_string(),
             None => "original".to_owned(),
         };
         match (self, kind, size.as_str()) {
-            (ItemImage::Person(_) | ItemImage::Serie(_), ImageType::Poster, "thumb") => item,
+            (ItemImage::Person { .. } | ItemImage::Serie { .. }, ImageType::Poster, "thumb") => {
+                item
+            }
             // One image per size: an episode's still whatever the kind asked.
-            (ItemImage::Episode(_), _, _) => format!("{item}.still.{size}"),
+            (ItemImage::Episode { .. }, _, _) => format!("{item}.still.{size}"),
             (_, kind, _) => format!("{item}.{kind}.{size}"),
         }
     }
