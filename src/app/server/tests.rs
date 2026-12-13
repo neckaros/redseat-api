@@ -728,3 +728,151 @@ async fn a_refused_token_asks_the_app_to_connect_again() {
     until("connected", async || copy.reach() == Reach::Connected).await;
     assert_eq!(synced(&copy, "photos").await.count, 3);
 }
+
+/// A connector giving the server `current` holds, counting its calls; it fails while
+/// `failing` is above 0 (one less each call).
+#[allow(clippy::type_complexity)]
+fn counting_connector(
+    current: &Arc<Mutex<Arc<FakeServer>>>,
+    failing: usize,
+) -> (
+    impl Fn() -> futures_util::future::Ready<std::result::Result<ServerApi, String>>
+    + Send
+    + Sync
+    + 'static,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::atomic::Ordering;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let current = Arc::clone(current);
+    let connector = move || {
+        let call = counted.fetch_add(1, Ordering::SeqCst);
+        futures_util::future::ready(if call < failing {
+            Err("no address".to_owned())
+        } else {
+            Ok(server_api(Arc::clone(&current.lock().unwrap())))
+        })
+    };
+    (connector, calls)
+}
+
+#[tokio::test]
+async fn a_failed_connector_is_asked_again_until_it_connects() {
+    use std::sync::atomic::Ordering;
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, _) = open(&dir).await;
+    let (connector, calls) = counting_connector(&Arc::new(Mutex::new(fake)), 2);
+    copy.connect_with(connector);
+    until("the copy retries by itself", async || {
+        matches!(copy.reach(), Reach::Offline { retry: false, .. })
+    })
+    .await;
+    until("connected", async || copy.reach() == Reach::Connected).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(synced(&copy, "photos").await.count, 3);
+}
+
+#[tokio::test]
+async fn a_broken_connection_moves_to_the_new_address_the_connector_gives() {
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let moved = FakeServer::new(vec![sample_library("photos")]);
+    *moved.base_url.lock().unwrap() = Some("http://moved.test".into());
+    let (copy, _) = open(&dir).await;
+    let current = Arc::new(Mutex::new(Arc::clone(&fake)));
+    let (connector, _) = counting_connector(&current, 0);
+    copy.connect_with(connector);
+    synced(&copy, "photos").await;
+    until("the base read", async || {
+        copy.base()
+            .is_some_and(|base| base.url == "http://fake.test")
+    })
+    .await;
+
+    // The server's address changed: the old one is gone.
+    *current.lock().unwrap() = Arc::clone(&moved);
+    fake.go_down();
+    until("moved to the new address", async || {
+        copy.base()
+            .is_some_and(|base| base.url == "http://moved.test")
+            && copy.reach() == Reach::Connected
+    })
+    .await;
+    assert!(moved.has_event_stream());
+}
+
+#[tokio::test]
+async fn a_broken_connection_at_the_same_address_is_left_to_the_mirror() {
+    use std::sync::atomic::Ordering;
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    // Another server at the same address: never connected to.
+    let other = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, _) = open(&dir).await;
+    let current = Arc::new(Mutex::new(Arc::clone(&fake)));
+    let (connector, calls) = counting_connector(&current, 0);
+    copy.connect_with(connector);
+    synced(&copy, "photos").await;
+
+    *current.lock().unwrap() = Arc::clone(&other);
+    fake.go_down();
+    until("the connector asked twice more", async || {
+        calls.load(Ordering::SeqCst) >= 3
+    })
+    .await;
+    assert!(other.requests().is_empty() && !other.has_event_stream());
+    assert!(matches!(copy.reach(), Reach::Offline { retry: false, .. }));
+
+    // Back up: the mirror reconnects by itself.
+    fake.down.store(false, Ordering::SeqCst);
+    until("connected again", async || copy.reach() == Reach::Connected).await;
+    assert!(other.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_token_stops_the_connectors_retries() {
+    use std::sync::atomic::Ordering;
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    fake.refuse.store(true, Ordering::SeqCst);
+    let (copy, _) = open(&dir).await;
+    let (connector, calls) = counting_connector(&Arc::new(Mutex::new(fake)), 0);
+    copy.connect_with(connector);
+    until("the token refused", async || {
+        matches!(copy.reach(), Reach::Offline { retry: true, .. })
+    })
+    .await;
+    // Longer than the longest delay, twice.
+    tokio::time::sleep(MAX_RECONNECT_DELAY * 2 + RECONNECT_DELAY).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(copy.reach(), Reach::Offline { retry: true, .. }));
+}
+
+#[tokio::test]
+async fn a_disconnect_stops_the_connectors_retries() {
+    use std::sync::atomic::Ordering;
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, _) = open(&dir).await;
+    let (connector, calls) = counting_connector(&Arc::new(Mutex::new(fake)), usize::MAX);
+    copy.connect_with(connector);
+    until("asked again", async || calls.load(Ordering::SeqCst) >= 2).await;
+    copy.disconnect();
+    let asked = calls.load(Ordering::SeqCst);
+    tokio::time::sleep(MAX_RECONNECT_DELAY * 2 + RECONNECT_DELAY).await;
+    assert_eq!(calls.load(Ordering::SeqCst), asked);
+    assert_eq!(copy.reach(), Reach::Disconnected);
+
+    // Dropping the copy stops them too.
+    let (copy, _) = open(&TempDir::new()).await;
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (connector, calls) = counting_connector(&Arc::new(Mutex::new(fake)), usize::MAX);
+    copy.connect_with(connector);
+    until("asked again", async || calls.load(Ordering::SeqCst) >= 2).await;
+    drop(copy);
+    let asked = calls.load(Ordering::SeqCst);
+    tokio::time::sleep(MAX_RECONNECT_DELAY * 2 + RECONNECT_DELAY).await;
+    assert_eq!(calls.load(Ordering::SeqCst), asked);
+}

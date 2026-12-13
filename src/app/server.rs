@@ -4,7 +4,7 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use futures_util::future::{AbortHandle, Either, abortable, select};
@@ -45,6 +45,20 @@ pub const BIG_SYNC: u64 = 500;
 
 /// How long reading the server's address and token may take.
 const BASE_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a copy connected with [`ServerCopy::connect_with`] stays offline before it
+/// asks its connector again; the delay doubles each time, up to [`MAX_RECONNECT_DELAY`],
+/// and starts over once connected.
+const RECONNECT_DELAY: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(10)
+};
+const MAX_RECONNECT_DELAY: Duration = if cfg!(test) {
+    Duration::from_millis(400)
+} else {
+    Duration::from_secs(300)
+};
 
 /// Past this many ids of one kind in a burst, a change gives [`Ids::Many`] instead.
 pub const MAX_IDS: usize = 1000;
@@ -143,6 +157,16 @@ type Listener = Arc<dyn Fn(&Change) + Send + Sync>;
 #[cfg(target_arch = "wasm32")]
 type Listener = Arc<dyn Fn(&Change)>;
 
+/// What a connection attempt gives: the server, or why it could not be reached.
+type Connecting = BoxFuture<std::result::Result<ServerApi, String>>;
+
+/// The connector of [`ServerCopy::connect_with`], called again while the copy is
+/// offline.
+#[cfg(not(target_arch = "wasm32"))]
+type Connector = Arc<dyn Fn() -> Connecting + Send + Sync>;
+#[cfg(target_arch = "wasm32")]
+type Connector = Arc<dyn Fn() -> Connecting>;
+
 /// How the copy reaches its server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
@@ -153,9 +177,12 @@ pub enum Reach {
     Connecting,
     /// Following the server's events: the copy is kept in sync.
     Connected,
-    /// The server cannot be reached. With `retry`, the connection could not be made
-    /// and [`ServerCopy::connect`] must be called again (a Retry button); without, the
-    /// event stream broke and the copy reconnects by itself.
+    /// The server cannot be reached. Without `retry`, the copy tries again by itself:
+    /// the event stream broke (the mirror reconnects), or a connection made with
+    /// [`ServerCopy::connect_with`] failed or broke (its connector is asked again). With
+    /// `retry`, the app must connect again (a Retry button): a connection made with
+    /// [`ServerCopy::connect`] could not be made, or the server refused the token
+    /// (after a sign-in).
     Offline { reason: String, retry: bool },
 }
 
@@ -272,7 +299,28 @@ enum Link {
     Idle,
     Connecting,
     Connected,
+    /// The connection could not be made: the app connects again.
     Failed(String),
+    /// The connection could not be made: the connector is asked again.
+    Retrying(String),
+}
+
+/// Where a copy connected with a connector stands, for its retries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// Connecting: nothing to do yet.
+    Waiting,
+    Connected,
+    /// The connection failed, or broke.
+    Offline,
+    /// The server refused the token: the retries stop.
+    Refused,
+}
+
+/// The base URL of a server's transport, when it has one.
+fn base_url(api: &ServerApi) -> Option<String> {
+    let base = api.client().transport().http_base_url()?;
+    Some(base.trim_end_matches('/').to_owned())
 }
 
 /// What a library's grid shows: its revision and count, whether it was syncing, and
@@ -363,8 +411,9 @@ struct Shared {
     attempt: AtomicU64,
     /// The connection, with the attempt that made it.
     api: Mutex<Option<(u64, ServerApi)>>,
-    /// Stops the connection under way: on a new one, a disconnect or the drop.
-    connecting: Mutex<Option<AbortHandle>>,
+    /// Stop the connection under way and the connector's retries: on a new connection,
+    /// a disconnect or the drop.
+    connecting: Mutex<Vec<AbortHandle>>,
     base: Mutex<Option<AuthorizedUrl>>,
     /// Woken by every mirror event and connection: what [`Self::ready`] waits on.
     woken: Arc<Notify>,
@@ -386,7 +435,7 @@ impl std::fmt::Debug for ServerCopy {
 impl Drop for Shared {
     fn drop(&mut self) {
         self.follow.abort();
-        if let Some(connecting) = lock(&self.connecting).take() {
+        for connecting in lock(&self.connecting).drain(..) {
             connecting.abort();
         }
     }
@@ -467,40 +516,123 @@ impl ServerCopy {
 
     /// Connects the copy with the server `connecting` gives, in the background: every
     /// library then syncs, the open one first, and the server's live events apply.
-    /// Calling it again (Retry) replaces the connection.
+    /// Calling it again (Retry) replaces the connection. Once made, the mirror retries
+    /// that server's address while it cannot be reached; a failed one waits for the
+    /// app ([`Reach::Offline`] with `retry`). [`Self::connect_with`] tries again by
+    /// itself.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn connect<E: std::fmt::Display + 'static>(
         &self,
         connecting: impl Future<Output = std::result::Result<ServerApi, E>> + Send + 'static,
     ) {
-        self.start_connect(Box::pin(async move {
-            connecting.await.map_err(|error| error.to_string())
-        }));
+        self.start_connect(
+            Box::pin(async move { connecting.await.map_err(|error| error.to_string()) }),
+            None,
+        );
     }
 
     /// Connects the copy with the server `connecting` gives, in the background: every
     /// library then syncs, the open one first, and the server's live events apply.
-    /// Calling it again (Retry) replaces the connection.
+    /// Calling it again (Retry) replaces the connection. Once made, the mirror retries
+    /// that server's address while it cannot be reached; a failed one waits for the
+    /// app ([`Reach::Offline`] with `retry`). [`Self::connect_with`] tries again by
+    /// itself.
     #[cfg(target_arch = "wasm32")]
     pub fn connect<E: std::fmt::Display + 'static>(
         &self,
         connecting: impl Future<Output = std::result::Result<ServerApi, E>> + 'static,
     ) {
-        self.start_connect(Box::pin(async move {
-            connecting.await.map_err(|error| error.to_string())
-        }));
+        self.start_connect(
+            Box::pin(async move { connecting.await.map_err(|error| error.to_string()) }),
+            None,
+        );
     }
 
-    fn start_connect(&self, connecting: BoxFuture<std::result::Result<ServerApi, String>>) {
+    /// Connects the copy like [`Self::connect`], with the server `connector` gives (where
+    /// an app finds the server's address and builds its transport), and keeps it
+    /// connected: while the copy is offline, it calls `connector` again after a
+    /// growing delay (10 s, doubling up to 5 min, starting over once connected).
+    ///
+    /// - A connection that could not be made is tried again with `connector`
+    ///   ([`Reach::Offline`] without `retry`).
+    /// - A connection that broke (the mirror retries its own server meanwhile) asks
+    ///   `connector`: a server at another address (`Transport::http_base_url`: a new
+    ///   LAN address, the device off the LAN) replaces the connection; the same address,
+    ///   or a failure, leaves the mirror retrying until the next delay.
+    /// - A refused token stops the retries until the app connects again.
+    ///
+    /// [`Self::disconnect`], a new connection and dropping the last handle stop them.
+    /// Calling it (or [`Self::connect`]) again tries at once.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn connect_with<E, F>(&self, connector: impl Fn() -> F + Send + Sync + 'static)
+    where
+        E: std::fmt::Display + 'static,
+        F: Future<Output = std::result::Result<ServerApi, E>> + Send + 'static,
+    {
+        let connector: Connector = Arc::new(move || -> Connecting {
+            let connecting = connector();
+            Box::pin(async move { connecting.await.map_err(|error| error.to_string()) })
+        });
+        self.start_connect(connector(), Some(connector));
+    }
+
+    /// Connects the copy like [`Self::connect`], with the server `connector` gives (where
+    /// an app finds the server's address and builds its transport), and keeps it
+    /// connected: while the copy is offline, it calls `connector` again after a
+    /// growing delay (10 s, doubling up to 5 min, starting over once connected).
+    ///
+    /// - A connection that could not be made is tried again with `connector`
+    ///   ([`Reach::Offline`] without `retry`).
+    /// - A connection that broke (the mirror retries its own server meanwhile) asks
+    ///   `connector`: a server at another address (`Transport::http_base_url`: a new
+    ///   LAN address, the device off the LAN) replaces the connection; the same address,
+    ///   or a failure, leaves the mirror retrying until the next delay.
+    /// - A refused token stops the retries until the app connects again.
+    ///
+    /// [`Self::disconnect`], a new connection and dropping the last handle stop them.
+    /// Calling it (or [`Self::connect`]) again tries at once.
+    #[cfg(target_arch = "wasm32")]
+    pub fn connect_with<E, F>(&self, connector: impl Fn() -> F + 'static)
+    where
+        E: std::fmt::Display + 'static,
+        F: Future<Output = std::result::Result<ServerApi, E>> + 'static,
+    {
+        let connector: Connector = Arc::new(move || -> Connecting {
+            let connecting = connector();
+            Box::pin(async move { connecting.await.map_err(|error| error.to_string()) })
+        });
+        self.start_connect(connector(), Some(connector));
+    }
+
+    /// Starts a connection with `connecting`; with a `connector`, its retries too.
+    fn start_connect(&self, connecting: Connecting, connector: Option<Connector>) {
         let (connecting, handle) = abortable(connecting);
+        let retries = connector.is_some();
         let attempt = {
             // The link's lock orders connections and disconnects: see `disconnect`.
             let mut link = lock(&self.shared.link);
             *link = Link::Connecting;
-            if let Some(previous) = lock(&self.shared.connecting).replace(handle) {
+            let attempt = self.shared.attempt.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut handles = vec![handle];
+            if let Some(connector) = connector {
+                let (keeping, handle) = abortable(keep(
+                    Arc::downgrade(&self.shared),
+                    Arc::clone(&self.shared.woken),
+                    Arc::clone(&self.shared.runtime),
+                    connector,
+                    attempt,
+                ));
+                handles.push(handle);
+                // Not polled inside `spawn`: it waits for the link's lock.
+                self.shared.runtime.spawn(Box::pin(async move {
+                    let _ = keeping.await;
+                }));
+            }
+            let previous = std::mem::replace(&mut *lock(&self.shared.connecting), handles);
+            for previous in previous {
                 previous.abort();
             }
-            self.shared.attempt.fetch_add(1, Ordering::SeqCst) + 1
+            attempt
         };
         // Not kept alive by its connection: a dropped copy stops it.
         let copy = Arc::downgrade(&self.shared);
@@ -531,7 +663,11 @@ impl ServerCopy {
                     Err(reason) => {
                         // No connection is left from before: a failed one never
                         // coexists with a live one.
-                        *link = Link::Failed(reason);
+                        *link = if retries {
+                            Link::Retrying(reason)
+                        } else {
+                            Link::Failed(reason)
+                        };
                         lock(&copy.shared.api).take();
                         lock(&copy.shared.base).take();
                         copy.shared.mirror.disconnect();
@@ -553,7 +689,7 @@ impl ServerCopy {
         {
             let mut link = lock(&self.shared.link);
             self.shared.attempt.fetch_add(1, Ordering::SeqCst);
-            if let Some(connecting) = lock(&self.shared.connecting).take() {
+            for connecting in lock(&self.shared.connecting).drain(..) {
                 connecting.abort();
             }
             *link = Link::Idle;
@@ -583,6 +719,10 @@ impl ServerCopy {
                 reason: reason.clone(),
                 retry: true,
             },
+            Link::Retrying(reason) => Reach::Offline {
+                reason: reason.clone(),
+                retry: false,
+            },
             Link::Connected => match self.shared.mirror.status().connection {
                 ConnectionState::Connected => Reach::Connected,
                 ConnectionState::Offline(reason) => Reach::Offline {
@@ -596,6 +736,75 @@ impl ServerCopy {
                 },
                 ConnectionState::Connecting | ConnectionState::Disconnected => Reach::Connecting,
             },
+        }
+    }
+
+    /// Where the connection of `attempt` stands, for its connector's retries: `None`
+    /// once replaced or disconnected.
+    fn standing(&self, attempt: u64) -> Option<Standing> {
+        let link = lock(&self.shared.link);
+        if self.shared.attempt.load(Ordering::SeqCst) != attempt {
+            return None;
+        }
+        Some(match &*link {
+            Link::Idle => return None,
+            Link::Connecting => Standing::Waiting,
+            Link::Failed(_) | Link::Retrying(_) => Standing::Offline,
+            Link::Connected => match self.shared.mirror.status().connection {
+                ConnectionState::Connected => Standing::Connected,
+                ConnectionState::Offline(_) => Standing::Offline,
+                ConnectionState::Refused(_) => Standing::Refused,
+                ConnectionState::Connecting | ConnectionState::Disconnected => Standing::Waiting,
+            },
+        })
+    }
+
+    /// Applies what the connector gave the copy of `attempt`, offline: a failed
+    /// connection is made, or fails again; a broken one moves to a server at another
+    /// address. The attempt it then is (a new one for a new server: a base read of the
+    /// older one does not land), or `None` once replaced or disconnected; and whether
+    /// something changed.
+    fn reconnect(
+        &self,
+        attempt: u64,
+        result: std::result::Result<ServerApi, String>,
+    ) -> Option<(u64, bool)> {
+        // Checked and installed under the link's lock, as in `start_connect`.
+        let mut link = lock(&self.shared.link);
+        if self.shared.attempt.load(Ordering::SeqCst) != attempt {
+            return None;
+        }
+        let install = |api: ServerApi| {
+            let attempt = self.shared.attempt.fetch_add(1, Ordering::SeqCst) + 1;
+            self.shared.mirror.connect(api.clone());
+            *lock(&self.shared.api) = Some((attempt, api));
+            attempt
+        };
+        match (&*link, result) {
+            (Link::Failed(_) | Link::Retrying(_), Ok(api)) => {
+                let attempt = install(api);
+                *link = Link::Connected;
+                Some((attempt, true))
+            }
+            (Link::Failed(_) | Link::Retrying(_), Err(reason)) => {
+                *link = Link::Retrying(reason);
+                Some((attempt, true))
+            }
+            (Link::Connected, Ok(api)) => {
+                let current = lock(&self.shared.api)
+                    .as_ref()
+                    .map(|(_, api)| base_url(api));
+                // Back by itself meanwhile, or at the same address (unknown counts as
+                // the same): the mirror's own retries are enough.
+                let moved = matches!(&current, Some(Some(current)) if base_url(&api).is_some_and(|new| &new != current));
+                let offline = self.shared.mirror.status().connection != ConnectionState::Connected;
+                if moved && offline {
+                    Some((install(api), true))
+                } else {
+                    Some((attempt, false))
+                }
+            }
+            _ => Some((attempt, false)),
         }
     }
 
@@ -1123,6 +1332,73 @@ impl ServerCopy {
             url: media_file_url(&base.url, library, media, query),
             ..base
         })
+    }
+}
+
+/// Keeps the copy connected with attempt `attempt`'s `connector` while it is offline
+/// (see [`ServerCopy::connect_with`]), until the attempt is replaced or disconnected, the
+/// server refuses the token, or the copy goes.
+async fn keep(
+    copy: Weak<Shared>,
+    woken: Arc<Notify>,
+    runtime: Arc<dyn Runtime>,
+    connector: Connector,
+    mut attempt: u64,
+) {
+    let standing = |attempt: u64| {
+        let shared = copy.upgrade()?;
+        ServerCopy { shared }.standing(attempt)
+    };
+    let mut delay = RECONNECT_DELAY;
+    loop {
+        // Until it is offline.
+        loop {
+            let woke = woken.notified();
+            let mut woke = std::pin::pin!(woke);
+            woke.as_mut().enable();
+            match standing(attempt) {
+                None | Some(Standing::Refused) => return,
+                Some(Standing::Connected) => delay = RECONNECT_DELAY,
+                Some(Standing::Offline) => break,
+                Some(Standing::Waiting) => {}
+            }
+            woke.await;
+        }
+        // The delay, unless it connects meanwhile (the mirror's own retries).
+        let back = async {
+            loop {
+                let woke = woken.notified();
+                let mut woke = std::pin::pin!(woke);
+                woke.as_mut().enable();
+                if !matches!(
+                    standing(attempt),
+                    Some(Standing::Offline | Standing::Waiting)
+                ) {
+                    return;
+                }
+                woke.await;
+            }
+        };
+        if let Either::Right(_) = select(runtime.sleep(delay), std::pin::pin!(back)).await {
+            continue;
+        }
+        delay = (delay * 2).min(MAX_RECONNECT_DELAY);
+        let result = connector().await;
+        let Some(shared) = copy.upgrade() else {
+            return;
+        };
+        let copy = ServerCopy { shared };
+        let Some((now, changed)) = copy.reconnect(attempt, result) else {
+            return;
+        };
+        if now != attempt {
+            attempt = now;
+            copy.refresh_base().await;
+        }
+        if changed {
+            copy.shared.woken.notify_waiters();
+            (copy.shared.listener)(&Change::Server);
+        }
     }
 }
 
