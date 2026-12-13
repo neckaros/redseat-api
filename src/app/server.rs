@@ -940,7 +940,12 @@ impl ServerCopy {
                 // Back by itself meanwhile, or at the same address (unknown counts as
                 // the same): the mirror's own retries are enough.
                 let moved = matches!(&current, Some(Some(current)) if base_url(&api).is_some_and(|new| &new != current));
-                let offline = self.shared.mirror.status().connection != ConnectionState::Connected;
+                // Still offline, and not refused meanwhile: a token refused while the
+                // connector ran stays refused until the app connects again.
+                let offline = !matches!(
+                    self.shared.mirror.status().connection,
+                    ConnectionState::Connected | ConnectionState::Refused(_)
+                );
                 if moved && offline {
                     Some((install(api), true))
                 } else {

@@ -851,6 +851,61 @@ async fn a_refused_token_stops_the_connectors_retries() {
 }
 
 #[tokio::test]
+async fn a_token_refused_while_the_connector_runs_stays_refused() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let moved = FakeServer::new(vec![sample_library("photos")]);
+    *moved.base_url.lock().unwrap() = Some("http://moved.test".into());
+    let (copy, _) = open(&dir).await;
+    // The first call connects to `fake`; the next ones wait for `gate`, then give
+    // `moved`, at another address.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let connector = {
+        let (fake, moved, gate, calls) = (
+            Arc::clone(&fake),
+            Arc::clone(&moved),
+            Arc::clone(&gate),
+            Arc::clone(&calls),
+        );
+        move || {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            let (fake, moved, gate) = (Arc::clone(&fake), Arc::clone(&moved), Arc::clone(&gate));
+            async move {
+                if call == 0 {
+                    return Ok::<_, String>(server_api(fake));
+                }
+                let _permit = gate.acquire().await.map_err(|e| e.to_string())?;
+                Ok(server_api(moved))
+            }
+        }
+    };
+    copy.connect_with(connector);
+    synced(&copy, "photos").await;
+
+    // The connection breaks: the connector is asked, and waits.
+    fake.go_down();
+    until("the connector asked again", async || {
+        calls.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    // Meanwhile the server comes back and refuses the token.
+    fake.refuse.store(true, Ordering::SeqCst);
+    fake.down.store(false, Ordering::SeqCst);
+    until("the token refused", async || {
+        matches!(copy.reach(), Reach::Offline { retry: true, .. })
+    })
+    .await;
+
+    // The connector's answer, at another address, comes after: it changes nothing.
+    gate.add_permits(10);
+    tokio::time::sleep(MAX_RECONNECT_DELAY * 2 + RECONNECT_DELAY).await;
+    assert!(matches!(copy.reach(), Reach::Offline { retry: true, .. }));
+    assert!(moved.requests().is_empty() && !moved.has_event_stream());
+}
+
+#[tokio::test]
 async fn a_disconnect_stops_the_connectors_retries() {
     use std::sync::atomic::Ordering;
     let dir = TempDir::new();

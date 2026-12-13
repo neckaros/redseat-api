@@ -258,9 +258,10 @@ impl SqliteStore {
         let (writer, reader) = (self.writer.clone(), self.reader.clone());
         let _ = super::runtime::blocking(self.runtime.as_ref(), move || {
             for conn in [writer, reader] {
-                let open = conn.lock().unwrap_or_else(PoisonError::into_inner).take();
-                // Dropped outside the lock is the same: nothing else takes it now.
-                drop(open);
+                // Dropped under the lock: a close called meanwhile from a clone waits
+                // until SQLite has closed it (a WAL checkpoint touches the files).
+                let mut open = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                drop(open.take());
             }
         })
         .await;
