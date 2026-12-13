@@ -367,8 +367,9 @@ impl Inner {
         Ok(())
     }
 
-    /// Syncs one library: every kind, then the deletions.
-    pub(super) async fn sync_library(&self, api: &LibraryApi) -> Result<()> {
+    /// Syncs one library: every kind, then the deletions. Gives the kinds it fetched in
+    /// full (those without a watermark).
+    pub(super) async fn sync_library(&self, api: &LibraryApi) -> Result<Vec<SyncKind>> {
         let library = api.id();
         let mut state = match self.store.sync_state(library).await? {
             Some(state) => state,
@@ -382,6 +383,9 @@ impl Inner {
                 state
             }
         };
+        let full = (SyncKind::ALL.into_iter())
+            .filter(|kind| !state.watermarks.contains_key(kind))
+            .collect();
         for kind in SyncKind::ALL {
             match kind {
                 SyncKind::Medias => self.sync_medias(api, &mut state).await?,
@@ -389,7 +393,7 @@ impl Inner {
                 _ => self.sync_list(api, kind, &mut state).await?,
             }
         }
-        Ok(())
+        Ok(full)
     }
 
     /// Syncs a kind paged by `limit` and `offset` (every kind but medias).

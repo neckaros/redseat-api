@@ -1164,3 +1164,85 @@ fn a_catalog_read_overtaken_by_a_write_is_not_kept() {
     // Another write: read again.
     assert!(cache.get("movies", 3, false).is_none());
 }
+
+#[tokio::test]
+async fn each_connection_reads_again_once_what_the_user_watched() {
+    use crate::app::catalog::{Catalog, TitleSort, WatchedFilter};
+    use crate::mirror::tests::sync_again;
+    use crate::types::movie::Movie;
+
+    let dir = TempDir::new();
+    let mut movies = sample_library("movies");
+    movies.info["type"] = json!("movies");
+    // A movie added later: the film is behind the watermark, as on a real server.
+    let later = Movie {
+        id: "later".into(),
+        name: "Later".into(),
+        modified: 50,
+        ..Default::default()
+    };
+    movies.movies.push(serde_json::to_value(later).unwrap());
+    let fake = FakeServer::new(vec![movies, sample_library("photos")]);
+    // The movies read in full: a first sync, or a refresh (a sync from a watermark
+    // asks with `after`).
+    let full_reads = || {
+        (fake.requests().iter())
+            .filter(|r| r.path.ends_with("/movies/movies"))
+            .filter(|r| !r.query.iter().any(|(key, _)| key == "after"))
+            .count()
+    };
+    let (copy, changes) = open(&dir).await;
+    connect(&copy, &fake);
+    synced(&copy, "movies").await;
+    copy.mirror().wait_idle().await;
+    assert_eq!(full_reads(), 1, "the first sync read them all: no refresh");
+    // The first sync's burst told: the refresh's change is not merged into it.
+    until_told(&changes, "movies").await;
+    let unwatched = |catalog: &Catalog| {
+        (catalog
+            .titles(TitleSort::Name, WatchedFilter::Unwatched)
+            .into_iter())
+        .map(|tile| tile.title.id)
+        .collect::<Vec<_>>()
+    };
+    let before = copy.catalog("movies").await.unwrap().unwrap();
+    assert_eq!(unwatched(&before), ["film", "later"]);
+
+    // Watched on another device: the server keeps it per user, `modified` stays, so
+    // a sync does not bring it.
+    fake.edit("movies", |library| {
+        library.movies[0]["watched"] = json!(1234);
+        library.movies[0]["progress"] = json!(5000);
+    });
+    sync_again(copy.mirror(), "movies").await;
+    copy.mirror().wait_idle().await;
+    let film = copy.movie("movies", "film").await.unwrap().unwrap().item;
+    assert_eq!(film.watched, None);
+    assert_eq!(full_reads(), 1);
+
+    // Connected again: read again after the catch-up, told as a change of its movies.
+    copy.disconnect();
+    changes.lock().unwrap().clear();
+    connect(&copy, &fake);
+    until("the film watched", async || {
+        let film = copy.movie("movies", "film").await.unwrap().unwrap().item;
+        film.watched == Some(1234)
+    })
+    .await;
+    until("its change told", async || {
+        (changes.lock().unwrap().iter()).any(|change| {
+            change.library() == Some("movies")
+                && matches!(change.ids(SyncKind::Movies), Some(Ids::Listed(ids)) if ids.updated.contains("film"))
+        })
+    })
+    .await;
+    let after = copy.catalog("movies").await.unwrap().unwrap();
+    assert_eq!(unwatched(&after), ["later"]);
+    copy.mirror().wait_idle().await;
+    assert_eq!(full_reads(), 2, "once");
+
+    // Synced again on the same connection: not read again.
+    sync_again(copy.mirror(), "movies").await;
+    copy.mirror().wait_idle().await;
+    assert_eq!(full_reads(), 2);
+}

@@ -394,6 +394,9 @@ struct State {
     running: HashSet<String>,
     /// Asked again while running: synced once more after.
     again: HashSet<String>,
+    /// The movies and shows libraries whose viewing this connection has not read again
+    /// yet: each, once, after its first sync succeeds ([`Inner::catch_up_viewing`]).
+    viewing_due: HashSet<String>,
     /// Failed syncs in a row, by library: the delay of the next retry.
     retries: HashMap<String, u32>,
     priority: Option<String>,
@@ -542,7 +545,9 @@ impl Mirror {
     }
 
     /// Connects to the server: syncs every library in the background, the priority one
-    /// first, and applies live events. Replaces an earlier connection. A mirror on
+    /// first, and applies live events. Each (re)connection also reads again, once, what
+    /// the user watched in every movies and shows library, after its catch-up
+    /// ([`Self::refresh_viewing`]). Replaces an earlier connection. A mirror on
     /// tokio ([`Self::open`], [`Self::with_store`]) must be connected from a tokio
     /// runtime.
     pub fn connect(&self, server: ServerApi) {
@@ -1484,6 +1489,7 @@ impl Inner {
             state.epoch += 1;
             state.connecting = false;
             state.again.clear();
+            state.viewing_due.clear();
             state.retries.clear();
             state.running.clear();
             let queued: Vec<String> = state.pending.drain(..).collect();
@@ -1560,6 +1566,44 @@ impl Inner {
                 inner.enqueue(&library, false);
             }
         }));
+    }
+
+    /// The connection `epoch` was made: what the user watched in every movies and
+    /// shows library is read again once, after its catch-up.
+    fn viewing_due(&self, epoch: u64) {
+        let mut state = self.lock();
+        if state.epoch != epoch {
+            return;
+        }
+        state.viewing_due = (state.libraries.iter())
+            .filter(|library| viewing::viewing_kind(&library.kind).is_some())
+            .map(|library| library.id.clone())
+            .collect();
+    }
+
+    /// Once per connection, right after a library's first sync that succeeded: what
+    /// the user watched or where they stopped on another device, which a sync from a
+    /// watermark never brings (the server leaves `modified` alone). A sync that read
+    /// the library's movies or episodes in full (`full`) brought it already. A
+    /// failure waits for the next connection; the refresh's writes are told like a
+    /// sync's.
+    async fn catch_up_viewing(&self, api: &LibraryApi, full: &[SyncKind], epoch: u64) {
+        let library = api.id();
+        {
+            let mut state = self.lock();
+            if state.epoch != epoch || !state.viewing_due.remove(library) {
+                return;
+            }
+        }
+        let Some(kind) = self
+            .library(library)
+            .and_then(|l| viewing::viewing_kind(&l.kind))
+        else {
+            return;
+        };
+        if !full.contains(&kind) {
+            let _ = self.refresh_viewing(api, kind).await;
+        }
     }
 
     fn done(&self, library: &str, epoch: u64) {
@@ -1748,10 +1792,13 @@ async fn run_worker(inner: Arc<Inner>, epoch: u64) {
             return;
         }
         let failed = match result {
-            Ok(()) => {
+            Ok(full) => {
                 inner.lock().retries.remove(&library);
                 inner.set_status(&library, LibrarySyncState::Synced(crate::client::now_ms()));
                 inner.start_prefetch(&library);
+                // Still running: the next library of this worker waits for it, so the
+                // server gets at most `concurrency` libraries' requests at once.
+                inner.catch_up_viewing(&api, &full, epoch).await;
                 false
             }
             Err(error) => {
@@ -1818,7 +1865,9 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
             }
             Ok(()) => {
                 // Without live events (a transport without them, or a refused stream),
-                // the libraries still sync now, and again at each retry.
+                // the libraries still sync now, and again at each retry; then what the
+                // user watched elsewhere is read again, once per connection.
+                inner.viewing_due(epoch);
                 inner.enqueue_all();
                 inner.set_connecting(epoch, false);
                 // The changes made offline, and the failed ones once more.
