@@ -148,6 +148,7 @@ impl Title {
 
 /// A movie or a show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum TitleKind {
     Movie,
     Show,
@@ -166,6 +167,7 @@ impl TitleKind {
 /// What a tile or a featured title shows of a movie or a show: enough to draw it, and
 /// to open its page by id ([`ServerCopy::movie_page`], [`ServerCopy::show_page`]).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct TitleSummary {
     pub kind: TitleKind,
     pub id: String,
@@ -196,6 +198,7 @@ impl From<&Title> for TitleSummary {
 
 /// What a landscape card shows of an episode (Up next).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct EpisodeSummary {
     pub serie: String,
     pub season: u32,
@@ -238,6 +241,7 @@ impl From<&Episode> for EpisodeSummary {
 
 /// What Play plays: a movie, or an episode of a show.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum Playable {
     Movie(String),
     Episode {
@@ -259,6 +263,7 @@ impl Playable {
 
 /// A Play button: what it plays, where it starts and what it says.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Play {
     pub target: Playable,
     /// Where playback starts, in milliseconds: the resume position, or 0.
@@ -276,6 +281,7 @@ impl Play {
 
 /// How a shelf draws its titles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum ShelfStyle {
     /// Wide cards (16:9) with a subtitle and a progress bar: what to watch now.
     Landscape,
@@ -285,6 +291,7 @@ pub enum ShelfStyle {
 
 /// Which shelf it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum ShelfKind {
     ContinueWatching,
     UpNext,
@@ -297,6 +304,7 @@ pub enum ShelfKind {
 
 /// A title on a shelf, in a grid or featured.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Tile {
     pub title: TitleSummary,
     /// The episode a landscape card is about (Up next).
@@ -317,6 +325,7 @@ pub struct Tile {
 
 /// A row of titles under a heading.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Shelf {
     pub kind: ShelfKind,
     pub heading: String,
@@ -326,6 +335,7 @@ pub struct Shelf {
 
 /// A title the home's billboard shows.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Featured {
     pub title: TitleSummary,
     /// What it is about, when the server has it.
@@ -341,6 +351,7 @@ pub struct Featured {
 
 /// A library's home.
 #[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Home {
     pub featured: Vec<Featured>,
     pub shelves: Vec<Shelf>,

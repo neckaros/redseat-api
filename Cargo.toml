@@ -1,6 +1,6 @@
 [package]
 name = "redseat-api"
-version = "0.42.0"
+version = "0.43.0"
 edition = "2024"
 rust-version = "1.98"
 description = "Rust client for Redseat media servers"
@@ -44,8 +44,14 @@ avif = ["photos", "dep:avif-decode", "dep:bytemuck"]
 keyring = ["app", "dep:keyring"]
 # Days in the system's time zone for the filters (`app::filter::local_day_start`, with jiff).
 local-time = ["app", "dep:jiff"]
+# The app types an app built with UniFFI passes to its UI as they are (the TV app's
+# native module, React Native): `uniffi::Record` and `uniffi::Enum` on the catalog's
+# home, shelves, tiles and summaries, `ItemImage` and `Reach`. 0.31, the version
+# uniffi-bindgen-react-native 0.31 generates for: the app's must be the same.
+uniffi = ["dep:uniffi"]
 
 [dependencies]
+uniffi = { version = "=0.31", default-features = false, optional = true }
 jiff = { version = "1.0", optional = true }
 # Shared with the server, so client and server compile against the same types and crypto.
 rs-plugin-common-interfaces = "0.57.0"

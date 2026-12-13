@@ -1018,6 +1018,7 @@ impl Mirror {
 /// (`ItemImage::from(&movie)`) or from a summary that carries one, so the version
 /// rule is written once, here.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum ItemImage {
     /// A person's portrait.
     Person { id: String, version: String },

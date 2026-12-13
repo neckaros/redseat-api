@@ -83,6 +83,9 @@ pub mod google;
 #[cfg(test)]
 mod test_support;
 
+#[cfg(feature = "uniffi")]
+uniffi::setup_scaffolding!();
+
 pub use call::Call;
 pub use client::{
     AuthorizedUrl, ClientOptions, CloudTokenSource, EventOptions, RedseatClient, ServerEventStream,
