@@ -161,6 +161,47 @@ fn thumbs_dir(path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("thumbs"))
 }
 
+/// The bytes of the copy at `path` on disk: see [`Mirror::storage_bytes`].
+#[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
+fn storage_bytes(path: &Path) -> Result<u64> {
+    let storage = |e: std::io::Error| Error::storage(format!("local copy: {e}"));
+    // Gone (a thumbnail evicted meanwhile) counts as 0.
+    let missing = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let mut total = 0u64;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        match std::fs::symlink_metadata(&file) {
+            Ok(meta) => total = total.saturating_add(meta.len()),
+            Err(e) if missing(&e) => {}
+            Err(e) => return Err(storage(e)),
+        }
+    }
+    let mut folders = vec![thumbs_dir(path)];
+    while let Some(folder) = folders.pop() {
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(e) if missing(&e) => continue,
+            Err(e) => return Err(storage(e)),
+        };
+        for entry in entries {
+            let meta = match entry.and_then(|entry| {
+                let meta = entry.metadata()?;
+                Ok((entry.path(), meta))
+            }) {
+                Ok(found) => found,
+                Err(e) if missing(&e) => continue,
+                Err(e) => return Err(storage(e)),
+            };
+            match meta {
+                (path, meta) if meta.is_dir() => folders.push(path),
+                (_, meta) => total = total.saturating_add(meta.len()),
+            }
+        }
+    }
+    Ok(total)
+}
+
 /// What a mirror stands on: where it keeps its data and how it runs its background
 /// work. [`Mirror::open`] uses SQLite, files and tokio; an app on another runtime, or
 /// in a browser, gives its own to [`Mirror::with_parts`].
@@ -184,6 +225,10 @@ pub enum ConnectionState {
     Connected,
     /// The server could not be reached or the event stream broke; it retries.
     Offline(String),
+    /// The server refused the token, even a fresh one, or the app's token source could
+    /// not give one (signed out): the mirror stopped trying until it is connected again
+    /// ([`Mirror::connect`]).
+    Refused(String),
 }
 
 /// Where the sync of one library stands.
@@ -337,6 +382,8 @@ struct State {
     /// A connection attempt is fetching the libraries to queue them: pending work for
     /// [`Mirror::wait_idle`], though nothing is queued yet.
     connecting: bool,
+    /// [`Mirror::close`] was called: it never connects again.
+    closed: bool,
     libraries: Vec<ServerLibraryForRead>,
     keys: HashMap<String, Key>,
     /// The text keys of the same libraries: their names (see `app::reveal`).
@@ -480,6 +527,17 @@ impl Mirror {
         }
     }
 
+    /// The bytes the copy at `options.path` takes on disk: its database with its `-wal`
+    /// and `-shm`, and its thumbnail folder (files counted recursively). A missing file
+    /// counts as 0: a closed copy whose data was deleted takes 0.
+    #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
+    pub async fn storage_bytes(&self) -> Result<u64> {
+        let path = self.inner.options.path.clone();
+        runtime::blocking(None, move || storage_bytes(&path))
+            .await
+            .map_err(|e| Error::storage(format!("local copy: {e}")))?
+    }
+
     /// Connects to the server: syncs every library in the background, the priority one
     /// first, and applies live events. Replaces an earlier connection. A mirror on
     /// tokio ([`Self::open`], [`Self::with_store`]) must be connected from a tokio
@@ -492,6 +550,9 @@ impl Mirror {
         // so no task is left running unregistered. The tasks wait for the lock as they
         // start; nothing here awaits.
         let mut state = inner.lock();
+        if state.closed {
+            return;
+        }
         state.epoch += 1;
         let epoch = state.epoch;
         {
@@ -534,6 +595,29 @@ impl Mirror {
     /// Stops the sync and the live events. The local data stays.
     pub fn disconnect(&self) {
         self.inner.disconnect();
+    }
+
+    /// Closes the copy, every clone with it, before its files are deleted
+    /// ([`Self::delete_local_data`], a sign-out): it disconnects and never connects
+    /// again ([`Self::connect`] does nothing), and once this returns no write to the
+    /// store or the thumbnail cache is under way, not even one a stopped task left
+    /// running on a blocking thread, and none can start: a later write fails with an
+    /// [`Error::Storage`] saying the copy is closed. Reads of the store fail too (its
+    /// SQLite connections are closed, so the files can be deleted while a clone is
+    /// still held); reads of cached thumbnails may still work. Called again, it does
+    /// nothing more.
+    ///
+    /// The guarantee is the stores' ([`MirrorStore::close`], [`ThumbStore::close`]):
+    /// `SqliteStore` and `ThumbDir` give it; a store an app gives
+    /// ([`Self::with_parts`]) implements those.
+    pub async fn close(&self) {
+        self.inner.lock().closed = true;
+        self.inner.disconnect();
+        // A thumbnail being published (a read in another clone) is stored whole with
+        // its record; after these, every write is refused.
+        let _publishing = self.inner.thumbs.publish_all().await;
+        self.inner.thumbs.close().await;
+        self.inner.store.close().await;
     }
 
     /// Whether [`Self::connect`] was called and not undone.
@@ -1244,8 +1328,23 @@ impl Inner {
 
     /// Stops the sync and the live events of the current connection.
     fn disconnect(&self) {
+        self.stop(None, ConnectionState::Disconnected);
+    }
+
+    /// The server refused the token of connection `epoch`: it stops, told as
+    /// [`ConnectionState::Refused`]. A token is not asked again until the next connect.
+    fn refuse(&self, epoch: u64, reason: String) {
+        self.stop(Some(epoch), ConnectionState::Refused(reason));
+    }
+
+    /// Stops the current connection (only when it is `epoch`'s, when given); a mirror
+    /// that was connected then tells `end`.
+    fn stop(&self, epoch: Option<u64>, end: ConnectionState) {
         let (connection, prefetch, queued) = {
             let mut state = self.lock();
+            if epoch.is_some_and(|epoch| epoch != state.epoch) {
+                return;
+            }
             state.epoch += 1;
             state.connecting = false;
             state.again.clear();
@@ -1278,7 +1377,7 @@ impl Inner {
             self.set_status(&library, LibrarySyncState::Idle);
         }
         if was_connected {
-            self.set_connection(ConnectionState::Disconnected);
+            self.set_connection(end);
         }
         self.idle.notify_waiters();
     }
@@ -1521,6 +1620,11 @@ async fn run_worker(inner: Arc<Inner>, epoch: u64) {
             }
             Err(error) => {
                 inner.set_status(&library, LibrarySyncState::Failed(error.to_string()));
+                if error.kind() == crate::ErrorKind::Unauthorized {
+                    // Refused even refreshed: no library syncs with this token.
+                    inner.refuse(epoch, error.to_string());
+                    return;
+                }
                 true
             }
         };
@@ -1533,7 +1637,11 @@ async fn run_worker(inner: Arc<Inner>, epoch: u64) {
 
 /// Keeps the library list and the live events of a server, reconnecting with a
 /// growing delay. Each (re)connection queues every library: the catch-up of what the
-/// live events missed.
+/// live events missed. A refused token ([`ErrorKind::Unauthorized`]: the client
+/// already refreshed it and tried again) stops the connection instead: retrying would
+/// only be refused again ([`ConnectionState::Refused`]).
+///
+/// [`ErrorKind::Unauthorized`]: crate::ErrorKind::Unauthorized
 async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
     let mut delay = Duration::from_secs(1);
     loop {
@@ -1556,7 +1664,18 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
                 path: None,
             })
         });
-        match inner.refresh_libraries(&server, epoch).await {
+        let refused = |error: Option<&Error>| {
+            (error.filter(|error| error.kind() == crate::ErrorKind::Unauthorized))
+                .map(Error::to_string)
+        };
+        let listed = inner.refresh_libraries(&server, epoch).await;
+        if let Some(reason) =
+            refused(listed.as_ref().err()).or_else(|| refused(stream.as_ref().err()))
+        {
+            inner.refuse(epoch, reason);
+            return;
+        }
+        match listed {
             Err(error) => {
                 inner.set_connecting(epoch, false);
                 inner.set_connection(ConnectionState::Offline(error.to_string()));

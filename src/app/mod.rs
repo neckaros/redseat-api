@@ -102,8 +102,9 @@ pub use crate::mirror::{
 };
 #[cfg(feature = "mirror")]
 pub use server::{
-    BIG_SYNC, BURST, Change, FIRST_WAIT, Ids, LibraryView, MAX_IDS, OnChange, Reach, ServerCopy,
-    grid_query, media_file_url, sort_libraries, thumb_url,
+    BIG_SYNC, BURST, Change, FIRST_WAIT, Ids, LibraryKind, LibraryStatus, LibrarySummary,
+    LibrarySync, LibraryView, MAX_IDS, OnChange, Reach, ServerCopy, grid_query, media_file_url,
+    sort_libraries, thumb_url,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use tokens::FileTokenStore;

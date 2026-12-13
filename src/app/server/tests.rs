@@ -708,3 +708,378 @@ async fn a_person_s_page_reads_the_copy() {
     let page = copy.person_page("photos", "alice").await.unwrap().unwrap();
     assert_eq!(page.name, "Alicia");
 }
+
+#[tokio::test]
+async fn a_refused_token_asks_the_app_to_connect_again() {
+    use std::sync::atomic::Ordering;
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, _) = open(&dir).await;
+    fake.refuse.store(true, Ordering::SeqCst);
+    connect(&copy, &fake);
+    until("the token refused", async || {
+        matches!(copy.reach(), Reach::Offline { retry: true, .. })
+    })
+    .await;
+
+    // Signed in again: the app connects again.
+    fake.refuse.store(false, Ordering::SeqCst);
+    connect(&copy, &fake);
+    until("connected", async || copy.reach() == Reach::Connected).await;
+    assert_eq!(synced(&copy, "photos").await.count, 3);
+}
+
+/// A connector giving the server `current` holds, counting its calls; it fails while
+/// `failing` is above 0 (one less each call).
+#[allow(clippy::type_complexity)]
+fn counting_connector(
+    current: &Arc<Mutex<Arc<FakeServer>>>,
+    failing: usize,
+) -> (
+    impl Fn() -> futures_util::future::Ready<std::result::Result<ServerApi, String>>
+    + Send
+    + Sync
+    + 'static,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::atomic::Ordering;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let current = Arc::clone(current);
+    let connector = move || {
+        let call = counted.fetch_add(1, Ordering::SeqCst);
+        futures_util::future::ready(if call < failing {
+            Err("no address".to_owned())
+        } else {
+            Ok(server_api(Arc::clone(&current.lock().unwrap())))
+        })
+    };
+    (connector, calls)
+}
+
+#[tokio::test]
+async fn a_failed_connector_is_asked_again_until_it_connects() {
+    use std::sync::atomic::Ordering;
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, _) = open(&dir).await;
+    let (connector, calls) = counting_connector(&Arc::new(Mutex::new(fake)), 2);
+    copy.connect_with(connector);
+    until("the copy retries by itself", async || {
+        matches!(copy.reach(), Reach::Offline { retry: false, .. })
+    })
+    .await;
+    until("connected", async || copy.reach() == Reach::Connected).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(synced(&copy, "photos").await.count, 3);
+}
+
+#[tokio::test]
+async fn a_broken_connection_moves_to_the_new_address_the_connector_gives() {
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let moved = FakeServer::new(vec![sample_library("photos")]);
+    *moved.base_url.lock().unwrap() = Some("http://moved.test".into());
+    let (copy, _) = open(&dir).await;
+    let current = Arc::new(Mutex::new(Arc::clone(&fake)));
+    let (connector, _) = counting_connector(&current, 0);
+    copy.connect_with(connector);
+    synced(&copy, "photos").await;
+    until("the base read", async || {
+        copy.base()
+            .is_some_and(|base| base.url == "http://fake.test")
+    })
+    .await;
+
+    // The server's address changed: the old one is gone.
+    *current.lock().unwrap() = Arc::clone(&moved);
+    fake.go_down();
+    until("moved to the new address", async || {
+        copy.base()
+            .is_some_and(|base| base.url == "http://moved.test")
+            && copy.reach() == Reach::Connected
+    })
+    .await;
+    assert!(moved.has_event_stream());
+}
+
+#[tokio::test]
+async fn a_broken_connection_at_the_same_address_is_left_to_the_mirror() {
+    use std::sync::atomic::Ordering;
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    // Another server at the same address: never connected to.
+    let other = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, _) = open(&dir).await;
+    let current = Arc::new(Mutex::new(Arc::clone(&fake)));
+    let (connector, calls) = counting_connector(&current, 0);
+    copy.connect_with(connector);
+    synced(&copy, "photos").await;
+
+    *current.lock().unwrap() = Arc::clone(&other);
+    fake.go_down();
+    until("the connector asked twice more", async || {
+        calls.load(Ordering::SeqCst) >= 3
+    })
+    .await;
+    assert!(other.requests().is_empty() && !other.has_event_stream());
+    assert!(matches!(copy.reach(), Reach::Offline { retry: false, .. }));
+
+    // Back up: the mirror reconnects by itself.
+    fake.down.store(false, Ordering::SeqCst);
+    until("connected again", async || copy.reach() == Reach::Connected).await;
+    assert!(other.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_token_stops_the_connectors_retries() {
+    use std::sync::atomic::Ordering;
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    fake.refuse.store(true, Ordering::SeqCst);
+    let (copy, _) = open(&dir).await;
+    let (connector, calls) = counting_connector(&Arc::new(Mutex::new(fake)), 0);
+    copy.connect_with(connector);
+    until("the token refused", async || {
+        matches!(copy.reach(), Reach::Offline { retry: true, .. })
+    })
+    .await;
+    // Longer than the longest delay, twice.
+    tokio::time::sleep(MAX_RECONNECT_DELAY * 2 + RECONNECT_DELAY).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(copy.reach(), Reach::Offline { retry: true, .. }));
+}
+
+#[tokio::test]
+async fn a_token_refused_while_the_connector_runs_stays_refused() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let moved = FakeServer::new(vec![sample_library("photos")]);
+    *moved.base_url.lock().unwrap() = Some("http://moved.test".into());
+    let (copy, _) = open(&dir).await;
+    // The first call connects to `fake`; the next ones wait for `gate`, then give
+    // `moved`, at another address.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let connector = {
+        let (fake, moved, gate, calls) = (
+            Arc::clone(&fake),
+            Arc::clone(&moved),
+            Arc::clone(&gate),
+            Arc::clone(&calls),
+        );
+        move || {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            let (fake, moved, gate) = (Arc::clone(&fake), Arc::clone(&moved), Arc::clone(&gate));
+            async move {
+                if call == 0 {
+                    return Ok::<_, String>(server_api(fake));
+                }
+                let _permit = gate.acquire().await.map_err(|e| e.to_string())?;
+                Ok(server_api(moved))
+            }
+        }
+    };
+    copy.connect_with(connector);
+    synced(&copy, "photos").await;
+
+    // The connection breaks: the connector is asked, and waits.
+    fake.go_down();
+    until("the connector asked again", async || {
+        calls.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    // Meanwhile the server comes back and refuses the token.
+    fake.refuse.store(true, Ordering::SeqCst);
+    fake.down.store(false, Ordering::SeqCst);
+    until("the token refused", async || {
+        matches!(copy.reach(), Reach::Offline { retry: true, .. })
+    })
+    .await;
+
+    // The connector's answer, at another address, comes after: it changes nothing.
+    gate.add_permits(10);
+    tokio::time::sleep(MAX_RECONNECT_DELAY * 2 + RECONNECT_DELAY).await;
+    assert!(matches!(copy.reach(), Reach::Offline { retry: true, .. }));
+    assert!(moved.requests().is_empty() && !moved.has_event_stream());
+}
+
+#[tokio::test]
+async fn a_disconnect_stops_the_connectors_retries() {
+    use std::sync::atomic::Ordering;
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, _) = open(&dir).await;
+    let (connector, calls) = counting_connector(&Arc::new(Mutex::new(fake)), usize::MAX);
+    copy.connect_with(connector);
+    until("asked again", async || calls.load(Ordering::SeqCst) >= 2).await;
+    copy.disconnect();
+    let asked = calls.load(Ordering::SeqCst);
+    tokio::time::sleep(MAX_RECONNECT_DELAY * 2 + RECONNECT_DELAY).await;
+    assert_eq!(calls.load(Ordering::SeqCst), asked);
+    assert_eq!(copy.reach(), Reach::Disconnected);
+
+    // Dropping the copy stops them too.
+    let (copy, _) = open(&TempDir::new()).await;
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (connector, calls) = counting_connector(&Arc::new(Mutex::new(fake)), usize::MAX);
+    copy.connect_with(connector);
+    until("asked again", async || calls.load(Ordering::SeqCst) >= 2).await;
+    drop(copy);
+    let asked = calls.load(Ordering::SeqCst);
+    tokio::time::sleep(MAX_RECONNECT_DELAY * 2 + RECONNECT_DELAY).await;
+    assert_eq!(calls.load(Ordering::SeqCst), asked);
+}
+
+#[tokio::test]
+async fn a_closed_copy_stops_and_never_connects_again() {
+    use std::sync::atomic::Ordering;
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, changes) = open(&dir).await;
+    let (connector, calls) = counting_connector(&Arc::new(Mutex::new(Arc::clone(&fake))), 1);
+    copy.connect_with(connector);
+    until("asked again", async || calls.load(Ordering::SeqCst) >= 2).await;
+    synced(&copy, "photos").await;
+
+    copy.close().await;
+    assert_eq!(copy.reach(), Reach::Disconnected);
+    assert!(!copy.mirror().is_connected());
+    let told = changes.lock().unwrap().len();
+    let asked = calls.load(Ordering::SeqCst);
+    // Neither a new connection nor the retries, and nothing told: a task that still
+    // tells a change after close (here, a disconnect's) is silenced.
+    connect(&copy, &fake);
+    copy.disconnect();
+    fake.go_down();
+    tokio::time::sleep(MAX_RECONNECT_DELAY * 2 + RECONNECT_DELAY).await;
+    assert_eq!(copy.reach(), Reach::Disconnected);
+    assert_eq!(calls.load(Ordering::SeqCst), asked);
+    assert_eq!(changes.lock().unwrap().len(), told, "no change told");
+    let error = copy.count("photos", &grid_query()).await.unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::Storage);
+    copy.close().await;
+
+    let path = dir.0.join("server").join("mirror.db");
+    Mirror::delete_local_data(&path).await.unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
+fn a_librarys_sync_reads_as_its_ui_shows_it() {
+    use crate::mirror::SyncProgress;
+    let progress = |kind, total| {
+        LibrarySyncState::Syncing(SyncProgress {
+            library: "l".into(),
+            kind,
+            fetched: 50,
+            total: Some(total),
+            full: false,
+        })
+    };
+    assert_eq!(LibrarySync::new(None, false), LibrarySync::Idle);
+    assert_eq!(
+        LibrarySync::new(Some(&LibrarySyncState::Queued), true),
+        LibrarySync::Queued
+    );
+    assert_eq!(
+        LibrarySync::new(Some(&LibrarySyncState::Synced(7)), true),
+        LibrarySync::Synced { at: 7 }
+    );
+    assert_eq!(
+        LibrarySync::new(Some(&LibrarySyncState::Failed("down".into())), true),
+        LibrarySync::Failed {
+            reason: "down".into()
+        }
+    );
+    // A small sync of a library copied once shows it; a first one or a big one copies.
+    let small = progress(SyncKind::Medias, 100);
+    assert_eq!(
+        LibrarySync::new(Some(&small), true),
+        LibrarySync::Syncing {
+            detail: "Syncing medias: 50 of 100".into(),
+            percent: Some(50.),
+            copying: false,
+        }
+    );
+    assert!(matches!(
+        LibrarySync::new(Some(&small), false),
+        LibrarySync::Syncing { copying: true, .. }
+    ));
+    let big = progress(SyncKind::Medias, BIG_SYNC + 1);
+    assert!(matches!(
+        LibrarySync::new(Some(&big), true),
+        LibrarySync::Syncing { copying: true, .. }
+    ));
+    let tags = progress(SyncKind::Tags, BIG_SYNC + 1);
+    assert!(matches!(
+        LibrarySync::new(Some(&tags), true),
+        LibrarySync::Syncing { copying: false, .. }
+    ));
+}
+
+#[tokio::test]
+async fn library_statuses_tell_each_librarys_sync_in_the_sidebars_order() {
+    let dir = TempDir::new();
+    let mut films = sample_library("films");
+    films.info["type"] = json!("movies");
+    films.info["name"] = json!("Films");
+    let fake = FakeServer::new(vec![films, sample_library("photos")]);
+    let (copy, _) = open(&dir).await;
+    assert!(copy.library_statuses().await.unwrap().is_empty());
+
+    // The films' first sync stays under way; the photos sync.
+    *fake.gated.lock().unwrap() = Some("films".into());
+    let gate = fake.gate.lock().await;
+    connect(&copy, &fake);
+    until("the photos synced, the films syncing", async || {
+        let status = copy.mirror().status();
+        matches!(
+            status.libraries.get("photos"),
+            Some(LibrarySyncState::Synced(_))
+        ) && matches!(
+            status.libraries.get("films"),
+            Some(LibrarySyncState::Syncing(_))
+        )
+    })
+    .await;
+    let statuses = copy.library_statuses().await.unwrap();
+    let ids: Vec<&str> = statuses.iter().map(|s| s.library.id.as_str()).collect();
+    assert_eq!(ids, ["photos", "films"], "photos first");
+    let photos = &statuses[0];
+    assert!(matches!(photos.sync, LibrarySync::Synced { at } if at > 0));
+    assert!(photos.synced_once);
+    assert_eq!(photos.library.kind, LibraryKind::Photos);
+    let films = &statuses[1];
+    assert_eq!(
+        films.library,
+        LibrarySummary {
+            id: "films".into(),
+            name: "Films".into(),
+            kind: LibraryKind::Movies,
+            crypt: false,
+            hidden: false,
+        }
+    );
+    assert!(!films.synced_once);
+    assert!(
+        matches!(&films.sync, LibrarySync::Syncing { copying: true, detail, .. } if !detail.is_empty()),
+        "{:?}",
+        films.sync
+    );
+    assert_eq!(
+        copy.library_status("films").await.unwrap().as_ref(),
+        Some(films)
+    );
+    assert_eq!(copy.library_status("nope").await.unwrap(), None);
+
+    drop(gate);
+    until("the films synced", async || {
+        copy.library_status("films")
+            .await
+            .unwrap()
+            .is_some_and(|s| s.synced_once && matches!(s.sync, LibrarySync::Synced { .. }))
+    })
+    .await;
+}

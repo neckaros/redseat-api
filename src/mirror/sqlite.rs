@@ -183,12 +183,19 @@ fn configure(conn: &Connection) -> rusqlite::Result<()> {
 /// [`MirrorStore`] on a SQLite file. Writes go through one connection and reads
 /// through another, so reads are not held up by a sync (WAL mode). Their blocking work
 /// runs on the tokio runtime the store was opened in, so it can be awaited from any
-/// executor.
+/// executor. [`MirrorStore::close`] closes both connections (`None` then), under their
+/// locks: a call under way ends first, every later one fails, and the files can be
+/// deleted. Clones share it, closed or not.
 #[derive(Clone)]
 pub struct SqliteStore {
-    writer: Arc<Mutex<Connection>>,
-    reader: Arc<Mutex<Connection>>,
+    writer: Arc<Mutex<Option<Connection>>>,
+    reader: Arc<Mutex<Option<Connection>>>,
     runtime: Option<tokio::runtime::Handle>,
+}
+
+/// A call of a closed [`SqliteStore`].
+fn closed() -> Error {
+    storage("the copy is closed")
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -211,8 +218,8 @@ impl SqliteStore {
             .busy_timeout(std::time::Duration::from_secs(10))
             .map_err(storage)?;
         Ok(SqliteStore {
-            writer: Arc::new(Mutex::new(writer)),
-            reader: Arc::new(Mutex::new(reader)),
+            writer: Arc::new(Mutex::new(Some(writer))),
+            reader: Arc::new(Mutex::new(Some(reader))),
             runtime: tokio::runtime::Handle::try_current().ok(),
         })
     }
@@ -221,7 +228,7 @@ impl SqliteStore {
     pub fn open_in_memory() -> Result<Self> {
         let mut conn = Connection::open_in_memory().map_err(storage)?;
         migrate(&mut conn)?;
-        let conn = Arc::new(Mutex::new(conn));
+        let conn = Arc::new(Mutex::new(Some(conn)));
         Ok(SqliteStore {
             writer: conn.clone(),
             reader: conn,
@@ -229,20 +236,35 @@ impl SqliteStore {
         })
     }
 
-    /// Runs `f` on `conn` on the blocking threads of the store's runtime.
+    /// Runs `f` on `conn` on the blocking threads of the store's runtime, under its
+    /// lock: closing waits for it.
     async fn run<T: Send + 'static>(
         &self,
-        conn: &Arc<Mutex<Connection>>,
+        conn: &Arc<Mutex<Option<Connection>>>,
         f: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T> {
         let conn = conn.clone();
         super::runtime::blocking(self.runtime.as_ref(), move || {
             let mut conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
-            f(&mut conn)
+            f(conn.as_mut().ok_or_else(closed)?).map_err(storage)
         })
         .await
         .map_err(storage)?
-        .map_err(storage)
+    }
+
+    /// Closes both connections, each under its lock: the call under way on it ends
+    /// first.
+    async fn close_connections(&self) {
+        let (writer, reader) = (self.writer.clone(), self.reader.clone());
+        let _ = super::runtime::blocking(self.runtime.as_ref(), move || {
+            for conn in [writer, reader] {
+                // Dropped under the lock: a close called meanwhile from a clone waits
+                // until SQLite has closed it (a WAL checkpoint touches the files).
+                let mut open = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                drop(open.take());
+            }
+        })
+        .await;
     }
 
     async fn write<T: Send + 'static>(
@@ -1505,6 +1527,10 @@ impl MirrorStore for SqliteStore {
             Ok(over)
         })
         .await
+    }
+
+    async fn close(&self) {
+        self.close_connections().await;
     }
 }
 

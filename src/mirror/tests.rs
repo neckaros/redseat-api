@@ -84,6 +84,15 @@ pub(crate) struct FakeServer {
     pub(crate) action_errors: Mutex<VecDeque<u16>>,
     /// Changes (every method but GET) of this path wait on `gate`, then are answered.
     held: Mutex<Option<String>>,
+    /// Every request and event stream is refused with 401, as a server refusing the
+    /// token; counted in `refused`.
+    pub(crate) refuse: std::sync::atomic::AtomicBool,
+    pub(crate) refused: std::sync::atomic::AtomicUsize,
+    /// Every request and event stream fails as a lost network would.
+    pub(crate) down: std::sync::atomic::AtomicBool,
+    /// The base URL it gives (`http_base_url`), instead of `http://fake.test`: another
+    /// address of the same server.
+    pub(crate) base_url: Mutex<Option<String>>,
 }
 
 /// See [`FakeServer::plugins`].
@@ -247,6 +256,29 @@ impl FakeServer {
             .unwrap();
     }
 
+    /// Fails a request of `path` while the server is [`Self::down`] or refuses the
+    /// token ([`Self::refuse`]).
+    fn reachable(&self, path: &str) -> crate::Result<()> {
+        use std::sync::atomic::Ordering;
+        if self.down.load(Ordering::SeqCst) {
+            return Err(crate::Error::Network {
+                message: "the server is down".into(),
+                path: Some(path.to_owned()),
+            });
+        }
+        if self.refuse.load(Ordering::SeqCst) {
+            self.refused.fetch_add(1, Ordering::SeqCst);
+            return Err(crate::Error::from_status(401, Some(path), b""));
+        }
+        Ok(())
+    }
+
+    /// Goes down: requests fail as a lost network would, and the event stream closes.
+    pub(crate) fn go_down(&self) {
+        self.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.state.lock().unwrap().events = None;
+    }
+
     pub(crate) fn has_event_stream(&self) -> bool {
         self.state.lock().unwrap().events.is_some()
     }
@@ -321,7 +353,7 @@ impl FakeServer {
     }
 
     /// Closes the event stream: the mirror reconnects.
-    fn close_events(&self) {
+    pub(crate) fn close_events(&self) {
         self.state.lock().unwrap().events = None;
     }
 
@@ -708,10 +740,12 @@ impl FakeServer {
 impl Transport for FakeServer {
     /// Files and thumbnails have URLs, as over HTTP.
     fn http_base_url(&self) -> Option<String> {
-        Some("http://fake.test".into())
+        let base = self.base_url.lock().unwrap().clone();
+        Some(base.unwrap_or_else(|| "http://fake.test".into()))
     }
 
     async fn request(&self, request: Request) -> crate::Result<Response> {
+        self.reachable(&request.path)?;
         {
             let mut failing = self.failing.lock().unwrap();
             let library = request.path.split('/').nth(2);
@@ -781,6 +815,7 @@ impl Transport for FakeServer {
     }
 
     async fn subscribe(&self, request: EventRequest) -> crate::Result<RawEventStream> {
+        self.reachable(&request.path)?;
         if request.path.ends_with("/searchstream") {
             self.searches_asked.lock().unwrap().push(request);
             return Ok(self.search());
@@ -5261,4 +5296,161 @@ fn item_images_keep_the_cache_keys_and_versions_they_had() {
         image.key(&ImageType::Poster, &Some(ImageSize::Thumb)),
         "person.alice"
     );
+}
+
+#[tokio::test]
+async fn a_refused_token_stops_the_connection_until_connected_again() {
+    use std::sync::atomic::Ordering;
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    setup.fake.refuse.store(true, Ordering::SeqCst);
+    mirror.connect(server_api(setup.fake.clone()));
+    until("the token refused", async || {
+        matches!(mirror.status().connection, ConnectionState::Refused(_))
+    })
+    .await;
+    assert!(!mirror.is_connected());
+    // Not asked again: the reconnection delay (1 s) passes without a request.
+    let asked = setup.fake.refused.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(setup.fake.refused.load(Ordering::SeqCst), asked);
+    assert!(matches!(
+        mirror.status().connection,
+        ConnectionState::Refused(_)
+    ));
+
+    // Signed in again: connecting works.
+    setup.fake.refuse.store(false, Ordering::SeqCst);
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    until("connected", async || {
+        mirror.status().connection == ConnectionState::Connected
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_token_refused_while_connected_stops_the_connection() {
+    use std::sync::atomic::Ordering;
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    // The stream breaks and the reconnection is refused.
+    setup.fake.refuse.store(true, Ordering::SeqCst);
+    setup.fake.close_events();
+    until("the token refused", async || {
+        matches!(mirror.status().connection, ConnectionState::Refused(_))
+    })
+    .await;
+    assert!(!mirror.is_connected());
+    assert!(!mirror.status().libraries.values().any(|state| matches!(
+        state,
+        LibrarySyncState::Queued | LibrarySyncState::Syncing(_)
+    )));
+}
+
+/// The files under `dir`, recursively; none when it is missing.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+#[tokio::test]
+async fn a_closed_mirror_writes_nothing_more_and_its_files_can_be_deleted() {
+    use std::sync::atomic::Ordering;
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let mut medias = Vec::new();
+    for id in ["m1", "m2", "m3"] {
+        medias.push(mirror.media(lib(), id).await.unwrap().unwrap().item);
+    }
+    mirror.thumb(lib(), &medias[0]).await.unwrap();
+    let thumbs = MirrorOptions::new(&setup.path).thumbs_dir();
+    assert_eq!(files_under(&thumbs).len(), 1);
+
+    // Downloads and a sync under way, held on the server, in other clones.
+    setup.fake.gate_files.store(true, Ordering::SeqCst);
+    *setup.fake.gated.lock().unwrap() = Some("lib".into());
+    setup
+        .fake
+        .edit("lib", |l| l.medias.push(media("m4", 4000, json!({}))));
+    let gate = setup.fake.gate.lock().await;
+    let fetches: Vec<_> = medias[1..]
+        .iter()
+        .map(|media| {
+            let (mirror, media) = (mirror.clone(), media.clone());
+            tokio::spawn(async move { mirror.thumb(lib(), &media).await })
+        })
+        .collect();
+    mirror.sync_library(lib());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    mirror.close().await;
+    drop(gate);
+    for fetch in fetches {
+        // Shown or not, never stored.
+        let _ = fetch.await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        files_under(&thumbs).len(),
+        1,
+        "nothing written after the close"
+    );
+    let error = mirror.clear_thumbs().await.unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::Storage);
+    assert!(error.to_string().contains("closed"), "{error}");
+    assert!(mirror.count(lib(), SyncKind::Medias).await.is_err());
+
+    // The files go though a clone is still held; nothing brings them back.
+    Mirror::delete_local_data(&setup.path).await.unwrap();
+    assert!(!setup.path.exists() && !thumbs.exists());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!setup.path.exists() && files_under(&thumbs).is_empty());
+
+    // Closed for good.
+    mirror.close().await;
+    mirror.connect(server_api(setup.fake.clone()));
+    assert!(!mirror.is_connected());
+}
+
+#[tokio::test]
+async fn storage_bytes_count_the_database_and_the_thumbnails() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let before = mirror.storage_bytes().await.unwrap();
+    assert!(before > 0);
+    let thumbs = MirrorOptions::new(&setup.path).thumbs_dir();
+    assert!(files_under(&thumbs).is_empty());
+
+    for id in ["m1", "m2", "m3"] {
+        let media = mirror.media(lib(), id).await.unwrap().unwrap().item;
+        mirror.thumb(lib(), &media).await.unwrap();
+    }
+    let cached: u64 = (files_under(&thumbs).iter())
+        .map(|file| std::fs::metadata(file).unwrap().len())
+        .sum();
+    assert!(cached > 0);
+    assert!(mirror.storage_bytes().await.unwrap() >= before + cached);
+
+    mirror.close().await;
+    Mirror::delete_local_data(&setup.path).await.unwrap();
+    assert_eq!(mirror.storage_bytes().await.unwrap(), 0);
 }

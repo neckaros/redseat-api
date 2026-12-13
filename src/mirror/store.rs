@@ -23,6 +23,7 @@ use crate::types::tag::Tag;
 /// A kind of item the mirror keeps for each library and syncs on its own, plus the
 /// deletions list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "camelCase")]
 pub enum SyncKind {
     Tags,
@@ -437,4 +438,11 @@ pub trait MirrorStore: crate::transport::MaybeSend {
     /// The least recently used thumbnails to remove so the total fits in `limit`.
     /// Never an empty entry (an item without an image): it frees nothing.
     async fn thumbs_over(&self, limit: u64) -> Result<Vec<ThumbRecord>>;
+
+    /// Closes the store ([`super::Mirror::close`]): once it returns, no write is under
+    /// way (one started before, even by a caller that stopped waiting for it, ended)
+    /// and every later write fails with [`crate::Error::Storage`]. Reads may fail too.
+    /// Called again, it does nothing. The default does nothing: a store with writes
+    /// that outlive their caller (a blocking thread) implements it.
+    async fn close(&self) {}
 }
