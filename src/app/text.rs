@@ -39,6 +39,37 @@ pub fn day(millis: i64) -> String {
     }
 }
 
+/// When something comes out, by calendar day (the TV app's `formatWhen`): "Today" (or
+/// earlier), "Tomorrow", "In 3 days" within a week, then "Oct 12", "Jan 5, 2027" in
+/// another year. `at` is a release or air date, a day kept at midnight UTC and read in
+/// UTC like [`day`]; today is `now`'s day where the user is, `utc_offset` seconds east
+/// of UTC (0 for UTC; with feature `local-time`, `filter::local_utc_offset`).
+pub fn when(at: i64, now: i64, utc_offset: i32) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let date = |millis: i64| {
+        time::OffsetDateTime::from_unix_timestamp(millis.div_euclid(1000)).map(|d| d.date())
+    };
+    let today = now.saturating_add(i64::from(utc_offset) * 1000);
+    let (Ok(release), Ok(today)) = (date(at), date(today)) else {
+        return String::new();
+    };
+    match (release - today).whole_days() {
+        ..=0 => "Today".to_owned(),
+        1 => "Tomorrow".to_owned(),
+        days @ 2..=7 => format!("In {days} days"),
+        _ => {
+            let month = MONTHS.get(usize::from(u8::from(release.month())) - 1);
+            let month = month.unwrap_or(&"");
+            match release.year() == today.year() {
+                true => format!("{month} {}", release.day()),
+                false => format!("{month} {}, {}", release.day(), release.year()),
+            }
+        }
+    }
+}
+
 /// A description in paragraphs: its lines trimmed and joined, a blank line between
 /// paragraphs, quotes around all of it taken off.
 pub fn paragraphs(text: &str) -> Vec<String> {
@@ -324,6 +355,38 @@ mod tests {
         assert_eq!(ago(now - 3 * 3_600_000, now), "3 hours ago");
         assert_eq!(ago(now - 2 * 86_400_000, now), "2 days ago");
         assert_eq!(ago(1_614_729_600_000, now), "Mar 3, 2021");
+    }
+
+    /// The TV app's `formatWhen` cases, on days kept at midnight UTC.
+    #[test]
+    fn when_something_comes_out_reads_by_calendar_day() {
+        let at = |year: i32, month: time::Month, day: u8, hour: u8, minute: u8| {
+            let date = time::Date::from_calendar_date(year, month, day).unwrap();
+            let time = time::Time::from_hms(hour, minute, 0).unwrap();
+            date.with_time(time).assume_utc().unix_timestamp() * 1000
+        };
+        let day = |month, day| at(2026, month, day, 0, 0);
+        use time::Month::{January, October, September};
+        // 22:00 in Paris (UTC+2), 20:00 UTC.
+        let paris = 2 * 3600;
+        let now = at(2026, October, 1, 20, 0);
+        assert_eq!(when(day(October, 1), now, paris), "Today");
+        assert_eq!(when(day(September, 20), now, paris), "Today", "out already");
+        assert_eq!(when(day(October, 2), now, paris), "Tomorrow");
+        assert_eq!(when(day(October, 3), now, paris), "In 2 days");
+        assert_eq!(when(day(October, 8), now, paris), "In 7 days");
+        assert_eq!(when(day(October, 12), now, paris), "Oct 12");
+        assert_eq!(when(at(2027, January, 5, 0, 0), now, paris), "Jan 5, 2027");
+        // At 1:30 in Paris, it is already the next day there.
+        let late = at(2026, October, 1, 23, 30);
+        assert_eq!(when(day(October, 2), late, paris), "Today");
+        assert_eq!(when(day(October, 2), late, 0), "Tomorrow");
+        // 23:30 in New York (UTC-4) is 3:30 UTC the next day: still October 1 there,
+        // and the release day is read in UTC, not moved to the evening before.
+        let new_york = -4 * 3600;
+        let evening = at(2026, October, 2, 3, 30);
+        assert_eq!(when(day(October, 2), evening, new_york), "Tomorrow");
+        assert_eq!(when(day(October, 2), evening, 0), "Today");
     }
 
     #[test]

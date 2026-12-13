@@ -553,6 +553,17 @@ pub fn local_day_start(day: Date) -> Option<i64> {
     day_start_in(day, jiff::tz::TimeZone::system())
 }
 
+/// How far east of UTC the system's time zone is at `at` (Unix ms), in seconds: where
+/// the user's day is, for [`text::when`](super::text::when) and a combined catalog's
+/// `with_utc_offset`. 0 for a time out of range.
+#[cfg(feature = "local-time")]
+pub fn local_utc_offset(at: i64) -> i32 {
+    match jiff::Timestamp::from_millisecond(at) {
+        Ok(at) => jiff::tz::TimeZone::system().to_offset(at).seconds(),
+        Err(_) => 0,
+    }
+}
+
 #[cfg(feature = "local-time")]
 fn day_start_in(day: Date, zone: jiff::tz::TimeZone) -> Option<i64> {
     let date = jiff::civil::Date::new(
@@ -824,6 +835,17 @@ mod tests {
         assert!(relations.rename(&mut filter));
         assert_eq!(filter.relations[0].name, "Élodie Martin");
         assert!(!relations.rename(&mut filter));
+    }
+
+    #[cfg(feature = "local-time")]
+    #[test]
+    fn the_local_offset_is_the_system_time_zones() {
+        let now = 1_800_000_000_000;
+        let expected = (jiff::tz::TimeZone::system())
+            .to_offset(jiff::Timestamp::from_millisecond(now).unwrap())
+            .seconds();
+        assert_eq!(super::local_utc_offset(now), expected);
+        assert_eq!(super::local_utc_offset(i64::MAX), 0, "out of range");
     }
 
     #[cfg(feature = "local-time")]
