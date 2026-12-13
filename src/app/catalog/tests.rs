@@ -142,7 +142,10 @@ fn continue_watching_keeps_movies_started_lately_and_not_done() {
     assert_eq!(tile.subtitle, "1h 10m left");
     assert_eq!(tile.progress, Some(0.3));
     let play = tile.play.as_ref().unwrap();
-    assert_eq!((play.label.as_str(), play.start), ("Resume", 30 * 60_000));
+    assert_eq!(
+        (play.label.as_str(), play.start),
+        ("Resume 30:00", 30 * 60_000)
+    );
 }
 
 #[test]
@@ -435,7 +438,7 @@ fn up_next_shows_the_next_aired_episode_with_a_file_of_shows_started() {
     );
     assert_eq!(episode.id(), "resumedx1x2");
     assert!(matches!(&episode.image, ItemImage::Episode { serie, .. } if serie == "resumed"));
-    assert_eq!(tiles[0].subtitle, "S1, E2 · 30m left");
+    assert_eq!(tiles[0].subtitle, "S1, E2 · 30 min left");
     assert_eq!(tiles[1].subtitle, "S1, E2 · Next episode");
     let play = tiles[0].play.as_ref().unwrap();
     assert_eq!(play.label, "Resume S1, E2");
@@ -523,7 +526,10 @@ fn a_movie_page_resumes_or_starts_over() {
     .unwrap();
     let page = movie_page(plain(film), &[], vec![file], NOW);
     let play = page.play.unwrap();
-    assert_eq!((play.label.as_str(), play.start), ("Resume", 5 * 60_000));
+    assert_eq!(
+        (play.label.as_str(), play.start),
+        ("Resume 5:00", 5 * 60_000)
+    );
     let over = page.start_over.unwrap();
     assert_eq!((over.label.as_str(), over.start), ("Start Over", 0));
     assert_eq!(page.files[0].details, "2160p · 2.0 GB · 2:05:00");
@@ -573,4 +579,17 @@ fn a_title_page_gives_its_cast_by_rank_with_their_roles() {
     let page = show_page(serie, Vec::new(), &[], FileLinks::default(), NOW);
     assert_eq!(page.cast.len(), 1);
     assert_eq!(page.cast[0].role, None, "named without a role");
+}
+
+/// The TV app's `formatPosition` and `formatTimeLeft` cases.
+#[test]
+fn play_says_where_it_resumes_and_cards_what_is_left() {
+    assert_eq!(super::resume_label(0), "Play");
+    assert_eq!(super::resume_label(12_000), "Resume 0:12");
+    assert_eq!(super::resume_label(3_725_000), "Resume 1:02:05");
+    let left = |progress, duration| super::minutes_left(Some(progress), duration);
+    assert_eq!(left(28 * 60_000, Some(40)).as_deref(), Some("12 min left"));
+    assert_eq!(left(10 * 60_000, Some(130)).as_deref(), Some("2h left"));
+    assert_eq!(left(15 * 60_000, Some(85)).as_deref(), Some("1h 10m left"));
+    assert_eq!(left(60_000, None), None, "length unknown");
 }
