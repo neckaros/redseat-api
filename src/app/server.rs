@@ -540,6 +540,8 @@ struct Shared {
     /// sync over between two reads still brings a new revision.
     held: Arc<Mutex<HashMap<String, Held>>>,
     names: Arc<Mutex<NamesCache>>,
+    /// The catalogs read, by library ([`ServerCopy::catalog`]).
+    catalogs: Mutex<super::catalog::CatalogCache>,
 }
 
 impl std::fmt::Debug for ServerCopy {
@@ -630,8 +632,14 @@ impl ServerCopy {
                 revision: Mutex::new(0),
                 held,
                 names,
+                catalogs: Mutex::default(),
             }),
         }
+    }
+
+    /// The catalogs read, by library.
+    pub(super) fn catalogs(&self) -> MutexGuard<'_, super::catalog::CatalogCache> {
+        lock(&self.shared.catalogs)
     }
 
     /// The runtime the copy's background work runs on.

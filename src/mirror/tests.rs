@@ -1,6 +1,6 @@
 //! The mirror against a fake server holding small libraries in memory.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ pub(crate) struct FakeLibrary {
     pub(crate) info: Value,
     pub(crate) medias: Vec<Value>,
     tags: Vec<Value>,
-    people: Vec<Value>,
+    pub(crate) people: Vec<Value>,
     series: Vec<Value>,
     pub(crate) movies: Vec<Value>,
     episodes: Vec<Value>,
@@ -1134,7 +1134,7 @@ async fn synced(mirror: &Mirror, library: &str, before: Option<i64>) {
 }
 
 /// Syncs `library` once more and waits for it.
-async fn sync_again(mirror: &Mirror, library: &str) {
+pub(crate) async fn sync_again(mirror: &Mirror, library: &str) {
     let before = synced_at(mirror, library);
     let mut events = mirror.subscribe();
     mirror.sync_library(library);
@@ -2913,24 +2913,42 @@ async fn artwork_files_are_none_in_an_encrypted_library() {
 
 #[tokio::test]
 async fn file_links_say_which_movies_and_episodes_have_a_file() {
-    let mut library = catalog_library("shows");
-    // m3, a photo, is linked to the film and to S1E2: no file of theirs. m4 is a video.
-    let mut video = media(
-        "m4",
-        400,
-        json!({"series": [{"id": "show", "season": 1, "episode": 1}]}),
-    );
-    video["type"] = json!("video");
-    video["mimetype"] = json!("video/mp4");
-    library.medias.push(video);
-    let setup = setup(vec![library], |_| {}).await;
+    // m3, a photo, is linked to the film and to S1E2: no file of theirs. m4 is a video
+    // of S1E1, m5 one of the film.
+    let with_videos = |kind: &str| {
+        let mut library = catalog_library(kind);
+        let mut video = media(
+            "m4",
+            400,
+            json!({"series": [{"id": "show", "season": 1, "episode": 1}]}),
+        );
+        video["type"] = json!("video");
+        video["mimetype"] = json!("video/mp4");
+        library.medias.push(video);
+        let mut video = media("m5", 500, json!({"movies": ["film"]}));
+        video["type"] = json!("video");
+        library.medias.push(video);
+        library
+    };
+    let setup = setup(vec![with_videos("other")], |_| {}).await;
     let mirror = &setup.mirror;
     mirror.connect(server_api(setup.fake.clone()));
     synced(mirror, "lib", None).await;
     let links = mirror.file_links(lib()).await.unwrap();
-    assert!(links.movies.is_empty(), "only a photo: {:?}", links.movies);
+    assert_eq!(links.movies, HashSet::from(["film".to_owned()]));
     assert!(links.has_episode("show", 1, 1));
     assert!(!links.has_episode("show", 1, 2) && !links.has_episode("other", 1, 1));
+
+    // A shows library reads only its episodes' links, a movies library its movies'.
+    for (kind, movies, episodes) in [("shows", false, true), ("movies", true, false)] {
+        let setup = self::setup(vec![with_videos(kind)], |_| {}).await;
+        let mirror = &setup.mirror;
+        mirror.connect(server_api(setup.fake.clone()));
+        synced(mirror, "lib", None).await;
+        let links = mirror.file_links(lib()).await.unwrap();
+        assert_eq!(links.movies.contains("film"), movies, "{kind}");
+        assert_eq!(links.has_episode("show", 1, 1), episodes, "{kind}");
+    }
 }
 
 #[tokio::test]

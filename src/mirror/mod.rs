@@ -371,6 +371,8 @@ pub(crate) struct Inner {
     viewing: viewing::ViewingWrites,
     /// The user's changes waiting for the server.
     queue: queue::Queue,
+    /// Writes told, by library and kind: [`Mirror::write_count`].
+    writes: Mutex<HashMap<String, BTreeMap<SyncKind, u64>>>,
 }
 
 #[derive(Default)]
@@ -501,6 +503,7 @@ impl Mirror {
             idle: Notify::new(),
             viewing: Default::default(),
             queue: queue::Queue::new(actions),
+            writes: Mutex::default(),
         });
         Ok(Mirror {
             _owner: Arc::new(Owner(inner.clone())),
@@ -1144,6 +1147,22 @@ impl Mirror {
     pub async fn thumbs_size(&self) -> Result<u64> {
         self.inner.store.thumbs_size().await
     }
+
+    /// How many writes of `kinds` the copy told in `library` since it opened (each
+    /// [`MirrorEvent::Changed`] counts once per kind it holds). Counted as the write is
+    /// told, before any subscriber hears of it: the same count before and after a read
+    /// means none of those kinds changed in between, so what was read from them can be
+    /// kept until the count moves (`ServerCopy::catalog`).
+    pub fn write_count(&self, library: &str, kinds: &[SyncKind]) -> u64 {
+        let writes = self
+            .inner
+            .writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (writes.get(library)).map_or(0, |counts| {
+            (kinds.iter()).filter_map(|kind| counts.get(kind)).sum()
+        })
+    }
 }
 
 /// What the server is asked for an item's image: a person has one portrait, the
@@ -1337,6 +1356,13 @@ impl Inner {
     }
 
     fn emit(&self, event: MirrorEvent) {
+        if let MirrorEvent::Changed { library, changes } = &event {
+            let mut writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+            let counts = writes.entry(library.clone()).or_default();
+            for kind in changes.keys() {
+                *counts.entry(*kind).or_default() += 1;
+            }
+        }
         // No receiver is not an error.
         let _ = self.events.send(event);
     }
