@@ -908,3 +908,121 @@ async fn a_closed_copy_stops_and_never_connects_again() {
     Mirror::delete_local_data(&path).await.unwrap();
     assert!(!path.exists());
 }
+
+#[test]
+fn a_librarys_sync_reads_as_its_ui_shows_it() {
+    use crate::mirror::SyncProgress;
+    let progress = |kind, total| {
+        LibrarySyncState::Syncing(SyncProgress {
+            library: "l".into(),
+            kind,
+            fetched: 50,
+            total: Some(total),
+            full: false,
+        })
+    };
+    assert_eq!(LibrarySync::new(None, false), LibrarySync::Idle);
+    assert_eq!(
+        LibrarySync::new(Some(&LibrarySyncState::Queued), true),
+        LibrarySync::Queued
+    );
+    assert_eq!(
+        LibrarySync::new(Some(&LibrarySyncState::Synced(7)), true),
+        LibrarySync::Synced { at: 7 }
+    );
+    assert_eq!(
+        LibrarySync::new(Some(&LibrarySyncState::Failed("down".into())), true),
+        LibrarySync::Failed {
+            reason: "down".into()
+        }
+    );
+    // A small sync of a library copied once shows it; a first one or a big one copies.
+    let small = progress(SyncKind::Medias, 100);
+    assert_eq!(
+        LibrarySync::new(Some(&small), true),
+        LibrarySync::Syncing {
+            detail: "Syncing medias: 50 of 100".into(),
+            percent: Some(50.),
+            copying: false,
+        }
+    );
+    assert!(matches!(
+        LibrarySync::new(Some(&small), false),
+        LibrarySync::Syncing { copying: true, .. }
+    ));
+    let big = progress(SyncKind::Medias, BIG_SYNC + 1);
+    assert!(matches!(
+        LibrarySync::new(Some(&big), true),
+        LibrarySync::Syncing { copying: true, .. }
+    ));
+    let tags = progress(SyncKind::Tags, BIG_SYNC + 1);
+    assert!(matches!(
+        LibrarySync::new(Some(&tags), true),
+        LibrarySync::Syncing { copying: false, .. }
+    ));
+}
+
+#[tokio::test]
+async fn library_statuses_tell_each_librarys_sync_in_the_sidebars_order() {
+    let dir = TempDir::new();
+    let mut films = sample_library("films");
+    films.info["type"] = json!("movies");
+    films.info["name"] = json!("Films");
+    let fake = FakeServer::new(vec![films, sample_library("photos")]);
+    let (copy, _) = open(&dir).await;
+    assert!(copy.library_statuses().await.unwrap().is_empty());
+
+    // The films' first sync stays under way; the photos sync.
+    *fake.gated.lock().unwrap() = Some("films".into());
+    let gate = fake.gate.lock().await;
+    connect(&copy, &fake);
+    until("the photos synced, the films syncing", async || {
+        let status = copy.mirror().status();
+        matches!(
+            status.libraries.get("photos"),
+            Some(LibrarySyncState::Synced(_))
+        ) && matches!(
+            status.libraries.get("films"),
+            Some(LibrarySyncState::Syncing(_))
+        )
+    })
+    .await;
+    let statuses = copy.library_statuses().await.unwrap();
+    let ids: Vec<&str> = statuses.iter().map(|s| s.library.id.as_str()).collect();
+    assert_eq!(ids, ["photos", "films"], "photos first");
+    let photos = &statuses[0];
+    assert!(matches!(photos.sync, LibrarySync::Synced { at } if at > 0));
+    assert!(photos.synced_once);
+    assert_eq!(photos.library.kind, LibraryKind::Photos);
+    let films = &statuses[1];
+    assert_eq!(
+        films.library,
+        LibrarySummary {
+            id: "films".into(),
+            name: "Films".into(),
+            kind: LibraryKind::Movies,
+            crypt: false,
+            hidden: false,
+        }
+    );
+    assert!(!films.synced_once);
+    assert!(
+        matches!(&films.sync, LibrarySync::Syncing { copying: true, detail, .. } if !detail.is_empty()),
+        "{:?}",
+        films.sync
+    );
+    assert_eq!(
+        copy.library_status("films").await.unwrap().as_ref(),
+        Some(films)
+    );
+    assert_eq!(copy.library_status("nope").await.unwrap(), None);
+
+    drop(gate);
+    until("the films synced", async || {
+        copy.library_status("films")
+            .await
+            .unwrap()
+            .is_some_and(|s| s.synced_once && matches!(s.sync, LibrarySync::Synced { .. }))
+    })
+    .await;
+}

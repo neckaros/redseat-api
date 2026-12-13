@@ -210,6 +210,118 @@ pub struct LibraryView {
     pub sync_percent: Option<f64>,
 }
 
+/// A library's type ([`LibraryType`], the shared crate's), as an app built with UniFFI
+/// passes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum LibraryKind {
+    Photos,
+    Shows,
+    Movies,
+    Iptv,
+    Books,
+    Other,
+}
+
+impl From<&LibraryType> for LibraryKind {
+    fn from(kind: &LibraryType) -> Self {
+        match kind {
+            LibraryType::Photos => LibraryKind::Photos,
+            LibraryType::Shows => LibraryKind::Shows,
+            LibraryType::Movies => LibraryKind::Movies,
+            LibraryType::Iptv => LibraryKind::Iptv,
+            LibraryType::Books => LibraryKind::Books,
+            LibraryType::Other => LibraryKind::Other,
+        }
+    }
+}
+
+/// A library as a list shows it: a small summary of [`ServerLibraryForRead`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct LibrarySummary {
+    pub id: String,
+    pub name: String,
+    pub kind: LibraryKind,
+    /// Encrypted: its files and names need its passphrase.
+    pub crypt: bool,
+    /// Hidden by the user: shown only once revealed.
+    pub hidden: bool,
+}
+
+impl From<&ServerLibraryForRead> for LibrarySummary {
+    fn from(library: &ServerLibraryForRead) -> Self {
+        LibrarySummary {
+            id: library.id.clone(),
+            name: library.name.clone(),
+            kind: LibraryKind::from(&library.kind),
+            crypt: library.crypt == Some(true),
+            hidden: library.hidden,
+        }
+    }
+}
+
+/// Where a library's sync stands, for a UI.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum LibrarySync {
+    /// Not synced since the copy was opened.
+    Idle,
+    /// Waiting for its turn.
+    Queued,
+    Syncing {
+        /// What it is doing ([`text::sync_progress`]).
+        detail: String,
+        /// Its progress in percent, when the server gave a total.
+        percent: Option<f64>,
+        /// A first sync, or one bringing more than [`BIG_SYNC`] medias: its progress
+        /// shows instead of the library, as [`LibraryView::copying`].
+        copying: bool,
+    },
+    /// Synced at this time (Unix ms).
+    Synced {
+        at: i64,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
+impl LibrarySync {
+    /// From the mirror's state of the library, and whether it was synced in full once.
+    fn new(state: Option<&LibrarySyncState>, synced_once: bool) -> Self {
+        match state {
+            None | Some(LibrarySyncState::Idle) => LibrarySync::Idle,
+            Some(LibrarySyncState::Queued) => LibrarySync::Queued,
+            Some(LibrarySyncState::Syncing(progress)) => {
+                let (detail, percent) = text::sync_progress(state);
+                LibrarySync::Syncing {
+                    detail,
+                    percent,
+                    copying: !synced_once
+                        || (progress.kind == SyncKind::Medias
+                            && progress.total.unwrap_or(0) > BIG_SYNC),
+                }
+            }
+            Some(LibrarySyncState::Synced(at)) => LibrarySync::Synced { at: *at },
+            Some(LibrarySyncState::Failed(reason)) => LibrarySync::Failed {
+                reason: reason.clone(),
+            },
+        }
+    }
+}
+
+/// A library and where its sync stands, for screens that need no media count
+/// ([`ServerCopy::library_status`]).
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct LibraryStatus {
+    pub library: LibrarySummary,
+    pub sync: LibrarySync,
+    /// Synced in full at least once: the copy has its content.
+    pub synced_once: bool,
+}
+
 /// The order of the grid: newest first.
 pub fn grid_query() -> MediaQuery {
     MediaQuery {
@@ -884,6 +996,54 @@ impl ServerCopy {
         let mut libraries = self.shared.mirror.libraries().await?;
         sort_libraries(&mut libraries);
         Ok(libraries)
+    }
+
+    /// A library and where its sync stands ([`LibraryStatus`]): at once, without
+    /// waiting for a server never connected ([`Self::library`] does) and without
+    /// counting medias. `None` when the copy has no such library.
+    pub async fn library_status(&self, library: &str) -> Result<Option<LibraryStatus>> {
+        match self.shared.mirror.library(library).await? {
+            Some(found) => Ok(Some(self.status_of(&found).await?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Every library and where its sync stands, in the sidebar's order
+    /// ([`sort_libraries`]), hidden ones included: see [`Self::library_status`].
+    pub async fn library_statuses(&self) -> Result<Vec<LibraryStatus>> {
+        let mut statuses = Vec::new();
+        for library in self.libraries().await? {
+            statuses.push(self.status_of(&library).await?);
+        }
+        Ok(statuses)
+    }
+
+    /// A library's status, from one consistent read of its sync state and whether it
+    /// was synced once: read again when the state moved during the read.
+    async fn status_of(&self, library: &ServerLibraryForRead) -> Result<LibraryStatus> {
+        let mirror = &self.shared.mirror;
+        let read = || mirror.status().libraries.get(&library.id).cloned();
+        let mut state = read();
+        let mut synced_once = mirror.synced_once(&library.id).await?;
+        for _ in 0..3 {
+            let after = read();
+            if after == state {
+                break;
+            }
+            state = after;
+            synced_once = mirror.synced_once(&library.id).await?;
+        }
+        Ok(LibraryStatus {
+            library: LibrarySummary::from(library),
+            sync: LibrarySync::new(state.as_ref(), synced_once),
+            synced_once,
+        })
+    }
+
+    /// The bytes the copy takes on disk: see [`Mirror::storage_bytes`].
+    #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
+    pub async fn storage_bytes(&self) -> Result<u64> {
+        self.shared.mirror.storage_bytes().await
     }
 
     /// Whether a library syncs (queued or under way).

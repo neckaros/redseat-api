@@ -23,6 +23,7 @@ use crate::types::tag::Tag;
 /// A kind of item the mirror keeps for each library and syncs on its own, plus the
 /// deletions list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "camelCase")]
 pub enum SyncKind {
     Tags,

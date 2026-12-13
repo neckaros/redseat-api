@@ -161,6 +161,47 @@ fn thumbs_dir(path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("thumbs"))
 }
 
+/// The bytes of the copy at `path` on disk: see [`Mirror::storage_bytes`].
+#[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
+fn storage_bytes(path: &Path) -> Result<u64> {
+    let storage = |e: std::io::Error| Error::storage(format!("local copy: {e}"));
+    // Gone (a thumbnail evicted meanwhile) counts as 0.
+    let missing = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let mut total = 0u64;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        match std::fs::symlink_metadata(&file) {
+            Ok(meta) => total = total.saturating_add(meta.len()),
+            Err(e) if missing(&e) => {}
+            Err(e) => return Err(storage(e)),
+        }
+    }
+    let mut folders = vec![thumbs_dir(path)];
+    while let Some(folder) = folders.pop() {
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(e) if missing(&e) => continue,
+            Err(e) => return Err(storage(e)),
+        };
+        for entry in entries {
+            let meta = match entry.and_then(|entry| {
+                let meta = entry.metadata()?;
+                Ok((entry.path(), meta))
+            }) {
+                Ok(found) => found,
+                Err(e) if missing(&e) => continue,
+                Err(e) => return Err(storage(e)),
+            };
+            match meta {
+                (path, meta) if meta.is_dir() => folders.push(path),
+                (_, meta) => total = total.saturating_add(meta.len()),
+            }
+        }
+    }
+    Ok(total)
+}
+
 /// What a mirror stands on: where it keeps its data and how it runs its background
 /// work. [`Mirror::open`] uses SQLite, files and tokio; an app on another runtime, or
 /// in a browser, gives its own to [`Mirror::with_parts`].
@@ -484,6 +525,17 @@ impl Mirror {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(storage(e)),
             _ => Ok(()),
         }
+    }
+
+    /// The bytes the copy at `options.path` takes on disk: its database with its `-wal`
+    /// and `-shm`, and its thumbnail folder (files counted recursively). A missing file
+    /// counts as 0: a closed copy whose data was deleted takes 0.
+    #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
+    pub async fn storage_bytes(&self) -> Result<u64> {
+        let path = self.inner.options.path.clone();
+        runtime::blocking(None, move || storage_bytes(&path))
+            .await
+            .map_err(|e| Error::storage(format!("local copy: {e}")))?
     }
 
     /// Connects to the server: syncs every library in the background, the priority one

@@ -5428,3 +5428,29 @@ async fn a_closed_mirror_writes_nothing_more_and_its_files_can_be_deleted() {
     mirror.connect(server_api(setup.fake.clone()));
     assert!(!mirror.is_connected());
 }
+
+#[tokio::test]
+async fn storage_bytes_count_the_database_and_the_thumbnails() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let before = mirror.storage_bytes().await.unwrap();
+    assert!(before > 0);
+    let thumbs = MirrorOptions::new(&setup.path).thumbs_dir();
+    assert!(files_under(&thumbs).is_empty());
+
+    for id in ["m1", "m2", "m3"] {
+        let media = mirror.media(lib(), id).await.unwrap().unwrap().item;
+        mirror.thumb(lib(), &media).await.unwrap();
+    }
+    let cached: u64 = (files_under(&thumbs).iter())
+        .map(|file| std::fs::metadata(file).unwrap().len())
+        .sum();
+    assert!(cached > 0);
+    assert!(mirror.storage_bytes().await.unwrap() >= before + cached);
+
+    mirror.close().await;
+    Mirror::delete_local_data(&setup.path).await.unwrap();
+    assert_eq!(mirror.storage_bytes().await.unwrap(), 0);
+}
