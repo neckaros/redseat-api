@@ -798,7 +798,7 @@ impl ServerCopy {
     /// A small image of a person or a series (portrait, poster) for a list or a
     /// picker, cached with the thumbnails: see [`Mirror::item_image`]. `None` when it
     /// has none.
-    pub async fn item_image(&self, library: &str, item: ItemImage<'_>) -> Result<Option<Vec<u8>>> {
+    pub async fn item_image(&self, library: &str, item: &ItemImage) -> Result<Option<Vec<u8>>> {
         self.shared.mirror.item_image(library, item).await
     }
 

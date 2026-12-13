@@ -2136,13 +2136,13 @@ async fn caches_portraits_and_posters_and_asks_once_for_a_missing_one() {
     // posterv 0: the server may still make one (a face): asked once, then cached.
     let alice = mirror.person(lib(), "alice").await.unwrap().unwrap();
     assert_eq!(alice.posterv, 0);
-    let portrait = ItemImage::Person(&alice);
+    let portrait = ItemImage::from(&alice);
     assert_eq!(
-        mirror.item_image(lib(), portrait).await.unwrap(),
+        mirror.item_image(lib(), &portrait).await.unwrap(),
         Some(vec![7u8; 5])
     );
     assert_eq!(
-        mirror.item_image(lib(), portrait).await.unwrap(),
+        mirror.item_image(lib(), &portrait).await.unwrap(),
         Some(vec![7u8; 5])
     );
     assert_eq!(image_requests(), 1);
@@ -2159,14 +2159,14 @@ async fn caches_portraits_and_posters_and_asks_once_for_a_missing_one() {
     let show = mirror.serie(lib(), "show").await.unwrap().unwrap().item;
     assert_eq!(
         mirror
-            .item_image(lib(), ItemImage::Serie(&show))
+            .item_image(lib(), &ItemImage::from(&show))
             .await
             .unwrap(),
         None
     );
     assert_eq!(
         mirror
-            .item_image(lib(), ItemImage::Serie(&show))
+            .item_image(lib(), &ItemImage::from(&show))
             .await
             .unwrap(),
         None
@@ -2178,7 +2178,7 @@ async fn caches_portraits_and_posters_and_asks_once_for_a_missing_one() {
     posted.posterv = 1;
     assert_eq!(
         mirror
-            .item_image(lib(), ItemImage::Serie(&posted))
+            .item_image(lib(), &ItemImage::from(&posted))
             .await
             .unwrap(),
         None
@@ -2188,7 +2188,7 @@ async fn caches_portraits_and_posters_and_asks_once_for_a_missing_one() {
     // Offline, the cached one is still read.
     mirror.disconnect();
     assert_eq!(
-        mirror.item_image(lib(), portrait).await.unwrap(),
+        mirror.item_image(lib(), &portrait).await.unwrap(),
         Some(vec![7u8; 5])
     );
 }
@@ -2210,7 +2210,7 @@ async fn eviction_skips_the_empty_entries_of_items_without_an_image() {
     let show = mirror.serie(lib(), "show").await.unwrap().unwrap().item;
     assert_eq!(
         mirror
-            .item_image(lib(), ItemImage::Serie(&show))
+            .item_image(lib(), &ItemImage::from(&show))
             .await
             .unwrap(),
         None
@@ -2228,7 +2228,7 @@ async fn eviction_skips_the_empty_entries_of_items_without_an_image() {
     let asked = image_requests();
     assert_eq!(
         mirror
-            .item_image(lib(), ItemImage::Serie(&show))
+            .item_image(lib(), &ItemImage::from(&show))
             .await
             .unwrap(),
         None
@@ -2458,7 +2458,7 @@ async fn clears_the_thumbnails_of_an_open_mirror() {
     let m1 = mirror.media(lib(), "m1").await.unwrap().unwrap().item;
     let alice = mirror.person(lib(), "alice").await.unwrap().unwrap();
     let file = mirror.thumb_file(lib(), &m1).await.unwrap().unwrap();
-    (mirror.item_image(lib(), ItemImage::Person(&alice)))
+    (mirror.item_image(lib(), &ItemImage::from(&alice)))
         .await
         .unwrap();
     assert_eq!(mirror.thumbs_size().await.unwrap(), 15);
@@ -2480,7 +2480,7 @@ async fn clears_the_thumbnails_of_an_open_mirror() {
     // Asked again, fetched again.
     assert_eq!(mirror.thumb_file(lib(), &m1).await.unwrap(), Some(file));
     assert_eq!(
-        (mirror.item_image(lib(), ItemImage::Person(&alice)))
+        (mirror.item_image(lib(), &ItemImage::from(&alice)))
             .await
             .unwrap(),
         Some(vec![7u8; 5])
@@ -2661,7 +2661,8 @@ async fn caches_each_image_of_a_movie_or_an_episode_by_kind_and_size() {
 
     let mut film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
     film.backgroundv = 3;
-    let backdrop = || mirror.artwork(lib(), ItemImage::Movie(&film), ImageType::Background, None);
+    let film_image = ItemImage::from(&film);
+    let backdrop = || mirror.artwork(lib(), &film_image, ImageType::Background, None);
     assert_eq!(backdrop().await.unwrap(), Some(vec![1u8; 4]));
     assert_eq!(backdrop().await.unwrap(), Some(vec![1u8; 4]));
     let asked = image_requests();
@@ -2678,7 +2679,7 @@ async fn caches_each_image_of_a_movie_or_an_episode_by_kind_and_size() {
     // Another kind is another image: this one the server does not have.
     assert_eq!(
         mirror
-            .item_image(lib(), ItemImage::Movie(&film))
+            .item_image(lib(), &ItemImage::from(&film))
             .await
             .unwrap(),
         None
@@ -2689,7 +2690,7 @@ async fn caches_each_image_of_a_movie_or_an_episode_by_kind_and_size() {
     let still = mirror
         .artwork(
             lib(),
-            ItemImage::Episode(&episode),
+            &ItemImage::from(&episode),
             ImageType::Still,
             Some(ImageSize::Small),
         )
@@ -2697,10 +2698,11 @@ async fn caches_each_image_of_a_movie_or_an_episode_by_kind_and_size() {
         .unwrap();
     assert_eq!(still, Some(vec![2u8; 4]));
     // Without a still of its own it is the series' card: a new card is a new image.
+    let episode_image = ItemImage::from(&episode);
     let still = || {
         mirror.artwork(
             lib(),
-            ItemImage::Episode(&episode),
+            &episode_image,
             ImageType::Still,
             Some(ImageSize::Small),
         )
@@ -2724,8 +2726,8 @@ async fn caches_each_image_of_a_movie_or_an_episode_by_kind_and_size() {
     let before = image_requests().len();
     let mut with_poster = film.clone();
     with_poster.posterv = 1;
-    let item = ItemImage::Movie(&with_poster);
-    (mirror.artwork(lib(), item, ImageType::Background, None))
+    let item = ItemImage::from(&with_poster);
+    (mirror.artwork(lib(), &item, ImageType::Background, None))
         .await
         .unwrap();
     assert_eq!(image_requests().len(), before + 1);
@@ -2795,12 +2797,12 @@ async fn a_books_cover_is_cached_until_the_book_changes() {
     };
     let mut book = mirror.book(lib(), "book").await.unwrap().unwrap().item;
     for _ in 0..2 {
-        let cover = mirror.item_image(lib(), ItemImage::Book(&book)).await;
+        let cover = mirror.item_image(lib(), &ItemImage::from(&book)).await;
         assert_eq!(cover.unwrap(), Some(vec![7u8; 4]));
     }
     assert_eq!(covers(), 1, "cached");
     book.modified += 1;
-    (mirror.item_image(lib(), ItemImage::Book(&book)).await).unwrap();
+    (mirror.item_image(lib(), &ItemImage::from(&book)).await).unwrap();
     assert_eq!(covers(), 2, "a changed book is asked again");
 }
 
@@ -5228,4 +5230,35 @@ async fn a_new_filter_removes_the_stored_libraries_it_leaves_out() {
     assert_eq!(offline.count("lib", SyncKind::Medias).await.unwrap(), 3);
     assert!(!thumbs.join("hid").exists());
     assert!(thumbs.join("lib").exists());
+}
+
+#[test]
+fn item_images_keep_the_cache_keys_and_versions_they_had() {
+    let movie: Movie = serde_json::from_value(json!({"id": "film", "name": "Film",
+        "posterv": 1, "backgroundv": 2, "cardv": 3, "added": 0, "modified": 0}))
+    .unwrap();
+    let image = ItemImage::from(&movie);
+    assert_eq!(image.version(), "1.2.3");
+    assert_eq!(
+        image.key(&ImageType::Background, &Some(ImageSize::Small)),
+        "movie.film.Background.small"
+    );
+    let episode: Episode = serde_json::from_value(json!({"serie": "show", "season": 2,
+        "number": 5, "modified": 42, "added": 0}))
+    .unwrap();
+    let image = ItemImage::from(&episode);
+    assert_eq!(image.version(), "42");
+    assert_eq!(
+        image.key(&ImageType::Poster, &None),
+        format!("episode.{}.still.original", episode.id())
+    );
+    let alice: Person = serde_json::from_value(json!({"id": "alice", "name": "Alice",
+        "posterv": 7, "modified": 0, "added": 0}))
+    .unwrap();
+    let image = ItemImage::from(&alice);
+    assert_eq!(image.version(), "7.1");
+    assert_eq!(
+        image.key(&ImageType::Poster, &Some(ImageSize::Thumb)),
+        "person.alice"
+    );
 }

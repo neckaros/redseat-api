@@ -3,11 +3,11 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    Catalog, Playable, ShelfKind, ShelfStyle, TitleSearch, TitleSort, WatchedFilter, movie_page,
-    next_episode, show_page,
+    Catalog, Playable, ShelfKind, ShelfStyle, TitleKind, TitleSearch, TitleSort, WatchedFilter,
+    movie_page, next_episode, show_page,
 };
 use crate::app::filter::{NamedRelation, Relation, Token};
-use crate::mirror::{EpisodeSpan, FileLinks};
+use crate::mirror::{EpisodeSpan, FileLinks, ItemImage};
 use crate::types::episode::Episode;
 use crate::types::media::MediaItemReference;
 use crate::types::movie::Movie;
@@ -98,7 +98,7 @@ fn shelf_ids(home: &super::Home, kind: ShelfKind) -> Vec<String> {
             shelf
                 .tiles
                 .iter()
-                .map(|t| t.title.id().to_owned())
+                .map(|t| t.title.id.as_str().to_owned())
                 .collect()
         })
         .unwrap_or_default()
@@ -150,6 +150,7 @@ fn the_movies_home_has_its_shelves_and_features_titles_with_a_backdrop() {
     let mut a = movie("a", 3);
     a.backgroundv = 1;
     a.imdb_rating = Some(8.1);
+    a.overview = Some("A film.".into());
     let mut b = movie("b", 2);
     b.watched = Some(NOW - DAY);
     b.cardv = 2;
@@ -183,11 +184,23 @@ fn the_movies_home_has_its_shelves_and_features_titles_with_a_backdrop() {
     let genre = home.shelves.last().unwrap();
     assert_eq!(genre.heading, "Drama");
     // Unwatched and recent in turn; c has no backdrop.
-    let featured: Vec<&str> = home.featured.iter().map(|f| f.title.id()).collect();
+    let featured: Vec<&str> = home.featured.iter().map(|f| f.title.id.as_str()).collect();
     assert_eq!(featured, ["a", "b"]);
     assert_eq!(home.featured[0].meta, "Drama, Rare");
     assert_eq!(home.featured[0].imdb.as_deref(), Some("8.1"));
     assert_eq!(home.featured[0].play.as_ref().unwrap().label, "Play");
+    // A summary: what to draw, and the version of its images.
+    let title = &home.featured[0].title;
+    assert_eq!(title.kind, TitleKind::Movie);
+    assert_eq!(title.eyebrow(), "Movie");
+    assert_eq!(
+        title.image,
+        ItemImage::Movie {
+            id: "a".into(),
+            version: "0.1.0".into()
+        }
+    );
+    assert_eq!(home.featured[0].overview.as_deref(), Some("A film."));
 }
 
 #[test]
@@ -208,7 +221,7 @@ fn every_title_in_its_order_and_by_what_was_watched() {
     );
     let ids = |sort, filter| -> Vec<String> {
         (catalog.titles(sort, filter).into_iter())
-            .map(|t| t.title.id().to_owned())
+            .map(|t| t.title.id.as_str().to_owned())
             .collect()
     };
     assert_eq!(
@@ -279,7 +292,7 @@ fn a_search_finds_titles_by_name_genre_and_person() {
         (catalog
             .search(TitleSort::Name, WatchedFilter::All, search)
             .into_iter())
-        .map(|t| t.title.id().to_owned())
+        .map(|t| t.title.id.as_str().to_owned())
         .collect()
     };
     let named = |relation: Relation, name: &str| NamedRelation {
@@ -414,6 +427,14 @@ fn up_next_shows_the_next_aired_episode_with_a_file_of_shows_started() {
     let home = catalog.home();
     assert_eq!(shelf_ids(&home, ShelfKind::UpNext), ["resumed", "started"]);
     let tiles = &home.shelves[0].tiles;
+    assert_eq!(tiles[0].title.kind, TitleKind::Show);
+    let episode = tiles[0].episode.as_ref().expect("its episode");
+    assert_eq!(
+        (episode.season, episode.number, episode.watched),
+        (1, 2, false)
+    );
+    assert_eq!(episode.id(), "resumedx1x2");
+    assert!(matches!(&episode.image, ItemImage::Episode { serie, .. } if serie == "resumed"));
     assert_eq!(tiles[0].subtitle, "S1, E2 · 30m left");
     assert_eq!(tiles[1].subtitle, "S1, E2 · Next episode");
     let play = tiles[0].play.as_ref().unwrap();

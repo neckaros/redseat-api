@@ -185,7 +185,7 @@ fn a_movies_library_shows_their_titles_with_their_role() {
     let catalog = Catalog::movies(movies, &[], FileLinks::default(), 0);
     let credits = title_credits(&catalog, "alice");
     let titles: Vec<(&str, Option<&str>)> = (credits.iter())
-        .map(|c| (c.tile.title.id(), c.role.as_deref()))
+        .map(|c| (c.tile.title.id.as_str(), c.role.as_deref()))
         .collect();
     assert_eq!(
         titles,
