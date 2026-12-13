@@ -948,8 +948,10 @@ async fn a_closed_copy_stops_and_never_connects_again() {
     assert!(!copy.mirror().is_connected());
     let told = changes.lock().unwrap().len();
     let asked = calls.load(Ordering::SeqCst);
-    // Neither a new connection nor the retries.
+    // Neither a new connection nor the retries, and nothing told: a task that still
+    // tells a change after close (here, a disconnect's) is silenced.
     connect(&copy, &fake);
+    copy.disconnect();
     fake.go_down();
     tokio::time::sleep(MAX_RECONNECT_DELAY * 2 + RECONNECT_DELAY).await;
     assert_eq!(copy.reach(), Reach::Disconnected);

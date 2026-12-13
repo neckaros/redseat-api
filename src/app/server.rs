@@ -522,6 +522,9 @@ struct Shared {
     /// [`ServerCopy::close`] was called (set under the link's lock): it never connects
     /// again.
     closed: AtomicBool,
+    /// Set by [`ServerCopy::close`]: the listener is told nothing more. Each change is
+    /// told while holding it for reading, so setting it waits for one being told.
+    silenced: Arc<std::sync::RwLock<bool>>,
     /// Bumped by each connect and disconnect: an older connection does not land.
     attempt: AtomicU64,
     /// The connection, with the attempt that made it.
@@ -582,7 +585,18 @@ impl ServerCopy {
         runtime: Arc<dyn Runtime>,
         listener: impl OnChange,
     ) -> ServerCopy {
-        let listener: Listener = Arc::new(listener);
+        // Every change goes through this gate: once [`Self::close`] shut it, the app is
+        // told nothing more, and a change being told then ends before `close` returns.
+        let silenced = Arc::new(std::sync::RwLock::new(false));
+        let listener: Listener = {
+            let silenced = Arc::clone(&silenced);
+            Arc::new(move |change: &Change| {
+                let silenced = silenced.read().unwrap_or_else(PoisonError::into_inner);
+                if !*silenced {
+                    listener(change);
+                }
+            })
+        };
         let woken = Arc::new(Notify::new());
         let names = Arc::new(Mutex::new(NamesCache::default()));
         let held = Arc::new(Mutex::new(HashMap::new()));
@@ -607,6 +621,7 @@ impl ServerCopy {
                 listener,
                 link: Mutex::new(Link::Idle),
                 closed: AtomicBool::new(false),
+                silenced,
                 attempt: AtomicU64::new(0),
                 api: Mutex::default(),
                 connecting: Mutex::default(),
@@ -829,7 +844,8 @@ impl ServerCopy {
     /// events: no [`Change`] is told after), then closes the mirror ([`Mirror::close`]):
     /// once this returns, no write to the copy is under way and none can start. It never
     /// connects again ([`Self::connect`] does nothing); reads of the copy fail. Every
-    /// handle is closed with it. Called again, it does nothing more.
+    /// handle is closed with it. Called again, it does nothing more. Never call it from
+    /// inside the listener: it waits for the change being told.
     pub async fn close(&self) {
         {
             let mut link = lock(&self.shared.link);
@@ -844,6 +860,9 @@ impl ServerCopy {
             self.shared.mirror.disconnect();
         }
         self.shared.follow.abort();
+        // A task already past its abort point (a connection reading the base URL) may
+        // still try to tell a change: the gate drops it.
+        *(self.shared.silenced.write()).unwrap_or_else(PoisonError::into_inner) = true;
         self.shared.woken.notify_waiters();
         self.shared.mirror.close().await;
     }
