@@ -10,6 +10,10 @@
 //! and [`ServerCopy::save_progress`] change what the user watched. Read them again
 //! when a [`super::Change`] of the library comes.
 //!
+//! [`CombinedCatalog`] puts the catalogs of several libraries of several servers
+//! together, as the TV app's home, Movies and Shows pages and All grid show them; each
+//! tile says where its title lives ([`Location`]).
+//!
 //! Units are the server's: a movie's or an episode's `duration` in minutes, `progress`
 //! in milliseconds, dates in Unix milliseconds.
 
@@ -41,7 +45,8 @@ pub const SHELF_LIMIT: usize = 20;
 pub const FEATURED_LIMIT: usize = 6;
 /// A movie stopped longer ago than this leaves Continue watching (10 days).
 pub const RESUME_WINDOW: i64 = 10 * DAY;
-/// Genres the home shows a shelf for, at most.
+/// Genres a home shows a shelf for, at most (a library's home, a combined Movies or
+/// Shows page).
 pub const GENRE_SHELVES: usize = 4;
 /// A genre needs this many titles for a shelf of its own.
 const GENRE_MIN: usize = 3;
@@ -54,6 +59,16 @@ pub const WATCHED_AT: f64 = 0.9;
 
 const DAY: i64 = 24 * 3600 * 1000;
 const MINUTE: u64 = 60 * 1000;
+
+/// Where a title lives: a library of a server. An app opens a tile's title in that
+/// server's copy. A library's own catalog has an empty one until [`Catalog::at`] sets
+/// it ([`ServerCopy::catalog`] does not know its server's id).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct Location {
+    pub server: String,
+    pub library: String,
+}
 
 /// What a library holds: movies or TV shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -268,7 +283,8 @@ pub struct Play {
     pub target: Playable,
     /// Where playback starts, in milliseconds: the resume position, or 0.
     pub start: u64,
-    /// "Play", "Resume", "Play S2, E5", "Resume S2, E5".
+    /// "Play", "Resume 12:05" (a movie, where it starts), "Play S2, E5", "Resume S2,
+    /// E5".
     pub label: String,
 }
 
@@ -295,11 +311,24 @@ pub enum ShelfStyle {
 pub enum ShelfKind {
     ContinueWatching,
     UpNext,
+    /// What comes out next: episodes about to air, movies about to be released in
+    /// digital (combined homes).
+    ComingNext,
+    /// The first unwatched aired episode of every show, started or not (combined
+    /// homes).
+    OnDeck,
     RecentlyAdded,
+    /// The movies added last, on a combined home of movies and shows.
+    RecentlyAddedMovies,
+    /// The shows added last, on a combined home of movies and shows.
+    RecentlyAddedShows,
     Unwatched,
     TopRated,
     /// The titles of a tag (its id).
     Genre(String),
+    /// The titles of every tag with this name, trimmed and in lower case: a combined
+    /// home's genre (each library has its own tag ids).
+    GenreName(String),
 }
 
 /// A title on a shelf, in a grid or featured.
@@ -307,11 +336,21 @@ pub enum ShelfKind {
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Tile {
     pub title: TitleSummary,
-    /// The episode a landscape card is about (Up next).
+    /// Where it lives.
+    pub location: Location,
+    /// The episode a landscape card is about (Up Next, Coming Next, On Deck).
     pub episode: Option<EpisodeSummary>,
-    /// Under the name: the year on a poster; "12 min left", "S2, E5 · Next episode"
-    /// on a landscape card.
+    /// Under the name: the year on a poster; "12 min left", "New release", "S2, E5 ·
+    /// Next episode", "S2, E5 · Pilot", "Digital release" on a landscape card.
     pub subtitle: String,
+    /// Its IMDb rating, "7.8", for a badge on its image: the title's, or the episode's
+    /// on an episode's card.
+    pub imdb: Option<String>,
+    /// When it comes out, by calendar day, on a Coming Next card: "Today", "Tomorrow",
+    /// "In 3 days", "Oct 12" ([`text::when`]).
+    pub when: Option<String>,
+    /// It has not come out yet (Coming Next).
+    pub upcoming: bool,
     /// How far the user is, from 0 to 1, when they started it.
     pub progress: Option<f32>,
     /// A watched movie (a show is never marked as a whole).
@@ -338,6 +377,10 @@ pub struct Shelf {
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Featured {
     pub title: TitleSummary,
+    /// Where it lives.
+    pub location: Location,
+    /// A file can be played.
+    pub available: bool,
     /// What it is about, when the server has it.
     pub overview: Option<String>,
     /// "2019 · Drama, Crime · 2h 5m" (or "3 seasons").
@@ -470,6 +513,8 @@ struct Entry {
 #[derive(Debug, Clone)]
 pub struct Catalog {
     kind: CatalogKind,
+    /// Where its library is: what its tiles say.
+    location: Location,
     entries: Vec<Entry>,
     /// Tag names by id.
     genres: HashMap<String, String>,
@@ -546,6 +591,7 @@ impl Catalog {
             .collect();
         Catalog {
             kind,
+            location: Location::default(),
             entries,
             genres,
             people: HashMap::new(),
@@ -556,6 +602,21 @@ impl Catalog {
 
     pub fn kind(&self) -> CatalogKind {
         self.kind
+    }
+
+    /// The same catalog, its tiles and featured titles saying they live in `library` of
+    /// `server`.
+    pub fn at(mut self, server: impl Into<String>, library: impl Into<String>) -> Catalog {
+        self.location = Location {
+            server: server.into(),
+            library: library.into(),
+        };
+        self
+    }
+
+    /// Where its library is ([`Catalog::at`]).
+    pub fn location(&self) -> &Location {
+        &self.location
     }
 
     /// How many titles it has.
@@ -603,28 +664,7 @@ impl Catalog {
                 })
             })
             .collect();
-        let name = |entry: &&Entry| entry.title.name().to_lowercase();
-        match order {
-            TitleSort::Name => entries.sort_by_cached_key(name),
-            TitleSort::Added => entries.sort_by_key(|e| Reverse(e.title.added())),
-            TitleSort::Released => entries.sort_by_cached_key(|e| {
-                let airdate = match &e.title {
-                    Title::Movie(movie) => movie.airdate,
-                    Title::Show(_) => None,
-                };
-                // Without a year last, then the latest first.
-                (
-                    e.title.year().is_none(),
-                    Reverse(e.title.year()),
-                    Reverse(airdate),
-                    name(e),
-                )
-            }),
-            TitleSort::Rating => entries.sort_by_cached_key(|e| {
-                let rating = e.title.imdb_rating().map(|r| (r * 100.) as i64);
-                (rating.is_none(), Reverse(rating), name(e))
-            }),
-        }
+        entries.sort_by_cached_key(|entry| sort_key(order, &entry.title));
         entries.into_iter().map(|e| self.poster(e)).collect()
     }
 
@@ -691,15 +731,7 @@ impl Catalog {
     /// Whether the user watched it all: a movie marked watched, a show whose aired
     /// episodes are all watched.
     fn finished(&self, entry: &Entry) -> bool {
-        match &entry.title {
-            Title::Movie(movie) => is_watched(movie.watched),
-            Title::Show(_) => {
-                let mut aired = (entry.episodes.iter())
-                    .filter(|e| e.season > 0 && aired(e, self.now))
-                    .peekable();
-                aired.peek().is_some() && aired.all(|e| is_watched(e.watched))
-            }
-        }
+        finished(entry, self.now)
     }
 
     fn poster(&self, entry: &Entry) -> Tile {
@@ -709,10 +741,14 @@ impl Catalog {
         };
         Tile {
             title: TitleSummary::from(&entry.title),
+            location: self.location.clone(),
             episode: None,
             subtitle: (entry.title.year())
                 .map(|year| year.to_string())
                 .unwrap_or_default(),
+            imdb: imdb(entry.title.imdb_rating()),
+            when: None,
+            upcoming: false,
             progress,
             watched,
             available: entry.available,
@@ -747,6 +783,10 @@ impl Catalog {
                 available: true,
                 play: Some(movie_play(&movie)),
                 episode: None,
+                imdb: imdb(entry.title.imdb_rating()),
+                when: None,
+                upcoming: false,
+                location: self.location.clone(),
                 title: TitleSummary::from(&entry.title),
             })
             .collect();
@@ -778,6 +818,8 @@ impl Catalog {
                     progress: movie_progress(&movie),
                     play: Some(movie_play(&movie)),
                     overview: entry.title.overview().map(str::to_owned),
+                    location: self.location.clone(),
+                    available: entry.available,
                     title: TitleSummary::from(&entry.title),
                 })
             })
@@ -834,6 +876,8 @@ impl Catalog {
                 progress: None,
                 play: self.show_play(entry),
                 overview: entry.title.overview().map(str::to_owned),
+                location: self.location.clone(),
+                available: entry.available,
                 title: TitleSummary::from(&entry.title),
             })
             .collect();
@@ -850,7 +894,11 @@ impl Catalog {
         };
         Tile {
             title: TitleSummary::from(&entry.title),
+            location: self.location.clone(),
             subtitle: format!("{} · {state}", episode_label(episode)),
+            imdb: imdb(episode.imdb_rating.filter(|r| *r > 0.)),
+            when: None,
+            upcoming: false,
             progress,
             watched: false,
             available: true,
@@ -926,7 +974,11 @@ impl Catalog {
             (ShelfKind::RecentlyAdded, CatalogKind::Shows) => "Recently Added Shows",
             (ShelfKind::Unwatched, _) => "Unwatched",
             (ShelfKind::TopRated, _) => "Top Rated",
-            (ShelfKind::Genre(_), _) => "",
+            (ShelfKind::ComingNext, _) => "Coming Next",
+            (ShelfKind::OnDeck, _) => "On Deck",
+            (ShelfKind::RecentlyAddedMovies, _) => "Recently Added Movies",
+            (ShelfKind::RecentlyAddedShows, _) => "Recently Added Shows",
+            (ShelfKind::Genre(_) | ShelfKind::GenreName(_), _) => "",
         };
         Shelf {
             kind,
@@ -1337,6 +1389,53 @@ fn tag_ids(relations: Option<&crate::types::Relations>) -> Vec<String> {
     .collect()
 }
 
+/// Whether the user watched it all at `now`: a movie marked watched, a show whose aired
+/// episodes are all watched.
+fn finished(entry: &Entry, now: i64) -> bool {
+    match &entry.title {
+        Title::Movie(movie) => is_watched(movie.watched),
+        Title::Show(_) => {
+            let mut aired = (entry.episodes.iter())
+                .filter(|e| e.season > 0 && aired(e, now))
+                .peekable();
+            aired.peek().is_some() && aired.all(|e| is_watched(e.watched))
+        }
+    }
+}
+
+/// What a grid sorts a title by in `order`, one key for every order (a combined grid
+/// sorts like a library's): without a year or a rating last, ties by name without case
+/// or accents ([`filter::fold`]).
+fn sort_key(order: TitleSort, title: &Title) -> (bool, Reverse<i64>, Reverse<i64>, String) {
+    let name = filter::fold(title.name());
+    match order {
+        TitleSort::Name => (false, Reverse(0), Reverse(0), name),
+        TitleSort::Added => (false, Reverse(title.added() as i64), Reverse(0), name),
+        TitleSort::Released => {
+            let airdate = match title {
+                Title::Movie(movie) => movie.airdate,
+                Title::Show(_) => None,
+            };
+            let year = title.year().map(i64::from);
+            (
+                year.is_none(),
+                Reverse(year.unwrap_or(0)),
+                Reverse(airdate.unwrap_or(i64::MIN)),
+                name,
+            )
+        }
+        TitleSort::Rating => {
+            let rating = title.imdb_rating().map(|r| (r * 100.) as i64);
+            (
+                rating.is_none(),
+                Reverse(rating.unwrap_or(0)),
+                Reverse(0),
+                name,
+            )
+        }
+    }
+}
+
 /// A `watched` date means watched; the server and older copies say 0 for not.
 fn is_watched(watched: Option<i64>) -> bool {
     watched.is_some_and(|date| date > 0)
@@ -1372,11 +1471,17 @@ fn episode_progress(episode: &Episode) -> Option<f32> {
     ratio(episode.progress, episode.duration)
 }
 
-/// "1h 12m left", when the length is known.
+/// "1h 12m left", "12 min left", when the length is known.
 fn minutes_left(progress: Option<u64>, duration: Option<u64>) -> Option<String> {
     let total = duration.filter(|d| *d > 0)? * MINUTE;
-    let left = total.saturating_sub(progress.unwrap_or(0)).div_ceil(MINUTE);
-    Some(format!("{} left", text::runtime(left.max(1))))
+    let left = total
+        .saturating_sub(progress.unwrap_or(0))
+        .div_ceil(MINUTE)
+        .max(1);
+    Some(match left {
+        60.. => format!("{} left", text::runtime(left)),
+        _ => format!("{left} min left"),
+    })
 }
 
 fn movie_left(movie: &Movie) -> String {
@@ -1396,7 +1501,15 @@ fn movie_play(movie: &Movie) -> Play {
     Play {
         target: Playable::Movie(movie.id.clone()),
         start,
-        label: if start > 0 { "Resume" } else { "Play" }.to_owned(),
+        label: resume_label(start),
+    }
+}
+
+/// "Resume 12:05" (where it starts, `h:mm:ss` past an hour), or "Play" from the start.
+fn resume_label(start: u64) -> String {
+    match start {
+        0 => "Play".to_owned(),
+        start => format!("Resume {}", text::duration(start / 1000)),
     }
 }
 
@@ -1674,6 +1787,9 @@ impl ServerCopy {
         Ok(self.episode(library, &wanted.id()).await?.unwrap_or(wanted))
     }
 }
+
+mod combined;
+pub use combined::{CatalogSource, CombinedCatalog, HOME_GENRE_SHELVES, HomeKind, RELEASE_WINDOW};
 
 #[cfg(test)]
 mod tests;
