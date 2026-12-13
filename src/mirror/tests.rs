@@ -5350,3 +5350,81 @@ async fn a_token_refused_while_connected_stops_the_connection() {
         LibrarySyncState::Queued | LibrarySyncState::Syncing(_)
     )));
 }
+
+/// The files under `dir`, recursively; none when it is missing.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+#[tokio::test]
+async fn a_closed_mirror_writes_nothing_more_and_its_files_can_be_deleted() {
+    use std::sync::atomic::Ordering;
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let mut medias = Vec::new();
+    for id in ["m1", "m2", "m3"] {
+        medias.push(mirror.media(lib(), id).await.unwrap().unwrap().item);
+    }
+    mirror.thumb(lib(), &medias[0]).await.unwrap();
+    let thumbs = MirrorOptions::new(&setup.path).thumbs_dir();
+    assert_eq!(files_under(&thumbs).len(), 1);
+
+    // Downloads and a sync under way, held on the server, in other clones.
+    setup.fake.gate_files.store(true, Ordering::SeqCst);
+    *setup.fake.gated.lock().unwrap() = Some("lib".into());
+    setup
+        .fake
+        .edit("lib", |l| l.medias.push(media("m4", 4000, json!({}))));
+    let gate = setup.fake.gate.lock().await;
+    let fetches: Vec<_> = medias[1..]
+        .iter()
+        .map(|media| {
+            let (mirror, media) = (mirror.clone(), media.clone());
+            tokio::spawn(async move { mirror.thumb(lib(), &media).await })
+        })
+        .collect();
+    mirror.sync_library(lib());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    mirror.close().await;
+    drop(gate);
+    for fetch in fetches {
+        // Shown or not, never stored.
+        let _ = fetch.await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        files_under(&thumbs).len(),
+        1,
+        "nothing written after the close"
+    );
+    let error = mirror.clear_thumbs().await.unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::Storage);
+    assert!(error.to_string().contains("closed"), "{error}");
+    assert!(mirror.count(lib(), SyncKind::Medias).await.is_err());
+
+    // The files go though a clone is still held; nothing brings them back.
+    Mirror::delete_local_data(&setup.path).await.unwrap();
+    assert!(!setup.path.exists() && !thumbs.exists());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!setup.path.exists() && files_under(&thumbs).is_empty());
+
+    // Closed for good.
+    mirror.close().await;
+    mirror.connect(server_api(setup.fake.clone()));
+    assert!(!mirror.is_connected());
+}

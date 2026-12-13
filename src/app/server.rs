@@ -3,7 +3,7 @@
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -407,6 +407,9 @@ struct Shared {
     runtime: Arc<dyn Runtime>,
     listener: Listener,
     link: Mutex<Link>,
+    /// [`ServerCopy::close`] was called (set under the link's lock): it never connects
+    /// again.
+    closed: AtomicBool,
     /// Bumped by each connect and disconnect: an older connection does not land.
     attempt: AtomicU64,
     /// The connection, with the attempt that made it.
@@ -491,6 +494,7 @@ impl ServerCopy {
                 runtime,
                 listener,
                 link: Mutex::new(Link::Idle),
+                closed: AtomicBool::new(false),
                 attempt: AtomicU64::new(0),
                 api: Mutex::default(),
                 connecting: Mutex::default(),
@@ -611,6 +615,9 @@ impl ServerCopy {
         let attempt = {
             // The link's lock orders connections and disconnects: see `disconnect`.
             let mut link = lock(&self.shared.link);
+            if self.shared.closed.load(Ordering::SeqCst) {
+                return;
+            }
             *link = Link::Connecting;
             let attempt = self.shared.attempt.fetch_add(1, Ordering::SeqCst) + 1;
             let mut handles = vec![handle];
@@ -703,6 +710,30 @@ impl ServerCopy {
         self.shared
             .runtime
             .spawn(Box::pin(async move { listener(&Change::Server) }));
+    }
+
+    /// Closes the copy before its files are deleted (a sign-out): disconnects, stops
+    /// its tasks (the connection, the connector's retries, the follower of the mirror's
+    /// events: no [`Change`] is told after), then closes the mirror ([`Mirror::close`]):
+    /// once this returns, no write to the copy is under way and none can start. It never
+    /// connects again ([`Self::connect`] does nothing); reads of the copy fail. Every
+    /// handle is closed with it. Called again, it does nothing more.
+    pub async fn close(&self) {
+        {
+            let mut link = lock(&self.shared.link);
+            self.shared.closed.store(true, Ordering::SeqCst);
+            self.shared.attempt.fetch_add(1, Ordering::SeqCst);
+            for connecting in lock(&self.shared.connecting).drain(..) {
+                connecting.abort();
+            }
+            *link = Link::Idle;
+            lock(&self.shared.api).take();
+            lock(&self.shared.base).take();
+            self.shared.mirror.disconnect();
+        }
+        self.shared.follow.abort();
+        self.shared.woken.notify_waiters();
+        self.shared.mirror.close().await;
     }
 
     /// The server's connection, once made.

@@ -876,3 +876,35 @@ async fn a_disconnect_stops_the_connectors_retries() {
     tokio::time::sleep(MAX_RECONNECT_DELAY * 2 + RECONNECT_DELAY).await;
     assert_eq!(calls.load(Ordering::SeqCst), asked);
 }
+
+#[tokio::test]
+async fn a_closed_copy_stops_and_never_connects_again() {
+    use std::sync::atomic::Ordering;
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, changes) = open(&dir).await;
+    let (connector, calls) = counting_connector(&Arc::new(Mutex::new(Arc::clone(&fake))), 1);
+    copy.connect_with(connector);
+    until("asked again", async || calls.load(Ordering::SeqCst) >= 2).await;
+    synced(&copy, "photos").await;
+
+    copy.close().await;
+    assert_eq!(copy.reach(), Reach::Disconnected);
+    assert!(!copy.mirror().is_connected());
+    let told = changes.lock().unwrap().len();
+    let asked = calls.load(Ordering::SeqCst);
+    // Neither a new connection nor the retries.
+    connect(&copy, &fake);
+    fake.go_down();
+    tokio::time::sleep(MAX_RECONNECT_DELAY * 2 + RECONNECT_DELAY).await;
+    assert_eq!(copy.reach(), Reach::Disconnected);
+    assert_eq!(calls.load(Ordering::SeqCst), asked);
+    assert_eq!(changes.lock().unwrap().len(), told, "no change told");
+    let error = copy.count("photos", &grid_query()).await.unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::Storage);
+    copy.close().await;
+
+    let path = dir.0.join("server").join("mirror.db");
+    Mirror::delete_local_data(&path).await.unwrap();
+    assert!(!path.exists());
+}

@@ -33,6 +33,14 @@ pub trait ThumbStore: MaybeSend {
     /// Removes every thumbnail.
     async fn clear(&self);
 
+    /// Closes the store ([`super::Mirror::close`]): once it returns, no write or
+    /// removal is under way (one started before, even by a caller that stopped waiting
+    /// for it, ended), every later write fails with [`crate::Error::Storage`] and later
+    /// removals do nothing. Reads may keep working. Called again, it does nothing. The
+    /// default does nothing: a store with writes that outlive their caller (a blocking
+    /// thread) implements it.
+    async fn close(&self) {}
+
     /// Whether the thumbnails are files an app can open by path ([`Self::paths`]).
     #[cfg(not(target_arch = "wasm32"))]
     fn has_paths(&self) -> bool {
@@ -146,6 +154,10 @@ impl Thumbs {
         self.store.clear().await;
     }
 
+    pub(super) async fn close(&self) {
+        self.store.close().await;
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn has_paths(&self) -> bool {
         self.store.has_paths()
@@ -179,13 +191,20 @@ impl Thumbs {
 /// [`ThumbStore`] in a folder: one file per thumbnail, `<dir>/<library>/<name>`, the
 /// name as the mirror gives it (`<key>-<version>`, hex encoded when it is not plain).
 /// Its file work runs on the tokio runtime it was made in, so it can be awaited from
-/// any executor.
+/// any executor. Clones share it, closed or not.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 pub struct ThumbDir {
     dir: PathBuf,
     runtime: Option<tokio::runtime::Handle>,
+    /// Whether it is closed ([`ThumbStore::close`]): held for reading by each write and
+    /// removal on its blocking thread, so closing waits for them.
+    closed: Arc<std::sync::RwLock<bool>>,
 }
+
+/// A [`ThumbDir`] change refused: the folder is closed.
+#[cfg(not(target_arch = "wasm32"))]
+struct Closed;
 
 /// A file name for an id: the id itself when it is plain, else its hex form.
 #[cfg(not(target_arch = "wasm32"))]
@@ -210,7 +229,23 @@ impl ThumbDir {
         ThumbDir {
             dir: dir.into(),
             runtime: tokio::runtime::Handle::try_current().ok(),
+            closed: Arc::default(),
         }
+    }
+
+    /// Runs a file change on the blocking threads, holding the closed flag while it
+    /// runs: `Some(Err(Closed))` when the folder is closed, `None` when the work was
+    /// stopped.
+    async fn change<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<std::result::Result<T, Closed>> {
+        let closed = Arc::clone(&self.closed);
+        self.blocking(move || {
+            let closed = closed.read().unwrap_or_else(PoisonError::into_inner);
+            Some(if *closed { Err(Closed) } else { Ok(work()) })
+        })
+        .await
     }
 
     /// Runs file work on the blocking threads of the folder's runtime.
@@ -246,7 +281,7 @@ impl ThumbStore for ThumbDir {
         let path = self.path(library, name);
         let folder = self.library_dir(library);
         let data = data.to_vec();
-        let written = self.blocking(move || -> Option<std::io::Result<()>> {
+        let written = self.change(move || {
             let write = || {
                 std::fs::create_dir_all(folder)?;
                 let mut temporary = path.clone().into_os_string();
@@ -262,11 +297,12 @@ impl ThumbStore for ThumbDir {
                 }
                 replaced
             };
-            Some(write())
+            write()
         });
         match written.await {
-            Some(Ok(())) => Ok(()),
-            Some(Err(e)) => Err(Error::storage(format!("thumbnail cache: {e}"))),
+            Some(Ok(Ok(()))) => Ok(()),
+            Some(Ok(Err(e))) => Err(Error::storage(format!("thumbnail cache: {e}"))),
+            Some(Err(Closed)) => Err(Error::storage("thumbnail cache: the copy is closed")),
             None => Err(Error::storage("thumbnail cache: the write was stopped")),
         }
     }
@@ -274,7 +310,7 @@ impl ThumbStore for ThumbDir {
     async fn remove(&self, library: &str, name: &str) {
         // Already gone is fine.
         let path = self.path(library, name);
-        self.blocking(move || {
+        self.change(move || {
             let _ = std::fs::remove_file(path);
         })
         .await;
@@ -282,7 +318,7 @@ impl ThumbStore for ThumbDir {
 
     async fn remove_library(&self, library: &str) {
         let folder = self.library_dir(library);
-        self.blocking(move || {
+        self.change(move || {
             let _ = std::fs::remove_dir_all(folder);
         })
         .await;
@@ -290,8 +326,18 @@ impl ThumbStore for ThumbDir {
 
     async fn clear(&self) {
         let folder = self.dir.clone();
-        self.blocking(move || {
+        self.change(move || {
             let _ = std::fs::remove_dir_all(folder);
+        })
+        .await;
+    }
+
+    /// Waits for the writes and removals under way (they hold the flag for reading),
+    /// then refuses the next ones.
+    async fn close(&self) {
+        let closed = Arc::clone(&self.closed);
+        self.blocking(move || {
+            *closed.write().unwrap_or_else(PoisonError::into_inner) = true;
         })
         .await;
     }
@@ -349,6 +395,46 @@ mod tests {
         }
         assert_eq!(names, ["media-1_2"]);
         let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    #[tokio::test]
+    async fn closing_waits_for_the_writes_whose_callers_stopped_waiting() {
+        use super::ThumbStore;
+        let dir = std::env::temp_dir().join(format!(
+            "redseat-thumbs-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let files = ThumbDir::new(dir.clone());
+        let data = vec![7u8; 4 * 1024 * 1024];
+        let writes: Vec<_> = (0..8)
+            .map(|n| {
+                let (files, data) = (files.clone(), data.clone());
+                tokio::spawn(async move { files.write("lib", &format!("m{n}-1"), &data).await })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        // Their callers stop waiting: the blocking work goes on.
+        for write in &writes {
+            write.abort();
+        }
+        files.close().await;
+        // Every write under way ended whole: no temporary file is left.
+        let names: Vec<String> = std::fs::read_dir(dir.join("lib"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|name| !name.ends_with(".part")),
+            "{names:?}"
+        );
+        let error = files.write("lib", "late-1", &data).await.unwrap_err();
+        assert!(error.to_string().contains("closed"), "{error}");
+        files.close().await;
+        std::fs::remove_dir_all(&dir).unwrap_or_default();
+        assert!(!dir.join("lib").join("late-1").exists());
     }
 
     #[test]

@@ -341,6 +341,8 @@ struct State {
     /// A connection attempt is fetching the libraries to queue them: pending work for
     /// [`Mirror::wait_idle`], though nothing is queued yet.
     connecting: bool,
+    /// [`Mirror::close`] was called: it never connects again.
+    closed: bool,
     libraries: Vec<ServerLibraryForRead>,
     keys: HashMap<String, Key>,
     /// The text keys of the same libraries: their names (see `app::reveal`).
@@ -496,6 +498,9 @@ impl Mirror {
         // so no task is left running unregistered. The tasks wait for the lock as they
         // start; nothing here awaits.
         let mut state = inner.lock();
+        if state.closed {
+            return;
+        }
         state.epoch += 1;
         let epoch = state.epoch;
         {
@@ -538,6 +543,29 @@ impl Mirror {
     /// Stops the sync and the live events. The local data stays.
     pub fn disconnect(&self) {
         self.inner.disconnect();
+    }
+
+    /// Closes the copy, every clone with it, before its files are deleted
+    /// ([`Self::delete_local_data`], a sign-out): it disconnects and never connects
+    /// again ([`Self::connect`] does nothing), and once this returns no write to the
+    /// store or the thumbnail cache is under way, not even one a stopped task left
+    /// running on a blocking thread, and none can start: a later write fails with an
+    /// [`Error::Storage`] saying the copy is closed. Reads of the store fail too (its
+    /// SQLite connections are closed, so the files can be deleted while a clone is
+    /// still held); reads of cached thumbnails may still work. Called again, it does
+    /// nothing more.
+    ///
+    /// The guarantee is the stores' ([`MirrorStore::close`], [`ThumbStore::close`]):
+    /// `SqliteStore` and `ThumbDir` give it; a store an app gives
+    /// ([`Self::with_parts`]) implements those.
+    pub async fn close(&self) {
+        self.inner.lock().closed = true;
+        self.inner.disconnect();
+        // A thumbnail being published (a read in another clone) is stored whole with
+        // its record; after these, every write is refused.
+        let _publishing = self.inner.thumbs.publish_all().await;
+        self.inner.thumbs.close().await;
+        self.inner.store.close().await;
     }
 
     /// Whether [`Self::connect`] was called and not undone.
