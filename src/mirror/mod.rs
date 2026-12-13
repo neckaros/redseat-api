@@ -1033,68 +1033,178 @@ impl Mirror {
         kind: ImageType,
         size: Option<ImageSize>,
     ) -> Result<Option<Vec<u8>>> {
-        let person = matches!(item, ItemImage::Person { .. });
-        let options = ImageRequestOptions {
-            size: size.clone(),
-            // A person has one portrait, the server's without a kind: asked as a
-            // poster, an older server reads another file, which may be a stale one.
-            kind: (!person).then(|| kind.clone()),
-            // Another image of a series or a movie stands in for a missing one, as in
-            // the other apps; a person without a portrait shows initials instead.
-            defaulting: !person,
-        };
-        let mut version = item.version().to_owned();
-        if let ItemImage::Episode { serie, .. } = item {
-            // Without a still, the server gives the series' card or background: a new
-            // one of those is another image too.
-            if let Some(serie) = self.serie(library, serie).await? {
-                let serie = &serie.item;
-                version = format!("{version}.{}.{}", serie.cardv, serie.backgroundv);
-            }
-        }
+        let options = artwork_options(item, &kind, &size);
+        let version = self.artwork_versions(library, [item]).await?.pop();
         let read = self
             .inner
             .cached_image(
                 library,
                 &item.key(&kind, &size),
-                version,
-                |api| async move {
-                    let image = match item {
-                        ItemImage::Person { id, .. } => api.get_person_image(id, &options).await,
-                        ItemImage::Serie { id, .. } => api.get_serie_image(id, &options).await,
-                        ItemImage::Movie { id, .. } => api.get_movie_image(id, &options).await,
-                        ItemImage::Book { id, .. } => api.get_book_image(id, &options).await,
-                        ItemImage::Episode {
-                            serie,
-                            season,
-                            number,
-                            ..
-                        } => {
-                            let ImageRequestOptions { size, .. } = options;
-                            // The server reads no kind for an episode: its still.
-                            let options = ImageRequestOptions {
-                                size,
-                                kind: None,
-                                defaulting: true,
-                            };
-                            (api.get_episode_image(serie, *season, *number, &options)).await
-                        }
-                    };
-                    match image {
-                        // Cached as none: empty bytes.
-                        Err(Error::NotFound { .. }) => Ok(Vec::new()),
-                        image => image,
-                    }
-                },
+                version.unwrap_or_default(),
+                |api| fetch_artwork(api, item, options),
             )
             .await?;
         Ok((!read.is_empty()).then_some(read))
+    }
+
+    /// The file of an item's image, as [`Self::artwork`] gets it (from the disk cache,
+    /// or fetched and cached), without reading it: for an app that shows images by
+    /// path. The file is the server's as it sent it (WebP, a JPEG or PNG it kept).
+    /// A new image on the server (a new version) is a new file and the older one is
+    /// removed; a file can go later (the cache's size limit, [`Self::clear_thumbs`]):
+    /// ask again when one fails to open. A person's or a series' small image
+    /// ([`Self::item_image`]) is its [`ImageType::Poster`] at [`ImageSize::Thumb`].
+    ///
+    /// `None` when it has none, or when no file can stand for it: in an encrypted
+    /// library (use [`Self::artwork`]), with a [`ThumbStore`] without files, or when it
+    /// could not be stored.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn artwork_file(
+        &self,
+        library: &str,
+        item: &ItemImage,
+        kind: ImageType,
+        size: Option<ImageSize>,
+    ) -> Result<Option<PathBuf>> {
+        if self.inner.library(library).is_some_and(|l| l.is_crypted()) {
+            return Ok(None);
+        }
+        let options = artwork_options(item, &kind, &size);
+        let version = self.artwork_versions(library, [item]).await?.pop();
+        let key = item.key(&kind, &size);
+        (self.inner)
+            .image_file(library, &key, version.unwrap_or_default(), |api| {
+                fetch_artwork(api, item, options)
+            })
+            .await
+    }
+
+    /// The files of the item images `requests` asks for, already cached at their
+    /// current version, in the order of `requests`, without fetching any: a screen's
+    /// posters at once, in one query of the cache's records (plus one of the series
+    /// when it asks for episodes' stills). A missing or outdated one, one its server
+    /// does not have, or one whose file is gone is `None` (fetch it with
+    /// [`Self::artwork_file`]), and so is every one in an encrypted library.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn cached_artwork_files(
+        &self,
+        library: &str,
+        requests: &[ArtworkRequest],
+    ) -> Result<Vec<Option<PathBuf>>> {
+        if self.inner.library(library).is_some_and(|l| l.is_crypted()) {
+            return Ok(vec![None; requests.len()]);
+        }
+        let versions = (self.artwork_versions(library, requests.iter().map(|r| &r.item))).await?;
+        let wanted: Vec<(String, String)> = (requests.iter())
+            .zip(versions)
+            .map(|(request, version)| (request.item.key(&request.kind, &request.size), version))
+            .collect();
+        self.inner.cached_files(library, &wanted).await
+    }
+
+    /// The versions of the images of `items`, in order: [`ItemImage::version`], and an
+    /// episode's with its series' card and background (without a still, the server
+    /// gives one of those: a new one is another image too). The series are read in
+    /// one call.
+    async fn artwork_versions<'a>(
+        &self,
+        library: &str,
+        items: impl IntoIterator<Item = &'a ItemImage>,
+    ) -> Result<Vec<String>> {
+        let items: Vec<&ItemImage> = items.into_iter().collect();
+        let mut series: Vec<String> = (items.iter())
+            .filter_map(|item| match item {
+                ItemImage::Episode { serie, .. } => Some(serie.clone()),
+                _ => None,
+            })
+            .collect();
+        series.sort();
+        series.dedup();
+        let series: HashMap<String, Serie> = if series.is_empty() {
+            HashMap::new()
+        } else {
+            (self.items_by_id::<ItemWithRelations<Serie>>(library, SyncKind::Series, series))
+                .await?
+                .into_iter()
+                .map(|serie| (serie.item.id.clone(), serie.item))
+                .collect()
+        };
+        Ok((items.into_iter())
+            .map(|item| match item {
+                ItemImage::Episode { serie, version, .. } => match series.get(serie) {
+                    Some(serie) => format!("{version}.{}.{}", serie.cardv, serie.backgroundv),
+                    None => version.clone(),
+                },
+                item => item.version().to_owned(),
+            })
+            .collect())
     }
 
     /// The total size of the thumbnail cache, in bytes.
     pub async fn thumbs_size(&self) -> Result<u64> {
         self.inner.store.thumbs_size().await
     }
+}
+
+/// What the server is asked for an item's image: a person has one portrait, the
+/// server's without a kind (asked as a poster, an older server reads another file,
+/// which may be a stale one); another image of a series or a movie stands in for a
+/// missing one, as in the other apps, while a person without a portrait shows
+/// initials instead.
+fn artwork_options(
+    item: &ItemImage,
+    kind: &ImageType,
+    size: &Option<ImageSize>,
+) -> ImageRequestOptions {
+    let person = matches!(item, ItemImage::Person { .. });
+    ImageRequestOptions {
+        size: size.clone(),
+        kind: (!person).then(|| kind.clone()),
+        defaulting: !person,
+    }
+}
+
+/// Fetches an item's image; one the server does not have is empty bytes, cached as
+/// none.
+async fn fetch_artwork(
+    api: LibraryApi,
+    item: &ItemImage,
+    options: ImageRequestOptions,
+) -> Result<Vec<u8>> {
+    let image = match item {
+        ItemImage::Person { id, .. } => api.get_person_image(id, &options).await,
+        ItemImage::Serie { id, .. } => api.get_serie_image(id, &options).await,
+        ItemImage::Movie { id, .. } => api.get_movie_image(id, &options).await,
+        ItemImage::Book { id, .. } => api.get_book_image(id, &options).await,
+        ItemImage::Episode {
+            serie,
+            season,
+            number,
+            ..
+        } => {
+            // The server reads no kind for an episode: its still.
+            let options = ImageRequestOptions {
+                size: options.size,
+                kind: None,
+                defaulting: true,
+            };
+            (api.get_episode_image(serie, *season, *number, &options)).await
+        }
+    };
+    match image {
+        Err(Error::NotFound { .. }) => Ok(Vec::new()),
+        image => image,
+    }
+}
+
+/// One item image asked of the cache ([`Mirror::cached_artwork_files`]): the
+/// arguments of [`Mirror::artwork_file`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArtworkRequest {
+    pub item: ItemImage,
+    pub kind: ImageType,
+    /// `None`: the original image.
+    pub size: Option<ImageSize>,
 }
 
 /// An item with images of its own, for [`Mirror::item_image`] and [`Mirror::artwork`]:

@@ -2769,6 +2769,149 @@ async fn caches_each_image_of_a_movie_or_an_episode_by_kind_and_size() {
 }
 
 #[tokio::test]
+async fn artwork_files_are_the_cached_images_by_path() {
+    let mut library = catalog_library("shows");
+    library
+        .thumbs
+        .insert("movie.film.background".into(), vec![1u8; 4]);
+    library
+        .thumbs
+        .insert("episode.show.1.2".into(), vec![2u8; 4]);
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let fake = &setup.fake;
+
+    let film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
+    let image = ItemImage::from(&film);
+    let backdrop = ArtworkRequest {
+        item: image.clone(),
+        kind: ImageType::Background,
+        size: None,
+    };
+    let poster = ArtworkRequest {
+        item: image.clone(),
+        kind: ImageType::Poster,
+        size: Some(ImageSize::Thumb),
+    };
+    let both = [backdrop.clone(), poster.clone()];
+    assert_eq!(
+        mirror.cached_artwork_files(lib(), &both).await.unwrap(),
+        [None, None]
+    );
+    assert_eq!(image_requests(fake), 0, "nothing fetched");
+
+    let file = (mirror.artwork_file(lib(), &image, ImageType::Background, None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), [1u8; 4]);
+    let again = mirror.artwork_file(lib(), &image, ImageType::Background, None);
+    assert_eq!(again.await.unwrap(), Some(file.clone()));
+    assert_eq!(image_requests(fake), 1, "cached");
+    // The server has no poster: none, and not asked again.
+    for _ in 0..2 {
+        let none = mirror.artwork_file(lib(), &image, ImageType::Poster, Some(ImageSize::Thumb));
+        assert_eq!(none.await.unwrap(), None);
+    }
+    assert_eq!(image_requests(fake), 2);
+    assert_eq!(
+        mirror.cached_artwork_files(lib(), &both).await.unwrap(),
+        [Some(file.clone()), None]
+    );
+    // The bytes' cache and the files' are one.
+    let bytes = mirror.artwork(lib(), &image, ImageType::Background, None);
+    assert_eq!(bytes.await.unwrap(), Some(vec![1u8; 4]));
+    assert_eq!(image_requests(fake), 2);
+
+    // A new image on the server: the cached one is outdated.
+    let mut newer = film.clone();
+    newer.backgroundv = 4;
+    let outdated = ArtworkRequest {
+        item: ItemImage::from(&newer),
+        ..backdrop.clone()
+    };
+    assert_eq!(
+        mirror
+            .cached_artwork_files(lib(), &[outdated])
+            .await
+            .unwrap(),
+        [None]
+    );
+
+    // An episode's still is versioned with its series' card, read with the request.
+    let episode = mirror.episode(lib(), "showx1x2").await.unwrap().unwrap();
+    let still = ArtworkRequest {
+        item: ItemImage::from(&episode),
+        kind: ImageType::Still,
+        size: Some(ImageSize::Small),
+    };
+    let fetched = mirror.artwork_file(lib(), &still.item, ImageType::Still, Some(ImageSize::Small));
+    let fetched = fetched.await.unwrap().unwrap();
+    assert_eq!(std::fs::read(&fetched).unwrap(), [2u8; 4]);
+    assert_eq!(
+        (mirror.cached_artwork_files(lib(), &[still.clone(), backdrop.clone()]))
+            .await
+            .unwrap(),
+        [Some(fetched), Some(file.clone())]
+    );
+    setup.fake.edit("lib", |l| {
+        l.series[0]["cardv"] = json!(5);
+        l.series[0]["modified"] = json!(20);
+    });
+    sync_again(mirror, "lib").await;
+    assert_eq!(
+        mirror.cached_artwork_files(lib(), &[still]).await.unwrap(),
+        [None],
+        "a new card of its series"
+    );
+
+    // Its file gone: none.
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(
+        mirror
+            .cached_artwork_files(lib(), &[backdrop])
+            .await
+            .unwrap(),
+        [None]
+    );
+}
+
+#[tokio::test]
+async fn artwork_files_are_none_in_an_encrypted_library() {
+    let mut library = catalog_library("movies");
+    library.info["crypt"] = json!(true);
+    library
+        .thumbs
+        .insert("movie.film.background".into(), vec![1u8; 4]);
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    let film = mirror.movie(lib(), "film").await.unwrap().unwrap().item;
+    let image = ItemImage::from(&film);
+    let file = mirror.artwork_file(lib(), &image, ImageType::Background, None);
+    assert_eq!(file.await.unwrap(), None);
+    // Cached for its bytes, it still has no file to show.
+    let bytes = mirror.artwork(lib(), &image, ImageType::Background, None);
+    assert_eq!(bytes.await.unwrap(), Some(vec![1u8; 4]));
+    let request = ArtworkRequest {
+        item: image,
+        kind: ImageType::Background,
+        size: None,
+    };
+    assert_eq!(
+        mirror
+            .cached_artwork_files(lib(), &[request])
+            .await
+            .unwrap(),
+        [None]
+    );
+}
+
+#[tokio::test]
 async fn file_links_say_which_movies_and_episodes_have_a_file() {
     let mut library = catalog_library("shows");
     // m3, a photo, is linked to the film and to S1E2: no file of theirs. m4 is a video.
