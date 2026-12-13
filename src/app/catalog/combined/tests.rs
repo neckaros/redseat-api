@@ -432,6 +432,21 @@ fn featured_titles_have_a_backdrop_from_each_list_in_turn() {
 }
 
 #[test]
+fn featured_titles_are_found_past_a_shelfs_worth() {
+    let mut fixture = Fixture::new();
+    // 25 movies added after every other, none with a backdrop.
+    for index in 0..25 {
+        fixture.movie(movie(&format!("plain-{index}"), 1000 + index));
+    }
+    let home = fixture.combined().home(HomeKind::Movies);
+    let featured: Vec<&str> = home.featured.iter().map(|f| f.title.id.as_str()).collect();
+    assert!(featured.contains(&"a-old"), "{featured:?}");
+    assert!(featured.contains(&"b-mid"), "{featured:?}");
+    // The shelves still hold a shelf's worth.
+    assert_eq!(shelf(&home, ShelfKind::RecentlyAdded).len(), 20);
+}
+
+#[test]
 fn empty_shelves_are_left_out() {
     let sources = Fixture::new().sources().into_iter().take(1).collect();
     let home = CombinedCatalog::new(sources).home(HomeKind::MoviesAndShows);

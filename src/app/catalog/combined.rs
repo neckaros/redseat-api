@@ -106,7 +106,9 @@ impl CombinedCatalog {
         let unwatched = self.by_added(CatalogKind::Movies, |entry| !finished(entry, self.now));
         let rated = self.top_rated(kind);
         let poster = |kind, heading: &str, items: &[Item]| {
-            let tiles = (items.iter()).map(|(catalog, entry)| catalog.poster(entry));
+            // The lists are whole (the billboard picks from them): a shelf takes the first.
+            let tiles =
+                (items.iter().take(SHELF_LIMIT)).map(|(catalog, entry)| catalog.poster(entry));
             shelf(kind, heading, ShelfStyle::Poster, tiles.collect())
         };
         let landscape =
@@ -207,11 +209,11 @@ impl CombinedCatalog {
             })
     }
 
-    /// The titles of `kind` that `keep` keeps, the last added first, at most a shelf.
+    /// The titles of `kind` that `keep` keeps, the last added first: all of them, so the
+    /// billboard finds titles with a backdrop past a shelf's worth.
     fn by_added(&self, kind: CatalogKind, keep: impl Fn(&Entry) -> bool) -> Vec<Item<'_>> {
         let mut items: Vec<Item> = self.items(kind).filter(|(_, e)| keep(e)).collect();
         items.sort_by_cached_key(|(_, e)| sort_key(TitleSort::Added, &e.title));
-        items.truncate(SHELF_LIMIT);
         items
     }
 
