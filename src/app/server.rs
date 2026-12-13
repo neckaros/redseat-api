@@ -589,6 +589,11 @@ impl ServerCopy {
                     reason,
                     retry: false,
                 },
+                // The mirror stopped: the app connects again, after a sign-in.
+                ConnectionState::Refused(reason) => Reach::Offline {
+                    reason,
+                    retry: true,
+                },
                 ConnectionState::Connecting | ConnectionState::Disconnected => Reach::Connecting,
             },
         }

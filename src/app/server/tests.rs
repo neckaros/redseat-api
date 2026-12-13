@@ -708,3 +708,23 @@ async fn a_person_s_page_reads_the_copy() {
     let page = copy.person_page("photos", "alice").await.unwrap().unwrap();
     assert_eq!(page.name, "Alicia");
 }
+
+#[tokio::test]
+async fn a_refused_token_asks_the_app_to_connect_again() {
+    use std::sync::atomic::Ordering;
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, _) = open(&dir).await;
+    fake.refuse.store(true, Ordering::SeqCst);
+    connect(&copy, &fake);
+    until("the token refused", async || {
+        matches!(copy.reach(), Reach::Offline { retry: true, .. })
+    })
+    .await;
+
+    // Signed in again: the app connects again.
+    fake.refuse.store(false, Ordering::SeqCst);
+    connect(&copy, &fake);
+    until("connected", async || copy.reach() == Reach::Connected).await;
+    assert_eq!(synced(&copy, "photos").await.count, 3);
+}

@@ -184,6 +184,10 @@ pub enum ConnectionState {
     Connected,
     /// The server could not be reached or the event stream broke; it retries.
     Offline(String),
+    /// The server refused the token, even a fresh one, or the app's token source could
+    /// not give one (signed out): the mirror stopped trying until it is connected again
+    /// ([`Mirror::connect`]).
+    Refused(String),
 }
 
 /// Where the sync of one library stands.
@@ -1244,8 +1248,23 @@ impl Inner {
 
     /// Stops the sync and the live events of the current connection.
     fn disconnect(&self) {
+        self.stop(None, ConnectionState::Disconnected);
+    }
+
+    /// The server refused the token of connection `epoch`: it stops, told as
+    /// [`ConnectionState::Refused`]. A token is not asked again until the next connect.
+    fn refuse(&self, epoch: u64, reason: String) {
+        self.stop(Some(epoch), ConnectionState::Refused(reason));
+    }
+
+    /// Stops the current connection (only when it is `epoch`'s, when given); a mirror
+    /// that was connected then tells `end`.
+    fn stop(&self, epoch: Option<u64>, end: ConnectionState) {
         let (connection, prefetch, queued) = {
             let mut state = self.lock();
+            if epoch.is_some_and(|epoch| epoch != state.epoch) {
+                return;
+            }
             state.epoch += 1;
             state.connecting = false;
             state.again.clear();
@@ -1278,7 +1297,7 @@ impl Inner {
             self.set_status(&library, LibrarySyncState::Idle);
         }
         if was_connected {
-            self.set_connection(ConnectionState::Disconnected);
+            self.set_connection(end);
         }
         self.idle.notify_waiters();
     }
@@ -1521,6 +1540,11 @@ async fn run_worker(inner: Arc<Inner>, epoch: u64) {
             }
             Err(error) => {
                 inner.set_status(&library, LibrarySyncState::Failed(error.to_string()));
+                if error.kind() == crate::ErrorKind::Unauthorized {
+                    // Refused even refreshed: no library syncs with this token.
+                    inner.refuse(epoch, error.to_string());
+                    return;
+                }
                 true
             }
         };
@@ -1533,7 +1557,11 @@ async fn run_worker(inner: Arc<Inner>, epoch: u64) {
 
 /// Keeps the library list and the live events of a server, reconnecting with a
 /// growing delay. Each (re)connection queues every library: the catch-up of what the
-/// live events missed.
+/// live events missed. A refused token ([`ErrorKind::Unauthorized`]: the client
+/// already refreshed it and tried again) stops the connection instead: retrying would
+/// only be refused again ([`ConnectionState::Refused`]).
+///
+/// [`ErrorKind::Unauthorized`]: crate::ErrorKind::Unauthorized
 async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
     let mut delay = Duration::from_secs(1);
     loop {
@@ -1556,7 +1584,18 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
                 path: None,
             })
         });
-        match inner.refresh_libraries(&server, epoch).await {
+        let refused = |error: Option<&Error>| {
+            (error.filter(|error| error.kind() == crate::ErrorKind::Unauthorized))
+                .map(Error::to_string)
+        };
+        let listed = inner.refresh_libraries(&server, epoch).await;
+        if let Some(reason) =
+            refused(listed.as_ref().err()).or_else(|| refused(stream.as_ref().err()))
+        {
+            inner.refuse(epoch, reason);
+            return;
+        }
+        match listed {
             Err(error) => {
                 inner.set_connecting(epoch, false);
                 inner.set_connection(ConnectionState::Offline(error.to_string()));
