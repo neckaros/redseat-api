@@ -97,7 +97,7 @@ pub use error::{Error, ErrorKind, Result};
 pub use events::ServerEvent;
 pub use library::{LibraryApi, MediaItem, MediaPage, SearchStream};
 #[cfg(feature = "mirror")]
-pub use mirror::{ItemImage, LibraryFilter, Mirror, MirrorEvent, MirrorOptions};
+pub use mirror::{ArtworkRequest, ItemImage, LibraryFilter, Mirror, MirrorEvent, MirrorOptions};
 pub use server::ServerApi;
 pub use transport::Transport;
 

@@ -17,7 +17,7 @@ use super::sync::{PAGE_OVERLAP, fetch_page};
 use super::{Inner, Mirror, MirrorEvent, PAGE_SIZE, not_connected};
 use crate::client::now_ms;
 use crate::error::{Error, Result};
-use crate::library::MediaItem;
+use crate::library::{LibraryApi, MediaItem};
 use crate::types::ItemWithRelations;
 use crate::types::book::Book;
 use crate::types::episode::Episode;
@@ -399,51 +399,14 @@ impl Mirror {
     /// from the server, and writes those whose per-user fields changed (watched on
     /// another device, a new resume position): they come as a change of the library,
     /// like a sync's. Nothing for other libraries. Needs the server. Never writes over
-    /// a change of the user's made meanwhile (see [`ViewingWrites`]).
+    /// a change of the user's made meanwhile (see [`ViewingWrites`]). Each connection
+    /// already does it once per library, after its catch-up (see [`Mirror::connect`]).
     pub async fn refresh_viewing(&self, library: &str) -> Result<()> {
-        let kind = match self.inner.library(library).map(|l| l.kind) {
-            Some(LibraryType::Movies) => SyncKind::Movies,
-            Some(LibraryType::Shows) => SyncKind::Episodes,
-            _ => return Ok(()),
+        let Some(kind) = (self.inner.library(library)).and_then(|l| viewing_kind(&l.kind)) else {
+            return Ok(());
         };
         let api = self.inner.api(library).ok_or_else(not_connected)?;
-        let generation = self.inner.generation(library).await?;
-        let mut offset: u32 = 0;
-        let mut first: Option<String> = None;
-        let viewing = &self.inner.viewing;
-        for _ in 0..MAX_PAGES {
-            let mut reads = 0;
-            let (page, written) = loop {
-                let started = viewing.started();
-                let page = fetch_page(&api, kind, None, offset).await?;
-                let write = viewing.write.lock().await;
-                reads += 1;
-                if viewing.quiet_since(started) {
-                    break (page, Some(write));
-                }
-                // A change of the user's came meanwhile: this page may be older.
-                if reads >= MAX_PAGE_READS {
-                    break (page, None);
-                }
-            };
-            // A server that ignores `offset` sends the first page again.
-            if offset > 0 && page.ids.first() == first.as_ref() {
-                break;
-            }
-            first = first.or_else(|| page.ids.first().cloned());
-            let len = page.len;
-            if written.is_some() {
-                // Only what differs is written and told: the same item is left alone.
-                // A change of the user's not sent yet stays.
-                (self.inner.write_rebased(library, generation, page.changes)).await?;
-            }
-            drop(written);
-            if len < PAGE_SIZE as usize {
-                break;
-            }
-            offset += len as u32 - PAGE_OVERLAP;
-        }
-        Ok(())
+        self.inner.refresh_viewing(&api, kind).await
     }
 
     /// Marks a movie watched now, or not watched: in the copy at once, on the server
@@ -516,7 +479,60 @@ impl Mirror {
     }
 }
 
+/// The kind holding what the user watched in a library of `kind`: the movies of a
+/// movies library, the episodes of a shows library.
+pub(super) fn viewing_kind(kind: &LibraryType) -> Option<SyncKind> {
+    match kind {
+        LibraryType::Movies => Some(SyncKind::Movies),
+        LibraryType::Shows => Some(SyncKind::Episodes),
+        _ => None,
+    }
+}
+
 impl Inner {
+    /// [`Mirror::refresh_viewing`] of `api`'s library, whose `kind` holds what the user
+    /// watched ([`viewing_kind`]).
+    pub(super) async fn refresh_viewing(&self, api: &LibraryApi, kind: SyncKind) -> Result<()> {
+        let library = api.id();
+        let generation = self.generation(library).await?;
+        let mut offset: u32 = 0;
+        let mut first: Option<String> = None;
+        let viewing = &self.viewing;
+        for _ in 0..MAX_PAGES {
+            let mut reads = 0;
+            let (page, written) = loop {
+                let started = viewing.started();
+                let page = fetch_page(api, kind, None, offset).await?;
+                let write = viewing.write.lock().await;
+                reads += 1;
+                if viewing.quiet_since(started) {
+                    break (page, Some(write));
+                }
+                // A change of the user's came meanwhile: this page may be older.
+                if reads >= MAX_PAGE_READS {
+                    break (page, None);
+                }
+            };
+            // A server that ignores `offset` sends the first page again.
+            if offset > 0 && page.ids.first() == first.as_ref() {
+                break;
+            }
+            first = first.or_else(|| page.ids.first().cloned());
+            let len = page.len;
+            if written.is_some() {
+                // Only what differs is written and told: the same item is left alone.
+                // A change of the user's not sent yet stays.
+                (self.write_rebased(library, generation, page.changes)).await?;
+            }
+            drop(written);
+            if len < PAGE_SIZE as usize {
+                break;
+            }
+            offset += len as u32 - PAGE_OVERLAP;
+        }
+        Ok(())
+    }
+
     /// The generation the library's rows are stamped with: a full sync running now
     /// keeps what is written with it.
     pub(super) async fn generation(&self, library: &str) -> Result<i64> {

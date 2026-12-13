@@ -371,6 +371,8 @@ pub(crate) struct Inner {
     viewing: viewing::ViewingWrites,
     /// The user's changes waiting for the server.
     queue: queue::Queue,
+    /// Writes told, by library and kind: [`Mirror::write_count`].
+    writes: Mutex<HashMap<String, BTreeMap<SyncKind, u64>>>,
 }
 
 #[derive(Default)]
@@ -392,6 +394,9 @@ struct State {
     running: HashSet<String>,
     /// Asked again while running: synced once more after.
     again: HashSet<String>,
+    /// The movies and shows libraries whose viewing this connection has not read again
+    /// yet: each, once, after its first sync succeeds ([`Inner::catch_up_viewing`]).
+    viewing_due: HashSet<String>,
     /// Failed syncs in a row, by library: the delay of the next retry.
     retries: HashMap<String, u32>,
     priority: Option<String>,
@@ -501,6 +506,7 @@ impl Mirror {
             idle: Notify::new(),
             viewing: Default::default(),
             queue: queue::Queue::new(actions),
+            writes: Mutex::default(),
         });
         Ok(Mirror {
             _owner: Arc::new(Owner(inner.clone())),
@@ -539,7 +545,9 @@ impl Mirror {
     }
 
     /// Connects to the server: syncs every library in the background, the priority one
-    /// first, and applies live events. Replaces an earlier connection. A mirror on
+    /// first, and applies live events. Each (re)connection also reads again, once, what
+    /// the user watched in every movies and shows library, after its catch-up
+    /// ([`Self::refresh_viewing`]). Replaces an earlier connection. A mirror on
     /// tokio ([`Self::open`], [`Self::with_store`]) must be connected from a tokio
     /// runtime.
     pub fn connect(&self, server: ServerApi) {
@@ -1033,68 +1041,194 @@ impl Mirror {
         kind: ImageType,
         size: Option<ImageSize>,
     ) -> Result<Option<Vec<u8>>> {
-        let person = matches!(item, ItemImage::Person { .. });
-        let options = ImageRequestOptions {
-            size: size.clone(),
-            // A person has one portrait, the server's without a kind: asked as a
-            // poster, an older server reads another file, which may be a stale one.
-            kind: (!person).then(|| kind.clone()),
-            // Another image of a series or a movie stands in for a missing one, as in
-            // the other apps; a person without a portrait shows initials instead.
-            defaulting: !person,
-        };
-        let mut version = item.version().to_owned();
-        if let ItemImage::Episode { serie, .. } = item {
-            // Without a still, the server gives the series' card or background: a new
-            // one of those is another image too.
-            if let Some(serie) = self.serie(library, serie).await? {
-                let serie = &serie.item;
-                version = format!("{version}.{}.{}", serie.cardv, serie.backgroundv);
-            }
-        }
+        let options = artwork_options(item, &kind, &size);
+        let version = self.artwork_versions(library, [item]).await?.pop();
         let read = self
             .inner
             .cached_image(
                 library,
                 &item.key(&kind, &size),
-                version,
-                |api| async move {
-                    let image = match item {
-                        ItemImage::Person { id, .. } => api.get_person_image(id, &options).await,
-                        ItemImage::Serie { id, .. } => api.get_serie_image(id, &options).await,
-                        ItemImage::Movie { id, .. } => api.get_movie_image(id, &options).await,
-                        ItemImage::Book { id, .. } => api.get_book_image(id, &options).await,
-                        ItemImage::Episode {
-                            serie,
-                            season,
-                            number,
-                            ..
-                        } => {
-                            let ImageRequestOptions { size, .. } = options;
-                            // The server reads no kind for an episode: its still.
-                            let options = ImageRequestOptions {
-                                size,
-                                kind: None,
-                                defaulting: true,
-                            };
-                            (api.get_episode_image(serie, *season, *number, &options)).await
-                        }
-                    };
-                    match image {
-                        // Cached as none: empty bytes.
-                        Err(Error::NotFound { .. }) => Ok(Vec::new()),
-                        image => image,
-                    }
-                },
+                version.unwrap_or_default(),
+                |api| fetch_artwork(api, item, options),
             )
             .await?;
         Ok((!read.is_empty()).then_some(read))
+    }
+
+    /// The file of an item's image, as [`Self::artwork`] gets it (from the disk cache,
+    /// or fetched and cached), without reading it: for an app that shows images by
+    /// path. The file is the server's as it sent it (WebP, a JPEG or PNG it kept).
+    /// A new image on the server (a new version) is a new file and the older one is
+    /// removed; a file can go later (the cache's size limit, [`Self::clear_thumbs`]):
+    /// ask again when one fails to open. A person's or a series' small image
+    /// ([`Self::item_image`]) is its [`ImageType::Poster`] at [`ImageSize::Thumb`].
+    ///
+    /// `None` when it has none, or when no file can stand for it: in an encrypted
+    /// library (use [`Self::artwork`]), with a [`ThumbStore`] without files, or when it
+    /// could not be stored.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn artwork_file(
+        &self,
+        library: &str,
+        item: &ItemImage,
+        kind: ImageType,
+        size: Option<ImageSize>,
+    ) -> Result<Option<PathBuf>> {
+        if self.inner.library(library).is_some_and(|l| l.is_crypted()) {
+            return Ok(None);
+        }
+        let options = artwork_options(item, &kind, &size);
+        let version = self.artwork_versions(library, [item]).await?.pop();
+        let key = item.key(&kind, &size);
+        (self.inner)
+            .image_file(library, &key, version.unwrap_or_default(), |api| {
+                fetch_artwork(api, item, options)
+            })
+            .await
+    }
+
+    /// The files of the item images `requests` asks for, already cached at their
+    /// current version, in the order of `requests`, without fetching any: a screen's
+    /// posters at once, in one query of the cache's records (plus one of the series
+    /// when it asks for episodes' stills). A missing or outdated one, one its server
+    /// does not have, or one whose file is gone is `None` (fetch it with
+    /// [`Self::artwork_file`]), and so is every one in an encrypted library.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn cached_artwork_files(
+        &self,
+        library: &str,
+        requests: &[ArtworkRequest],
+    ) -> Result<Vec<Option<PathBuf>>> {
+        if self.inner.library(library).is_some_and(|l| l.is_crypted()) {
+            return Ok(vec![None; requests.len()]);
+        }
+        let versions = (self.artwork_versions(library, requests.iter().map(|r| &r.item))).await?;
+        let wanted: Vec<(String, String)> = (requests.iter())
+            .zip(versions)
+            .map(|(request, version)| (request.item.key(&request.kind, &request.size), version))
+            .collect();
+        self.inner.cached_files(library, &wanted).await
+    }
+
+    /// The versions of the images of `items`, in order: [`ItemImage::version`], and an
+    /// episode's with its series' card and background (without a still, the server
+    /// gives one of those: a new one is another image too). The series are read in
+    /// one call.
+    async fn artwork_versions<'a>(
+        &self,
+        library: &str,
+        items: impl IntoIterator<Item = &'a ItemImage>,
+    ) -> Result<Vec<String>> {
+        let items: Vec<&ItemImage> = items.into_iter().collect();
+        let mut series: Vec<String> = (items.iter())
+            .filter_map(|item| match item {
+                ItemImage::Episode { serie, .. } => Some(serie.clone()),
+                _ => None,
+            })
+            .collect();
+        series.sort();
+        series.dedup();
+        let series: HashMap<String, Serie> = if series.is_empty() {
+            HashMap::new()
+        } else {
+            (self.items_by_id::<ItemWithRelations<Serie>>(library, SyncKind::Series, series))
+                .await?
+                .into_iter()
+                .map(|serie| (serie.item.id.clone(), serie.item))
+                .collect()
+        };
+        Ok((items.into_iter())
+            .map(|item| match item {
+                ItemImage::Episode { serie, version, .. } => match series.get(serie) {
+                    Some(serie) => format!("{version}.{}.{}", serie.cardv, serie.backgroundv),
+                    None => version.clone(),
+                },
+                item => item.version().to_owned(),
+            })
+            .collect())
     }
 
     /// The total size of the thumbnail cache, in bytes.
     pub async fn thumbs_size(&self) -> Result<u64> {
         self.inner.store.thumbs_size().await
     }
+
+    /// How many writes of `kinds` the copy told in `library` since it opened (each
+    /// [`MirrorEvent::Changed`] counts once per kind it holds). Counted as the write is
+    /// told, before any subscriber hears of it: the same count before and after a read
+    /// means none of those kinds changed in between, so what was read from them can be
+    /// kept until the count moves (`ServerCopy::catalog`).
+    pub fn write_count(&self, library: &str, kinds: &[SyncKind]) -> u64 {
+        let writes = self
+            .inner
+            .writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (writes.get(library)).map_or(0, |counts| {
+            (kinds.iter()).filter_map(|kind| counts.get(kind)).sum()
+        })
+    }
+}
+
+/// What the server is asked for an item's image: a person has one portrait, the
+/// server's without a kind (asked as a poster, an older server reads another file,
+/// which may be a stale one); another image of a series or a movie stands in for a
+/// missing one, as in the other apps, while a person without a portrait shows
+/// initials instead.
+fn artwork_options(
+    item: &ItemImage,
+    kind: &ImageType,
+    size: &Option<ImageSize>,
+) -> ImageRequestOptions {
+    let person = matches!(item, ItemImage::Person { .. });
+    ImageRequestOptions {
+        size: size.clone(),
+        kind: (!person).then(|| kind.clone()),
+        defaulting: !person,
+    }
+}
+
+/// Fetches an item's image; one the server does not have is empty bytes, cached as
+/// none.
+async fn fetch_artwork(
+    api: LibraryApi,
+    item: &ItemImage,
+    options: ImageRequestOptions,
+) -> Result<Vec<u8>> {
+    let image = match item {
+        ItemImage::Person { id, .. } => api.get_person_image(id, &options).await,
+        ItemImage::Serie { id, .. } => api.get_serie_image(id, &options).await,
+        ItemImage::Movie { id, .. } => api.get_movie_image(id, &options).await,
+        ItemImage::Book { id, .. } => api.get_book_image(id, &options).await,
+        ItemImage::Episode {
+            serie,
+            season,
+            number,
+            ..
+        } => {
+            // The server reads no kind for an episode: its still.
+            let options = ImageRequestOptions {
+                size: options.size,
+                kind: None,
+                defaulting: true,
+            };
+            (api.get_episode_image(serie, *season, *number, &options)).await
+        }
+    };
+    match image {
+        Err(Error::NotFound { .. }) => Ok(Vec::new()),
+        image => image,
+    }
+}
+
+/// One item image asked of the cache ([`Mirror::cached_artwork_files`]): the
+/// arguments of [`Mirror::artwork_file`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArtworkRequest {
+    pub item: ItemImage,
+    pub kind: ImageType,
+    /// `None`: the original image.
+    pub size: Option<ImageSize>,
 }
 
 /// An item with images of its own, for [`Mirror::item_image`] and [`Mirror::artwork`]:
@@ -1227,6 +1361,13 @@ impl Inner {
     }
 
     fn emit(&self, event: MirrorEvent) {
+        if let MirrorEvent::Changed { library, changes } = &event {
+            let mut writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+            let counts = writes.entry(library.clone()).or_default();
+            for kind in changes.keys() {
+                *counts.entry(*kind).or_default() += 1;
+            }
+        }
         // No receiver is not an error.
         let _ = self.events.send(event);
     }
@@ -1348,6 +1489,7 @@ impl Inner {
             state.epoch += 1;
             state.connecting = false;
             state.again.clear();
+            state.viewing_due.clear();
             state.retries.clear();
             state.running.clear();
             let queued: Vec<String> = state.pending.drain(..).collect();
@@ -1424,6 +1566,44 @@ impl Inner {
                 inner.enqueue(&library, false);
             }
         }));
+    }
+
+    /// The connection `epoch` was made: what the user watched in every movies and
+    /// shows library is read again once, after its catch-up.
+    fn viewing_due(&self, epoch: u64) {
+        let mut state = self.lock();
+        if state.epoch != epoch {
+            return;
+        }
+        state.viewing_due = (state.libraries.iter())
+            .filter(|library| viewing::viewing_kind(&library.kind).is_some())
+            .map(|library| library.id.clone())
+            .collect();
+    }
+
+    /// Once per connection, right after a library's first sync that succeeded: what
+    /// the user watched or where they stopped on another device, which a sync from a
+    /// watermark never brings (the server leaves `modified` alone). A sync that read
+    /// the library's movies or episodes in full (`full`) brought it already. A
+    /// failure waits for the next connection; the refresh's writes are told like a
+    /// sync's.
+    async fn catch_up_viewing(&self, api: &LibraryApi, full: &[SyncKind], epoch: u64) {
+        let library = api.id();
+        {
+            let mut state = self.lock();
+            if state.epoch != epoch || !state.viewing_due.remove(library) {
+                return;
+            }
+        }
+        let Some(kind) = self
+            .library(library)
+            .and_then(|l| viewing::viewing_kind(&l.kind))
+        else {
+            return;
+        };
+        if !full.contains(&kind) {
+            let _ = self.refresh_viewing(api, kind).await;
+        }
     }
 
     fn done(&self, library: &str, epoch: u64) {
@@ -1612,10 +1792,13 @@ async fn run_worker(inner: Arc<Inner>, epoch: u64) {
             return;
         }
         let failed = match result {
-            Ok(()) => {
+            Ok(full) => {
                 inner.lock().retries.remove(&library);
                 inner.set_status(&library, LibrarySyncState::Synced(crate::client::now_ms()));
                 inner.start_prefetch(&library);
+                // Still running: the next library of this worker waits for it, so the
+                // server gets at most `concurrency` libraries' requests at once.
+                inner.catch_up_viewing(&api, &full, epoch).await;
                 false
             }
             Err(error) => {
@@ -1682,7 +1865,9 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
             }
             Ok(()) => {
                 // Without live events (a transport without them, or a refused stream),
-                // the libraries still sync now, and again at each retry.
+                // the libraries still sync now, and again at each retry; then what the
+                // user watched elsewhere is read again, once per connection.
+                inner.viewing_due(epoch);
                 inner.enqueue_all();
                 inner.set_connecting(epoch, false);
                 // The changes made offline, and the failed ones once more.

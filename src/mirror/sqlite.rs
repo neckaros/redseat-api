@@ -23,7 +23,7 @@ use crate::client::now_ms;
 use crate::error::{Error, Result};
 use crate::library::MediaItem;
 use crate::types::ItemWithRelations;
-use crate::types::library::ServerLibraryForRead;
+use crate::types::library::{LibraryType, ServerLibraryForRead};
 use crate::types::media::{MediaQuery, RsSort, SqlOrder};
 
 /// The schema version this crate writes. A file with a newer one is refused.
@@ -1227,56 +1227,79 @@ impl MirrorStore for SqliteStore {
         let library = library.to_owned();
         self.read(move |conn| {
             let mut links = FileLinks::default();
-            // Only a video plays: a photo or a subtitle linked to a title is no file of it.
-            let mut movies = conn.prepare_cached(&format!(
-                "SELECT DISTINCT l.movie FROM media_movies l {VIDEO_JOIN} WHERE l.library = ?1",
-            ))?;
-            for movie in movies.query_map([&library], |row| row.get::<_, String>(0))? {
-                links.movies.insert(movie?);
+            // Only the links its kind of library has: a movies library's movies, a shows
+            // library's episodes, a books library's books; all three for another kind.
+            let kind: Option<LibraryType> = (conn.query_row(
+                "SELECT json_extract(data, '$.type') FROM libraries WHERE id = ?1",
+                [&library],
+                |row| row.get::<_, Option<String>>(0),
+            ))
+            .optional()?
+            .flatten()
+            .and_then(|kind| serde_json::from_value(serde_json::Value::String(kind)).ok());
+            let (with_movies, with_episodes, with_books) = match kind {
+                Some(LibraryType::Movies) => (true, false, false),
+                Some(LibraryType::Shows) => (false, true, false),
+                Some(LibraryType::Books) => (false, false, true),
+                _ => (true, true, true),
+            };
+            if with_movies {
+                // Only a video plays: a photo or a subtitle linked to a title is no file
+                // of it.
+                let mut movies = conn.prepare_cached(&format!(
+                    "SELECT DISTINCT l.movie FROM media_movies l {VIDEO_JOIN} WHERE l.library = ?1",
+                ))?;
+                for movie in movies.query_map([&library], |row| row.get::<_, String>(0))? {
+                    links.movies.insert(movie?);
+                }
             }
-            // A media linked to a series without an episode is no episode's file.
-            let mut episodes = conn.prepare_cached(&format!(
-                "SELECT l.serie, l.season, l.episode, l.episode_to FROM media_series l                  {VIDEO_JOIN} WHERE l.library = ?1 AND l.season IS NOT NULL                  AND l.episode IS NOT NULL",
-            ))?;
-            let rows = episodes.query_map([&library], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, Option<i64>>(3)?,
-                ))
-            })?;
-            for row in rows {
-                let (serie, season, first, last) = row?;
-                let number = |n: i64| u32::try_from(n).unwrap_or(0);
-                let first = number(first);
-                let span = EpisodeSpan {
-                    season: number(season),
-                    first,
-                    last: last.map(number).unwrap_or(first).max(first),
-                };
-                links.episodes.entry(serie).or_default().push(span);
+            if with_episodes {
+                // A media linked to a series without an episode is no episode's file.
+                let mut episodes = conn.prepare_cached(&format!(
+                    "SELECT l.serie, l.season, l.episode, l.episode_to FROM media_series l                  {VIDEO_JOIN} WHERE l.library = ?1 AND l.season IS NOT NULL                  AND l.episode IS NOT NULL",
+                ))?;
+                let rows = episodes.query_map([&library], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (serie, season, first, last) = row?;
+                    let number = |n: i64| u32::try_from(n).unwrap_or(0);
+                    let first = number(first);
+                    let span = EpisodeSpan {
+                        season: number(season),
+                        first,
+                        last: last.map(number).unwrap_or(first).max(first),
+                    };
+                    links.episodes.entry(serie).or_default().push(span);
+                }
             }
-            // Any media is a book's file: an EPUB, a PDF, an album of pages...
-            let mut books = conn.prepare_cached(
-                "SELECT l.book, m.id, json_extract(m.data, '$.progress'),                  json_extract(m.data, '$.pages'), m.modified FROM media_books l                  JOIN medias m ON m.library = l.library AND m.id = l.media WHERE l.library = ?1",
-            )?;
-            let rows = books.query_map([&library], |row| {
-                // Counts read as numbers of any kind: a JSON number may be a float.
-                let count = |n: Option<f64>| n.filter(|n| *n > 0.).map(|n| n as u64);
-                Ok((
-                    row.get::<_, String>(0)?,
-                    BookFile {
-                        media: row.get(1)?,
-                        progress: count(row.get(2)?),
-                        pages: count(row.get(3)?),
-                        modified: row.get(4)?,
-                    },
-                ))
-            })?;
-            for row in rows {
-                let (book, file) = row?;
-                links.books.entry(book).or_default().push(file);
+            if with_books {
+                // Any media is a book's file: an EPUB, a PDF, an album of pages...
+                let mut books = conn.prepare_cached(
+                    "SELECT l.book, m.id, json_extract(m.data, '$.progress'),                  json_extract(m.data, '$.pages'), m.modified FROM media_books l                  JOIN medias m ON m.library = l.library AND m.id = l.media WHERE l.library = ?1",
+                )?;
+                let rows = books.query_map([&library], |row| {
+                    // Counts read as numbers of any kind: a JSON number may be a float.
+                    let count = |n: Option<f64>| n.filter(|n| *n > 0.).map(|n| n as u64);
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        BookFile {
+                            media: row.get(1)?,
+                            progress: count(row.get(2)?),
+                            pages: count(row.get(3)?),
+                            modified: row.get(4)?,
+                        },
+                    ))
+                })?;
+                for row in rows {
+                    let (book, file) = row?;
+                    links.books.entry(book).or_default().push(file);
+                }
             }
             Ok(links)
         })

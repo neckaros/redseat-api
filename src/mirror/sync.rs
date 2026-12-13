@@ -367,8 +367,9 @@ impl Inner {
         Ok(())
     }
 
-    /// Syncs one library: every kind, then the deletions.
-    pub(super) async fn sync_library(&self, api: &LibraryApi) -> Result<()> {
+    /// Syncs one library: every kind, then the deletions. Gives the kinds it fetched in
+    /// full (those without a watermark).
+    pub(super) async fn sync_library(&self, api: &LibraryApi) -> Result<Vec<SyncKind>> {
         let library = api.id();
         let mut state = match self.store.sync_state(library).await? {
             Some(state) => state,
@@ -382,6 +383,9 @@ impl Inner {
                 state
             }
         };
+        let full = (SyncKind::ALL.into_iter())
+            .filter(|kind| !state.watermarks.contains_key(kind))
+            .collect();
         for kind in SyncKind::ALL {
             match kind {
                 SyncKind::Medias => self.sync_medias(api, &mut state).await?,
@@ -389,7 +393,7 @@ impl Inner {
                 _ => self.sync_list(api, kind, &mut state).await?,
             }
         }
-        Ok(())
+        Ok(full)
     }
 
     /// Syncs a kind paged by `limit` and `offset` (every kind but medias).
@@ -761,22 +765,42 @@ impl Inner {
         library: &str,
         media: &Media,
     ) -> Result<Option<PathBuf>> {
+        let key = media.id.as_str();
+        let fetch = |api: LibraryApi| async move { api.get_thumb_raw(key).await };
+        self.image_file(library, key, thumb_version(media), fetch)
+            .await
+    }
+
+    /// The file of the image cached under `key` at `version`, or else fetched with
+    /// `fetch` and cached, as [`Self::cached_image`] does, without reading it. `None`
+    /// when the server has none (cached as empty), when it could not be stored, or
+    /// when the thumbnail store has no files.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) async fn image_file<F, Fut>(
+        self: &Arc<Self>,
+        library: &str,
+        key: &str,
+        version: String,
+        fetch: F,
+    ) -> Result<Option<PathBuf>>
+    where
+        F: FnOnce(LibraryApi) -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<u8>>>,
+    {
         if !self.thumbs.has_paths() {
             return Ok(None);
         }
-        let (key, version) = (media.id.as_str(), thumb_version(media));
-        if let Some(path) = self.cached_file(library, key, &version).await? {
-            return Ok(Some(path));
+        if let Some(file) = self.cached_file(library, key, &version).await? {
+            return Ok(file);
         }
         let fetching = self.thumbs.fetch_lock(library, key);
         let _fetching = fetching.lock().await;
         // Another caller may have fetched it meanwhile.
-        if let Some(path) = self.cached_file(library, key, &version).await? {
-            return Ok(Some(path));
+        if let Some(file) = self.cached_file(library, key, &version).await? {
+            return Ok(file);
         }
-        let fetch = |api: LibraryApi| async move { api.get_thumb_raw(key).await };
-        let (_, stored) = (self.fetch_image(library, key, version.clone(), fetch)).await?;
-        if !stored {
+        let (data, stored) = (self.fetch_image(library, key, version.clone(), fetch)).await?;
+        if !stored || data.is_empty() {
             return Ok(None);
         }
         // Gone already when the cache's limit is smaller than it.
@@ -791,40 +815,63 @@ impl Inner {
         library: &str,
         medias: &[Media],
     ) -> Result<Vec<Option<PathBuf>>> {
-        let mut files = vec![None; medias.len()];
-        if medias.is_empty() || !self.thumbs.has_paths() {
+        let wanted: Vec<(String, String)> = (medias.iter())
+            .map(|media| (media.id.clone(), thumb_version(media)))
+            .collect();
+        self.cached_files(library, &wanted).await
+    }
+
+    /// The files of the images cached under each key at its version (`wanted`), in
+    /// order, without fetching any, marking them used: one store query for all of
+    /// them. `None` for one missing, outdated, cached as none (empty) or whose file is
+    /// gone.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) async fn cached_files(
+        &self,
+        library: &str,
+        wanted: &[(String, String)],
+    ) -> Result<Vec<Option<PathBuf>>> {
+        let mut files = vec![None; wanted.len()];
+        if wanted.is_empty() || !self.thumbs.has_paths() {
             return Ok(files);
         }
-        let ids = medias.iter().map(|media| media.id.clone()).collect();
-        let records: std::collections::HashMap<String, String> =
-            (self.store.thumbs(library, ids, true).await?.into_iter())
-                .map(|record| (record.media, record.version))
+        let mut keys: Vec<String> = wanted.iter().map(|(key, _)| key.clone()).collect();
+        keys.sort();
+        keys.dedup();
+        let records: std::collections::HashMap<String, ThumbRecord> =
+            (self.store.thumbs(library, keys, true).await?.into_iter())
+                .map(|record| (record.media.clone(), record))
                 .collect();
-        let current: Vec<(usize, String)> = (medias.iter().enumerate())
-            .map(|(index, media)| (index, thumb_version(media)))
-            .filter(|(index, version)| records.get(&medias[*index].id) == Some(version))
+        let current: Vec<(usize, &str, &str)> = (wanted.iter().enumerate())
+            .filter(|(_, (key, version))| {
+                (records.get(key)).is_some_and(|r| &r.version == version && r.size > 0)
+            })
+            .map(|(index, (key, version))| (index, key.as_str(), version.as_str()))
             .collect();
         let thumbs: Vec<(&str, &str)> = (current.iter())
-            .map(|(index, version)| (medias[*index].id.as_str(), version.as_str()))
+            .map(|(_, key, version)| (*key, *version))
             .collect();
         let paths = self.thumbs.paths(library, &thumbs).await;
-        for ((index, _), path) in current.iter().zip(paths) {
+        for ((index, _, _), path) in current.iter().zip(paths) {
             files[*index] = path;
         }
         Ok(files)
     }
 
-    /// The file of the image of `key` cached at `version`, when it is there.
+    /// The image of `key` cached at `version`: `Some(None)` when it is cached as none
+    /// (the server has none), `Some(Some(file))` when its file is there, `None` when it
+    /// must be fetched.
     #[cfg(not(target_arch = "wasm32"))]
     async fn cached_file(
         &self,
         library: &str,
         key: &str,
         version: &str,
-    ) -> Result<Option<PathBuf>> {
+    ) -> Result<Option<Option<PathBuf>>> {
         match self.store.thumb(library, key).await? {
+            Some(record) if record.version == version && record.size == 0 => Ok(Some(None)),
             Some(record) if record.version == version => {
-                Ok(self.thumbs.path(library, key, version).await)
+                Ok((self.thumbs.path(library, key, version).await).map(Some))
             }
             _ => Ok(None),
         }

@@ -19,9 +19,10 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::library::MediaItem;
-use crate::mirror::{FileLinks, ItemImage};
+use crate::mirror::{FileLinks, ItemImage, SyncKind};
 use crate::types::ItemWithRelations;
 use crate::types::element_type::ElementType;
 use crate::types::episode::Episode;
@@ -510,18 +511,21 @@ struct Entry {
 }
 
 /// A movies or shows library's titles, read from the copy ([`ServerCopy::catalog`]).
+/// A clone is cheap: its titles are shared, its location and `now` are its own.
 #[derive(Debug, Clone)]
 pub struct Catalog {
     kind: CatalogKind,
     /// Where its library is: what its tiles say.
     location: Location,
-    entries: Vec<Entry>,
+    entries: Arc<Vec<Entry>>,
     /// Tag names by id.
-    genres: HashMap<String, String>,
+    genres: Arc<HashMap<String, String>>,
     /// The cast and crew of its titles, by id.
-    people: HashMap<String, Person>,
-    links: FileLinks,
-    /// When it was read, in Unix milliseconds: what aired and what is recent.
+    people: Arc<HashMap<String, Person>>,
+    links: Arc<FileLinks>,
+    /// When its rules apply, in Unix milliseconds: what aired, what is recent, what
+    /// was resumed lately. Every rule reads it as it runs, nothing is computed from it
+    /// beforehand: [`Catalog::with_now`] moves it.
     now: i64,
 }
 
@@ -575,7 +579,7 @@ impl Catalog {
     }
 
     fn with_people(mut self, people: HashMap<String, Person>) -> Catalog {
-        self.people = people;
+        self.people = Arc::new(people);
         self
     }
 
@@ -592,16 +596,34 @@ impl Catalog {
         Catalog {
             kind,
             location: Location::default(),
-            entries,
-            genres,
-            people: HashMap::new(),
-            links,
+            entries: Arc::new(entries),
+            genres: Arc::new(genres),
+            people: Arc::default(),
+            links: Arc::new(links),
             now,
         }
     }
 
     pub fn kind(&self) -> CatalogKind {
         self.kind
+    }
+
+    /// The same catalog with its rules applied at `now` (Unix milliseconds) instead of
+    /// when it was read: a catalog kept for a while stays right about what aired, what
+    /// is recent and what was resumed lately.
+    pub fn with_now(mut self, now: i64) -> Catalog {
+        self.now = now;
+        self
+    }
+
+    /// When its rules apply ([`Catalog::with_now`]).
+    pub fn now(&self) -> i64 {
+        self.now
+    }
+
+    /// Whether `other` shares its titles: the same read, kept.
+    pub fn same_titles(&self, other: &Catalog) -> bool {
+        Arc::ptr_eq(&self.entries, &other.entries)
     }
 
     /// The same catalog, its tiles and featured titles saying they live in `library` of
@@ -679,7 +701,7 @@ impl Catalog {
     ) -> Vec<NamedRelation> {
         let mut genres = HashSet::new();
         let mut people = HashSet::new();
-        for entry in &self.entries {
+        for entry in self.entries.iter() {
             genres.extend(entry.genres.iter());
             people.extend(entry.people.iter());
         }
@@ -938,7 +960,7 @@ impl Catalog {
     /// A shelf for each of the genres with the most titles.
     fn genre_shelves(&self) -> Vec<Shelf> {
         let mut counts: HashMap<&str, usize> = HashMap::new();
-        for entry in &self.entries {
+        for entry in self.entries.iter() {
             for genre in &entry.genres {
                 *counts.entry(genre).or_default() += 1;
             }
@@ -1611,26 +1633,106 @@ fn interleave<'a>(first: &[&'a Entry], second: &[&'a Entry]) -> impl Iterator<It
 /// Files of a movie or an episode read at most: its versions.
 const MAX_FILES: usize = 100;
 
+/// What a catalog is read from: a write of one of these kinds in its library makes it
+/// read again. Medias for what has a file; ratings for the user's.
+pub(crate) const CATALOG_KINDS: [SyncKind; 6] = [
+    SyncKind::Movies,
+    SyncKind::Series,
+    SyncKind::Episodes,
+    SyncKind::Tags,
+    SyncKind::Medias,
+    SyncKind::Ratings,
+];
+
+/// The catalogs read, by library, each with the copy's count of writes of
+/// [`CATALOG_KINDS`] in its library ([`Mirror::write_count`](crate::Mirror::write_count))
+/// when it was read, and whether its library was unlocked (names read while locked are
+/// still encrypted). A catalog is served while its library's count has not moved;
+/// one whose read a write overtook is not kept.
+#[derive(Default)]
+pub(crate) struct CatalogCache {
+    libraries: HashMap<String, KeptCatalog>,
+}
+
+struct KeptCatalog {
+    written: u64,
+    unlocked: bool,
+    catalog: Catalog,
+}
+
+impl CatalogCache {
+    /// The catalog kept for `library`, read at write count `written` while it was
+    /// `unlocked` as it is now.
+    pub(crate) fn get(&self, library: &str, written: u64, unlocked: bool) -> Option<Catalog> {
+        (self.libraries.get(library))
+            .filter(|kept| kept.written == written && kept.unlocked == unlocked)
+            .map(|kept| kept.catalog.clone())
+    }
+
+    /// Keeps a catalog read from write count `before` to `after`: only when no write
+    /// came in between (else it may be older than the copy).
+    pub(crate) fn keep(
+        &mut self,
+        library: &str,
+        (before, after): (u64, u64),
+        unlocked: bool,
+        catalog: &Catalog,
+    ) {
+        if before == after {
+            let kept = KeptCatalog {
+                written: before,
+                unlocked,
+                catalog: catalog.clone(),
+            };
+            self.libraries.insert(library.to_owned(), kept);
+        }
+    }
+
+    /// Forgets a library's catalog (a library gone, or no longer of movies or shows).
+    pub(crate) fn forget(&mut self, library: &str) {
+        self.libraries.remove(library);
+    }
+}
+
 impl ServerCopy {
     /// A movies or shows library's titles, from the copy: what its home and its
-    /// grid show. `None` for another kind of library.
+    /// grid show, its rules applied now. `None` for another kind of library.
+    ///
+    /// Kept per library until the copy writes one of its movies, series, episodes,
+    /// tags, medias or ratings ([`CATALOG_KINDS`]: a sync, a live event, the user's
+    /// change, [`Self::refresh_viewing`]) or it is unlocked: a call in between gives
+    /// the same titles ([`Catalog::same_titles`]) at once, re-stamped with the current
+    /// time ([`Catalog::with_now`]), so a screen can call it on every change it is
+    /// told and every sort or filter.
     pub async fn catalog(&self, library: &str) -> Result<Option<Catalog>> {
         let kind = match self.mirror().library(library).await?.map(|l| l.kind) {
             Some(LibraryType::Movies) => CatalogKind::Movies,
             Some(LibraryType::Shows) => CatalogKind::Shows,
-            _ => return Ok(None),
+            _ => {
+                self.catalogs().forget(library);
+                return Ok(None);
+            }
         };
+        let unlocked = self.mirror().text_key(library).is_some();
+        let written = || self.mirror().write_count(library, &CATALOG_KINDS);
+        let before = written();
+        let now = now_ms();
+        if let Some(kept) = self.catalogs().get(library, before, unlocked) {
+            return Ok(Some(kept.with_now(now)));
+        }
         let tags = self.tags(library).await?;
         let links = self.mirror().file_links(library).await?;
-        let now = now_ms();
-        Ok(Some(match kind {
+        let catalog = match kind {
             CatalogKind::Movies => Catalog::movies(self.movies(library).await?, &tags, links, now),
             CatalogKind::Shows => {
                 let series = self.series(library).await?;
                 let episodes = self.episodes(library, None).await?;
                 Catalog::shows(series, episodes, &tags, links, now)
             }
-        }))
+        };
+        let read = (before, written());
+        self.catalogs().keep(library, read, unlocked, &catalog);
+        Ok(Some(catalog))
     }
 
     /// A movie's page, from the copy. `None` when the copy does not have it.
@@ -1762,7 +1864,8 @@ impl ServerCopy {
 
     /// Reads what the user watched in a movies or shows library again from the server
     /// (see [`Mirror::refresh_viewing`](crate::Mirror::refresh_viewing)): call it when
-    /// its screen opens, and when the server is reached again. Needs the server.
+    /// its screen opens. The copy already does it once per connection, after the
+    /// library's catch-up. Needs the server.
     pub async fn refresh_viewing(&self, library: &str) -> Result<()> {
         self.mirror().refresh_viewing(library).await
     }
