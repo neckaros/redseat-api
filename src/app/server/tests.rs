@@ -587,6 +587,38 @@ async fn a_shows_library_reads_as_a_catalog_and_its_pages() {
 }
 
 #[tokio::test]
+async fn a_movies_page_casts_the_people_tagged_on_its_files() {
+    let dir = TempDir::new();
+    let mut library = sample_library("movies");
+    library.info["type"] = json!("movies");
+    // m3, the film's video, tagged with Alice.
+    let m3 = (library.medias.iter_mut())
+        .find(|m| m["id"] == "m3")
+        .unwrap();
+    m3["type"] = json!("video");
+    m3["mimetype"] = json!("video/mp4");
+    m3["relations"]["people"] = json!([{"id": "alice"}]);
+    let fake = FakeServer::new(vec![library]);
+    let (copy, _) = open(&dir).await;
+    connect(&copy, &fake);
+    synced(&copy, "movies").await;
+
+    let page = copy.movie_page("movies", "film").await.unwrap().unwrap();
+    assert_eq!(page.title.name, "Film");
+    assert_eq!(page.files.len(), 1, "its video");
+    let cast: Vec<(&str, &str, Option<&str>)> = (page.cast.iter())
+        .map(|member| {
+            (
+                member.id.as_str(),
+                member.name.as_str(),
+                member.role.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(cast, [("alice", "Alice", None)]);
+}
+
+#[tokio::test]
 async fn a_change_of_the_users_is_told_as_a_change_of_its_library() {
     let dir = TempDir::new();
     let fake = FakeServer::new(vec![sample_library("photos")]);

@@ -85,6 +85,8 @@ mod test_support;
 
 #[cfg(feature = "uniffi")]
 uniffi::setup_scaffolding!();
+#[cfg(feature = "uniffi")]
+mod uniffi_remote;
 
 pub use call::Call;
 pub use client::{

@@ -36,7 +36,7 @@ use crate::types::tag::Tag;
 use crate::types::{ItemWithRelations, Relations};
 
 use super::ServerCopy;
-use super::catalog::{GENRE_SHELVES, SHELF_LIMIT, TitleSearch};
+use super::catalog::{Fact, GENRE_SHELVES, SHELF_LIMIT, TitleSearch};
 use super::details::{Chip, RelationKind};
 use super::filter::{self, NamedRelation, Relation};
 use super::{text, tracks};
@@ -571,8 +571,8 @@ pub struct BookPage {
     pub files: Vec<BookFileRow>,
     /// The books of its series, in order, this one included.
     pub in_series: Vec<BookTile>,
-    /// Label and value rows: type, published, pages, language, ISBN...
-    pub facts: Vec<(String, String)>,
+    /// Type, published, pages, language, ISBN...
+    pub facts: Vec<Fact>,
     /// Which way its pages turn, for an album read in the app.
     pub direction: ReadingDirection,
     /// Its people, its series (its place in it as detail) and its tags, as chips the
@@ -864,7 +864,10 @@ pub fn book_page(
     let mut facts = Vec::new();
     let mut fact = |label: &str, value: Option<String>| {
         if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
-            facts.push((label.to_owned(), value));
+            facts.push(Fact {
+                label: label.to_owned(),
+                value,
+            });
         }
     };
     let published = (book.airdate)

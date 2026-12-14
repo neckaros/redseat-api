@@ -403,6 +403,7 @@ pub struct Home {
 
 /// The order of every title.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum TitleSort {
     #[default]
     Name,
@@ -431,6 +432,7 @@ impl TitleSort {
 
 /// Which titles show, by what the user watched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum WatchedFilter {
     #[default]
     All,
@@ -1028,10 +1030,15 @@ impl Catalog {
     }
 }
 
-/// A movie's page.
+/// A movie's page. It holds what the page shows, never the whole movie: read that
+/// from the copy by its id when needed ([`ServerCopy::movie`]).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct MoviePage {
-    pub movie: Movie,
+    /// Its id, name, year and images.
+    pub title: TitleSummary,
+    /// What it is about, when the server has it.
+    pub overview: Option<String>,
     /// "2019 · Drama, Crime · 2h 5m".
     pub meta: String,
     /// Its IMDb rating, "7.8", for a chip beside the meta line.
@@ -1049,38 +1056,89 @@ pub struct MoviePage {
     pub start_over: Option<Play>,
     /// Its video files: the first one plays.
     pub files: Vec<FileRow>,
-    /// Label and value rows: released, original title, country...
-    pub facts: Vec<(String, String)>,
-    /// Its cast and crew, by their rank in it.
+    /// Released, original title, country...
+    pub facts: Vec<Fact>,
+    /// Its cast and crew, then the people tagged on its files ([`movie_page`]).
     pub cast: Vec<CastMember>,
 }
 
-/// Someone in a title's cast or crew, on its page.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CastMember {
-    pub person: Person,
-    /// "Actor · as Tyler Durden", "Director"; `None` when the title names them
-    /// without a role.
-    pub role: Option<String>,
+/// A label and its value on a page: "Released", "Mar 3, 2021".
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct Fact {
+    pub label: String,
+    pub value: String,
 }
 
-/// A title's cast and crew, by their rank in it (the unranked last, in the order
-/// given).
-fn cast_members(relations: Option<&crate::types::Relations>) -> Vec<CastMember> {
-    let mut credits = credits(relations);
-    credits.sort_by_key(|credit| credit.rank.unwrap_or(u32::MAX));
-    (credits.iter())
-        .map(|credit| CastMember {
-            role: super::person::credit_role(credit),
-            person: credit.person.clone(),
+/// The facts of a page, in order, from labels and values: the absent and blank
+/// values left out.
+pub(crate) fn facts<'a>(rows: impl IntoIterator<Item = (&'a str, Option<String>)>) -> Vec<Fact> {
+    (rows.into_iter())
+        .filter_map(|(label, value)| {
+            let value = value.filter(|v| !v.trim().is_empty())?;
+            Some(Fact {
+                label: label.to_owned(),
+                value,
+            })
         })
         .collect()
 }
 
-/// A show's page.
-#[derive(Debug, Clone, PartialEq, Default)]
+/// Someone on a title's page: in its cast or crew, or tagged on its files. Read the
+/// whole person from the copy by their id when needed ([`ServerCopy::person`]).
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct CastMember {
+    pub id: String,
+    pub name: String,
+    /// Their portrait.
+    pub image: ItemImage,
+    /// "Actor · as Tyler Durden", "Director"; `None` when the title names them
+    /// without a role, and for the people tagged on its files.
+    pub role: Option<String>,
+}
+
+impl CastMember {
+    fn new(person: &Person, role: Option<String>) -> CastMember {
+        CastMember {
+            id: person.id.clone(),
+            name: person.name.clone(),
+            image: ItemImage::from(person),
+            role,
+        }
+    }
+}
+
+/// A title's cast and crew, by their rank in it (the unranked last, in the order
+/// given), then the people of `tagged` it does not credit, by name.
+fn cast_members(relations: Option<&crate::types::Relations>, tagged: &[Person]) -> Vec<CastMember> {
+    let mut credits = credits(relations);
+    credits.sort_by_key(|credit| credit.rank.unwrap_or(u32::MAX));
+    let credited: HashSet<&str> = (credits.iter()).map(|c| c.person.id.as_str()).collect();
+    let mut tagged: Vec<&Person> = (tagged.iter())
+        .filter(|person| !credited.contains(person.id.as_str()))
+        .collect();
+    tagged.sort_by_cached_key(|person| (person.name.to_lowercase(), person.id.clone()));
+    tagged.dedup_by(|a, b| a.id == b.id);
+    (credits.iter())
+        .map(|credit| CastMember::new(&credit.person, super::person::credit_role(credit)))
+        .chain(
+            tagged
+                .into_iter()
+                .map(|person| CastMember::new(person, None)),
+        )
+        .collect()
+}
+
+/// A show's page. It holds what the page shows, never the whole show: read that from
+/// the copy by its id when needed ([`ServerCopy::serie`]).
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct ShowPage {
-    pub serie: Serie,
+    /// Its id, name, year and images.
+    pub title: TitleSummary,
+    /// What it is about, when the server has it.
+    pub overview: Option<String>,
     /// "2008 · Drama · 5 seasons".
     pub meta: String,
     /// Its IMDb rating, "9.5", for a chip beside the meta line.
@@ -1094,13 +1152,15 @@ pub struct ShowPage {
     pub current_season: Option<u32>,
     /// Plays the next episode, with a file.
     pub play: Option<Play>,
-    pub facts: Vec<(String, String)>,
+    /// Status, original title, language, ratings.
+    pub facts: Vec<Fact>,
     /// Its cast and crew, by their rank in it.
     pub cast: Vec<CastMember>,
 }
 
 /// A season of a show's page.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Season {
     pub number: u32,
     /// "Season 2", or "Specials".
@@ -1110,12 +1170,16 @@ pub struct Season {
 
 /// An episode on a show's page.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct EpisodeRow {
-    pub episode: Episode,
+    /// Which episode, its name and its still.
+    pub episode: EpisodeSummary,
     /// "1. Pilot", or "1. Episode 1" without a name.
     pub name: String,
     /// "Mar 3, 2021 · 45m · 12m left".
     pub details: String,
+    /// Its IMDb rating, "7.8".
+    pub imdb: Option<String>,
     pub watched: bool,
     pub progress: Option<f32>,
     /// It has not aired yet.
@@ -1127,18 +1191,21 @@ pub struct EpisodeRow {
     pub play: Option<Play>,
 }
 
-/// A video file of a movie or an episode.
+/// A video file of a movie or an episode. Read the whole media from the copy by its
+/// id when needed ([`ServerCopy::files`]).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct FileRow {
-    pub media: MediaItem,
+    /// The media's id.
+    pub id: String,
     /// Its name.
     pub name: String,
     /// "2160p · 14.2 GB · 2:01:13".
     pub details: String,
 }
 
-impl FileRow {
-    pub fn new(media: MediaItem) -> FileRow {
+impl From<&MediaItem> for FileRow {
+    fn from(media: &MediaItem) -> FileRow {
         let item = &media.item;
         let mut parts = Vec::new();
         if let Some(height) = item.height.filter(|h| *h > 0) {
@@ -1151,9 +1218,9 @@ impl FileRow {
             parts.push(text::duration(duration as u64));
         }
         FileRow {
+            id: item.id.clone(),
             name: item.name.clone(),
             details: parts.join(" · "),
-            media,
         }
     }
 }
@@ -1163,14 +1230,19 @@ pub fn is_video(media: &MediaItem) -> bool {
     media.item.kind == FileType::Video || media.item.mimetype.starts_with("video/")
 }
 
-/// A movie's page from its copy, its tags and its video files, at `now`.
+/// A movie's page from its copy, its tags, its video files and the people tagged on
+/// them, at `now`.
+///
+/// Its cast: the movie's cast and crew by their rank in it (the unranked last), then
+/// the people of `tagged` the movie does not credit, by name.
 pub fn movie_page(
     movie: ItemWithRelations<Movie>,
     tags: &[Tag],
     files: Vec<MediaItem>,
+    tagged: &[Person],
     now: i64,
 ) -> MoviePage {
-    let cast = cast_members(movie.relations.as_ref());
+    let cast = cast_members(movie.relations.as_ref(), tagged);
     let catalog = Catalog::movies(vec![movie.clone()], tags, FileLinks::default(), now);
     let genres = (catalog.entries.first())
         .map(|entry| catalog.genre_names_all(entry))
@@ -1179,10 +1251,9 @@ pub fn movie_page(
         .map(|entry| catalog.meta(entry))
         .unwrap_or_default();
     let movie = movie.item;
-    let files: Vec<FileRow> = files
-        .into_iter()
-        .filter(is_video)
-        .map(FileRow::new)
+    let files: Vec<FileRow> = (files.iter())
+        .filter(|media| is_video(media))
+        .map(FileRow::from)
         .collect();
     let progress = movie_progress(&movie);
     let play = (!files.is_empty()).then(|| movie_play(&movie));
@@ -1191,43 +1262,43 @@ pub fn movie_page(
         label: "Start Over".to_owned(),
         ..p.clone()
     });
-    let mut facts = Vec::new();
-    let mut fact = |label: &str, value: Option<String>| {
-        if let Some(value) = value.filter(|v| !v.is_empty()) {
-            facts.push((label.to_owned(), value));
-        }
-    };
-    fact("Released", movie.airdate.map(text::day));
-    fact("Digital release", movie.digitalairdate.map(text::day));
-    fact(
-        "Runtime",
-        movie.duration.map(|m| text::runtime(u64::from(m))),
-    );
-    fact(
-        "Original title",
-        movie.original.clone().filter(|o| *o != movie.name),
-    );
-    fact("Country", movie.country.clone());
-    fact("Language", movie.lang.clone());
-    fact("IMDb", rating(movie.imdb_rating, movie.imdb_votes));
-    fact(
-        "Trakt",
-        rating(movie.trakt_rating, movie.trakt_votes.map(u64::from)),
-    );
+    let facts = facts([
+        ("Released", movie.airdate.map(text::day)),
+        ("Digital release", movie.digitalairdate.map(text::day)),
+        (
+            "Runtime",
+            movie.duration.map(|m| text::runtime(u64::from(m))),
+        ),
+        (
+            "Original title",
+            movie.original.clone().filter(|o| *o != movie.name),
+        ),
+        ("Country", movie.country.clone()),
+        ("Language", movie.lang.clone()),
+        ("IMDb", rating(movie.imdb_rating, movie.imdb_votes)),
+        (
+            "Trakt",
+            rating(movie.trakt_rating, movie.trakt_votes.map(u64::from)),
+        ),
+    ]);
+    let watched = is_watched(movie.watched);
+    let left = progress.and(minutes_left(movie.progress, movie.duration.map(u64::from)));
+    let title = Title::Movie(movie);
     MoviePage {
+        title: TitleSummary::from(&title),
+        overview: title.overview().map(str::to_owned),
         meta,
         rating: None,
-        imdb: imdb(movie.imdb_rating.filter(|r| *r > 0.)),
+        imdb: imdb(title.imdb_rating()),
         genres,
-        watched: is_watched(movie.watched),
+        watched,
         progress,
-        left: progress.and(minutes_left(movie.progress, movie.duration.map(u64::from))),
+        left,
         play,
         start_over,
         files,
         facts,
         cast,
-        movie,
     }
 }
 
@@ -1240,13 +1311,10 @@ pub fn show_page(
     links: FileLinks,
     now: i64,
 ) -> ShowPage {
-    let cast = cast_members(serie.relations.as_ref());
+    let cast = cast_members(serie.relations.as_ref(), &[]);
     let entry = show_entry(serie, episodes, &links);
     let catalog = Catalog::new(CatalogKind::Shows, Vec::new(), tags, links, now);
     let entry = &entry;
-    let Title::Show(serie) = &entry.title else {
-        return Default::default();
-    };
     let regular: Vec<&Episode> = (entry.episodes.iter()).filter(|e| e.season > 0).collect();
     let next = next_episode(&regular).map(Episode::id);
     let mut seasons: Vec<Season> = Vec::new();
@@ -1270,13 +1338,14 @@ pub fn show_page(
         let row = EpisodeRow {
             name: format!("{}. {name}", episode.number),
             details: details.join(" · "),
+            imdb: imdb(episode.imdb_rating.filter(|r| *r > 0.)),
             watched: is_watched(episode.watched),
             progress,
             upcoming,
             available,
             next: next.as_deref() == Some(&episode.id()),
             play: available.then(|| episode_play(episode)),
-            episode: episode.clone(),
+            episode: EpisodeSummary::from(episode),
         };
         match seasons.last_mut() {
             Some(season) if season.number == episode.season => season.episodes.push(row),
@@ -1292,32 +1361,44 @@ pub fn show_page(
         .map(|e| e.season)
         .or_else(|| seasons.iter().map(|s| s.number).find(|n| *n > 0))
         .or_else(|| seasons.first().map(|s| s.number));
-    let mut facts = Vec::new();
-    let mut fact = |label: &str, value: Option<String>| {
-        if let Some(value) = value.filter(|v| !v.is_empty()) {
-            facts.push((label.to_owned(), value));
-        }
+    let facts = match &entry.title {
+        Title::Show(serie) => facts([
+            ("Status", serie.status.as_ref().and_then(status_label)),
+            (
+                "Original title",
+                serie.original.clone().filter(|o| *o != serie.name),
+            ),
+            ("Language", serie.lang.clone()),
+            ("IMDb", rating(serie.imdb_rating, serie.imdb_votes)),
+            ("Trakt", rating(serie.trakt_rating, serie.trakt_votes)),
+        ]),
+        Title::Movie(_) => Vec::new(),
     };
-    fact("Status", serie.status.as_ref().and_then(status_label));
-    fact(
-        "Original title",
-        serie.original.clone().filter(|o| *o != serie.name),
-    );
-    fact("Language", serie.lang.clone());
-    fact("IMDb", rating(serie.imdb_rating, serie.imdb_votes));
-    fact("Trakt", rating(serie.trakt_rating, serie.trakt_votes));
     ShowPage {
+        title: TitleSummary::from(&entry.title),
+        overview: entry.title.overview().map(str::to_owned),
         meta: catalog.meta(entry),
         rating: None,
-        imdb: imdb(serie.imdb_rating.filter(|r| *r > 0.)),
+        imdb: imdb(entry.title.imdb_rating()),
         genres: catalog.genre_names_all(entry),
         play: catalog.show_play(entry),
         current_season,
         seasons,
         facts,
         cast,
-        serie: serie.clone(),
     }
+}
+
+/// The ids of the people tagged on `files`, each once.
+fn tagged_people(files: &[MediaItem]) -> Vec<String> {
+    let mut ids: Vec<String> = (files.iter())
+        .filter_map(|media| media.relations.as_ref()?.people.as_ref())
+        .flatten()
+        .map(|person| person.id.clone())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 /// A show with its episodes in order, specials last, and whether one has a file.
@@ -1735,7 +1816,8 @@ impl ServerCopy {
         Ok(Some(catalog))
     }
 
-    /// A movie's page, from the copy. `None` when the copy does not have it.
+    /// A movie's page, from the copy. `None` when the copy does not have it. Its cast
+    /// ends with the people tagged on its video files ([`movie_page`]).
     pub async fn movie_page(&self, library: &str, movie: &str) -> Result<Option<MoviePage>> {
         let Some(found) = self.movie(library, movie).await? else {
             return Ok(None);
@@ -1744,12 +1826,16 @@ impl ServerCopy {
         let files = self
             .files(library, &Playable::Movie(movie.to_owned()))
             .await?;
+        let mut tagged = Vec::new();
+        for id in tagged_people(&files) {
+            tagged.extend(self.person(library, &id).await?);
+        }
         let rating = self
             .title_rating(library, &ElementType::Movie, movie)
             .await?;
         Ok(Some(MoviePage {
             rating,
-            ..movie_page(found, &tags, files, now_ms())
+            ..movie_page(found, &tags, files, &tagged, now_ms())
         }))
     }
 

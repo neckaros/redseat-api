@@ -1224,10 +1224,12 @@ async fn fetch_artwork(
 /// One item image asked of the cache ([`Mirror::cached_artwork_files`]): the
 /// arguments of [`Mirror::artwork_file`].
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct ArtworkRequest {
     pub item: ItemImage,
     pub kind: ImageType,
     /// `None`: the original image.
+    #[cfg_attr(feature = "uniffi", uniffi(default = None))]
     pub size: Option<ImageSize>,
 }
 

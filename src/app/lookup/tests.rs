@@ -223,7 +223,7 @@ async fn finds_new_books_by_source_and_adds_one() {
     assert!(
         page.facts
             .iter()
-            .any(|(label, value)| label == "Type" && value == "Manga"),
+            .any(|fact| fact.label == "Type" && fact.value == "Manga"),
         "{:?}",
         page.facts
     );
