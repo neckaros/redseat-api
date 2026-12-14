@@ -21,6 +21,7 @@ pub const ENDED_KEPT: usize = 50;
 
 /// Where an upload stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum UploadStatus {
     /// The server downloads the file, from a link or a source.
     Downloading,
@@ -58,6 +59,7 @@ impl UploadStatus {
 
 /// One file the server adds.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Upload {
     /// The upload's id (a request's, or the one a device gave).
     pub id: String,
@@ -74,6 +76,25 @@ pub struct Upload {
 }
 
 impl Upload {
+    /// An event's upload: its file named as the event says, else `known` (the name an
+    /// earlier event gave), else "File".
+    pub(crate) fn from_message(message: UploadProgressMessage, known: Option<String>) -> Upload {
+        let progress = message.progress;
+        let filename = (progress.filename.filter(|name| !name.is_empty()))
+            .or(known)
+            .unwrap_or_else(|| "File".to_owned());
+        let status = UploadStatus::from_server(progress.kind);
+        Upload {
+            id: progress.id,
+            library: message.library,
+            filename,
+            remaining: message.remaining_secondes.filter(|_| !status.ended()),
+            status,
+            current: progress.current,
+            total: progress.total,
+        }
+    }
+
     /// From 0 to 1, when the size is known.
     pub fn progress(&self) -> Option<f64> {
         match (self.current, self.total) {
@@ -223,21 +244,8 @@ pub fn progress(list: &[Upload]) -> Option<f64> {
 /// Lists an event's upload, or moves on the one known; past [`ENDED_KEPT`] ended
 /// ones, forgets the oldest.
 fn put(list: &mut Vec<Upload>, message: UploadProgressMessage) {
-    let progress = message.progress;
-    let known = list.iter().position(|u| u.id == progress.id);
-    let filename = (progress.filename.filter(|name| !name.is_empty()))
-        .or_else(|| known.map(|at| list[at].filename.clone()))
-        .unwrap_or_else(|| "File".to_owned());
-    let status = UploadStatus::from_server(progress.kind);
-    let upload = Upload {
-        id: progress.id,
-        library: message.library,
-        filename,
-        remaining: message.remaining_secondes.filter(|_| !status.ended()),
-        status,
-        current: progress.current,
-        total: progress.total,
-    };
+    let known = list.iter().position(|u| u.id == message.progress.id);
+    let upload = Upload::from_message(message, known.map(|at| list[at].filename.clone()));
     match known {
         Some(at) => list[at] = upload,
         None => list.push(upload),

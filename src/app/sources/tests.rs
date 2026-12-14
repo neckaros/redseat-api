@@ -6,10 +6,16 @@ use rs_plugin_common_interfaces::request::{RsGroupDownload, RsRequest, RsRequest
 use rs_plugin_common_interfaces::video::{RsAudio, RsResolution};
 
 use super::{
-    AudioTier, PreviewKind, SourceAction, SourcesView, VideoTier, apply, audio_tiers, best_file,
-    display_name, file_episode, pack_for, preview_kind, sort_files, source_label, video_tier,
+    AudioTier, Found, PreviewKind, SourceAction, SourcesView, VideoTier, apply as apply_found,
+    audio_tiers, best_file, display_name, file_episode, pack_for, preview_kind, sort_files,
+    source_label, video_tier,
 };
 use crate::app::sources::SourceTarget;
+
+/// Adds a search event to `view`, what its results were found as left out.
+fn apply(view: &mut SourcesView, event: SseLookupSearchEvent) {
+    apply_found(view, &mut Found::default(), event);
+}
 
 fn request(filename: &str) -> RsRequest {
     RsRequest {
@@ -128,10 +134,17 @@ fn ranks_by_video_then_audio_then_cached_channels_and_size() {
     let best = view.result(view.best.as_deref().unwrap()).unwrap();
     assert_eq!(best.name, "Show.2160p.DV.WEB.DDP5.1.Atmos.mkv");
     assert_eq!(best.quality, "4K Dolby Vision · Dolby Atmos");
+    assert_eq!(best.label, "4K Dolby Vision · Dolby Atmos · 5.1");
     assert_eq!(best.badges, ["4K", "Dolby Vision", "Atmos", "5.1"]);
+    assert_eq!(
+        (best.video, best.audio, best.channels, best.size),
+        (VideoTier::DolbyVision4k, AudioTier::Atmos, 6, None)
+    );
     let cached = view.ranked()[3];
     assert!(cached.instant);
     assert_eq!(cached.quality, "1080p · Dolby Digital Plus");
+    assert_eq!(cached.label, "1080p · Dolby Digital Plus · 5.1");
+    assert_eq!(cached.size, Some(1));
     assert_eq!(cached.details, "1 bytes");
     assert_eq!(view.groups[0].name, "Jackett Lookup");
     assert_eq!(view.summary, "7 results from 1 source");
@@ -226,12 +239,15 @@ fn reads_an_older_servers_results_and_packs() {
         &mut view,
         SseLookupSearchEvent::new("p".into(), "p".into(), vec![pack], None),
     );
+    assert_eq!(view.groups[0].results[0].label, "Unknown quality");
     let pack = &view.groups[1].results[0];
     assert!(pack.pack);
     assert_eq!(
         (pack.name.as_str(), pack.details.as_str()),
         ("Season 1", "2.0 MB · 2 files")
     );
+    assert_eq!(pack.pack_files, ["S01E01.mkv", "S01E02.mkv"]);
+    assert_eq!(pack.size, Some(2 * 1024 * 1024));
     assert_eq!(pack.action, SourceAction::Idle);
     // Packs are never the best: they are added whole.
     assert_eq!(view.ranked().len(), 1);
@@ -424,7 +440,7 @@ async fn picks_a_file_the_server_lists_only_once_processed() {
     let action = add_request(&api, request, &SourceTarget::Movie("film".into()))
         .await
         .unwrap();
-    assert_eq!(action, SourceAction::Added);
+    assert_eq!(action, (SourceAction::Added, Some("m1".to_owned())));
     let processed = (fake.requests().iter())
         .filter(|r| r.path.ends_with("/process"))
         .count();
@@ -526,7 +542,7 @@ async fn a_source_prepared_first_names_the_title_it_joins() {
 
     let movie = SourceTarget::Movie("film".into());
     let action = add_request(&api, request("Film.torrent"), &movie).await;
-    assert_eq!(action.unwrap(), SourceAction::Preparing);
+    assert_eq!(action.unwrap(), (SourceAction::Preparing, None));
     assert_eq!(sent_to_prepare().movie.as_deref(), Some("film"));
 
     let episode = SourceTarget::Episode {
@@ -535,7 +551,7 @@ async fn a_source_prepared_first_names_the_title_it_joins() {
         number: 2,
     };
     let action = add_request(&api, request("Show.S01E02.torrent"), &episode).await;
-    assert_eq!(action.unwrap(), SourceAction::Preparing);
+    assert_eq!(action.unwrap(), (SourceAction::Preparing, None));
     let sent = sent_to_prepare();
     assert_eq!(sent.albums, Some(vec!["show".to_owned()]));
     assert_eq!((sent.season, sent.episode), (Some(1), Some(2)));
@@ -555,6 +571,7 @@ mod best {
     use crate::app::ServerCopy;
     use crate::app::sources::SourceTarget;
     use crate::app::sources::{BestAction, BestRun, SourceAction, SourcePlay, Sources};
+    use crate::app::uploads::UploadStatus;
     use crate::mirror::MirrorOptions;
     use crate::mirror::tests::{FakeServer, TempDir, sample_library, server_api, until};
     use crate::transport::{Body, Request, Response};
@@ -640,6 +657,53 @@ mod best {
 
     async fn searched(sources: &Sources) {
         until("searched", async || !sources.view().searching).await;
+    }
+
+    #[tokio::test]
+    async fn a_play_stopped_before_its_answer_is_not_left_opening() {
+        let setup = Setup::new(|_, _| None).await;
+        // Two sources find the same: both groups show it.
+        setup.finds_events(vec![
+            event("indexer", vec![request("Film.1080p.mkv")], None),
+            event("another", vec![request("Film.1080p.mkv")], None),
+        ]);
+        let sources = setup.sources(film());
+        searched(&sources).await;
+        let key = sources.view().groups[0].results[0].key.clone();
+        assert_eq!(
+            sources.view().groups[1].results[0].key,
+            key,
+            "the same result"
+        );
+        let actions = |sources: &Sources| {
+            (sources.view().groups.iter())
+                .flat_map(|group| group.results.iter().map(|result| result.action.clone()))
+                .collect::<Vec<_>>()
+        };
+        let action = |sources: &Sources| {
+            let actions = actions(sources);
+            assert!(actions.iter().all(|a| *a == actions[0]), "{actions:?}");
+            actions[0].clone()
+        };
+
+        let opening = SourceAction::Working("Opening…".into());
+        sources.set_action(&key, opening.clone());
+        drop(super::super::Opening(
+            &sources.shared,
+            &key,
+            opening.clone(),
+        ));
+        assert_eq!(
+            action(&sources),
+            SourceAction::Idle,
+            "stopped while opening"
+        );
+
+        // Answered before it stopped: its answer stays.
+        let _opening = super::super::Opening(&sources.shared, &key, opening);
+        sources.set_action(&key, SourceAction::AddToWatch);
+        drop(_opening);
+        assert_eq!(action(&sources), SourceAction::AddToWatch);
     }
 
     async fn ended(sources: &Sources) -> BestRun {
@@ -750,8 +814,9 @@ mod best {
         };
         let sources = setup.sources(episode);
         searched(&sources).await;
-        let url = sources.play_best().await;
-        assert_eq!(url.as_deref(), Some("https://cdn.test/Show.S01E02.mkv"));
+        let stream = sources.play_best_stream().await.unwrap();
+        assert_eq!(stream.url, "https://cdn.test/Show.S01E02.mkv");
+        assert_eq!(stream.name, "Show.S01E02.mkv", "the file chosen");
         assert_eq!(setup.sent("/process"), ["Show.S01.1080p.mkv"]);
     }
 
@@ -850,7 +915,13 @@ mod best {
         };
         assert!(!queued);
         assert_eq!(message, "Added 1080p to your library.");
-        assert_eq!(sources.view().result(&key).unwrap().name, "B.1080p.mkv");
+        assert_eq!(
+            sources.view().best_message.as_deref(),
+            Some(message.as_str())
+        );
+        let added = sources.view().result(&key).cloned().unwrap();
+        assert_eq!(added.name, "B.1080p.mkv");
+        assert_eq!(added.media.as_deref(), Some("added"), "Play Now");
         assert_eq!(setup.sent("/permanent"), ["A.2160p.mkv", "B.1080p.mkv"]);
         assert_eq!(setup.sent("/film/search"), ["B.1080p.mkv"]);
 
@@ -1045,6 +1116,265 @@ mod best {
         assert_eq!(sent["requests"][0]["selectedFile"], "Book.cbz");
         assert_eq!(sent["requests"][0]["book"]["id"], "book");
     }
+
+    /// The upload id the add sent to `path_end`, the last time.
+    fn upload_id(setup: &Setup, path_end: &str) -> String {
+        let requests = setup.fake.requests();
+        let sent = (requests.iter().rev())
+            .find(|r| r.path.ends_with(path_end))
+            .expect("sent");
+        let Some(Body::Json(body)) = &sent.body else {
+            panic!("a JSON body");
+        };
+        body["uploadId"].as_str().expect("an upload id").to_owned()
+    }
+
+    #[tokio::test]
+    async fn an_added_result_follows_its_download_and_names_its_media() {
+        let setup = Setup::new(|request, mut sent| {
+            let path = request.path.as_str();
+            if path.ends_with("/plugins/requests/permanent") {
+                sent.permanent = true;
+                sent.status = RsRequestStatus::FinalPublic;
+                // The server forgets the upload id: the result keeps its own.
+                sent.upload_id = None;
+                return Some(Ok(serde_json::to_value(sent).unwrap()));
+            }
+            if path == "/libraries/photos/movies/film/search" {
+                let media = Media {
+                    id: "m1".into(),
+                    ..Default::default()
+                };
+                return Some(Ok(serde_json::to_value(media).unwrap()));
+            }
+            None
+        })
+        .await;
+        until("events", async || setup.fake.has_event_stream()).await;
+        setup.finds(vec![request("B.1080p.mkv"), request("C.720p.mkv")]);
+        let sources = setup.sources(film());
+        searched(&sources).await;
+        let key = sources.view().ranked()[0].key.clone();
+        sources.add(&key, None);
+        until("added", async || {
+            sources.view().result(&key).unwrap().action == SourceAction::Added
+        })
+        .await;
+        assert_eq!(
+            sources.view().result(&key).unwrap().media.as_deref(),
+            Some("m1")
+        );
+        let id = upload_id(&setup, "/film/search");
+
+        let progress = |id: &str, current: u64| {
+            serde_json::json!({"library": "photos", "progress": {
+                "id": id, "total": 100, "current": current, "type": "download"
+            }})
+        };
+        // Another download: no result moves.
+        setup
+            .fake
+            .send_event("upload_progress", "uploadProgress", progress("other", 5));
+        setup
+            .fake
+            .send_event("upload_progress", "uploadProgress", progress(&id, 40));
+        until("downloading", async || {
+            sources.view().result(&key).unwrap().upload.is_some()
+        })
+        .await;
+        let view = sources.view();
+        let upload = view.result(&key).unwrap().upload.clone().unwrap();
+        assert_eq!(upload.status, UploadStatus::Downloading);
+        assert_eq!(upload.progress(), Some(0.4));
+        assert_eq!(upload.filename, "B.1080p.mkv", "the result's name");
+        let others = (view.groups.iter()).flat_map(|g| &g.results);
+        assert_eq!(others.filter(|r| r.upload.is_some()).count(), 1);
+    }
+
+    #[cfg(feature = "uniffi")]
+    mod handle {
+        use std::sync::{Arc, Mutex};
+
+        use super::super::{file, request};
+        use super::{Setup, film, streams};
+        use crate::app::sources::{
+            SourceStream, SourcesError, SourcesHandle, SourcesListener, SourcesView,
+        };
+        use crate::mirror::tests::until;
+
+        /// The app's listener: the views it was told.
+        #[derive(Default)]
+        struct Heard(Mutex<Vec<SourcesView>>);
+
+        #[async_trait::async_trait]
+        impl SourcesListener for Heard {
+            async fn on_change(&self, view: SourcesView) -> Result<(), SourcesError> {
+                self.0.lock().unwrap().push(view);
+                // A slow app: changes meanwhile come in one call.
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                Ok(())
+            }
+        }
+
+        impl Heard {
+            fn count(&self) -> usize {
+                self.0.lock().unwrap().len()
+            }
+
+            fn last(&self) -> Option<SourcesView> {
+                self.0.lock().unwrap().last().cloned()
+            }
+        }
+
+        /// Polls `future` on this thread, outside any runtime, as UniFFI polls an
+        /// async call from the app's thread.
+        fn block_on<F: std::future::Future>(future: F) -> F::Output {
+            use std::pin::pin;
+            use std::task::{Context, Poll, Wake, Waker};
+            use std::thread::{self, Thread};
+
+            struct Unpark(Thread);
+            impl Wake for Unpark {
+                fn wake(self: Arc<Self>) {
+                    self.0.unpark();
+                }
+            }
+            let waker = Waker::from(Arc::new(Unpark(thread::current())));
+            let mut context = Context::from_waker(&waker);
+            let mut future = pin!(future);
+            loop {
+                if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+                    return output;
+                }
+                thread::park();
+            }
+        }
+
+        /// Runs `call` on a thread of the app's, outside tokio.
+        async fn from_the_app<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> T {
+            tokio::task::spawn_blocking(move || std::thread::spawn(call).join().unwrap())
+                .await
+                .unwrap()
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_app_hears_each_change_with_the_view_and_plays_from_its_thread() {
+            let setup = Setup::new(|request, sent| {
+                (request.path.ends_with("/plugins/requests/process")).then(|| streams(sent))?
+            })
+            .await;
+            let in_files = rs_plugin_common_interfaces::request::RsRequest {
+                files: Some(vec![rs_plugin_common_interfaces::request::RsRequestFiles {
+                    mime: Some("video/x-matroska".into()),
+                    ..file("Film.mkv", 10)
+                }]),
+                ..request("Film.1080p.torrent")
+            };
+            setup.finds(vec![in_files]);
+            let heard = Arc::new(Heard::default());
+            let listener: Arc<dyn SourcesListener> = heard.clone();
+            let copy = setup.copy.clone();
+            // Made from the app's thread.
+            let handle =
+                from_the_app(move || SourcesHandle::new(copy, "photos", film(), listener)).await;
+            until("told the results", async || {
+                heard
+                    .last()
+                    .is_some_and(|view| !view.searching && view.groups.len() == 1)
+            })
+            .await;
+            assert_eq!(heard.last(), Some(handle.view()), "the view as it is");
+            let key = handle.view().groups[0].results[0].key.clone();
+
+            let played = from_the_app({
+                let handle = Arc::clone(&handle);
+                move || block_on(handle.play(key, None))
+            })
+            .await;
+            assert_eq!(
+                played,
+                Ok(Some(SourceStream {
+                    url: "https://cdn.test/Film.mkv".into(),
+                    name: "Film.mkv".into(),
+                    mime: Some("video/x-matroska".into()),
+                }))
+            );
+
+            handle.stop();
+            let told = heard.count();
+            handle.search_again();
+            assert_eq!(handle.view(), SourcesView::default(), "stopped");
+            let after = from_the_app({
+                let handle = Arc::clone(&handle);
+                move || block_on(handle.play_best())
+            })
+            .await;
+            assert_eq!(after, Err(SourcesError::Stopped));
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert_eq!(heard.count(), told, "nothing told after stop");
+        }
+
+        /// Work of a call that never ends, and says when it started and was dropped.
+        fn endless(
+            started: Arc<std::sync::atomic::AtomicBool>,
+            dropped: Arc<std::sync::atomic::AtomicBool>,
+        ) -> impl std::future::Future<Output = crate::Result<()>> + Send + 'static {
+            struct Dropped(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for Dropped {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            async move {
+                let _dropped = Dropped(dropped);
+                started.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_call_under_way_stops_with_the_handle_and_when_the_app_stops_waiting() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let setup = Setup::new(|_, _| None).await;
+            let listener: Arc<dyn SourcesListener> = Arc::new(Heard::default());
+            let handle = SourcesHandle::new(setup.copy.clone(), "photos", film(), listener);
+
+            // The app stops waiting: the work stops.
+            let (started, dropped) = (
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let waited = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                handle.run({
+                    let (started, dropped) = (started.clone(), dropped.clone());
+                    move |_| endless(started, dropped)
+                }),
+            )
+            .await;
+            assert!(waited.is_err(), "still under way");
+            assert!(started.load(Ordering::SeqCst));
+            until("the work dropped", async || dropped.load(Ordering::SeqCst)).await;
+
+            // The handle stops: the call ends as stopped, its work with it.
+            let (started, dropped) = (
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let call = from_the_app({
+                let handle = Arc::clone(&handle);
+                let (started, dropped) = (started.clone(), dropped.clone());
+                move || block_on(handle.run(move |_| endless(started, dropped)))
+            });
+            let call = tokio::spawn(call);
+            until("the work started", async || started.load(Ordering::SeqCst)).await;
+            handle.stop();
+            assert_eq!(call.await.unwrap(), Err(SourcesError::Stopped));
+            assert!(dropped.load(Ordering::SeqCst));
+        }
+    }
 }
 
 #[test]
@@ -1131,6 +1461,40 @@ fn a_pack_of_pages_and_a_video_can_be_previewed_not_a_book_s_file() {
         [("film.mkv".to_owned(), PreviewKind::Video)]
     );
     assert!(previews("book.epub").is_empty());
+}
+
+#[test]
+fn what_the_view_does_not_show_stays_apart_by_key() {
+    let mut view = SourcesView::default();
+    let mut found = Found::default();
+    // Two sources find the same file: a preview of each.
+    apply_found(
+        &mut view,
+        &mut found,
+        event("a", vec![request("film.mkv")], Some("2")),
+    );
+    apply_found(
+        &mut view,
+        &mut found,
+        event("b", vec![request("film.mkv"), request("other.mkv")], None),
+    );
+    let key = view.groups[0].results[0].key.clone();
+    assert_eq!(
+        found.downloads[&key].requests[0].url,
+        "https://source.test/film.mkv"
+    );
+    assert_eq!(found.pages.get("a").map(String::as_str), Some("2"));
+    assert!(!found.pages.contains_key("b"));
+    let previews: Vec<String> = (view.groups.iter())
+        .flat_map(|group| &group.results)
+        .flat_map(|result| result.previews.iter().map(|p| p.id.clone()))
+        .collect();
+    assert_eq!(previews.len(), 3);
+    assert!(previews.iter().all(|id| found.previews.contains_key(id)));
+    // Its last page: no more.
+    apply_found(&mut view, &mut found, event("a", vec![], None));
+    assert!(!found.pages.contains_key("a"));
+    assert!(!view.groups[0].has_more);
 }
 
 #[test]
@@ -1226,14 +1590,14 @@ async fn an_album_s_pictures_and_videos_are_previewed_each() {
         ..Default::default()
     };
 
-    let previews = album_previews(&api, album.clone()).await.unwrap();
+    let previews = album_previews(&api, "k", album.clone()).await.unwrap();
     let shown: Vec<(&str, PreviewKind, Option<&str>, Option<&str>)> = (previews.iter())
-        .map(|p| {
+        .map(|(preview, request)| {
             (
-                p.name.as_str(),
-                p.kind,
-                p.request.selected_file.as_deref(),
-                p.request.thumbnail_url.as_deref(),
+                preview.name.as_str(),
+                preview.kind,
+                request.selected_file.as_deref(),
+                request.thumbnail_url.as_deref(),
             )
         })
         .collect();
@@ -1250,9 +1614,9 @@ async fn an_album_s_pictures_and_videos_are_previewed_each() {
         ],
         "each picture and video, chosen by its file, the album's picture a video's stand-in"
     );
-    assert_ne!(previews[0].id, previews[1].id);
+    assert_ne!(previews[0].0.id, previews[1].0.id);
     assert_eq!(
-        previews[0].request.url, album.url,
+        previews[0].1.url, album.url,
         "loaded through the album's link"
     );
     assert_eq!(*asked.lock().unwrap(), 1);
@@ -1262,7 +1626,7 @@ async fn an_album_s_pictures_and_videos_are_previewed_each() {
         files: Some(vec![file("b_0.jpg", 0), file("b_1.jpg", 0)]),
         ..album
     };
-    assert_eq!(album_previews(&api, listed).await.unwrap().len(), 2);
+    assert_eq!(album_previews(&api, "k", listed).await.unwrap().len(), 2);
     assert_eq!(*asked.lock().unwrap(), 1);
 }
 
@@ -1331,7 +1695,7 @@ async fn a_persons_post_of_several_files_adds_them_all_tagged() {
         ..Default::default()
     };
     let target = SourceTarget::Person("p1".into());
-    let action = add_request(&api, post, &target).await.unwrap();
+    let (action, _) = add_request(&api, post, &target).await.unwrap();
     assert_eq!(action, SourceAction::Added);
     assert_eq!(
         *added.lock().unwrap(),

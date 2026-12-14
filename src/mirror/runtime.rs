@@ -103,7 +103,7 @@ impl Task {
     }
 
     /// Whether the task ended, by itself or stopped.
-    pub(super) fn is_finished(&self) -> bool {
+    pub(crate) fn is_finished(&self) -> bool {
         self.finished.load(Ordering::Acquire)
     }
 }
