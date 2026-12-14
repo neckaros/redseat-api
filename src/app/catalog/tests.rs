@@ -464,6 +464,7 @@ fn a_show_page_groups_its_seasons_specials_last() {
     first.name = Some("Pilot".into());
     first.watched = Some(NOW - DAY);
     first.imdb_rating = Some(8.26);
+    first.overview = Some("It begins.".into());
     let mut upcoming = episode("show", 2, 2);
     upcoming.airdate = Some(NOW + DAY);
     let episodes = vec![
@@ -491,6 +492,7 @@ fn a_show_page_groups_its_seasons_specials_last() {
     assert_eq!(season.episodes[0].name, "1. Pilot");
     assert_eq!(season.episodes[0].imdb.as_deref(), Some("8.3"));
     assert_eq!(season.episodes[1].imdb, None, "no rating");
+    assert_eq!(season.episodes[0].overview.as_deref(), Some("It begins."));
     assert_eq!(season.episodes[0].episode.id(), "showx1x1");
     assert_eq!(
         (page.title.id.as_str(), page.title.name.as_str()),

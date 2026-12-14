@@ -1178,6 +1178,8 @@ pub struct EpisodeRow {
     pub name: String,
     /// "Mar 3, 2021 · 45m · 12m left".
     pub details: String,
+    /// What it is about, when the server has it.
+    pub overview: Option<String>,
     /// Its IMDb rating, "7.8".
     pub imdb: Option<String>,
     pub watched: bool,
@@ -1338,6 +1340,7 @@ pub fn show_page(
         let row = EpisodeRow {
             name: format!("{}. {name}", episode.number),
             details: details.join(" · "),
+            overview: (episode.overview.clone()).filter(|o| !o.trim().is_empty()),
             imdb: imdb(episode.imdb_rating.filter(|r| *r > 0.)),
             watched: is_watched(episode.watched),
             progress,
