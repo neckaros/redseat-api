@@ -61,7 +61,7 @@ fn http_client() -> Result<reqwest::Client> {
 
 fn map_reqwest_error(error: reqwest::Error, path: &str) -> Error {
     let path = Some(path.to_owned());
-    let message = error.to_string();
+    let message = with_causes(&error);
     if error.is_timeout() {
         Error::Timeout { message, path }
     } else if error.is_decode() {
@@ -75,6 +75,23 @@ fn map_reqwest_error(error: reqwest::Error, path: &str) -> Error {
     } else {
         Error::Network { message, path }
     }
+}
+
+/// An error's text followed by its causes' (`: `-separated): reqwest's own says only
+/// "error sending request", the cause (a refused connection, a certificate rejected,
+/// a name not found) is in its sources.
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !message.ends_with(&text) {
+            message.push_str(": ");
+            message.push_str(&text);
+        }
+        source = cause.source();
+    }
+    message
 }
 
 fn reqwest_method(method: Method) -> reqwest::Method {
@@ -310,6 +327,21 @@ impl Transport for HttpTransport {
 mod tests {
     use super::*;
     use crate::test_support::serve_http as serve;
+
+    #[tokio::test]
+    async fn a_network_error_says_its_cause() {
+        // A port nothing listens on: the connection is refused.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let transport = HttpTransport::new(&format!("http://{address}/")).unwrap();
+        let error = (transport.request(Request::get("/libraries")).await).unwrap_err();
+        let Error::Network { message, .. } = error else {
+            panic!("not a network error: {error:?}");
+        };
+        assert!(message.starts_with("error sending request"), "{message}");
+        assert!(message.contains(": "), "no cause in {message}");
+    }
 
     #[tokio::test]
     async fn sends_requests_and_maps_statuses() {
