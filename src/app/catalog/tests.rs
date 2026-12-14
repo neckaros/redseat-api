@@ -516,7 +516,9 @@ fn a_movie_page_resumes_or_starts_over() {
     film.imdb_rating = Some(7.84);
     film.imdb_votes = Some(12_345);
     film.overview = Some("  ".into());
+    film.lang = Some("fr".into());
     let page = movie_page(plain(film.clone()), &[], Vec::new(), &[], NOW);
+    assert_eq!(page.lang.as_deref(), Some("fr"), "its original language");
     assert!(page.play.is_none(), "no file, nothing to play");
     assert_eq!(
         (page.title.id.as_str(), page.title.year),
