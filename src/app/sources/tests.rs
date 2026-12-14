@@ -1266,6 +1266,67 @@ mod best {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             assert_eq!(heard.count(), told, "nothing told after stop");
         }
+
+        /// Work of a call that never ends, and says when it started and was dropped.
+        fn endless(
+            started: Arc<std::sync::atomic::AtomicBool>,
+            dropped: Arc<std::sync::atomic::AtomicBool>,
+        ) -> impl std::future::Future<Output = crate::Result<()>> + Send + 'static {
+            struct Dropped(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for Dropped {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            async move {
+                let _dropped = Dropped(dropped);
+                started.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_call_under_way_stops_with_the_handle_and_when_the_app_stops_waiting() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let setup = Setup::new(|_, _| None).await;
+            let listener: Arc<dyn SourcesListener> = Arc::new(Heard::default());
+            let handle = SourcesHandle::new(setup.copy.clone(), "photos", film(), listener);
+
+            // The app stops waiting: the work stops.
+            let (started, dropped) = (
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let waited = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                handle.run({
+                    let (started, dropped) = (started.clone(), dropped.clone());
+                    move |_| endless(started, dropped)
+                }),
+            )
+            .await;
+            assert!(waited.is_err(), "still under way");
+            assert!(started.load(Ordering::SeqCst));
+            until("the work dropped", async || dropped.load(Ordering::SeqCst)).await;
+
+            // The handle stops: the call ends as stopped, its work with it.
+            let (started, dropped) = (
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let call = from_the_app({
+                let handle = Arc::clone(&handle);
+                let (started, dropped) = (started.clone(), dropped.clone());
+                move || block_on(handle.run(move |_| endless(started, dropped)))
+            });
+            let call = tokio::spawn(call);
+            until("the work started", async || started.load(Ordering::SeqCst)).await;
+            handle.stop();
+            assert_eq!(call.await.unwrap(), Err(SourcesError::Stopped));
+            assert!(dropped.load(Ordering::SeqCst));
+        }
     }
 }
 

@@ -69,6 +69,17 @@ pub struct SourcesHandle {
     sources: Mutex<Option<Arc<Sources>>>,
     /// Hands the changes to the listener.
     delivery: Task,
+    /// The async calls under way on the copy's runtime, stopped with the handle.
+    calls: Mutex<Vec<Arc<Task>>>,
+}
+
+/// Stops a call's work when the app stops waiting for it (its future dropped).
+struct StopOnDrop(Arc<Task>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl Drop for SourcesHandle {
@@ -111,6 +122,7 @@ impl SourcesHandle {
         Arc::new(SourcesHandle {
             sources: Mutex::new(Some(sources)),
             delivery,
+            calls: Mutex::new(Vec::new()),
         })
     }
 
@@ -119,7 +131,11 @@ impl SourcesHandle {
     }
 
     /// Runs `work` on the copy's runtime and waits for its end, from any executor.
-    async fn run<T, F>(&self, work: impl FnOnce(Arc<Sources>) -> F) -> Result<T, SourcesError>
+    /// The work stops with the handle ([`Self::stop`]) and when the app stops waiting.
+    pub(super) async fn run<T, F>(
+        &self,
+        work: impl FnOnce(Arc<Sources>) -> F,
+    ) -> Result<T, SourcesError>
     where
         T: Send + 'static,
         F: Future<Output = crate::Result<T>> + Send + 'static,
@@ -128,9 +144,22 @@ impl SourcesHandle {
         let runtime = sources.shared.copy.runtime();
         let (done, answer) = oneshot::channel();
         let work = work(sources);
-        runtime.spawn(Box::pin(async move {
-            let _ = done.send(work.await);
-        }));
+        let task = Arc::new(spawn(
+            runtime.as_ref(),
+            Box::pin(async move {
+                let _ = done.send(work.await);
+            }),
+        ));
+        let _stop = StopOnDrop(Arc::clone(&task));
+        {
+            let mut calls = lock(&self.calls);
+            calls.retain(|call| !call.is_finished());
+            calls.push(task);
+        }
+        // Stopped meanwhile: stop() took the search before stopping the calls.
+        if self.sources().is_none() {
+            return Err(SourcesError::Stopped);
+        }
         Ok(answer.await.map_err(|_| SourcesError::Stopped)??)
     }
 }
@@ -244,6 +273,9 @@ impl SourcesHandle {
         self.delivery.abort();
         if let Some(sources) = lock(&self.sources).take() {
             sources.stop();
+        }
+        for call in lock(&self.calls).drain(..) {
+            call.abort();
         }
     }
 }
