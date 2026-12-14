@@ -662,11 +662,29 @@ mod best {
     #[tokio::test]
     async fn a_play_stopped_before_its_answer_is_not_left_opening() {
         let setup = Setup::new(|_, _| None).await;
-        setup.finds(vec![request("Film.1080p.mkv")]);
+        // Two sources find the same: both groups show it.
+        setup.finds_events(vec![
+            event("indexer", vec![request("Film.1080p.mkv")], None),
+            event("another", vec![request("Film.1080p.mkv")], None),
+        ]);
         let sources = setup.sources(film());
         searched(&sources).await;
         let key = sources.view().groups[0].results[0].key.clone();
-        let action = |sources: &Sources| sources.view().result(&key).unwrap().action.clone();
+        assert_eq!(
+            sources.view().groups[1].results[0].key,
+            key,
+            "the same result"
+        );
+        let actions = |sources: &Sources| {
+            (sources.view().groups.iter())
+                .flat_map(|group| group.results.iter().map(|result| result.action.clone()))
+                .collect::<Vec<_>>()
+        };
+        let action = |sources: &Sources| {
+            let actions = actions(sources);
+            assert!(actions.iter().all(|a| *a == actions[0]), "{actions:?}");
+            actions[0].clone()
+        };
 
         let opening = SourceAction::Working("Opening…".into());
         sources.set_action(&key, opening.clone());

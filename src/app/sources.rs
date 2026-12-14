@@ -1272,18 +1272,20 @@ struct Opening<'a>(&'a Shared, &'a str, SourceAction);
 
 impl Drop for Opening<'_> {
     fn drop(&mut self) {
+        let mut changed = false;
         {
             let mut state = lock(&self.0.state);
-            let results = (state.view.groups.iter_mut()).flat_map(|g| g.results.iter_mut());
-            let Some(result) = results.into_iter().find(|r| r.key == self.1) else {
-                return;
-            };
-            if result.action != self.2 {
-                return;
+            // Every group showing the result (two sources may find the same).
+            for result in (state.view.groups.iter_mut()).flat_map(|g| g.results.iter_mut()) {
+                if result.key == self.1 && result.action == self.2 {
+                    result.action = SourceAction::Idle;
+                    changed = true;
+                }
             }
-            result.action = SourceAction::Idle;
         }
-        self.0.tell();
+        if changed {
+            self.0.tell();
+        }
     }
 }
 
