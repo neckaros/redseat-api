@@ -587,6 +587,97 @@ async fn a_shows_library_reads_as_a_catalog_and_its_pages() {
 }
 
 #[tokio::test]
+async fn a_player_reads_its_files_the_next_episode_and_a_stream_url() {
+    use crate::app::catalog::Playable;
+    use crate::types::episode::Episode;
+
+    let dir = TempDir::new();
+    let mut library = sample_library("shows");
+    library.info["type"] = json!("shows");
+    library.episodes = (1..=3)
+        .map(|number| {
+            serde_json::to_value(Episode {
+                serie: "show".into(),
+                season: 1,
+                number,
+                modified: 10,
+                ..Default::default()
+            })
+            .unwrap()
+        })
+        .collect();
+    library.series[0]["lang"] = json!("ja");
+    // m3, a video of episodes 1 and 2; v3, episode 3's.
+    let m3 = (library.medias.iter_mut())
+        .find(|m| m["id"] == "m3")
+        .unwrap();
+    m3["type"] = json!("video");
+    m3["mimetype"] = json!("video/mp4");
+    m3["fps"] = json!(23.976);
+    m3["acodecs"] = json!(["eac3"]);
+    m3["achan"] = json!([6]);
+    m3["relations"]["series"] = json!([{"id": "show", "season": 1, "episode": 1, "episodeTo": 2}]);
+    let mut v3 = media(
+        "v3",
+        400,
+        json!({"series": [{"id": "show", "season": 1, "episode": 3}]}),
+    );
+    (v3["type"], v3["mimetype"]) = (json!("video"), json!("video/mp4"));
+    library.medias.push(v3);
+    let fake = FakeServer::new(vec![library]);
+    *fake.plugins.lock().unwrap() = Some(Arc::new(|request: &crate::transport::Request| {
+        (request.path == "/libraries/shows/medias/m3/sharetoken").then(|| {
+            Ok(crate::transport::Response {
+                status: 200,
+                headers: Vec::new(),
+                body: b"share".to_vec(),
+            })
+        })
+    }));
+    let (copy, _) = open(&dir).await;
+    let offline = copy.stream_url("shows", "m3").await.unwrap_err();
+    assert_eq!(
+        offline.kind(),
+        crate::ErrorKind::Network,
+        "needs the server"
+    );
+    connect(&copy, &fake);
+    synced(&copy, "shows").await;
+
+    let first = Playable::Episode {
+        serie: "show".into(),
+        season: 1,
+        number: 1,
+    };
+    let files = copy.play_files("shows", &first).await.unwrap();
+    assert_eq!(files.len(), 1, "its video");
+    let file = &files[0];
+    assert_eq!((file.id.as_str(), file.fps), ("m3", Some(23.976)));
+    assert_eq!(
+        (file.acodecs.as_slice(), file.achan.as_slice()),
+        (&["eac3".to_owned()][..], &[6][..])
+    );
+    assert!(!file.encrypted);
+    let last = file.covers.last().unwrap();
+    assert_eq!(file.covers.len(), 2, "episodes 1 and 2");
+    let next = copy.episode_after("shows", last).await.unwrap().unwrap();
+    assert_eq!(next.episode.number, 3);
+    assert_eq!(next.play.unwrap().target, next.episode.playable());
+    let after = copy.episode_after("shows", &next.episode.playable()).await;
+    assert_eq!(after.unwrap(), None, "the last one");
+    let movie = Playable::Movie("film".into());
+    assert_eq!(copy.episode_after("shows", &movie).await.unwrap(), None);
+
+    let page = copy.show_page("shows", "show").await.unwrap().unwrap();
+    assert_eq!(page.lang.as_deref(), Some("ja"));
+    let url = copy.stream_url("shows", "m3").await.unwrap();
+    assert_eq!(
+        url,
+        "http://fake.test/libraries/shows/medias/m3?sharetoken=share"
+    );
+}
+
+#[tokio::test]
 async fn a_movies_page_casts_the_people_tagged_on_its_files() {
     let dir = TempDir::new();
     let mut library = sample_library("movies");

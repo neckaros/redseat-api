@@ -31,6 +31,8 @@
 //!   progress, cloud errors.
 //! - [`tracks`]: a video's audio and subtitle tracks: their labels and the ones to
 //!   play first.
+//! - [`player`]: what a video player needs of a movie or an episode: its files as a
+//!   player reads them, where one streams from, and the episode that comes after.
 //! - [`downloads`] (native): files kept offline to play without the server (in-process
 //!   or handed to a mobile OS downloader), and copies saved where the user chose.
 //! - [`sources`]: a movie's or an episode's files found online by the server's
@@ -82,6 +84,8 @@ pub mod person_follows;
 pub mod person_queue;
 #[cfg(all(feature = "photos", not(target_arch = "wasm32")))]
 pub mod photos;
+#[cfg(feature = "mirror")]
+pub mod player;
 pub mod plugins;
 #[cfg(feature = "mirror")]
 mod reveal;

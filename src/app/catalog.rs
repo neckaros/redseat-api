@@ -1060,6 +1060,9 @@ pub struct MoviePage {
     pub facts: Vec<Fact>,
     /// Its cast and crew, then the people tagged on its files ([`movie_page`]).
     pub cast: Vec<CastMember>,
+    /// Its original language's code, as the server has it ("en"): a player's audio
+    /// and subtitles ([`super::tracks::choose_audio`]).
+    pub lang: Option<String>,
 }
 
 /// A label and its value on a page: "Released", "Mar 3, 2021".
@@ -1156,6 +1159,9 @@ pub struct ShowPage {
     pub facts: Vec<Fact>,
     /// Its cast and crew, by their rank in it.
     pub cast: Vec<CastMember>,
+    /// Its original language's code, as the server has it ("en"): a player's audio
+    /// and subtitles ([`super::tracks::choose_audio`]).
+    pub lang: Option<String>,
 }
 
 /// A season of a show's page.
@@ -1285,6 +1291,7 @@ pub fn movie_page(
     ]);
     let watched = is_watched(movie.watched);
     let left = progress.and(minutes_left(movie.progress, movie.duration.map(u64::from)));
+    let lang = movie.lang.clone();
     let title = Title::Movie(movie);
     MoviePage {
         title: TitleSummary::from(&title),
@@ -1301,6 +1308,7 @@ pub fn movie_page(
         files,
         facts,
         cast,
+        lang,
     }
 }
 
@@ -1364,6 +1372,10 @@ pub fn show_page(
         .map(|e| e.season)
         .or_else(|| seasons.iter().map(|s| s.number).find(|n| *n > 0))
         .or_else(|| seasons.first().map(|s| s.number));
+    let lang = match &entry.title {
+        Title::Show(serie) => serie.lang.clone(),
+        Title::Movie(movie) => movie.lang.clone(),
+    };
     let facts = match &entry.title {
         Title::Show(serie) => facts([
             ("Status", serie.status.as_ref().and_then(status_label)),
@@ -1389,6 +1401,7 @@ pub fn show_page(
         seasons,
         facts,
         cast,
+        lang,
     }
 }
 
