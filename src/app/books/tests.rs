@@ -354,7 +354,7 @@ fn a_books_page_has_its_series_its_reading_and_its_facts() {
     assert_eq!(ids(&page.in_series), ["one", "two"]);
     assert_eq!(page.files[0].details, "EPUB · 2.1 MB");
     let facts: Vec<(&str, &str)> = (page.facts.iter())
-        .map(|(l, v)| (l.as_str(), v.as_str()))
+        .map(|fact| (fact.label.as_str(), fact.value.as_str()))
         .collect();
     assert_eq!(
         facts,

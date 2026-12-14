@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    Catalog, Playable, ShelfKind, ShelfStyle, TitleKind, TitleSearch, TitleSort, WatchedFilter,
-    movie_page, next_episode, show_page,
+    Catalog, Fact, Playable, ShelfKind, ShelfStyle, TitleKind, TitleSearch, TitleSort,
+    WatchedFilter, movie_page, next_episode, show_page,
 };
 use crate::app::filter::{NamedRelation, Relation, Token};
 use crate::mirror::{EpisodeSpan, FileLinks, ItemImage};
@@ -463,6 +463,8 @@ fn a_show_page_groups_its_seasons_specials_last() {
     let mut first = episode("show", 1, 1);
     first.name = Some("Pilot".into());
     first.watched = Some(NOW - DAY);
+    first.imdb_rating = Some(8.26);
+    first.overview = Some("It begins.".into());
     let mut upcoming = episode("show", 2, 2);
     upcoming.airdate = Some(NOW + DAY);
     let episodes = vec![
@@ -488,6 +490,14 @@ fn a_show_page_groups_its_seasons_specials_last() {
     assert_eq!(page.play.as_ref().unwrap().label, "Play S1, E2");
     let season = &page.seasons[0];
     assert_eq!(season.episodes[0].name, "1. Pilot");
+    assert_eq!(season.episodes[0].imdb.as_deref(), Some("8.3"));
+    assert_eq!(season.episodes[1].imdb, None, "no rating");
+    assert_eq!(season.episodes[0].overview.as_deref(), Some("It begins."));
+    assert_eq!(season.episodes[0].episode.id(), "showx1x1");
+    assert_eq!(
+        (page.title.id.as_str(), page.title.name.as_str()),
+        ("show", "Show")
+    );
     assert!(season.episodes[0].watched && !season.episodes[0].next);
     assert!(season.episodes[1].next && season.episodes[1].available);
     let later = &page.seasons[1].episodes;
@@ -505,26 +515,30 @@ fn a_movie_page_resumes_or_starts_over() {
     film.original = Some("Le Film".into());
     film.imdb_rating = Some(7.84);
     film.imdb_votes = Some(12_345);
-    let page = movie_page(plain(film.clone()), &[], Vec::new(), NOW);
+    film.overview = Some("  ".into());
+    let page = movie_page(plain(film.clone()), &[], Vec::new(), &[], NOW);
     assert!(page.play.is_none(), "no file, nothing to play");
+    assert_eq!(
+        (page.title.id.as_str(), page.title.year),
+        ("film", Some(2019))
+    );
+    assert_eq!(page.overview, None, "a blank overview");
     assert_eq!(page.meta, "2019 · 2h 5m");
     assert_eq!(page.imdb.as_deref(), Some("7.8"));
     assert_eq!(page.left.as_deref(), Some("2h left"));
-    assert!(
-        page.facts
-            .contains(&("IMDb".to_owned(), "7.8 (12,345 votes)".to_owned()))
-    );
-    assert!(
-        page.facts
-            .contains(&("Original title".to_owned(), "Le Film".to_owned()))
-    );
+    let fact = |label: &str, value: &str| Fact {
+        label: label.to_owned(),
+        value: value.to_owned(),
+    };
+    assert!(page.facts.contains(&fact("IMDb", "7.8 (12,345 votes)")));
+    assert!(page.facts.contains(&fact("Original title", "Le Film")));
 
     let file: crate::library::MediaItem = serde_json::from_value(serde_json::json!({
         "id": "m1", "name": "film.mkv", "type": "video", "mimetype": "video/x-matroska",
         "size": 2_147_483_648u64, "height": 2160, "duration": 7500
     }))
     .unwrap();
-    let page = movie_page(plain(film), &[], vec![file], NOW);
+    let page = movie_page(plain(film), &[], vec![file], &[], NOW);
     let play = page.play.unwrap();
     assert_eq!(
         (play.label.as_str(), play.start),
@@ -533,6 +547,7 @@ fn a_movie_page_resumes_or_starts_over() {
     let over = page.start_over.unwrap();
     assert_eq!((over.label.as_str(), over.start), ("Start Over", 0));
     assert_eq!(page.files[0].details, "2160p · 2.0 GB · 2:05:00");
+    assert_eq!(page.files[0].id, "m1");
 }
 
 #[test]
@@ -559,9 +574,20 @@ fn a_title_page_gives_its_cast_by_rank_with_their_roles() {
             credit("lead", Some(1), vec![PersonType::Actor], &["Tyler"]),
         ]);
     }
-    let page = movie_page(film, &[], Vec::new(), NOW);
+    // Tagged on its files: one credited already, two others.
+    let tagged = |id: &str, name: &str| Person {
+        id: id.into(),
+        name: name.into(),
+        ..Default::default()
+    };
+    let tagged = [
+        tagged("zoe", "zoe"),
+        tagged("lead", "lead"),
+        tagged("amy", "Amy"),
+    ];
+    let page = movie_page(film, &[], Vec::new(), &tagged, NOW);
     let cast: Vec<(&str, Option<&str>)> = (page.cast.iter())
-        .map(|member| (member.person.id.as_str(), member.role.as_deref()))
+        .map(|member| (member.id.as_str(), member.role.as_deref()))
         .collect();
     assert_eq!(
         cast,
@@ -569,6 +595,8 @@ fn a_title_page_gives_its_cast_by_rank_with_their_roles() {
             ("lead", Some("Actor · as Tyler")),
             ("second", Some("Actor · as Marla")),
             ("crew", Some("Director")),
+            ("amy", None),
+            ("zoe", None),
         ]
     );
 
