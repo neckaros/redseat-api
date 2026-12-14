@@ -659,6 +659,35 @@ mod best {
         until("searched", async || !sources.view().searching).await;
     }
 
+    #[tokio::test]
+    async fn a_play_stopped_before_its_answer_is_not_left_opening() {
+        let setup = Setup::new(|_, _| None).await;
+        setup.finds(vec![request("Film.1080p.mkv")]);
+        let sources = setup.sources(film());
+        searched(&sources).await;
+        let key = sources.view().groups[0].results[0].key.clone();
+        let action = |sources: &Sources| sources.view().result(&key).unwrap().action.clone();
+
+        let opening = SourceAction::Working("Opening…".into());
+        sources.set_action(&key, opening.clone());
+        drop(super::super::Opening(
+            &sources.shared,
+            &key,
+            opening.clone(),
+        ));
+        assert_eq!(
+            action(&sources),
+            SourceAction::Idle,
+            "stopped while opening"
+        );
+
+        // Answered before it stopped: its answer stays.
+        let _opening = super::super::Opening(&sources.shared, &key, opening);
+        sources.set_action(&key, SourceAction::AddToWatch);
+        drop(_opening);
+        assert_eq!(action(&sources), SourceAction::AddToWatch);
+    }
+
     async fn ended(sources: &Sources) -> BestRun {
         until("the run ended", async || {
             let best = sources.view().best_run;

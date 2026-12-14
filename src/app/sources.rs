@@ -1001,7 +1001,10 @@ impl Sources {
         if let Some(file) = file {
             request.selected_file = Some(file.to_owned());
         }
-        self.set_action(key, SourceAction::Working("Opening…".into()));
+        let opening = SourceAction::Working("Opening…".into());
+        self.set_action(key, opening.clone());
+        // Stopped before its answer (the app gave up): not left at "Opening…".
+        let _opening = Opening(&self.shared, key, opening);
         let api = self.api();
         let outcome = async { resolve_playable(request, &api?, &self.shared.target).await }.await;
         match outcome {
@@ -1260,6 +1263,27 @@ fn not_connected() -> Error {
     Error::Network {
         message: "Connect to the server to search for sources.".to_owned(),
         path: None,
+    }
+}
+
+/// Puts result `.1` back to [`SourceAction::Idle`] when dropped while its action is
+/// still `.2`, the one a play set: a play stopped before its answer.
+struct Opening<'a>(&'a Shared, &'a str, SourceAction);
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        {
+            let mut state = lock(&self.0.state);
+            let results = (state.view.groups.iter_mut()).flat_map(|g| g.results.iter_mut());
+            let Some(result) = results.into_iter().find(|r| r.key == self.1) else {
+                return;
+            };
+            if result.action != self.2 {
+                return;
+            }
+            result.action = SourceAction::Idle;
+        }
+        self.0.tell();
     }
 }
 
