@@ -5,8 +5,9 @@
 //! [`Sources`] runs a search ([`Sources::new`]) and holds what it found, grouped by
 //! source in the order they answer, each result with its name, size and quality
 //! (`"4K Dolby Vision · Dolby Atmos"`, badges), the best one to try first
-//! ([`SourcesView::best`], the gallery's ranking: video quality, then audio, cached
-//! sources, channels, size), and more results of a source on demand
+//! ([`SourcesView::best`], the gallery's ranking: video quality, then audio, in the
+//! viewer's order with the classes turned off left out ([`Sources::set_quality`]),
+//! then cached sources, channels, size), and more results of a source on demand
 //! ([`Sources::more`]). A result plays at once without being kept
 //! ([`Sources::play`]), or is added to the library: the server downloads it, or
 //! prepares it in the background first ([`Sources::add`]). A source holding several
@@ -162,15 +163,9 @@ impl VideoTier {
             VideoTier::Unknown => "Unknown resolution",
         }
     }
-
-    fn rank(self) -> usize {
-        (Self::DEFAULT_ORDER.iter())
-            .position(|tier| *tier == self)
-            .unwrap_or(usize::MAX)
-    }
 }
 
-/// An audio format class, best first.
+/// An audio format class, best first in the default order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum AudioTier {
@@ -186,6 +181,19 @@ pub enum AudioTier {
 }
 
 impl AudioTier {
+    /// The default order: Dolby Atmos first.
+    pub const DEFAULT_ORDER: [AudioTier; 9] = [
+        AudioTier::Atmos,
+        AudioTier::DtsX,
+        AudioTier::TrueHd,
+        AudioTier::DtsHd,
+        AudioTier::Dts,
+        AudioTier::DolbyDigitalPlus,
+        AudioTier::DolbyDigital,
+        AudioTier::Aac,
+        AudioTier::Other,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             AudioTier::Atmos => "Dolby Atmos",
@@ -214,6 +222,99 @@ impl AudioTier {
             AudioTier::Other => return None,
         })
     }
+}
+
+/// A video class in the viewer's order, turned on or off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct VideoChoice {
+    pub tier: VideoTier,
+    pub enabled: bool,
+}
+
+/// An audio class in the viewer's order, turned on or off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct AudioChoice {
+    pub tier: AudioTier,
+    pub enabled: bool,
+}
+
+/// The viewer's order of quality classes, each turned on or off (the TV app's
+/// Settings › Source quality): what [`SourcesView::best`], [`SourcesView::ranked`],
+/// Play Best and Add Best follow ([`Sources::set_quality`]).
+///
+/// The best results come first by their video class, then by the audio class they
+/// have that comes first. A result whose video class is off, or whose every audio
+/// class is off, is left out of the ranking (Play Best and Add Best skip it); the
+/// search's groups still show it. A class listed twice counts where it comes first;
+/// a class not listed comes after those listed, in the default order, turned on.
+/// The default ([`VideoTier::DEFAULT_ORDER`], [`AudioTier::DEFAULT_ORDER`], every
+/// class on) is the gallery's default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct QualityOrder {
+    /// The video classes, best first.
+    pub video: Vec<VideoChoice>,
+    /// The audio classes, best first.
+    pub audio: Vec<AudioChoice>,
+}
+
+impl Default for QualityOrder {
+    fn default() -> Self {
+        QualityOrder {
+            video: (VideoTier::DEFAULT_ORDER.iter())
+                .map(|&tier| VideoChoice {
+                    tier,
+                    enabled: true,
+                })
+                .collect(),
+            audio: (AudioTier::DEFAULT_ORDER.iter())
+                .map(|&tier| AudioChoice {
+                    tier,
+                    enabled: true,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl QualityOrder {
+    /// A video class's place, from 0: `None` when it is turned off.
+    pub fn video_rank(&self, tier: VideoTier) -> Option<usize> {
+        let listed = self.video.iter().map(|c| (c.tier, c.enabled));
+        place(listed, &VideoTier::DEFAULT_ORDER, tier)
+    }
+
+    /// An audio class's place, from 0: `None` when it is turned off.
+    pub fn audio_rank(&self, tier: AudioTier) -> Option<usize> {
+        let listed = self.audio.iter().map(|c| (c.tier, c.enabled));
+        place(listed, &AudioTier::DEFAULT_ORDER, tier)
+    }
+
+    /// Whether a result is ranked: not a pack, and its video class and one of its
+    /// audio classes are on.
+    pub fn ranks(&self, result: &SourceResult) -> bool {
+        !result.pack && rank_key(result, self).is_some()
+    }
+}
+
+/// `tier`'s place among the `listed` classes (each with whether it is on), or after
+/// them in the `defaults`' order when not listed: `None` when turned off.
+fn place<T: Copy + PartialEq>(
+    listed: impl Iterator<Item = (T, bool)>,
+    defaults: &[T],
+    tier: T,
+) -> Option<usize> {
+    let mut count = 0;
+    for (listed, enabled) in listed {
+        if listed == tier {
+            return enabled.then_some(count);
+        }
+        count += 1;
+    }
+    let default = defaults.iter().position(|t| *t == tier);
+    Some(count + default.unwrap_or(defaults.len()))
 }
 
 /// What a result offers now.
@@ -265,8 +366,11 @@ pub struct SourceResult {
     pub badges: Vec<String>,
     /// Its video class (the ranking's first rule).
     pub video: VideoTier,
-    /// Its best audio class.
+    /// Its best audio class (in the default order).
     pub audio: AudioTier,
+    /// Every audio class it has, best first in the default order; `[Other]` when
+    /// none is known. The ranking uses the one the viewer puts first.
+    pub audio_tiers: Vec<AudioTier>,
     /// Audio channels: 8 (7.1), 6 (5.1), else 0.
     pub channels: u32,
     /// Its size in bytes, when known: a pack's files together.
@@ -461,6 +565,9 @@ pub struct SourcesView {
     /// What Play Best or Add Best says now ([`BestRun::message`]), as
     /// [`Sources::view`] reads it.
     pub best_message: Option<String>,
+    /// The viewer's order of quality classes that `best`, [`Self::ranked`], Play
+    /// Best and Add Best follow ([`Sources::set_quality`]).
+    pub quality: QualityOrder,
 }
 
 impl SourcesView {
@@ -471,14 +578,15 @@ impl SourcesView {
             .find(|result| result.key == key)
     }
 
-    /// The results, best first ([`VideoTier::DEFAULT_ORDER`], then audio, cached,
-    /// channels and size), packs left out.
+    /// The results, best first by [`Self::quality`] (video class, then audio class),
+    /// then cached, channels and size. Packs and results in a class turned off are
+    /// left out.
     pub fn ranked(&self) -> Vec<&SourceResult> {
         let mut seen = std::collections::HashSet::new();
         let mut ranked: Vec<(&SourceResult, RankKey)> = (self.groups.iter())
             .flat_map(|group| group.results.iter())
             .filter(|result| !result.pack && seen.insert(result.key.clone()))
-            .map(|result| (result, rank_key(result)))
+            .filter_map(|result| Some((result, rank_key(result, &self.quality)?)))
             .collect();
         ranked.sort_by_key(|(_, key)| *key);
         ranked.into_iter().map(|(result, _)| result).collect()
@@ -799,6 +907,19 @@ impl Sources {
         self.shared.view()
     }
 
+    /// Sets the viewer's order of quality classes ([`QualityOrder::default`] until
+    /// set): `best`, `ranked`, and Play Best and Add Best follow it from now on (a
+    /// run already trying keeps the order it started with). The search goes on.
+    pub fn set_quality(&self, quality: QualityOrder) {
+        {
+            let mut state = lock(&self.shared.state);
+            let view = &mut state.view;
+            view.quality = quality;
+            view.best = view.ranked().first().map(|result| result.key.clone());
+        }
+        self.shared.tell();
+    }
+
     /// Searches again from scratch. A best run under way stops.
     pub fn search_again(&self) {
         let generation = {
@@ -811,6 +932,7 @@ impl Sources {
             state.found = Found::default();
             state.view = SourcesView {
                 searching: true,
+                quality: std::mem::take(&mut state.view.quality),
                 ..Default::default()
             };
             state.view.summary = summary(&state.view);
@@ -1179,10 +1301,14 @@ impl Sources {
         // The future dropped before the end (the app left): the run stops showing.
         let _unfinished = Unfinished(&self.shared, run);
         let weak = Arc::downgrade(&self.shared);
-        let (ranked, count) = search_over(&weak, &self.shared.best_signal, run).await?;
+        let Tries {
+            ranked,
+            count,
+            left_out,
+        } = search_over(&weak, &self.shared.best_signal, run).await?;
         if ranked.is_empty() {
-            self.shared
-                .set_best(run, nothing(BestAction::Play, count, 0, None));
+            let nothing = nothing(BestAction::Play, count, left_out, 0, None);
+            self.shared.set_best(run, nothing);
             return None;
         }
         let total = ranked.len();
@@ -1200,8 +1326,8 @@ impl Sources {
                 return self.shared.set_best(run, BestRun::Idle).then_some(stream);
             }
         }
-        self.shared
-            .set_best(run, nothing(BestAction::Play, count, total, None));
+        let nothing = nothing(BestAction::Play, count, left_out, total, None);
+        self.shared.set_best(run, nothing);
         None
     }
 
@@ -1308,14 +1434,19 @@ impl Drop for Unfinished<'_> {
     }
 }
 
-/// Waits until the search is over, then gives the results to try (ranked, each with
-/// what it was found as) and how many results there are. `None` once run `run` is
-/// cancelled or replaced.
-async fn search_over(
-    shared: &Weak<Shared>,
-    signal: &Notify,
-    run: u64,
-) -> Option<(Vec<(SourceResult, RsRequest)>, usize)> {
+/// What a best run may try, once the search is over.
+struct Tries {
+    /// The results to try, ranked, each with what it was found as.
+    ranked: Vec<(SourceResult, RsRequest)>,
+    /// How many results the search found.
+    count: usize,
+    /// Results were left out because their class is turned off.
+    left_out: bool,
+}
+
+/// Waits until the search is over, then gives what a best run may try. `None` once
+/// run `run` is cancelled or replaced.
+async fn search_over(shared: &Weak<Shared>, signal: &Notify, run: u64) -> Option<Tries> {
     loop {
         // Made before looking: it hears the search end even if it ends meanwhile.
         let told = signal.notified();
@@ -1327,25 +1458,42 @@ async fn search_over(
             }
             if !state.view.searching {
                 let view = &state.view;
-                let count = view.groups.iter().map(|g| g.results.len()).sum();
+                let results = view.groups.iter().flat_map(|g| g.results.iter());
+                let count = results.clone().count();
+                let left_out = results
+                    .filter(|result| !result.pack)
+                    .any(|result| !view.quality.ranks(result));
                 let ranked = (view.ranked().into_iter())
                     .filter_map(|result| {
                         let download = state.found.downloads.get(&result.key)?;
                         Some((result.clone(), download.requests.first()?.clone()))
                     })
                     .collect();
-                return Some((ranked, count));
+                return Some(Tries {
+                    ranked,
+                    count,
+                    left_out,
+                });
             }
         }
         told.await;
     }
 }
 
-/// Why a best run found nothing: no result, none to try (packs only), or none of
-/// the `tried` that streamed or was added.
-fn nothing(action: BestAction, count: usize, tried: usize, last_error: Option<String>) -> BestRun {
+/// Why a best run found nothing: no result, none to try (in a class turned off when
+/// results were `left_out`, else packs only), or none of the `tried` that streamed
+/// or was added.
+fn nothing(
+    action: BestAction,
+    count: usize,
+    left_out: bool,
+    tried: usize,
+    last_error: Option<String>,
+) -> BestRun {
     let message = if count == 0 {
         "No sources found.".to_owned()
+    } else if tried == 0 && left_out {
+        format!("None of the {count} sources match your quality settings.")
     } else if tried == 0 {
         format!("None of the {count} sources can be tried.")
     } else {
@@ -1375,7 +1523,12 @@ fn is_current(shared: &Weak<Shared>, run: u64) -> bool {
 
 /// Add Best's run (see [`Sources::add_best`]).
 async fn add_best(shared: Weak<Shared>, signal: Arc<Notify>, run: u64, target: SourceTarget) {
-    let Some((ranked, count)) = search_over(&shared, &signal, run).await else {
+    let Some(Tries {
+        ranked,
+        count,
+        left_out,
+    }) = search_over(&shared, &signal, run).await
+    else {
         return;
     };
     let total = ranked.len();
@@ -1445,7 +1598,7 @@ async fn add_best(shared: Weak<Shared>, signal: Arc<Notify>, run: u64, target: S
     set_best(
         &shared,
         run,
-        nothing(BestAction::Add, count, total, last_error),
+        nothing(BestAction::Add, count, left_out, total, last_error),
     );
 }
 
@@ -1556,7 +1709,8 @@ fn source_result(download: &RsGroupDownload) -> Option<(SourceResult, Vec<Previe
         display_name(request)
     };
     let video = video_tier(request);
-    let audio = audio_tiers(request)[0];
+    let audio_tiers = audio_tiers(request);
+    let audio = audio_tiers[0];
     let channels = channels(request);
     let mut quality = Vec::new();
     if video != VideoTier::Unknown {
@@ -1630,6 +1784,7 @@ fn source_result(download: &RsGroupDownload) -> Option<(SourceResult, Vec<Previe
         badges,
         video,
         audio,
+        audio_tiers,
         channels,
         size,
         pack_files,
@@ -1872,23 +2027,30 @@ fn channels(request: &RsRequest) -> u32 {
     }
 }
 
-/// Ranks: video class, audio class, cached first, more channels, larger.
+/// Ranks: video class, audio class (their places in the viewer's order), cached
+/// first, more channels, larger.
 type RankKey = (
     usize,
-    AudioTier,
+    usize,
     bool,
     std::cmp::Reverse<u32>,
     std::cmp::Reverse<u64>,
 );
 
-fn rank_key(result: &SourceResult) -> RankKey {
-    (
-        result.video.rank(),
-        result.audio,
+/// A result's rank by `quality`: `None` when its video class, or every audio class
+/// it has, is turned off.
+fn rank_key(result: &SourceResult, quality: &QualityOrder) -> Option<RankKey> {
+    let video = quality.video_rank(result.video)?;
+    let audio = (result.audio_tiers.iter())
+        .filter_map(|tier| quality.audio_rank(*tier))
+        .min()?;
+    Some((
+        video,
+        audio,
         !result.instant,
         std::cmp::Reverse(result.channels),
         std::cmp::Reverse(result.size.unwrap_or(0)),
-    )
+    ))
 }
 
 // --- Files of a source

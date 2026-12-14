@@ -6,9 +6,9 @@ use rs_plugin_common_interfaces::request::{RsGroupDownload, RsRequest, RsRequest
 use rs_plugin_common_interfaces::video::{RsAudio, RsResolution};
 
 use super::{
-    AudioTier, Found, PreviewKind, SourceAction, SourcesView, VideoTier, apply as apply_found,
-    audio_tiers, best_file, display_name, file_episode, pack_for, preview_kind, sort_files,
-    source_label, video_tier,
+    AudioChoice, AudioTier, Found, PreviewKind, QualityOrder, SourceAction, SourcesView,
+    VideoChoice, VideoTier, apply as apply_found, audio_tiers, best_file, display_name,
+    file_episode, pack_for, preview_kind, sort_files, source_label, video_tier,
 };
 use crate::app::sources::SourceTarget;
 
@@ -148,6 +148,148 @@ fn ranks_by_video_then_audio_then_cached_channels_and_size() {
     assert_eq!(cached.details, "1 bytes");
     assert_eq!(view.groups[0].name, "Jackett Lookup");
     assert_eq!(view.summary, "7 results from 1 source");
+}
+
+/// A quality order of these classes, in order, each on or off.
+fn order(video: &[(VideoTier, bool)], audio: &[(AudioTier, bool)]) -> QualityOrder {
+    QualityOrder {
+        video: (video.iter())
+            .map(|&(tier, enabled)| VideoChoice { tier, enabled })
+            .collect(),
+        audio: (audio.iter())
+            .map(|&(tier, enabled)| AudioChoice { tier, enabled })
+            .collect(),
+    }
+}
+
+#[test]
+fn the_default_quality_order_is_the_gallery_s_every_class_on() {
+    let default = QualityOrder::default();
+    assert_eq!(SourcesView::default().quality, default);
+    let video: Vec<_> = default.video.iter().map(|c| (c.tier, c.enabled)).collect();
+    let expected: Vec<_> = VideoTier::DEFAULT_ORDER.map(|t| (t, true)).into();
+    assert_eq!(video, expected);
+    assert_eq!(
+        default.video[4].tier,
+        VideoTier::Remux4k,
+        "disc copies after 1080p"
+    );
+    let audio: Vec<_> = default.audio.iter().map(|c| c.tier).collect();
+    let mut by_enum = audio.clone();
+    by_enum.sort();
+    assert_eq!(audio, by_enum, "the audio classes in their own order");
+    assert!(default.audio.iter().all(|c| c.enabled));
+    // Today's order, spelled out, ranks as the default.
+    let spelled = order(
+        &VideoTier::DEFAULT_ORDER.map(|t| (t, true)),
+        &AudioTier::DEFAULT_ORDER.map(|t| (t, true)),
+    );
+    assert_eq!(spelled, default);
+}
+
+#[test]
+fn a_custom_quality_order_ranks_by_the_viewers_classes() {
+    use AudioTier::*;
+    use VideoTier::*;
+    let found = || {
+        event(
+            "a",
+            vec![
+                request("Show.2160p.DV.WEB.TrueHD.Atmos.mkv"),
+                request("Show.1080p.WEB.DDP5.1.mkv"),
+                request("Show.720p.WEB.DTS.mkv"),
+                request("Show.720p.WEB.AAC.mkv"),
+            ],
+            None,
+        )
+    };
+    let names = |view: &SourcesView| -> Vec<String> {
+        (view.ranked().iter()).map(|r| r.name.clone()).collect()
+    };
+    let mut view = SourcesView::default();
+    apply(&mut view, found());
+    assert_eq!(
+        names(&view),
+        [
+            "Show.2160p.DV.WEB.TrueHD.Atmos.mkv",
+            "Show.1080p.WEB.DDP5.1.mkv",
+            "Show.720p.WEB.DTS.mkv",
+            "Show.720p.WEB.AAC.mkv",
+        ],
+        "the default"
+    );
+
+    // 720p first, then 1080p; the classes not listed after them, in the default
+    // order. AAC first; Atmos off, but the DV source also has TrueHD. A class listed
+    // twice counts where it comes first.
+    let mut view = SourcesView {
+        quality: order(
+            &[(Hd720p, true), (Fhd1080p, true), (Hd720p, false)],
+            &[(Aac, true), (TrueHd, true), (Atmos, false)],
+        ),
+        ..Default::default()
+    };
+    apply(&mut view, found());
+    assert_eq!(
+        names(&view),
+        [
+            "Show.720p.WEB.AAC.mkv",
+            "Show.720p.WEB.DTS.mkv",
+            "Show.1080p.WEB.DDP5.1.mkv",
+            "Show.2160p.DV.WEB.TrueHD.Atmos.mkv",
+        ]
+    );
+    let best = view.result(view.best.as_deref().unwrap()).unwrap();
+    assert_eq!(best.name, "Show.720p.WEB.AAC.mkv");
+    assert_eq!(best.audio_tiers, [Aac]);
+    let dv = view.ranked()[3];
+    assert_eq!(dv.audio_tiers, [Atmos, TrueHd]);
+    assert_eq!(dv.audio, Atmos, "its best audio in the default order");
+}
+
+#[test]
+fn a_class_turned_off_is_left_out_of_the_ranking_not_of_the_groups() {
+    use AudioTier::*;
+    use VideoTier::*;
+    let mut view = SourcesView {
+        quality: order(
+            &[(DolbyVision4k, false)],
+            &[(Atmos, false), (TrueHd, false)],
+        ),
+        ..Default::default()
+    };
+    apply(
+        &mut view,
+        event(
+            "a",
+            vec![
+                request("Show.2160p.DV.WEB.DDP5.1.mkv"),
+                // Every audio class it has is off.
+                request("Show.2160p.HDR.TrueHD.Atmos.mkv"),
+                request("Show.1080p.WEB.TrueHD.DTS.mkv"),
+                request("Show.720p.WEB.mkv"),
+            ],
+            None,
+        ),
+    );
+    let ranked: Vec<&str> = view.ranked().iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(
+        ranked,
+        ["Show.1080p.WEB.TrueHD.DTS.mkv", "Show.720p.WEB.mkv"]
+    );
+    assert_eq!(view.groups[0].results.len(), 4, "the groups show them all");
+    assert_eq!(
+        view.result(view.best.as_deref().unwrap()).unwrap().name,
+        "Show.1080p.WEB.TrueHD.DTS.mkv"
+    );
+    let off = &view.groups[0].results[0];
+    assert!(!view.quality.ranks(off));
+    assert_eq!(view.quality.video_rank(DolbyVision4k), None);
+    assert_eq!(
+        view.quality.video_rank(Hdr4k),
+        Some(2),
+        "not listed: after the one listed, at its default place"
+    );
 }
 
 #[test]
@@ -570,7 +712,9 @@ mod best {
     use super::{event, file, request};
     use crate::app::ServerCopy;
     use crate::app::sources::SourceTarget;
-    use crate::app::sources::{BestAction, BestRun, SourceAction, SourcePlay, Sources};
+    use crate::app::sources::{
+        AudioTier, BestAction, BestRun, QualityOrder, SourceAction, SourcePlay, Sources, VideoTier,
+    };
     use crate::app::uploads::UploadStatus;
     use crate::mirror::MirrorOptions;
     use crate::mirror::tests::{FakeServer, TempDir, sample_library, server_api, until};
@@ -865,6 +1009,128 @@ mod best {
         sources.search_again();
         assert_eq!(sources.play_best().await, None);
         assert_eq!(sources.view().best_run, nothing("No sources found."));
+    }
+
+    #[tokio::test]
+    async fn play_best_follows_the_viewers_quality_order() {
+        let setup = Setup::new(|request, _| {
+            request
+                .path
+                .ends_with("/plugins/requests/process")
+                .then(|| failed(request))?
+        })
+        .await;
+        setup.finds(vec![
+            request("A.2160p.DV.mkv"),
+            request("B.1080p.mkv"),
+            request("C.720p.mkv"),
+        ]);
+        let sources = setup.sources(film());
+        // 720p first, 4K Dolby Vision off.
+        sources.set_quality(super::order(
+            &[(VideoTier::Hd720p, true), (VideoTier::DolbyVision4k, false)],
+            &[],
+        ));
+        searched(&sources).await;
+        let view = sources.view();
+        assert_eq!(
+            view.result(view.best.as_deref().unwrap()).unwrap().name,
+            "C.720p.mkv"
+        );
+        assert_eq!(sources.play_best().await, None);
+        assert_eq!(setup.sent("/process"), ["C.720p.mkv", "B.1080p.mkv"]);
+        assert_eq!(
+            sources.view().best_run,
+            BestRun::Nothing {
+                action: BestAction::Play,
+                message:
+                    "None of the 2 sources could be streamed. Add one to your library instead."
+                        .into(),
+            }
+        );
+
+        // Changed while the screen is open: the best follows at once, and the order
+        // stays for the next search.
+        sources.set_quality(QualityOrder::default());
+        let view = sources.view();
+        assert_eq!(
+            view.result(view.best.as_deref().unwrap()).unwrap().name,
+            "A.2160p.DV.mkv"
+        );
+        sources.set_quality(super::order(&[(VideoTier::Fhd1080p, true)], &[]));
+        sources.search_again();
+        searched(&sources).await;
+        let view = sources.view();
+        assert_eq!(
+            view.result(view.best.as_deref().unwrap()).unwrap().name,
+            "B.1080p.mkv"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_best_skips_a_class_turned_off_and_says_when_every_result_is() {
+        let setup = Setup::new(|request, mut sent| {
+            let path = request.path.as_str();
+            if path.ends_with("/plugins/requests/permanent") {
+                sent.permanent = true;
+                sent.status = RsRequestStatus::FinalPublic;
+                return Some(Ok(serde_json::to_value(sent).unwrap()));
+            }
+            if path == "/libraries/photos/movies/film/search" {
+                return Some(Ok(serde_json::to_value(Media::default()).unwrap()));
+            }
+            None
+        })
+        .await;
+        let mut found = event(
+            "indexer",
+            vec![request("A.2160p.mkv"), request("B.1080p.Atmos.mkv")],
+            None,
+        );
+        found.downloads.push(pack(&["P.720p.mkv", "Q.720p.mkv"]));
+        setup.finds_events(vec![found]);
+        let sources = setup.sources(film());
+        sources.set_quality(super::order(&[(VideoTier::Uhd4k, false)], &[]));
+        sources.add_best();
+        let BestRun::Added { key, .. } = ended(&sources).await else {
+            panic!("not added: {:?}", sources.view().best_run);
+        };
+        assert_eq!(
+            sources.view().result(&key).unwrap().name,
+            "B.1080p.Atmos.mkv"
+        );
+        assert_eq!(setup.sent("/permanent"), ["B.1080p.Atmos.mkv"]);
+
+        // Every result in a class turned off (the pack aside): the TV's words, the
+        // pack counted as the TV counts it.
+        sources.set_quality(super::order(
+            &[(VideoTier::Uhd4k, false)],
+            &[(AudioTier::Atmos, false)],
+        ));
+        sources.add_best();
+        let message = "None of the 3 sources match your quality settings.";
+        assert_eq!(
+            ended(&sources).await,
+            BestRun::Nothing {
+                action: BestAction::Add,
+                message: message.into(),
+            }
+        );
+        assert_eq!(sources.view().best_message.as_deref(), Some(message));
+        assert_eq!(sources.view().best, None);
+        assert_eq!(sources.play_best().await, None);
+        assert_eq!(
+            sources.view().best_run,
+            BestRun::Nothing {
+                action: BestAction::Play,
+                message: message.into(),
+            }
+        );
+        assert_eq!(
+            setup.sent("/permanent"),
+            ["B.1080p.Atmos.mkv"],
+            "nothing tried"
+        );
     }
 
     #[tokio::test]
@@ -1186,6 +1452,9 @@ mod best {
         let upload = view.result(&key).unwrap().upload.clone().unwrap();
         assert_eq!(upload.status, UploadStatus::Downloading);
         assert_eq!(upload.progress(), Some(0.4));
+        // As fields, for an app built with UniFFI.
+        assert_eq!(upload.progress, Some(0.4));
+        assert_eq!(upload.status_text, "Downloading · 40 bytes of 100 bytes");
         assert_eq!(upload.filename, "B.1080p.mkv", "the result's name");
         let others = (view.groups.iter()).flat_map(|g| &g.results);
         assert_eq!(others.filter(|r| r.upload.is_some()).count(), 1);
@@ -1331,6 +1600,52 @@ mod best {
                 std::future::pending::<()>().await;
                 Ok(())
             }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_app_sets_the_quality_order_while_the_screen_is_open() {
+            use crate::app::sources::{BestAction, BestRun, VideoTier};
+
+            let setup = Setup::new(|_, _| None).await;
+            setup.finds(vec![request("A.2160p.mkv"), request("B.1080p.mkv")]);
+            let heard = Arc::new(Heard::default());
+            let listener: Arc<dyn SourcesListener> = heard.clone();
+            let handle = SourcesHandle::new(setup.copy.clone(), "photos", film(), listener);
+            until("searched", async || !handle.view().searching).await;
+            let quality = super::super::order(&[(VideoTier::Uhd4k, false)], &[]);
+            from_the_app({
+                let handle = Arc::clone(&handle);
+                let quality = quality.clone();
+                move || handle.set_quality(quality)
+            })
+            .await;
+            until("told the best", async || {
+                heard.last().is_some_and(|view| view.quality == quality)
+            })
+            .await;
+            let view = heard.last().unwrap();
+            assert_eq!(
+                view.result(view.best.as_deref().unwrap()).unwrap().name,
+                "B.1080p.mkv"
+            );
+
+            handle.set_quality(super::super::order(
+                &[(VideoTier::Uhd4k, false), (VideoTier::Fhd1080p, false)],
+                &[],
+            ));
+            let played = from_the_app({
+                let handle = Arc::clone(&handle);
+                move || block_on(handle.play_best())
+            })
+            .await;
+            assert_eq!(played, Ok(None));
+            assert_eq!(
+                handle.view().best_run,
+                BestRun::Nothing {
+                    action: BestAction::Play,
+                    message: "None of the 2 sources match your quality settings.".into(),
+                }
+            );
         }
 
         #[tokio::test(flavor = "multi_thread")]
