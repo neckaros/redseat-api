@@ -6,6 +6,7 @@
 
 use crate::types::external_images::ImageType;
 use crate::types::image::ImageSize;
+use rs_plugin_common_interfaces::RsFileType;
 
 /// Which image of an item: a poster (a person's portrait), a background, a still...
 #[uniffi::remote(Enum)]
@@ -27,4 +28,16 @@ pub enum ImageSize {
     Small,
     Large,
     Custom(u32),
+}
+
+/// What a file found online is: a photo, a video, an album of several (a post)...
+#[uniffi::remote(Enum)]
+pub enum RsFileType {
+    Directory,
+    Photo,
+    Video,
+    Archive,
+    Album,
+    Book,
+    Other,
 }

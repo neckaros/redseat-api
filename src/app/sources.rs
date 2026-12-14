@@ -26,26 +26,46 @@
 //! post (its picture, [`Sources::thumb`], its day and caption), and a post of several
 //! files (a carousel) adds them all, or the one chosen.
 //!
+//! A result added as one file follows the server's download of it
+//! ([`SourceResult::upload`], from the server's `upload_progress` events), and once
+//! added names the library's media it became ([`SourceResult::media`]): Play Now.
+//!
 //! The app reads [`Sources::view`] and reads it again when the listener is called.
 //! The rules, wording and tiers are the gallery's (`packages/core/src/utils/
 //! source-ranking.ts` and `source-selection.ts`).
+//!
+//! The view holds what apps show, never the requests the server found: those stay
+//! in [`Sources`], by the result's key or the preview's id. So, with feature
+//! `uniffi`, the view crosses UniFFI as it is, and an app built with UniFFI drives a
+//! search through [`SourcesHandle`] (native targets).
 
+#[cfg(all(feature = "uniffi", not(target_arch = "wasm32")))]
+mod handle;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use futures_util::StreamExt as _;
 use tokio::sync::Notify;
+use tokio::sync::broadcast::error::RecvError;
+
+#[cfg(all(feature = "uniffi", not(target_arch = "wasm32")))]
+pub use handle::{SourcesError, SourcesHandle, SourcesListener};
 
 use super::ServerCopy;
 use super::catalog::Playable;
 use super::text;
+use super::uploads::Upload;
 use crate::error::{Error, Result};
 use crate::library::LibraryApi;
+use crate::mirror::MirrorEvent;
 use crate::mirror::runtime::{Task, spawn};
 use crate::types::library::{LibraryType, ServerLibraryForRead};
-use crate::types::media::{FileEpisode, Media, MediaForUpdate, MediaItemReference};
+use crate::types::media::{
+    FileEpisode, Media, MediaForUpdate, MediaItemReference, UploadProgressMessage,
+};
 use rs_plugin_common_interfaces::RsFileType;
 use rs_plugin_common_interfaces::lookup::{RsLookupMatchType, SseLookupSearchEvent};
 use rs_plugin_common_interfaces::request::{
@@ -54,6 +74,7 @@ use rs_plugin_common_interfaces::request::{
 
 /// What a search of sources finds files for.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum SourceTarget {
     Movie(String),
     Episode {
@@ -101,6 +122,7 @@ pub fn person_media(library: &ServerLibraryForRead) -> bool {
 
 /// A video's quality class, best first in the default order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum VideoTier {
     DolbyVision4k,
     Hdr4k,
@@ -150,6 +172,7 @@ impl VideoTier {
 
 /// An audio format class, best first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum AudioTier {
     Atmos,
     DtsX,
@@ -195,6 +218,7 @@ impl AudioTier {
 
 /// What a result offers now.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum SourceAction {
     /// Play and Add to Library.
     Idle,
@@ -213,6 +237,7 @@ pub enum SourceAction {
 
 /// A file of a source holding several.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct SourceFile {
     pub name: String,
     /// "1.4 GB · 1080p"
@@ -221,8 +246,10 @@ pub struct SourceFile {
     pub matches: bool,
 }
 
-/// A result of a source: one file, or a pack of several added at once.
+/// A result of a source: one file, or a pack of several added at once. What it was
+/// found as (its request) stays in [`Sources`], by `key`.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct SourceResult {
     /// Unique in the search: its URL and chosen file.
     pub key: String,
@@ -231,8 +258,25 @@ pub struct SourceResult {
     pub details: String,
     /// "4K Dolby Vision · Dolby Atmos", without the unknown parts.
     pub quality: String,
+    /// Its heading: the quality with its channels, "1080p · Dolby Digital Plus · 5.1";
+    /// "Unknown quality" when nothing is known.
+    pub label: String,
     /// "4K", "Dolby Vision", "Remux", "Atmos", "7.1"...
     pub badges: Vec<String>,
+    /// Its video class (the ranking's first rule).
+    pub video: VideoTier,
+    /// Its best audio class.
+    pub audio: AudioTier,
+    /// Audio channels: 8 (7.1), 6 (5.1), else 0.
+    pub channels: u32,
+    /// Its size in bytes, when known: a pack's files together.
+    pub size: Option<u64>,
+    /// A pack's files, by name: what Add adds. Empty for one file.
+    pub pack_files: Vec<String>,
+    /// What the viewer can show of it, in order: the pictures and videos of a pack
+    /// (a book's pages, a gallery), or the result itself. Nothing for a book's file,
+    /// an archive, or a source of several files to choose from.
+    pub previews: Vec<SourcePreview>,
     /// Cached by the service: it plays or adds at once.
     pub instant: bool,
     /// Found by the title's ids, not only its name.
@@ -248,12 +292,16 @@ pub struct SourceResult {
     /// It has a small picture: [`Sources::thumb`].
     pub thumb: bool,
     pub action: SourceAction,
-    download: RsGroupDownload,
-    request: RsRequest,
+    /// The server's download of it, once added as one file: its progress, from the
+    /// server's events.
+    pub upload: Option<Upload>,
+    /// The library's media it became, once added and the server answered: Play Now.
+    pub media: Option<String>,
 }
 
 /// What the viewer can show of a source found online ([`SourceResult::previews`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum PreviewKind {
     Image,
     Video,
@@ -261,27 +309,20 @@ pub enum PreviewKind {
 
 /// A file of a source the viewer can show before it is added: a picture (its bytes
 /// through the server, [`Sources::preview_image`]), or a video (streamed,
-/// [`Sources::preview_url`]).
+/// [`Sources::preview_url`]). What it loads stays in [`Sources`], by `id`.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct SourcePreview {
-    /// Its address: unique among the result's previews.
+    /// Unique in the search: its result's key and its address.
     pub id: String,
     pub name: String,
     pub kind: PreviewKind,
-    request: RsRequest,
 }
 
 impl SourceResult {
-    /// What the viewer can show of it, in order: the pictures and videos of a pack
-    /// (a book's pages, a gallery), or the result itself. Nothing for a book's file,
-    /// an archive, or a source of several files to choose from.
+    /// [`Self::previews`], as a function.
     pub fn previews(&self) -> Vec<SourcePreview> {
-        let requests: Vec<&RsRequest> = if self.pack {
-            self.download.requests.iter().collect()
-        } else {
-            vec![&self.request]
-        };
-        requests.into_iter().filter_map(source_preview).collect()
+        self.previews.clone()
     }
 
     /// An album: a post of several files, which its source lists once it is opened.
@@ -291,23 +332,26 @@ impl SourceResult {
     }
 }
 
-/// The previews of an album ([`SourceResult::album`]): one per picture or video among
-/// its files, in order. Its files are the ones its source listed, else the server
-/// resolves it once (`NeedFileSelection` and `files`, as any plugin answers a source
-/// of several files). Each file then loads through the server, chosen by
-/// `selected_file`.
-async fn album_previews(api: &LibraryApi, request: RsRequest) -> Result<Vec<SourcePreview>> {
+/// A preview and the request it loads.
+type Preview = (SourcePreview, RsRequest);
+
+/// The previews of an album ([`SourceResult::album`]) of the result `key`: one per
+/// picture or video among its files, in order. Its files are the ones its source
+/// listed, else the server resolves it once (`NeedFileSelection` and `files`, as any
+/// plugin answers a source of several files). Each file then loads through the
+/// server, chosen by `selected_file`.
+async fn album_previews(api: &LibraryApi, key: &str, request: RsRequest) -> Result<Vec<Preview>> {
     let files = match request.files.clone().filter(|files| !files.is_empty()) {
         Some(files) => files,
         None => (api.process_request(&request).await?.files).unwrap_or_default(),
     };
     Ok(files
         .into_iter()
-        .filter_map(|file| album_file(&request, file))
+        .filter_map(|file| album_file(key, &request, file))
         .collect())
 }
 
-fn album_file(album: &RsRequest, file: RsRequestFiles) -> Option<SourcePreview> {
+fn album_file(key: &str, album: &RsRequest, file: RsRequestFiles) -> Option<Preview> {
     let one = RsRequest {
         selected_file: Some(file.name.clone()),
         filename: Some(file.name.clone()),
@@ -323,27 +367,38 @@ fn album_file(album: &RsRequest, file: RsRequestFiles) -> Option<SourcePreview> 
         PreviewKind::Video => album.thumbnail_url.clone(),
         PreviewKind::Image => None,
     };
-    Some(SourcePreview {
-        id: format!("{}#{}", album.url, file.name),
+    let preview = SourcePreview {
+        id: format!("{key}\n{}#{}", album.url, file.name),
         name: file.name,
         kind,
-        request: RsRequest {
+    };
+    Some((
+        preview,
+        RsRequest {
             thumbnail_url,
             ..one
         },
-    })
+    ))
 }
 
-fn source_preview(request: &RsRequest) -> Option<SourcePreview> {
+/// What the viewer can show of a result found as `download` ([`SourceResult::previews`]).
+fn result_previews(key: &str, download: &RsGroupDownload, pack: bool) -> Vec<Preview> {
+    let count = if pack { download.requests.len() } else { 1 };
+    (download.requests.iter().take(count))
+        .filter_map(|request| source_preview(key, request))
+        .collect()
+}
+
+fn source_preview(key: &str, request: &RsRequest) -> Option<Preview> {
     if request.files.as_ref().is_some_and(|files| files.len() > 1) {
         return None;
     }
-    Some(SourcePreview {
-        id: request.url.clone(),
+    let preview = SourcePreview {
+        id: format!("{key}\n{}", request.url),
         name: display_name(request),
         kind: preview_kind(request)?,
-        request: request.clone(),
-    })
+    };
+    Some((preview, request.clone()))
 }
 
 /// Whether a source is a picture or a video: its type, else its MIME type, else its
@@ -376,6 +431,7 @@ pub fn preview_kind(request: &RsRequest) -> Option<PreviewKind> {
 
 /// The results of one source.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct SourceGroup {
     pub source_id: String,
     /// "Jackett Lookup".
@@ -384,11 +440,11 @@ pub struct SourceGroup {
     /// It has more results: [`Sources::more`].
     pub has_more: bool,
     pub loading_more: bool,
-    next_page_key: Option<String>,
 }
 
 /// What a search shows.
 #[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct SourcesView {
     /// The sources that answered with results, in the order they did.
     pub groups: Vec<SourceGroup>,
@@ -402,6 +458,9 @@ pub struct SourcesView {
     pub summary: String,
     /// Play Best or Add Best: what it does now, or how it ended.
     pub best_run: BestRun,
+    /// What Play Best or Add Best says now ([`BestRun::message`]), as
+    /// [`Sources::view`] reads it.
+    pub best_message: Option<String>,
 }
 
 impl SourcesView {
@@ -419,15 +478,28 @@ impl SourcesView {
         let mut ranked: Vec<(&SourceResult, RankKey)> = (self.groups.iter())
             .flat_map(|group| group.results.iter())
             .filter(|result| !result.pack && seen.insert(result.key.clone()))
-            .map(|result| (result, rank_key(&result.request)))
+            .map(|result| (result, rank_key(result)))
             .collect();
         ranked.sort_by_key(|(_, key)| *key);
         ranked.into_iter().map(|(result, _)| result).collect()
     }
 }
 
+/// What Play found: a URL a player opens (public, or through the server: no token
+/// needed), with the file's name and type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct SourceStream {
+    pub url: String,
+    /// The file's name: the one chosen, else the source's.
+    pub name: String,
+    /// Its MIME type, when the source says.
+    pub mime: Option<String>,
+}
+
 /// What a best run does with the result it picks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum BestAction {
     /// Play Best: the first result that streams ([`Sources::play_best`]).
     Play,
@@ -439,6 +511,7 @@ pub enum BestAction {
 /// button while it runs ([`BestRun::is_running`]), and highlights the result tried by
 /// its key.
 #[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum BestRun {
     /// Not running: Play Best and Add Best.
     #[default]
@@ -451,9 +524,9 @@ pub enum BestRun {
         /// The result tried, by [`SourceResult::key`].
         key: String,
         /// Its place in the ranked results, from 0.
-        index: usize,
+        index: u32,
         /// How many results the run may try.
-        total: usize,
+        total: u32,
         /// "Trying source 2 of 7", "Checking source 2 of 7", "Adding it to your
         /// library…".
         status: String,
@@ -494,8 +567,8 @@ impl BestRun {
         BestRun::Trying {
             action,
             key: result.key.clone(),
-            index,
-            total,
+            index: count(index),
+            total: count(total),
             status: format!("{verb} source {} of {total}", index + 1),
         }
     }
@@ -505,8 +578,8 @@ impl BestRun {
         BestRun::Trying {
             action: BestAction::Add,
             key: result.key.clone(),
-            index,
-            total,
+            index: count(index),
+            total: count(total),
             status: "Adding it to your library…".to_owned(),
         }
     }
@@ -530,6 +603,11 @@ impl BestRun {
     }
 }
 
+/// A count as UniFFI passes it.
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
 /// What Play found.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SourcePlay {
@@ -540,7 +618,7 @@ pub enum SourcePlay {
 }
 
 /// A search of a movie's or an episode's sources, with the actions on its results.
-/// Dropping it stops the search.
+/// Dropping it stops the search ([`Sources::stop`] stops it at once).
 pub struct Sources {
     shared: Arc<Shared>,
 }
@@ -559,13 +637,30 @@ struct Shared {
 #[derive(Default)]
 struct State {
     view: SourcesView,
-    /// The search, the "more" searches and Add and Add Best under way.
+    /// What the results were found as, which the view does not hold.
+    found: Found,
+    /// The search, the "more" searches, Add and Add Best under way, and the follow of
+    /// the server's downloads.
     tasks: Vec<Task>,
     /// Bumped by each new search: an older one's results do not land.
     generation: u64,
     /// Bumped by each best run, its cancel and each new search: an older run stops
     /// trying and sets nothing.
     best_generation: u64,
+}
+
+/// What a search found that its view does not show: what the actions send to the
+/// server.
+#[derive(Default)]
+struct Found {
+    /// Each result's download, by key: its first request is the result's.
+    downloads: HashMap<String, RsGroupDownload>,
+    /// Each source's next page, by source id.
+    pages: HashMap<String, String>,
+    /// What each preview loads, by id.
+    previews: HashMap<String, RsRequest>,
+    /// The result each download the server makes is for, by upload id.
+    uploads: HashMap<String, String>,
 }
 
 impl Shared {
@@ -583,6 +678,65 @@ impl Shared {
         (self.copy.mirror())
             .library_api(&self.library)
             .ok_or_else(not_connected)
+    }
+
+    /// What the search shows now.
+    fn view(&self) -> SourcesView {
+        let mut view = lock(&self.state).view.clone();
+        view.best_message = view.best_run.message().map(str::to_owned);
+        view
+    }
+
+    /// What result `key` was found as.
+    fn request(&self, key: &str) -> Option<RsRequest> {
+        let state = lock(&self.state);
+        state.found.downloads.get(key)?.requests.first().cloned()
+    }
+
+    /// A new upload id for result `key`: the server's events about the download that
+    /// carries it move the result's [`SourceResult::upload`].
+    fn upload_id(&self, key: &str) -> String {
+        let id = super::convert::new_id();
+        let mut state = lock(&self.state);
+        state.found.uploads.insert(id.clone(), key.to_owned());
+        id
+    }
+
+    /// Changes result `key`, then tells.
+    fn update(&self, key: &str, change: impl Fn(&mut SourceResult)) {
+        {
+            let mut state = lock(&self.state);
+            for result in (state.view.groups.iter_mut()).flat_map(|g| g.results.iter_mut()) {
+                if result.key == key {
+                    change(result);
+                }
+            }
+        }
+        self.tell();
+    }
+
+    /// Moves the download of the result an upload event is for.
+    fn uploaded(&self, message: UploadProgressMessage) {
+        {
+            let mut state = lock(&self.state);
+            let state = &mut *state;
+            let Some(key) = state.found.uploads.get(&message.progress.id) else {
+                return;
+            };
+            let mut results = (state.view.groups.iter_mut())
+                .flat_map(|g| g.results.iter_mut())
+                .filter(|result| &result.key == key)
+                .peekable();
+            let Some(first) = results.peek() else {
+                return;
+            };
+            let known = (first.upload.as_ref()).map_or(&first.name, |upload| &upload.filename);
+            let upload = Upload::from_message(message, Some(known.clone()));
+            for result in results {
+                result.upload = Some(upload.clone());
+            }
+        }
+        self.tell();
     }
 
     /// Sets the best run's state when `run` is still the current one; else it was
@@ -642,7 +796,7 @@ impl Sources {
 
     /// What the search found so far.
     pub fn view(&self) -> SourcesView {
-        lock(&self.shared.state).view.clone()
+        self.shared.view()
     }
 
     /// Searches again from scratch. A best run under way stops.
@@ -654,6 +808,7 @@ impl Sources {
             }
             state.generation += 1;
             state.best_generation += 1;
+            state.found = Found::default();
             state.view = SourcesView {
                 searching: true,
                 ..Default::default()
@@ -662,7 +817,31 @@ impl Sources {
             state.generation
         };
         self.shared.best_signal.notify_waiters();
+        self.follow_uploads();
         self.run(generation, None, None);
+        self.shared.tell();
+    }
+
+    /// Stops the search and everything under way: more results, Add, Play Best and
+    /// Add Best, the follow of the server's downloads. What was found stays; a
+    /// download the server started goes on. [`Self::search_again`] starts again.
+    pub fn stop(&self) {
+        {
+            let mut state = lock(&self.shared.state);
+            for task in state.tasks.drain(..) {
+                task.abort();
+            }
+            state.generation += 1;
+            state.best_generation += 1;
+            let view = &mut state.view;
+            view.searching = false;
+            view.best_run = BestRun::Idle;
+            for group in &mut view.groups {
+                group.loading_more = false;
+            }
+            view.summary = summary(view);
+        }
+        self.shared.best_signal.notify_waiters();
         self.shared.tell();
     }
 
@@ -670,12 +849,15 @@ impl Sources {
     pub fn more(&self, source_id: &str) {
         let (generation, page_key) = {
             let mut state = lock(&self.shared.state);
+            let state = &mut *state;
             let generation = state.generation;
             let Some(group) = (state.view.groups.iter_mut()).find(|g| g.source_id == source_id)
             else {
                 return;
             };
-            let Some(page_key) = group.next_page_key.clone().filter(|_| !group.loading_more) else {
+            let Some(page_key) =
+                (state.found.pages.get(source_id).cloned()).filter(|_| !group.loading_more)
+            else {
                 return;
             };
             group.loading_more = true;
@@ -683,6 +865,27 @@ impl Sources {
         };
         self.run(generation, Some(source_id.to_owned()), Some(page_key));
         self.shared.tell();
+    }
+
+    /// Follows the server's downloads of the results added, by their upload ids.
+    fn follow_uploads(&self) {
+        let mut events = self.shared.copy.mirror().subscribe();
+        let weak = Arc::downgrade(&self.shared);
+        let future = async move {
+            loop {
+                let event = events.recv().await;
+                let Some(shared) = weak.upgrade() else {
+                    return;
+                };
+                match event {
+                    Ok(MirrorEvent::Upload(message)) => shared.uploaded(*message),
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return,
+                }
+            }
+        };
+        let task = spawn(self.shared.copy.runtime().as_ref(), Box::pin(future));
+        lock(&self.shared.state).tasks.push(task);
     }
 
     fn run(&self, generation: u64, source: Option<String>, page_key: Option<String>) {
@@ -733,7 +936,8 @@ impl Sources {
                         if state.generation != generation {
                             return Ok(());
                         }
-                        apply(&mut state.view, event);
+                        let state = &mut *state;
+                        apply(&mut state.view, &mut state.found, event);
                     }
                     shared.tell();
                 }
@@ -748,6 +952,7 @@ impl Sources {
                 if state.generation != generation {
                     return;
                 }
+                let state = &mut *state;
                 let view = &mut state.view;
                 match &source {
                     Some(source) => {
@@ -755,7 +960,7 @@ impl Sources {
                         {
                             group.loading_more = false;
                             if result.is_err() {
-                                group.next_page_key = None;
+                                state.found.pages.remove(source);
                                 group.has_more = false;
                             }
                         }
@@ -782,8 +987,16 @@ impl Sources {
     /// [`SourcePlay::NotYet`] with the result's action saying what it needs (a file
     /// chosen, or adding it to the library). `file` is the one chosen.
     pub async fn play(&self, key: &str, file: Option<&str>) -> Result<SourcePlay> {
-        let Some(mut request) = self.request(key) else {
-            return Ok(SourcePlay::NotYet);
+        Ok(match self.play_stream(key, file).await? {
+            Some(stream) => SourcePlay::Url(stream.url),
+            None => SourcePlay::NotYet,
+        })
+    }
+
+    /// [`Self::play`], with the file's name and type: `None` when not played yet.
+    pub async fn play_stream(&self, key: &str, file: Option<&str>) -> Result<Option<SourceStream>> {
+        let Some(mut request) = self.shared.request(key) else {
+            return Ok(None);
         };
         if let Some(file) = file {
             request.selected_file = Some(file.to_owned());
@@ -792,17 +1005,17 @@ impl Sources {
         let api = self.api();
         let outcome = async { resolve_playable(request, &api?, &self.shared.target).await }.await;
         match outcome {
-            Ok(Playable_::Play(url)) => {
+            Ok(Playable_::Play(stream)) => {
                 self.set_action(key, SourceAction::Idle);
-                Ok(SourcePlay::Url(url))
+                Ok(Some(stream))
             }
             Ok(Playable_::PickFile(files)) => {
                 self.set_action(key, SourceAction::ChooseFile(files));
-                Ok(SourcePlay::NotYet)
+                Ok(None)
             }
             Ok(Playable_::Add) => {
                 self.set_action(key, SourceAction::AddToWatch);
-                Ok(SourcePlay::NotYet)
+                Ok(None)
             }
             Err(error) => {
                 self.set_action(key, SourceAction::Failed(error.to_string()));
@@ -812,15 +1025,26 @@ impl Sources {
     }
 
     /// Adds a result to the library: the server downloads it (the file joins the
-    /// title once there), or prepares it in the background first. A pack is added
-    /// whole. Runs in the background; the result's action follows it.
+    /// title once there; its progress is [`SourceResult::upload`], the media it
+    /// becomes [`SourceResult::media`]), or prepares it in the background first. A
+    /// pack is added whole. Runs in the background; the result's action follows it.
     pub fn add(&self, key: &str, file: Option<&str>) {
-        let Some(result) = self.result(key) else {
+        let found = {
+            let state = lock(&self.shared.state);
+            let pack = state.view.result(key).map(|result| result.pack);
+            (state.found.downloads.get(key).cloned()).zip(pack)
+        };
+        let Some((download, pack)) = found else {
             return;
         };
-        let mut request = result.request.clone();
+        let Some(mut request) = download.requests.first().cloned() else {
+            return;
+        };
         if let Some(file) = file {
             request.selected_file = Some(file.to_owned());
+        }
+        if !pack {
+            request.upload_id = Some(self.shared.upload_id(key));
         }
         self.set_action(key, SourceAction::Working("Adding to your library…".into()));
         let weak = Arc::downgrade(&self.shared);
@@ -829,17 +1053,23 @@ impl Sources {
         let future = async move {
             let outcome = async {
                 let api = api?;
-                if result.pack {
-                    let group = pack_for(&result.download, &target);
+                if pack {
+                    let group = pack_for(&download, &target);
                     api.download_medias_in_background(&group).await?;
-                    return Ok(SourceAction::Added);
+                    return Ok((SourceAction::Added, None));
                 }
                 add_request(&api, request, &target).await
             }
             .await;
-            let action = outcome.unwrap_or_else(|error| SourceAction::Failed(error.to_string()));
+            let (action, media) =
+                outcome.unwrap_or_else(|error| (SourceAction::Failed(error.to_string()), None));
             if let Some(shared) = weak.upgrade() {
-                Sources { shared }.set_action(&key, action);
+                shared.update(&key, |result| {
+                    result.action = action.clone();
+                    if media.is_some() {
+                        result.media = media.clone();
+                    }
+                });
             }
         };
         let task = spawn(self.shared.copy.runtime().as_ref(), Box::pin(future));
@@ -849,8 +1079,7 @@ impl Sources {
     /// A result's small picture ([`SourceResult::thumb`]), through the server and its
     /// plugins: a post's, even of several files.
     pub async fn thumb(&self, key: &str) -> Result<Vec<u8>> {
-        let request = self
-            .request(key)
+        let request = (self.shared.request(key))
             .ok_or_else(|| Error::malformed("this result is gone", None))?;
         let url = (request.thumbnail_url.clone())
             .ok_or_else(|| Error::malformed("this result has no picture", None))?;
@@ -866,36 +1095,46 @@ impl Sources {
         self.api()?.process_request_bytes(&thumb).await
     }
 
+    /// What a preview loads.
+    fn preview_request(&self, preview: &SourcePreview) -> Result<RsRequest> {
+        let state = lock(&self.shared.state);
+        (state.found.previews.get(&preview.id).cloned())
+            .ok_or_else(|| Error::malformed("this preview is gone", None))
+    }
+
     /// A picture of a source, whole ([`PreviewKind::Image`]), through the server and
     /// its plugins.
     pub async fn preview_image(&self, preview: &SourcePreview) -> Result<Vec<u8>> {
-        self.api()?.process_request_bytes(&preview.request).await
+        let request = self.preview_request(preview)?;
+        self.api()?.process_request_bytes(&request).await
     }
 
     /// A picture of a source, small: the source's thumbnail when it has one, else the
     /// picture.
     pub async fn preview_thumb(&self, preview: &SourcePreview) -> Result<Vec<u8>> {
+        let request = self.preview_request(preview)?;
         let api = self.api()?;
-        if let Some(url) = &preview.request.thumbnail_url {
+        if let Some(url) = &request.thumbnail_url {
             let thumb = RsRequest {
                 url: url.clone(),
                 mime: None,
                 filename: None,
-                ..preview.request.clone()
+                ..request.clone()
             };
             if let Ok(bytes) = api.process_request_bytes(&thumb).await {
                 return Ok(bytes);
             }
         }
-        api.process_request_bytes(&preview.request).await
+        api.process_request_bytes(&request).await
     }
 
     /// The URL a player opens for a video of a source ([`PreviewKind::Video`]), even
     /// for a title whose files are never played here (a book).
     pub async fn preview_url(&self, preview: &SourcePreview) -> Result<String> {
+        let request = self.preview_request(preview)?;
         let api = self.api()?;
-        match resolve_url(preview.request.clone(), &api, &self.shared.target).await? {
-            Playable_::Play(url) => Ok(url),
+        match resolve_url(request, &api, &self.shared.target).await? {
+            Playable_::Play(stream) => Ok(stream.url),
             _ => Err(Error::malformed("This video can’t be previewed.", None)),
         }
     }
@@ -903,10 +1142,17 @@ impl Sources {
     /// The pictures and videos of an album ([`SourceResult::album`]), in order: asks
     /// the server for its files when its source did not list them.
     pub async fn album_previews(&self, key: &str) -> Result<Vec<SourcePreview>> {
-        let Some(request) = self.request(key) else {
+        let Some(request) = self.shared.request(key) else {
             return Ok(vec![]);
         };
-        album_previews(&self.api()?, request).await
+        let previews = album_previews(&self.api()?, key, request).await?;
+        let mut state = lock(&self.shared.state);
+        Ok((previews.into_iter())
+            .map(|(preview, request)| {
+                state.found.previews.insert(preview.id.clone(), request);
+                preview
+            })
+            .collect())
     }
 
     /// Puts a result back to Play and Add to Library (after a failure, or to leave
@@ -921,6 +1167,11 @@ impl Sources {
     /// server can read. `None` when nothing streams ([`BestRun::Nothing`]) or the run
     /// was cancelled. [`SourcesView::best_run`] follows it; the results' actions stay.
     pub async fn play_best(&self) -> Option<String> {
+        self.play_best_stream().await.map(|stream| stream.url)
+    }
+
+    /// [`Self::play_best`], with the file's name and type.
+    pub async fn play_best_stream(&self) -> Option<SourceStream> {
         let run = self.start_best(BestAction::Play);
         // The future dropped before the end (the app left): the run stops showing.
         let _unfinished = Unfinished(&self.shared, run);
@@ -932,20 +1183,18 @@ impl Sources {
             return None;
         }
         let total = ranked.len();
-        for (index, result) in ranked.iter().enumerate() {
+        for (index, (result, request)) in ranked.iter().enumerate() {
             let trying = BestRun::trying(BestAction::Play, result, index, total);
             if !self.shared.set_best(run, trying) {
                 return None;
             }
             let api = self.api();
-            let outcome = async {
-                resolve_playable(result.request.clone(), &api?, &self.shared.target).await
-            }
-            .await;
+            let outcome =
+                async { resolve_playable(request.clone(), &api?, &self.shared.target).await }.await;
             // No file fits, only the server can read it, or it failed: the next one.
-            if let Ok(Playable_::Play(url)) = outcome {
+            if let Ok(Playable_::Play(stream)) = outcome {
                 // Cancelled meanwhile: a late stream opens no player.
-                return self.shared.set_best(run, BestRun::Idle).then_some(url);
+                return self.shared.set_best(run, BestRun::Idle).then_some(stream);
             }
         }
         self.shared
@@ -957,7 +1206,7 @@ impl Sources {
     /// until the server adds one (it downloads it, or prepares it first). A source of
     /// several files adds the episode's file or a movie's main video, or is passed
     /// over. Runs in the background; [`SourcesView::best_run`] follows it, the
-    /// results' actions stay.
+    /// results' actions stay (the one added gets its download and media, as Add).
     pub fn add_best(&self) {
         let run = self.start_best(BestAction::Add);
         let weak = Arc::downgrade(&self.shared);
@@ -1001,24 +1250,9 @@ impl Sources {
         self.shared.api()
     }
 
-    fn result(&self, key: &str) -> Option<SourceResult> {
-        lock(&self.shared.state).view.result(key).cloned()
-    }
-
-    fn request(&self, key: &str) -> Option<RsRequest> {
-        self.result(key).map(|result| result.request)
-    }
-
     fn set_action(&self, key: &str, action: SourceAction) {
-        {
-            let mut state = lock(&self.shared.state);
-            for result in (state.view.groups.iter_mut()).flat_map(|g| g.results.iter_mut()) {
-                if result.key == key {
-                    result.action = action.clone();
-                }
-            }
-        }
-        self.shared.tell();
+        self.shared
+            .update(key, |result| result.action = action.clone());
     }
 }
 
@@ -1048,13 +1282,14 @@ impl Drop for Unfinished<'_> {
     }
 }
 
-/// Waits until the search is over, then gives the results to try (ranked) and how
-/// many results there are. `None` once run `run` is cancelled or replaced.
+/// Waits until the search is over, then gives the results to try (ranked, each with
+/// what it was found as) and how many results there are. `None` once run `run` is
+/// cancelled or replaced.
 async fn search_over(
     shared: &Weak<Shared>,
     signal: &Notify,
     run: u64,
-) -> Option<(Vec<SourceResult>, usize)> {
+) -> Option<(Vec<(SourceResult, RsRequest)>, usize)> {
     loop {
         // Made before looking: it hears the search end even if it ends meanwhile.
         let told = signal.notified();
@@ -1067,7 +1302,13 @@ async fn search_over(
             if !state.view.searching {
                 let view = &state.view;
                 let count = view.groups.iter().map(|g| g.results.len()).sum();
-                return Some((view.ranked().into_iter().cloned().collect(), count));
+                let ranked = (view.ranked().into_iter())
+                    .filter_map(|result| {
+                        let download = state.found.downloads.get(&result.key)?;
+                        Some((result.clone(), download.requests.first()?.clone()))
+                    })
+                    .collect();
+                return Some((ranked, count));
             }
         }
         told.await;
@@ -1113,7 +1354,7 @@ async fn add_best(shared: Weak<Shared>, signal: Arc<Notify>, run: u64, target: S
     };
     let total = ranked.len();
     let mut last_error = None;
-    for (index, result) in ranked.iter().enumerate() {
+    for (index, (result, request)) in ranked.iter().enumerate() {
         if !set_best(
             &shared,
             run,
@@ -1122,12 +1363,20 @@ async fn add_best(shared: Weak<Shared>, signal: Arc<Notify>, run: u64, target: S
             return;
         }
         // Not kept while it waits on the server: a dropped `Sources` stops the run.
-        let api = shared
-            .upgrade()
-            .map_or_else(|| Err(not_connected()), |s| s.api());
+        let api = (shared.upgrade()).map_or_else(
+            || Err(not_connected()),
+            |s| {
+                let upload_id = s.upload_id(&result.key);
+                s.api().map(|api| (api, upload_id))
+            },
+        );
         let step = match api {
-            Ok(api) => {
-                (resolve_add(&api, result.request.clone(), &target).await).map(|step| (api, step))
+            Ok((api, upload_id)) => {
+                let request = RsRequest {
+                    upload_id: Some(upload_id),
+                    ..request.clone()
+                };
+                (resolve_add(&api, request, &target).await).map(|step| (api, step))
             }
             Err(error) => Err(error),
         };
@@ -1145,17 +1394,22 @@ async fn add_best(shared: Weak<Shared>, signal: Arc<Notify>, run: u64, target: S
                 if !is_current(&shared, run) {
                     return;
                 }
-                prepare(&api, request, &target).await.map(|()| true)
+                prepare(&api, request, &target).await.map(|()| (true, None))
             }
             AddStep::Save(request) => {
                 if !set_best(&shared, run, BestRun::saving(result, index, total)) {
                     return;
                 }
-                save(&api, &request, &target).await.map(|()| false)
+                save(&api, &request, &target)
+                    .await
+                    .map(|media| (false, media))
             }
         };
         match added {
-            Ok(queued) => {
+            Ok((queued, media)) => {
+                if let (Some(media), Some(shared)) = (media, shared.upgrade()) {
+                    shared.update(&result.key, |result| result.media = Some(media.clone()));
+                }
                 set_best(&shared, run, BestRun::added(result, queued));
                 return;
             }
@@ -1169,8 +1423,9 @@ async fn add_best(shared: Weak<Shared>, signal: Arc<Notify>, run: u64, target: S
     );
 }
 
-/// Adds a search event to the view: a new source's group, or more of a source's.
-fn apply(view: &mut SourcesView, event: SseLookupSearchEvent) {
+/// Adds a search event to the view: a new source's group, or more of a source's; what
+/// its results were found as goes to `found`.
+fn apply(view: &mut SourcesView, found: &mut Found, event: SseLookupSearchEvent) {
     let downloads = if event.downloads.is_empty() {
         // An older server sends each request alone.
         (event.results.into_iter())
@@ -1183,10 +1438,17 @@ fn apply(view: &mut SourcesView, event: SseLookupSearchEvent) {
     } else {
         event.downloads
     };
-    let results: Vec<SourceResult> = (downloads.into_iter())
-        .filter(|download| !download.requests.is_empty())
-        .map(source_result)
-        .collect();
+    let mut results = Vec::new();
+    for download in downloads {
+        let Some((result, previews)) = source_result(&download) else {
+            continue;
+        };
+        for (preview, request) in previews {
+            found.previews.insert(preview.id, request);
+        }
+        found.downloads.insert(result.key.clone(), download);
+        results.push(result);
+    }
     let has_more = event.next_page_key.is_some();
     match view
         .groups
@@ -1199,20 +1461,22 @@ fn apply(view: &mut SourcesView, event: SseLookupSearchEvent) {
                     group.results.push(result);
                 }
             }
-            group.next_page_key = event.next_page_key;
             group.has_more = has_more;
             group.loading_more = false;
         }
-        None if results.is_empty() => {}
+        None if results.is_empty() => return,
         None => view.groups.push(SourceGroup {
             name: source_label(&event.source_name),
-            source_id: event.source_id,
+            source_id: event.source_id.clone(),
             results,
             has_more,
             loading_more: false,
-            next_page_key: event.next_page_key,
         }),
     }
+    match event.next_page_key {
+        Some(page) => found.pages.insert(event.source_id, page),
+        None => found.pages.remove(&event.source_id),
+    };
     view.best = view.ranked().first().map(|result| result.key.clone());
     view.summary = summary(view);
 }
@@ -1255,16 +1519,19 @@ pub fn source_label(name: &str) -> String {
         .join(" ")
 }
 
-fn source_result(download: RsGroupDownload) -> SourceResult {
-    let request = download.requests[0].clone();
+/// A download found as a result, and its previews with what they load; `None` for a
+/// download of nothing.
+fn source_result(download: &RsGroupDownload) -> Option<(SourceResult, Vec<Preview>)> {
+    let request = download.requests.first()?;
     let pack = download.group && download.requests.len() > 1;
     let name = if pack {
-        (download.group_filename.clone()).unwrap_or_else(|| display_name(&request))
+        (download.group_filename.clone()).unwrap_or_else(|| display_name(request))
     } else {
-        display_name(&request)
+        display_name(request)
     };
-    let video = video_tier(&request);
-    let audio = audio_tiers(&request)[0];
+    let video = video_tier(request);
+    let audio = audio_tiers(request)[0];
+    let channels = channels(request);
     let mut quality = Vec::new();
     if video != VideoTier::Unknown {
         quality.push(video.label());
@@ -1285,26 +1552,33 @@ fn source_result(download: RsGroupDownload) -> SourceResult {
         VideoTier::Unknown => {}
     }
     badges.extend(audio.badge().map(str::to_owned));
-    match channels(&request) {
-        8 => badges.push("7.1".into()),
-        6 => badges.push("5.1".into()),
-        _ => {}
-    }
+    let layout = match channels {
+        8 => Some("7.1"),
+        6 => Some("5.1"),
+        _ => None,
+    };
+    badges.extend(layout.map(str::to_owned));
+    let heading: Vec<&str> = quality.iter().copied().chain(layout).collect();
+    let label = match heading.is_empty() {
+        true => "Unknown quality".to_owned(),
+        false => heading.join(" · "),
+    };
     let mut details = Vec::new();
-    if pack {
+    let size = if pack {
         let size: u64 = download.requests.iter().filter_map(request_size).sum();
-        if size > 0 {
-            details.push(text::bytes(size));
-        }
-        details.push(format!("{} files", download.requests.len()));
+        Some(size).filter(|size| *size > 0)
     } else {
-        if let Some(size) = request_size(&request) {
-            details.push(text::bytes(size));
-        }
-        let files = request.files.as_ref().map_or(0, Vec::len);
-        if files > 1 {
-            details.push(format!("{files} files"));
-        }
+        request_size(request)
+    };
+    if let Some(size) = size {
+        details.push(text::bytes(size));
+    }
+    let files = match pack {
+        true => download.requests.len(),
+        false => request.files.as_ref().map_or(0, Vec::len),
+    };
+    if files > 1 {
+        details.push(format!("{files} files"));
     }
     if let Some(language) = request.language.as_deref().filter(|l| !l.is_empty()) {
         details.push(language.to_owned());
@@ -1312,16 +1586,31 @@ fn source_result(download: RsGroupDownload) -> SourceResult {
     if let Some(plugin) = request.plugin_name.as_deref().filter(|p| !p.is_empty()) {
         details.push(source_label(plugin));
     }
-    SourceResult {
-        key: format!(
-            "{}\n{}",
-            request.url,
-            request.selected_file.as_deref().unwrap_or_default()
-        ),
+    let key = format!(
+        "{}\n{}",
+        request.url,
+        request.selected_file.as_deref().unwrap_or_default()
+    );
+    let previews = result_previews(&key, download, pack);
+    let pack_files = match pack {
+        true => download.requests.iter().map(display_name).collect(),
+        false => Vec::new(),
+    };
+    let result = SourceResult {
         name,
         details: details.join(" · "),
         quality: quality.join(" · "),
+        label,
         badges,
+        video,
+        audio,
+        channels,
+        size,
+        pack_files,
+        previews: previews
+            .iter()
+            .map(|(preview, _)| preview.clone())
+            .collect(),
         instant: request.instant == Some(true),
         exact: download.match_type == Some(RsLookupMatchType::ExactId),
         pack,
@@ -1330,9 +1619,11 @@ fn source_result(download: RsGroupDownload) -> SourceResult {
         description: (request.description.clone()).filter(|d| !d.trim().is_empty()),
         thumb: request.thumbnail_url.is_some(),
         action: SourceAction::Idle,
-        download,
-        request,
-    }
+        upload: None,
+        media: None,
+        key,
+    };
+    Some((result, previews))
 }
 
 fn request_size(request: &RsRequest) -> Option<u64> {
@@ -1564,13 +1855,13 @@ type RankKey = (
     std::cmp::Reverse<u64>,
 );
 
-fn rank_key(request: &RsRequest) -> RankKey {
+fn rank_key(result: &SourceResult) -> RankKey {
     (
-        video_tier(request).rank(),
-        audio_tiers(request)[0],
-        request.instant != Some(true),
-        std::cmp::Reverse(channels(request)),
-        std::cmp::Reverse(request_size(request).unwrap_or(0)),
+        result.video.rank(),
+        result.audio,
+        !result.instant,
+        std::cmp::Reverse(result.channels),
+        std::cmp::Reverse(result.size.unwrap_or(0)),
     )
 }
 
@@ -1724,7 +2015,7 @@ fn best_file(files: &[RsRequestFiles], target: &SourceTarget) -> Option<String> 
 
 /// What a source needs before it plays.
 enum Playable_ {
-    Play(String),
+    Play(SourceStream),
     PickFile(Vec<SourceFile>),
     /// Only the server can read it.
     Add,
@@ -1776,10 +2067,11 @@ async fn resolve_url(
         }
         // Search results are processed once at least: the URL depends on the file.
         if pass > 0 && current.status == RsRequestStatus::FinalPublic {
-            return Ok(Playable_::Play(current.url));
+            return Ok(Playable_::Play(stream(current.url.clone(), &current)));
         }
         if pass > 0 && current.status == RsRequestStatus::FinalPrivate {
-            return Ok(Playable_::Play(api.request_share_url(&current.url).await?));
+            let url = api.request_share_url(&current.url).await?;
+            return Ok(Playable_::Play(stream(url, &current)));
         }
         if pass == 3 {
             break;
@@ -1793,35 +2085,51 @@ async fn resolve_url(
     Err(Error::malformed("This source can’t be played.", None))
 }
 
+/// A processed source as a player opens it from `url`: its chosen file's name and
+/// type, else its own.
+fn stream(url: String, request: &RsRequest) -> SourceStream {
+    let chosen = (request.selected_file.as_ref())
+        .and_then(|name| request.files.as_ref()?.iter().find(|f| &f.name == name));
+    SourceStream {
+        url,
+        name: (request.selected_file.clone()).unwrap_or_else(|| display_name(request)),
+        mime: (chosen.and_then(|file| file.mime.clone())).or_else(|| request.mime.clone()),
+    }
+}
+
 /// Checks a source, processes it when needed, then has the server download it into
-/// the library, or prepare it first.
+/// the library, or prepare it first: the result's action, and the media it became
+/// when the server says.
 async fn add_request(
     api: &LibraryApi,
     request: RsRequest,
     target: &SourceTarget,
-) -> Result<SourceAction> {
+) -> Result<(SourceAction, Option<String>)> {
     Ok(match resolve_add(api, request.clone(), target).await? {
         AddStep::Prepare(request) => {
             prepare(api, request, target).await?;
-            SourceAction::Preparing
+            (SourceAction::Preparing, None)
         }
         AddStep::Save(request) => {
-            save(api, &request, target).await?;
-            SourceAction::Added
+            let media = save(api, &request, target).await?;
+            (SourceAction::Added, media)
         }
         // A person's post of several files: every one, in its order.
         AddStep::ChooseFile(files) if matches!(target, SourceTarget::Person(_)) => {
+            let mut media = None;
             for file in files {
                 let mut one = request.clone();
                 one.selected_file = Some(file.name);
                 match Box::pin(add_request(api, one, target)).await? {
-                    SourceAction::Added | SourceAction::Preparing => {}
+                    (SourceAction::Added | SourceAction::Preparing, added) => {
+                        media = added.or(media);
+                    }
                     other => return Ok(other),
                 }
             }
-            SourceAction::Added
+            (SourceAction::Added, media)
         }
-        AddStep::ChooseFile(files) => SourceAction::ChooseFile(files),
+        AddStep::ChooseFile(files) => (SourceAction::ChooseFile(files), None),
     })
 }
 
@@ -1836,18 +2144,25 @@ enum AddStep {
 }
 
 /// Checks a source and processes it when needed, its file picked: what adding it
-/// takes.
+/// takes. The request keeps its upload id (the download the result follows).
 async fn resolve_add(
     api: &LibraryApi,
     request: RsRequest,
     target: &SourceTarget,
 ) -> Result<AddStep> {
     let chosen = request.selected_file.clone();
+    let upload_id = request.upload_id.clone();
+    let keep_upload = |request: &mut RsRequest| {
+        if request.upload_id.is_none() {
+            request.upload_id = upload_id.clone();
+        }
+    };
     let mut resolved = if request.permanent {
         request
     } else {
         api.check_request_permanent(&request).await?
     };
+    keep_upload(&mut resolved);
     if resolved.selected_file.is_none() {
         resolved.selected_file = chosen.clone();
     }
@@ -1878,6 +2193,7 @@ async fn resolve_add(
         }
         let chosen = resolved.selected_file.clone();
         resolved = api.process_request(&resolved).await?;
+        keep_upload(&mut resolved);
         if resolved.selected_file.is_none() {
             resolved.selected_file = chosen;
         }
@@ -1894,9 +2210,14 @@ async fn resolve_add(
     Ok(AddStep::Save(resolved))
 }
 
-/// Has the server download a checked source into the library, joined to `target`.
-async fn save(api: &LibraryApi, request: &RsRequest, target: &SourceTarget) -> Result<()> {
-    let _: Media = match target {
+/// Has the server download a checked source into the library, joined to `target`:
+/// the media it became, when the server says.
+async fn save(
+    api: &LibraryApi,
+    request: &RsRequest,
+    target: &SourceTarget,
+) -> Result<Option<String>> {
+    let media: Media = match target {
         SourceTarget::Movie(movie) => api.add_searched_movie_media(movie, request).await?,
         SourceTarget::Book(book) => {
             let mut request = request.clone();
@@ -1909,8 +2230,8 @@ async fn save(api: &LibraryApi, request: &RsRequest, target: &SourceTarget) -> R
                 }),
                 ..Default::default()
             };
-            api.download_medias(&group).await?;
-            return Ok(());
+            let medias = api.download_medias(&group).await?;
+            return Ok(medias.into_iter().next().map(|media| media.id));
         }
         SourceTarget::Episode {
             serie,
@@ -1922,7 +2243,7 @@ async fn save(api: &LibraryApi, request: &RsRequest, target: &SourceTarget) -> R
         }
         SourceTarget::Person(person) => api.add_searched_person_media(person, request).await?,
     };
-    Ok(())
+    Ok(Some(media.id))
 }
 
 /// Has a plugin prepare a request in the background. Once ready, the server downloads
