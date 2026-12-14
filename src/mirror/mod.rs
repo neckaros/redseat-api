@@ -75,7 +75,7 @@ use crate::client::EventOptions;
 use crate::crypto::Key;
 use crate::error::{Error, Result};
 use crate::events::ServerEvent;
-use crate::library::{LibraryApi, MediaItem, MediaPage, decrypt_media_data};
+use crate::library::{LibraryApi, MediaItem, MediaPage, check_passphrase, decrypt_media_data};
 use crate::server::ServerApi;
 use crate::types::ItemWithRelations;
 use crate::types::backup::{BackupFileProgress, BackupMessage};
@@ -717,7 +717,7 @@ impl Mirror {
         let key = redseat_crypto::derive_key(passphrase);
         match self.inner.cached_sample(library).await? {
             Some((media, data)) => {
-                decrypt_media_data(&key, &media, &data).map_err(|_| Error::InvalidPassphrase)?;
+                check_passphrase(&key, &media, &data)?;
             }
             None => {
                 if let Some(api) = self.inner.api(library) {

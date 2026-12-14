@@ -257,6 +257,27 @@ pub fn decrypt_media_data(key: &Key, media: &Media, data: &[u8]) -> Result<Vec<u
     Ok(redseat_crypto::decrypt_buffer(key, &decode_iv(iv)?, data)?)
 }
 
+/// Checks the key of a passphrase on a thumbnail of `media` (`data`, as the server
+/// sends it): it must decrypt to an image. A wrong key decrypts to noise whose
+/// padding still passes about one time in 256; noise that also starts like an image
+/// is about one in millions.
+pub(crate) fn check_passphrase(key: &Key, media: &Media, data: &[u8]) -> Result<()> {
+    match decrypt_media_data(key, media, data) {
+        Ok(thumb) if looks_like_image(&thumb) => Ok(()),
+        _ => Err(Error::InvalidPassphrase),
+    }
+}
+
+/// Whether `data` starts like an image file: JPEG, PNG, GIF, WebP, or an ISO media
+/// file (AVIF, HEIC).
+fn looks_like_image(data: &[u8]) -> bool {
+    data.starts_with(b"\xff\xd8")
+        || data.starts_with(b"\x89PNG")
+        || data.starts_with(b"GIF8")
+        || (data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP"))
+        || data.get(4..8) == Some(b"ftyp")
+}
+
 impl LibraryApi {
     pub fn new(client: RedseatClient, library: ServerLibraryForRead) -> Self {
         LibraryApi {
@@ -1617,9 +1638,7 @@ impl LibraryApi {
                 .filter(|media| media.thumbsize.unwrap_or(0) > 0 && media.iv.is_some());
             if let Some(media) = sample {
                 let data = self.get_thumb_raw(&media.id).await?;
-                let iv = decode_iv(media.iv.as_deref().unwrap_or_default())?;
-                redseat_crypto::decrypt_buffer(&key, &iv, &data)
-                    .map_err(|_| Error::InvalidPassphrase)?;
+                check_passphrase(&key, media, &data)?;
             }
         }
         *self.lock_key() = Some(key);
@@ -2874,6 +2893,29 @@ mod tests {
         let request = &fake.requests()[0];
         assert!(request.query.is_empty());
         assert_eq!(request.timeout, Some(MEDIA_TIMEOUT));
+    }
+
+    #[test]
+    fn a_passphrase_is_checked_on_a_thumbnail_that_decrypts_to_an_image() {
+        let key = [7u8; redseat_crypto::KEY_SIZE];
+        let iv = [3u8; 16];
+        let media = Media {
+            iv: Some(base64::engine::general_purpose::STANDARD.encode(iv)),
+            ..Default::default()
+        };
+        let thumb = redseat_crypto::encrypt_buffer(&key, &iv, b"\xff\xd8 a jpeg thumbnail");
+        check_passphrase(&key, &media, &thumb).unwrap();
+        // About 1 wrong key in 256 decrypts with a valid padding: none may pass.
+        for i in 0u32..4096 {
+            let mut wrong = [0u8; redseat_crypto::KEY_SIZE];
+            wrong[..4].copy_from_slice(&i.to_le_bytes());
+            let error = check_passphrase(&wrong, &media, &thumb).unwrap_err();
+            assert_eq!(error.kind(), crate::ErrorKind::InvalidPassphrase);
+        }
+        // The right key on a thumbnail that is not an image (another file's data).
+        let other = redseat_crypto::encrypt_buffer(&key, &iv, b"not an image");
+        let error = check_passphrase(&key, &media, &other).unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::InvalidPassphrase);
     }
 
     #[tokio::test]

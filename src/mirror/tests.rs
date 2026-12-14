@@ -5075,7 +5075,7 @@ async fn waiting_changes_survive_a_restart() {
 async fn an_encrypted_librarys_changes_wait_for_its_passphrase() {
     let key = redseat_crypto::derive_key("secret");
     let iv = redseat_crypto::random_iv().unwrap();
-    let encrypted = redseat_crypto::encrypt_buffer(&key, &iv, b"a thumbnail");
+    let encrypted = redseat_crypto::encrypt_buffer(&key, &iv, b"\xff\xd8 a jpeg thumbnail");
     let mut item = media("e1", 10, json!({}));
     item["iv"] = json!(base64::engine::general_purpose::STANDARD.encode(iv));
     item["thumbsize"] = json!(encrypted.len());
