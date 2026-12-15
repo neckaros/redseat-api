@@ -17,8 +17,7 @@ use crate::library::LibraryApi;
 use crate::mirror::runtime::{Task, spawn};
 use crate::mirror::{ConnectionState, MirrorEvent};
 use crate::types::ElementAction;
-use crate::types::person_follow::{PersonQueueMessage, PersonQueued, PersonQueuedContent};
-use rs_plugin_common_interfaces::request::{RsRequest, RsRequestStatus};
+use crate::types::person_follow::{PersonQueueMessage, PersonQueued};
 
 /// A person's items in the queue.
 #[derive(Debug, Clone, PartialEq)]
@@ -186,12 +185,12 @@ impl PersonQueue {
         Ok(())
     }
 
-    /// An item's picture, through the server and its plugins, as a found post's: a
-    /// site's addresses may need the plugin, and may have expired.
+    /// An item's picture, through the server and its plugins: its request carries the
+    /// headers a site needs.
     pub async fn thumb(&self, item: &PersonQueued) -> Result<Vec<u8>> {
-        let request = thumb_request(item)
+        let request = (item.thumbnail.as_ref())
             .ok_or_else(|| Error::malformed("this item has no picture", None))?;
-        self.shared.api()?.process_request_bytes(&request).await
+        self.shared.api()?.process_request_bytes(request).await
     }
 
     /// Takes items out of the queue (but those being imported): no check queues them
@@ -286,24 +285,6 @@ impl Shared {
     }
 }
 
-/// The request of an item's picture: its post's, with the picture as url.
-fn thumb_request(item: &PersonQueued) -> Option<RsRequest> {
-    let url = item.thumbnail.clone()?;
-    let post = match &item.content {
-        PersonQueuedContent::Requests { requests } => requests.first().cloned(),
-        PersonQueuedContent::Metadata { .. } => None,
-    };
-    Some(RsRequest {
-        url,
-        mime: None,
-        filename: None,
-        files: None,
-        selected_file: None,
-        status: RsRequestStatus::Unprocessed,
-        ..post.unwrap_or_default()
-    })
-}
-
 /// Puts an item in, in place of the one known.
 fn put(items: &mut Vec<PersonQueued>, item: PersonQueued) {
     match items.iter_mut().find(|known| known.id == item.id) {
@@ -374,26 +355,6 @@ mod tests {
         let mut importing = groups[0].clone();
         importing.items[0].importing = true;
         assert_eq!(importing.idle_ids(), ["a1", "a3"]);
-    }
-
-    #[test]
-    fn a_picture_is_asked_as_its_post() {
-        let mut queued = item("q", "p", 1, None);
-        assert!(thumb_request(&queued).is_none());
-        queued.thumbnail = Some("https://cdn/t.jpg".into());
-        queued.content = PersonQueuedContent::Requests {
-            requests: vec![RsRequest {
-                url: "https://www.instagram.com/p/A/".into(),
-                origin_url: Some("https://www.instagram.com/p/A/".into()),
-                ..Default::default()
-            }],
-        };
-        let request = thumb_request(&queued).unwrap();
-        assert_eq!(request.url, "https://cdn/t.jpg");
-        assert_eq!(
-            request.origin_url.as_deref(),
-            Some("https://www.instagram.com/p/A/")
-        );
     }
 
     #[test]
