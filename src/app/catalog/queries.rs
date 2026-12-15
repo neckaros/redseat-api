@@ -34,7 +34,7 @@ use super::{
 };
 use crate::app::ServerCopy;
 use crate::client::now_ms;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::mirror::{
     EpisodeQuery, EpisodeRow, EpisodeSpan, FileLinks, NextUpRule, Ranked, TitleCondition,
     TitleOrder, TitleQuery, TitleRow, TitleTable,
@@ -704,6 +704,14 @@ impl ServerCopy {
     }
 }
 
+/// The kind of library holding titles of `kind`.
+fn catalog_of(kind: TitleKind) -> CatalogKind {
+    match kind {
+        TitleKind::Movie => CatalogKind::Movies,
+        TitleKind::Show => CatalogKind::Shows,
+    }
+}
+
 fn page_range(offset: u64, limit: u64) -> std::ops::Range<usize> {
     let start = usize::try_from(offset).unwrap_or(usize::MAX);
     let end = start.saturating_add(usize::try_from(limit).unwrap_or(usize::MAX));
@@ -724,7 +732,9 @@ fn slice(tiles: Vec<Tile>, range: std::ops::Range<usize>) -> TitlePage {
 /// rules [`CombinedCatalog`](super::CombinedCatalog) has, read with small queries of each library's copy (see
 /// the module). Each tile and featured title says where its title lives
 /// ([`Location`]). Sources of another kind of library are left out; ties left by every
-/// rule keep the sources' order.
+/// rule keep the sources' order. A library that cannot be read (its copy's store fails
+/// on it) is left out too: the others still show. Only when every library fails is the
+/// read an error.
 #[derive(Clone)]
 pub struct CombinedHome {
     sources: Vec<LibrarySource>,
@@ -810,9 +820,70 @@ impl CombinedHome {
         Combined::new(catalogs, now, self.utc_offset)
     }
 
+    /// The sources of `kinds` whose libraries read on their own with `read`, when
+    /// reading all of them together failed with `error`; that error when none does.
+    async fn readable<T, F>(
+        &self,
+        error: Error,
+        kinds: impl Fn(CatalogKind) -> bool,
+        read: impl Fn(CombinedHome) -> F,
+    ) -> Result<Self>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        let mut sources = Vec::new();
+        for source in &self.sources {
+            // Another kind of library adds nothing to the read.
+            let kind = catalog_kind(&source.copy, &source.library).await;
+            if !matches!(kind, Ok(Some(kind)) if kinds(kind)) {
+                continue;
+            }
+            let alone = CombinedHome {
+                sources: vec![source.clone()],
+                ..self.clone()
+            };
+            if read(alone).await.is_ok() {
+                sources.push(source.clone());
+            }
+        }
+        if sources.is_empty() || sources.len() == self.sources.len() {
+            // None reads, or each reads alone: the error is not one library's.
+            return Err(error);
+        }
+        Ok(CombinedHome {
+            sources,
+            ..self.clone()
+        })
+    }
+
     /// A home: featured titles, then the shelves that have titles (the TV app's
-    /// `loadHome`, `loadMoviesPage`, `loadShowsPage`).
+    /// `loadHome`, `loadMoviesPage`, `loadShowsPage`). A library that fails is left
+    /// out.
     pub async fn home(&self, kind: HomeKind) -> Result<Home> {
+        let home = self.pinned();
+        match home.read_home(kind).await {
+            Err(error) if home.sources.len() > 1 => {
+                let kinds = |of: CatalogKind| match of {
+                    CatalogKind::Movies => kind.movies(),
+                    CatalogKind::Shows => kind.shows(),
+                };
+                let read = |alone: CombinedHome| async move { alone.read_home(kind).await };
+                let readable = home.readable(error, kinds, read).await?;
+                readable.read_home(kind).await
+            }
+            read => read,
+        }
+    }
+
+    /// The same, its rules applied at one `now` however many times it is read.
+    fn pinned(&self) -> CombinedHome {
+        CombinedHome {
+            now: Some(self.now.unwrap_or_else(now_ms)),
+            ..self.clone()
+        }
+    }
+
+    async fn read_home(&self, kind: HomeKind) -> Result<Home> {
         let now = self.now.unwrap_or_else(now_ms);
         let Some(sources) = self.open(now).await? else {
             return Ok(self.whole(now).await?.home(kind));
@@ -1122,8 +1193,34 @@ impl CombinedHome {
     }
 
     /// The tiles `offset` to `offset + limit` of [`Self::titles`], with how many there
-    /// are.
+    /// are. A library that fails is left out.
     pub async fn titles_page(
+        &self,
+        kind: TitleKind,
+        order: TitleSort,
+        filter: WatchedFilter,
+        offset: u64,
+        limit: u64,
+    ) -> Result<TitlePage> {
+        let home = self.pinned();
+        let read = |home: CombinedHome| async move {
+            home.read_titles_page(kind, order, filter, offset, limit)
+                .await
+        };
+        match read(home.clone()).await {
+            Err(error) if home.sources.len() > 1 => {
+                // Each library alone reads its first tile only: enough to fail.
+                let probe = |alone: CombinedHome| async move {
+                    alone.read_titles_page(kind, order, filter, 0, 1).await
+                };
+                let wanted = |of: CatalogKind| of == catalog_of(kind);
+                read(home.readable(error, wanted, probe).await?).await
+            }
+            page => page,
+        }
+    }
+
+    async fn read_titles_page(
         &self,
         kind: TitleKind,
         order: TitleSort,
@@ -1137,10 +1234,7 @@ impl CombinedHome {
             let tiles = self.whole(now).await?.titles(kind, order, filter);
             return Ok(slice(tiles, range));
         };
-        let wanted = match kind {
-            TitleKind::Movie => CatalogKind::Movies,
-            TitleKind::Show => CatalogKind::Shows,
-        };
+        let wanted = catalog_of(kind);
         let mut keys = Vec::new();
         for (index, source) in sources.iter().enumerate() {
             if source.kind != wanted {
