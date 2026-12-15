@@ -5771,3 +5771,53 @@ async fn a_channel_told_while_a_pass_reads_the_list_outlives_its_sweep() {
         .collect();
     assert_eq!(ids, ["m6", "tf1"]);
 }
+
+#[tokio::test]
+async fn a_channel_removed_while_a_pass_reads_the_list_is_swept_by_the_next() {
+    let mut library = catalog_library("iptv");
+    library.channels = vec![
+        channel("tf1", "TF1", 10, &["HD"]),
+        channel("m6", "M6", 10, &[]),
+    ];
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    // The pass reads the list before the channel is removed, and gets it after.
+    *setup.fake.late.lock().unwrap() = Some("/libraries/lib/channels".into());
+    let gate = setup.fake.gate.lock().await;
+    setup.fake.clear_requests();
+    mirror.sync_library(lib());
+    until("the pass reads the channels", async || {
+        (setup.fake.requests().iter()).any(|r| r.path == "/libraries/lib/channels")
+    })
+    .await;
+    setup.fake.edit("lib", |library| {
+        library.channels.retain(|c| c["id"] != "m6");
+    });
+    setup.fake.send_event(
+        "channels",
+        "channels",
+        json!({"library": "lib", "channels": [
+            {"action": "deleted", "channel": channel("m6", "M6", 10, &[])}]}),
+    );
+    until("the removal", async || {
+        mirror.channels(lib()).await.unwrap().len() == 1
+    })
+    .await;
+    *setup.fake.late.lock().unwrap() = None;
+    drop(gate);
+    until("swept again", async || {
+        let reads = (setup.fake.requests().iter())
+            .filter(|r| r.path == "/libraries/lib/channels")
+            .count();
+        reads >= 2 && mirror.channels(lib()).await.unwrap().len() == 1
+    })
+    .await;
+    mirror.wait_idle().await;
+    let ids: Vec<String> = (mirror.channels(lib()).await.unwrap().into_iter())
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(ids, ["tf1"]);
+}

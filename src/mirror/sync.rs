@@ -769,11 +769,13 @@ impl Inner {
                     |c| c.channel.id.clone(),
                 );
                 // A playlist refresh tells its channels without their streams: the
-                // library's sync reads them again (every channel, every time).
+                // library's sync reads them again (every channel, every time). So does
+                // a removal: a pass reading the list now may write the channel back,
+                // and the next one sweeps it.
                 let (whole, partial): (Vec<Channel>, Vec<Channel>) = (kept.into_iter())
                     .map(|c| c.channel)
                     .partition(|c| c.variants.is_some());
-                catch_up = !partial.is_empty();
+                catch_up = !partial.is_empty() || !removed.is_empty();
                 (
                     message.library,
                     Changes {
