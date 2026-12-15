@@ -1,5 +1,7 @@
 //! The catalog's rules, on items built here.
 
+#![allow(deprecated)]
+
 use std::collections::{HashMap, HashSet};
 
 use super::{

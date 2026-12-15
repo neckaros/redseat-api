@@ -30,6 +30,10 @@ pub const RELEASE_WINDOW: i64 = 30 * DAY;
 pub const HOME_GENRE_SHELVES: usize = 3;
 
 /// A library of a server, with its catalog.
+#[deprecated(
+    since = "0.52.0",
+    note = "a catalog holds every title: use `CombinedHome` with `LibrarySource`s"
+)]
 #[derive(Debug, Clone)]
 pub struct CatalogSource {
     pub server: String,
@@ -48,29 +52,36 @@ pub enum HomeKind {
 }
 
 impl HomeKind {
-    fn movies(self) -> bool {
+    pub const ALL: [HomeKind; 3] = [HomeKind::MoviesAndShows, HomeKind::Movies, HomeKind::Shows];
+
+    pub(super) fn movies(self) -> bool {
         self != HomeKind::Shows
     }
 
-    fn shows(self) -> bool {
+    pub(super) fn shows(self) -> bool {
         self != HomeKind::Movies
+    }
+
+    /// How many genre shelves it has at most.
+    pub(super) fn genre_shelves(self) -> usize {
+        match self {
+            HomeKind::MoviesAndShows => HOME_GENRE_SHELVES,
+            HomeKind::Movies | HomeKind::Shows => GENRE_SHELVES,
+        }
     }
 }
 
 /// The catalogs of several libraries of several servers, together.
+#[deprecated(
+    since = "0.52.0",
+    note = "holds every title of every library: use `CombinedHome`, which reads a shelf's titles only"
+)]
 #[derive(Debug, Clone, Default)]
 pub struct CombinedCatalog {
-    /// Each with its location set ([`Catalog::at`]), in the order given.
-    catalogs: Vec<Catalog>,
-    /// The latest time a catalog was read (Unix ms): what aired, what is recent.
-    now: i64,
-    /// Where the user is, in seconds east of UTC: the day of a "when" label.
-    utc_offset: i32,
+    inner: Combined,
 }
 
-/// A title of one of the catalogs.
-type Item<'a> = (&'a Catalog, &'a Entry);
-
+#[allow(deprecated)]
 impl CombinedCatalog {
     /// The catalogs of `sources`, in their order (it breaks the ties left), at the
     /// latest time one was read, in UTC.
@@ -80,102 +91,189 @@ impl CombinedCatalog {
             .collect();
         let now = catalogs.iter().map(|c| c.now).max().unwrap_or(0);
         CombinedCatalog {
-            catalogs,
-            now,
-            utc_offset: 0,
+            inner: Combined::new(catalogs, now, 0),
         }
     }
 
     /// The same, its "when" labels by the day of a user `seconds` east of UTC
     /// ([`text::when`]; with feature `local-time`, `filter::local_utc_offset`).
     pub fn with_utc_offset(mut self, seconds: i32) -> CombinedCatalog {
-        self.utc_offset = seconds;
+        self.inner.utc_offset = seconds;
         self
     }
 
     /// The catalogs, each with its location.
     pub fn catalogs(&self) -> &[Catalog] {
-        &self.catalogs
+        &self.inner.catalogs
     }
 
     /// A home: featured titles, then the shelves that have titles (the TV app's
     /// `loadHome`, `loadMoviesPage`, `loadShowsPage`).
     pub fn home(&self, kind: HomeKind) -> Home {
-        let recent_movies = self.by_added(CatalogKind::Movies, |_| true);
-        let recent_shows = self.by_added(CatalogKind::Shows, |_| true);
-        let unwatched = self.by_added(CatalogKind::Movies, |entry| !finished(entry, self.now));
-        let rated = self.top_rated(kind);
-        let poster = |kind, heading: &str, items: &[Item]| {
-            // The lists are whole (the billboard picks from them): a shelf takes the first.
-            let tiles =
-                (items.iter().take(SHELF_LIMIT)).map(|(catalog, entry)| catalog.poster(entry));
-            shelf(kind, heading, ShelfStyle::Poster, tiles.collect())
-        };
-        let landscape =
-            |kind, heading: &str, tiles| shelf(kind, heading, ShelfStyle::Landscape, tiles);
-        let (featured, mut shelves) = match kind {
-            HomeKind::MoviesAndShows => (
-                self.featured(&[&unwatched, &recent_shows, &recent_movies]),
-                vec![
-                    landscape(ShelfKind::UpNext, "Up Next", self.up_next(kind)),
-                    landscape(ShelfKind::ComingNext, "Coming Next", self.coming_next(kind)),
-                    poster(
-                        ShelfKind::RecentlyAddedMovies,
-                        "Recently Added Movies",
-                        &recent_movies,
-                    ),
-                    landscape(ShelfKind::OnDeck, "On Deck", self.on_deck()),
-                    poster(
-                        ShelfKind::RecentlyAddedShows,
-                        "Recently Added Shows",
-                        &recent_shows,
-                    ),
-                    poster(ShelfKind::Unwatched, "Unwatched Movies", &unwatched),
-                    poster(ShelfKind::TopRated, "Top Rated", &rated),
-                ],
-            ),
-            HomeKind::Movies => (
-                self.featured(&[&unwatched, &recent_movies]),
-                vec![
-                    landscape(
-                        ShelfKind::ContinueWatching,
-                        "Continue Watching",
-                        self.continue_watching(),
-                    ),
-                    landscape(ShelfKind::ComingNext, "Coming Next", self.coming_next(kind)),
-                    poster(ShelfKind::RecentlyAdded, "Recently Added", &recent_movies),
-                    poster(ShelfKind::Unwatched, "Unwatched", &unwatched),
-                    poster(ShelfKind::TopRated, "Top Rated", &rated),
-                ],
-            ),
-            HomeKind::Shows => (
-                self.featured(&[&recent_shows]),
-                vec![
-                    landscape(ShelfKind::UpNext, "Up Next", self.up_next(kind)),
-                    landscape(ShelfKind::ComingNext, "Coming Next", self.coming_next(kind)),
-                    landscape(ShelfKind::OnDeck, "On Deck", self.on_deck()),
-                    poster(
-                        ShelfKind::RecentlyAdded,
-                        "Recently Added Shows",
-                        &recent_shows,
-                    ),
-                    poster(ShelfKind::TopRated, "Top Rated", &rated),
-                ],
-            ),
-        };
-        let genres = match kind {
-            HomeKind::MoviesAndShows => HOME_GENRE_SHELVES,
-            HomeKind::Movies | HomeKind::Shows => GENRE_SHELVES,
-        };
-        shelves.extend(self.genre_shelves(kind, genres));
-        shelves.retain(|shelf| !shelf.tiles.is_empty());
-        Home { featured, shelves }
+        self.inner.home(kind)
     }
 
     /// Every movie or show of every catalog matching `filter`, in `order`, as poster
     /// tiles: the All grid (the TV app's `loadAllTitles`). Sorted like
-    /// [`Catalog::titles`]; full ties keep the sources' order.
+    /// [`Catalog::search`]; full ties keep the sources' order.
     pub fn titles(&self, kind: TitleKind, order: TitleSort, filter: WatchedFilter) -> Vec<Tile> {
+        self.inner.titles(kind, order, filter)
+    }
+}
+
+/// The catalogs of several libraries together, each with its location set
+/// ([`Catalog::at`]): the rules of the combined homes and grid. [`CombinedCatalog`]
+/// gives it whole catalogs; [`super::CombinedHome`] the few titles each shelf reads.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Combined {
+    /// In the order given.
+    pub(super) catalogs: Vec<Catalog>,
+    /// When the rules apply (Unix ms): what aired, what is recent.
+    pub(super) now: i64,
+    /// Where the user is, in seconds east of UTC: the day of a "when" label.
+    pub(super) utc_offset: i32,
+}
+
+/// A title of one of the catalogs.
+pub(super) type Item<'a> = (&'a Catalog, &'a Entry);
+
+/// The shelves of a combined home, before they are put in its order (empty when its
+/// kind has none).
+#[derive(Debug, Default)]
+pub(super) struct HomeShelves {
+    pub(super) up_next: Vec<Tile>,
+    pub(super) coming_next: Vec<Tile>,
+    pub(super) on_deck: Vec<Tile>,
+    pub(super) continue_watching: Vec<Tile>,
+    pub(super) recent_movies: Vec<Tile>,
+    pub(super) recent_shows: Vec<Tile>,
+    pub(super) unwatched: Vec<Tile>,
+    pub(super) rated: Vec<Tile>,
+    pub(super) genres: Vec<Shelf>,
+}
+
+/// A genre across libraries: how many titles have it, and how many times each spelling
+/// is listed.
+#[derive(Debug, Default)]
+pub(super) struct GenreCount {
+    pub(super) titles: usize,
+    pub(super) spellings: HashMap<String, usize>,
+}
+
+/// The home of `kind` from its shelves, in its order, the empty ones left out.
+pub(super) fn assemble(kind: HomeKind, parts: HomeShelves, featured: Vec<Featured>) -> Home {
+    let poster = |kind, heading: &str, tiles| shelf(kind, heading, ShelfStyle::Poster, tiles);
+    let landscape = |kind, heading: &str, tiles| shelf(kind, heading, ShelfStyle::Landscape, tiles);
+    let mut shelves = match kind {
+        HomeKind::MoviesAndShows => vec![
+            landscape(ShelfKind::UpNext, "Up Next", parts.up_next),
+            landscape(ShelfKind::ComingNext, "Coming Next", parts.coming_next),
+            poster(
+                ShelfKind::RecentlyAddedMovies,
+                "Recently Added Movies",
+                parts.recent_movies,
+            ),
+            landscape(ShelfKind::OnDeck, "On Deck", parts.on_deck),
+            poster(
+                ShelfKind::RecentlyAddedShows,
+                "Recently Added Shows",
+                parts.recent_shows,
+            ),
+            poster(ShelfKind::Unwatched, "Unwatched Movies", parts.unwatched),
+            poster(ShelfKind::TopRated, "Top Rated", parts.rated),
+        ],
+        HomeKind::Movies => vec![
+            landscape(
+                ShelfKind::ContinueWatching,
+                "Continue Watching",
+                parts.continue_watching,
+            ),
+            landscape(ShelfKind::ComingNext, "Coming Next", parts.coming_next),
+            poster(
+                ShelfKind::RecentlyAdded,
+                "Recently Added",
+                parts.recent_movies,
+            ),
+            poster(ShelfKind::Unwatched, "Unwatched", parts.unwatched),
+            poster(ShelfKind::TopRated, "Top Rated", parts.rated),
+        ],
+        HomeKind::Shows => vec![
+            landscape(ShelfKind::UpNext, "Up Next", parts.up_next),
+            landscape(ShelfKind::ComingNext, "Coming Next", parts.coming_next),
+            landscape(ShelfKind::OnDeck, "On Deck", parts.on_deck),
+            poster(
+                ShelfKind::RecentlyAdded,
+                "Recently Added Shows",
+                parts.recent_shows,
+            ),
+            poster(ShelfKind::TopRated, "Top Rated", parts.rated),
+        ],
+    };
+    shelves.extend(parts.genres);
+    shelves.retain(|shelf| !shelf.tiles.is_empty());
+    Home { featured, shelves }
+}
+
+/// The posters of a shelf: the first titles of a list.
+pub(super) fn posters(items: &[Item]) -> Vec<Tile> {
+    (items.iter().take(SHELF_LIMIT))
+        .map(|(catalog, entry)| catalog.poster(entry))
+        .collect()
+}
+
+impl Combined {
+    pub(super) fn new(catalogs: Vec<Catalog>, now: i64, utc_offset: i32) -> Combined {
+        Combined {
+            catalogs,
+            now,
+            utc_offset,
+        }
+    }
+
+    /// A home: featured titles, then the shelves that have titles.
+    pub(super) fn home(&self, kind: HomeKind) -> Home {
+        let recent_movies = self.by_added(CatalogKind::Movies, |_| true);
+        let recent_shows = self.by_added(CatalogKind::Shows, |_| true);
+        let unwatched = self.by_added(CatalogKind::Movies, |entry| !finished(entry, self.now));
+        let featured = match kind {
+            HomeKind::MoviesAndShows => {
+                self.featured_picks(&[&unwatched, &recent_shows, &recent_movies])
+            }
+            HomeKind::Movies => self.featured_picks(&[&unwatched, &recent_movies]),
+            HomeKind::Shows => self.featured_picks(&[&recent_shows]),
+        };
+        let featured = (featured.into_iter())
+            .map(|(catalog, entry)| featured_title(catalog, entry))
+            .collect();
+        let mut parts = HomeShelves {
+            coming_next: self.coming_next(kind),
+            rated: posters(&self.top_rated(kind)),
+            genres: self.genre_shelves(kind),
+            ..HomeShelves::default()
+        };
+        if kind.movies() {
+            parts.recent_movies = posters(&recent_movies);
+            parts.unwatched = posters(&unwatched);
+        }
+        if kind.shows() {
+            parts.recent_shows = posters(&recent_shows);
+            parts.on_deck = self.on_deck();
+        }
+        match kind {
+            HomeKind::Movies => parts.continue_watching = self.continue_watching(),
+            HomeKind::MoviesAndShows | HomeKind::Shows => parts.up_next = self.up_next(kind),
+        }
+        assemble(kind, parts, featured)
+    }
+
+    /// Every movie or show of every catalog matching `filter`, in `order`, as poster
+    /// tiles.
+    pub(super) fn titles(
+        &self,
+        kind: TitleKind,
+        order: TitleSort,
+        filter: WatchedFilter,
+    ) -> Vec<Tile> {
         let kind = match kind {
             TitleKind::Movie => CatalogKind::Movies,
             TitleKind::Show => CatalogKind::Shows,
@@ -194,7 +292,7 @@ impl CombinedCatalog {
     }
 
     /// The titles of the catalogs of `kind`.
-    fn items(&self, kind: CatalogKind) -> impl Iterator<Item = Item<'_>> {
+    pub(super) fn items(&self, kind: CatalogKind) -> impl Iterator<Item = Item<'_>> {
         (self.catalogs.iter())
             .filter(move |catalog| catalog.kind == kind)
             .flat_map(|catalog| catalog.entries.iter().map(move |entry| (catalog, entry)))
@@ -211,7 +309,11 @@ impl CombinedCatalog {
 
     /// The titles of `kind` that `keep` keeps, the last added first: all of them, so the
     /// billboard finds titles with a backdrop past a shelf's worth.
-    fn by_added(&self, kind: CatalogKind, keep: impl Fn(&Entry) -> bool) -> Vec<Item<'_>> {
+    pub(super) fn by_added(
+        &self,
+        kind: CatalogKind,
+        keep: impl Fn(&Entry) -> bool,
+    ) -> Vec<Item<'_>> {
         let mut items: Vec<Item> = self.items(kind).filter(|(_, e)| keep(e)).collect();
         items.sort_by_cached_key(|(_, e)| sort_key(TitleSort::Added, &e.title));
         items
@@ -219,7 +321,7 @@ impl CombinedCatalog {
 
     /// The titles of the home's kinds with an IMDb rating, the best first, at most a
     /// shelf.
-    fn top_rated(&self, kind: HomeKind) -> Vec<Item<'_>> {
+    pub(super) fn top_rated(&self, kind: HomeKind) -> Vec<Item<'_>> {
         let mut items: Vec<Item> = Vec::new();
         if kind.movies() {
             items.extend(self.items(CatalogKind::Movies));
@@ -253,7 +355,7 @@ impl CombinedCatalog {
     }
 
     /// Continue Watching: movies resumed lately, the last resumed first.
-    fn continue_watching(&self) -> Vec<Tile> {
+    pub(super) fn continue_watching(&self) -> Vec<Tile> {
         let cards = (self.movies()).filter_map(|(catalog, entry, movie)| {
             Some((self.resumed(movie)?, movie_card(catalog, entry, movie)))
         });
@@ -268,15 +370,22 @@ impl CombinedCatalog {
     fn up_next(&self, kind: HomeKind) -> Vec<Tile> {
         let mut cards = Vec::new();
         if kind.movies() {
-            cards.extend((self.movies()).filter_map(|(catalog, entry, movie)| {
-                let recency = self.resumed(movie).max(self.released(movie))?;
-                Some((recency, movie_card(catalog, entry, movie)))
-            }));
+            cards.extend(self.movie_up_next());
         }
         if kind.shows() {
             cards.extend((self.items(CatalogKind::Shows)).filter_map(|item| self.next_up(item)));
         }
         latest(cards)
+    }
+
+    /// The movies of Up Next, each with its recency.
+    pub(super) fn movie_up_next(&self) -> Vec<(i64, Tile)> {
+        (self.movies())
+            .filter_map(|(catalog, entry, movie)| {
+                let recency = self.resumed(movie).max(self.released(movie))?;
+                Some((recency, movie_card(catalog, entry, movie)))
+            })
+            .collect()
     }
 
     /// A started show's next episode, once aired, with its recency.
@@ -287,7 +396,7 @@ impl CombinedCatalog {
         if !started {
             return None;
         }
-        let next = next_episode(&regular).filter(|e| self.on_air(e))?;
+        let next = next_episode(&regular)?;
         let last_watched = (regular.iter())
             .filter_map(|e| e.watched.filter(|at| *at > 0))
             .max();
@@ -295,6 +404,23 @@ impl CombinedCatalog {
             .filter(|e| !is_watched(e.watched) && self.on_air(e))
             .filter_map(|e| e.airdate)
             .max();
+        self.next_up_card(catalog, entry, next, last_watched, latest_aired)
+    }
+
+    /// The card of a started show's next episode, once aired, with its recency: the
+    /// later of when the show was last watched, when its latest unwatched episode aired
+    /// and when the next one was resumed.
+    pub(super) fn next_up_card(
+        &self,
+        catalog: &Catalog,
+        entry: &Entry,
+        next: &Episode,
+        last_watched: Option<i64>,
+        latest_aired: Option<i64>,
+    ) -> Option<(i64, Tile)> {
+        if !self.on_air(next) {
+            return None;
+        }
         let resumed = next.progress_modified.map(|at| at as i64);
         let recency = last_watched.max(latest_aired).max(resumed).unwrap_or(0);
         let tile = Tile {
@@ -310,7 +436,25 @@ impl CombinedCatalog {
     fn coming_next(&self, kind: HomeKind) -> Vec<Tile> {
         let mut cards: Vec<(i64, Tile)> = Vec::new();
         if kind.movies() {
-            cards.extend((self.movies()).filter_map(|(catalog, entry, movie)| {
+            cards.extend(self.movies_coming());
+        }
+        if kind.shows() {
+            cards.extend(
+                (self.items(CatalogKind::Shows)).filter_map(|(catalog, entry)| {
+                    let next = (entry.episodes.iter())
+                        .filter(|e| e.airdate.is_some_and(|at| at >= self.now))
+                        .min_by_key(|e| (e.airdate, e.season, e.number))?;
+                    Some(self.coming_episode(catalog, entry, next))
+                }),
+            );
+        }
+        soonest(cards)
+    }
+
+    /// The movies of Coming Next, each with its digital release.
+    pub(super) fn movies_coming(&self) -> Vec<(i64, Tile)> {
+        (self.movies())
+            .filter_map(|(catalog, entry, movie)| {
                 let unwatched = !is_watched(movie.watched);
                 let at = (movie.digitalairdate).filter(|at| unwatched && *at > self.now)?;
                 let tile = Tile {
@@ -322,31 +466,26 @@ impl CombinedCatalog {
                     ..catalog.poster(entry)
                 };
                 Some((at, tile))
-            }));
-        }
-        if kind.shows() {
-            cards.extend(
-                (self.items(CatalogKind::Shows)).filter_map(|(catalog, entry)| {
-                    let next = (entry.episodes.iter())
-                        .filter(|e| e.airdate.is_some_and(|at| at >= self.now))
-                        .min_by_key(|e| (e.airdate, e.season, e.number))?;
-                    let at = next.airdate.unwrap_or(self.now);
-                    let tile = Tile {
-                        progress: None,
-                        imdb: None,
-                        when: Some(self.when(at)),
-                        upcoming: true,
-                        ..self.episode_card(catalog, entry, next)
-                    };
-                    Some((at, tile))
-                }),
-            );
-        }
-        cards.sort_by_cached_key(|(at, tile)| (*at, filter::fold(&tile.title.name)));
-        (cards.into_iter())
-            .take(SHELF_LIMIT)
-            .map(|(_, tile)| tile)
+            })
             .collect()
+    }
+
+    /// A show's next episode to air on Coming Next, with when it airs.
+    pub(super) fn coming_episode(
+        &self,
+        catalog: &Catalog,
+        entry: &Entry,
+        next: &Episode,
+    ) -> (i64, Tile) {
+        let at = next.airdate.unwrap_or(self.now);
+        let tile = Tile {
+            progress: None,
+            imdb: None,
+            when: Some(self.when(at)),
+            upcoming: true,
+            ..self.episode_card(catalog, entry, next)
+        };
+        (at, tile)
     }
 
     /// On Deck: the first unwatched aired episode of every show, started or not, the
@@ -356,10 +495,20 @@ impl CombinedCatalog {
             let first = (entry.episodes.iter())
                 .filter(|e| e.season > 0 && !is_watched(e.watched) && self.on_air(e))
                 .min_by_key(|e| (e.season, e.number))?;
-            let at = first.airdate.unwrap_or(0);
-            Some((at, self.episode_card(catalog, entry, first)))
+            Some(self.on_deck_card(catalog, entry, first))
         });
         latest(cards.collect())
+    }
+
+    /// A show's first unwatched aired episode on On Deck, with when it aired.
+    pub(super) fn on_deck_card(
+        &self,
+        catalog: &Catalog,
+        entry: &Entry,
+        first: &Episode,
+    ) -> (i64, Tile) {
+        let at = first.airdate.unwrap_or(0);
+        (at, self.episode_card(catalog, entry, first))
     }
 
     /// A landscape card of an episode that opens its show: "S2, E5 · Pilot".
@@ -381,7 +530,7 @@ impl CombinedCatalog {
 
     /// A shelf for each of the most used genres of the home's kinds, matched by name
     /// across libraries and servers.
-    fn genre_shelves(&self, kind: HomeKind, count: usize) -> Vec<Shelf> {
+    fn genre_shelves(&self, kind: HomeKind) -> Vec<Shelf> {
         let mut items: Vec<Item> = Vec::new();
         if kind.movies() {
             items.extend(self.items(CatalogKind::Movies));
@@ -389,55 +538,31 @@ impl CombinedCatalog {
         if kind.shows() {
             items.extend(self.items(CatalogKind::Shows));
         }
-        // By name: titles, and how many titles each spelling has.
-        let mut genres: HashMap<String, (usize, HashMap<&str, usize>)> = HashMap::new();
+        let mut genres: HashMap<String, GenreCount> = HashMap::new();
         for (catalog, entry) in &items {
             let mut seen = HashSet::new();
             for spelling in genre_names(catalog, entry) {
-                let (titles, spellings) = genres.entry(genre_key(spelling)).or_default();
+                let count = genres.entry(genre_key(spelling)).or_default();
                 if seen.insert(genre_key(spelling)) {
-                    *titles += 1;
+                    count.titles += 1;
                 }
-                *spellings.entry(spelling).or_default() += 1;
+                *count.spellings.entry(spelling.to_owned()).or_default() += 1;
             }
         }
-        let mut genres: Vec<(String, usize, String)> = (genres.into_iter())
-            .filter(|(_, (titles, _))| *titles >= GENRE_MIN)
-            .map(|(key, (titles, spellings))| {
-                // The spelling most titles have, ties the first in code point order.
-                let heading = (spellings.into_iter())
-                    .min_by_key(|(spelling, count)| (Reverse(*count), *spelling))
-                    .map(|(spelling, _)| spelling.to_owned())
-                    .unwrap_or_default();
-                (key, titles, heading)
-            })
-            .collect();
-        genres.sort_by(|a, b| (Reverse(a.1), &a.0).cmp(&(Reverse(b.1), &b.0)));
-        (genres.into_iter())
-            .take(count)
-            .map(|(key, _, heading)| {
-                let mut titles: Vec<&Item> = (items.iter())
+        (chosen_genres(genres, kind.genre_shelves()).into_iter())
+            .map(|(key, heading)| {
+                let titles: Vec<Item> = (items.iter().copied())
                     .filter(|(catalog, entry)| {
                         genre_names(catalog, entry).any(|name| genre_key(name) == key)
                     })
                     .collect();
-                titles.sort_by_cached_key(|(_, e)| sort_key(TitleSort::Added, &e.title));
-                let tiles = (titles.into_iter())
-                    .take(SHELF_LIMIT)
-                    .map(|(catalog, entry)| catalog.poster(entry))
-                    .collect();
-                shelf(
-                    ShelfKind::GenreName(key),
-                    &heading,
-                    ShelfStyle::Poster,
-                    tiles,
-                )
+                genre_shelf(key, &heading, titles)
             })
             .collect()
     }
 
     /// The billboard: titles with a backdrop from each list in turn, each once.
-    fn featured(&self, lists: &[&[Item]]) -> Vec<Featured> {
+    pub(super) fn featured_picks<'a>(&self, lists: &[&[Item<'a>]]) -> Vec<Item<'a>> {
         let lists: Vec<Vec<&Item>> = (lists.iter())
             .map(|list| {
                 list.iter()
@@ -451,7 +576,7 @@ impl CombinedCatalog {
             .flat_map(|index| lists.iter().filter_map(move |list| list.get(index)))
             .filter(|(catalog, entry)| seen.insert((&catalog.location, entry.title.id())))
             .take(FEATURED_LIMIT)
-            .map(|(catalog, entry)| featured_title(catalog, entry))
+            .map(|item| **item)
             .collect()
     }
 
@@ -463,6 +588,52 @@ impl CombinedCatalog {
     fn when(&self, at: i64) -> String {
         text::when(at, self.now, self.utc_offset)
     }
+}
+
+/// The genres a home has a shelf for: those of [`GENRE_MIN`] titles or more, the most
+/// first, ties by name, `count` at most; each with its heading, the spelling most
+/// titles have (ties the first in code point order).
+pub(super) fn chosen_genres(
+    genres: HashMap<String, GenreCount>,
+    count: usize,
+) -> Vec<(String, String)> {
+    let mut genres: Vec<(String, usize, String)> = (genres.into_iter())
+        .filter(|(_, genre)| genre.titles >= GENRE_MIN)
+        .map(|(key, genre)| {
+            let heading = (genre.spellings.into_iter())
+                .min_by(|(a, a_count), (b, b_count)| {
+                    (Reverse(*a_count), a).cmp(&(Reverse(*b_count), b))
+                })
+                .map(|(spelling, _)| spelling)
+                .unwrap_or_default();
+            (key, genre.titles, heading)
+        })
+        .collect();
+    genres.sort_by(|a, b| (Reverse(a.1), &a.0).cmp(&(Reverse(b.1), &b.0)));
+    (genres.into_iter())
+        .take(count)
+        .map(|(key, _, heading)| (key, heading))
+        .collect()
+}
+
+/// A genre's shelf: its titles, the last added first.
+pub(super) fn genre_shelf(key: String, heading: &str, mut titles: Vec<Item>) -> Shelf {
+    titles.sort_by_cached_key(|(_, e)| sort_key(TitleSort::Added, &e.title));
+    shelf(
+        ShelfKind::GenreName(key),
+        heading,
+        ShelfStyle::Poster,
+        posters(&titles),
+    )
+}
+
+/// Cards by when they come out, the soonest first, ties by name, at most a shelf.
+pub(super) fn soonest(mut cards: Vec<(i64, Tile)>) -> Vec<Tile> {
+    cards.sort_by_cached_key(|(at, tile)| (*at, filter::fold(&tile.title.name)));
+    (cards.into_iter())
+        .take(SHELF_LIMIT)
+        .map(|(_, tile)| tile)
+        .collect()
 }
 
 /// A landscape card of a movie that plays at once (Continue Watching, Up Next): "12
@@ -482,7 +653,7 @@ fn movie_card(catalog: &Catalog, entry: &Entry, movie: &Movie) -> Tile {
 }
 
 /// A featured title: a movie plays where it stopped, a show its next episode.
-fn featured_title(catalog: &Catalog, entry: &Entry) -> Featured {
+pub(super) fn featured_title(catalog: &Catalog, entry: &Entry) -> Featured {
     let (progress, play) = match &entry.title {
         Title::Movie(movie) => (movie_progress(movie), Some(movie_play(movie))),
         Title::Show(_) => {
@@ -503,7 +674,7 @@ fn featured_title(catalog: &Catalog, entry: &Entry) -> Featured {
 }
 
 /// Cards by recency, the latest first, ties by name, at most a shelf.
-fn latest(mut cards: Vec<(i64, Tile)>) -> Vec<Tile> {
+pub(super) fn latest(mut cards: Vec<(i64, Tile)>) -> Vec<Tile> {
     cards.sort_by_cached_key(|(at, tile)| (Reverse(*at), filter::fold(&tile.title.name)));
     (cards.into_iter())
         .take(SHELF_LIMIT)
@@ -521,7 +692,10 @@ fn shelf(kind: ShelfKind, heading: &str, style: ShelfStyle, tiles: Vec<Tile>) ->
 }
 
 /// The names of a title's genres, trimmed, the unnamed left out.
-fn genre_names<'a>(catalog: &'a Catalog, entry: &'a Entry) -> impl Iterator<Item = &'a str> {
+pub(super) fn genre_names<'a>(
+    catalog: &'a Catalog,
+    entry: &'a Entry,
+) -> impl Iterator<Item = &'a str> {
     (entry.genres.iter())
         .filter_map(|id| catalog.genres.get(id))
         .map(|name| name.trim())
@@ -529,7 +703,7 @@ fn genre_names<'a>(catalog: &'a Catalog, entry: &'a Entry) -> impl Iterator<Item
 }
 
 /// What matches a genre across libraries: its name in lower case (accents kept).
-fn genre_key(name: &str) -> String {
+pub(super) fn genre_key(name: &str) -> String {
     name.trim().to_lowercase()
 }
 

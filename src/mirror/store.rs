@@ -6,6 +6,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use super::actions::QueuedAction;
+use super::titles::{
+    EpisodeQuery, EpisodeRow, NextUp, NextUpRule, Ranked, TagCount, TitleCondition, TitleKey,
+    TitleQuery, TitleRow, TitleTable,
+};
 use crate::error::Result;
 use crate::library::MediaItem;
 use crate::types::ItemWithRelations;
@@ -438,6 +442,67 @@ pub trait MirrorStore: crate::transport::MaybeSend {
     /// The least recently used thumbnails to remove so the total fits in `limit`.
     /// Never an empty entry (an item without an image): it frees nothing.
     async fn thumbs_over(&self, limit: u64) -> Result<Vec<ThumbRecord>>;
+
+    /// The titles of a library a query keeps, in its order, as light rows (see
+    /// [`super::titles`]). `None` when the store has no such queries (the default): the
+    /// catalog then reads the whole library.
+    async fn title_rows(
+        &self,
+        _library: &str,
+        _query: TitleQuery,
+    ) -> Result<Option<Ranked<TitleRow>>> {
+        Ok(None)
+    }
+    /// The sort keys of every title of `table` the conditions keep, in no order. `None`
+    /// as for [`Self::title_rows`].
+    async fn title_keys(
+        &self,
+        _library: &str,
+        _table: TitleTable,
+        _conditions: Vec<TitleCondition>,
+    ) -> Result<Option<Vec<TitleKey>>> {
+        Ok(None)
+    }
+    /// The episodes of a library a query keeps, in its order. `None` as for
+    /// [`Self::title_rows`].
+    async fn episode_rows(
+        &self,
+        _library: &str,
+        _query: EpisodeQuery,
+    ) -> Result<Option<Ranked<EpisodeRow>>> {
+        Ok(None)
+    }
+    /// The next episode of every show started in a library (see [`NextUp`]) that `rule`
+    /// keeps, ranked by it, the latest first: the first `limit`, then those tied with
+    /// the last. `None` as for [`Self::title_rows`].
+    async fn next_up(
+        &self,
+        _library: &str,
+        _now: i64,
+        _rule: NextUpRule,
+        _limit: usize,
+    ) -> Result<Option<Ranked<NextUp>>> {
+        Ok(None)
+    }
+    /// How many movies or series of a library carry each tag. `None` as for
+    /// [`Self::title_rows`].
+    async fn tag_counts(
+        &self,
+        _library: &str,
+        _table: TitleTable,
+    ) -> Result<Option<Vec<TagCount>>> {
+        Ok(None)
+    }
+    /// How many movies or series of a library carry one of `tags` at least. `None` as
+    /// for [`Self::title_rows`].
+    async fn tagged_count(
+        &self,
+        _library: &str,
+        _table: TitleTable,
+        _tags: Vec<String>,
+    ) -> Result<Option<u64>> {
+        Ok(None)
+    }
 
     /// Closes the store ([`super::Mirror::close`]): once it returns, no write is under
     /// way (one started before, even by a caller that stopped waiting for it, ended)

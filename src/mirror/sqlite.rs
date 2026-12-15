@@ -19,12 +19,18 @@ use super::store::{
     BookFile, Changes, EpisodeSpan, FileLinks, ItemIds, MirrorStore, SyncKind, SyncState,
     ThumbRecord, TitleRating, Written,
 };
+use super::titles::{
+    EpisodeQuery, EpisodeRow, NextUp, NextUpRule, Ranked, TagCount, TitleCondition, TitleKey,
+    TitleQuery, TitleRow, TitleTable,
+};
 use crate::client::now_ms;
 use crate::error::{Error, Result};
 use crate::library::MediaItem;
 use crate::types::ItemWithRelations;
 use crate::types::library::{LibraryType, ServerLibraryForRead};
 use crate::types::media::{MediaQuery, RsSort, SqlOrder};
+
+mod titles;
 
 /// The schema version this crate writes. A file with a newer one is refused.
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
@@ -120,7 +126,179 @@ const MIGRATIONS: &[&str] = &[
     "
     DELETE FROM thumbs;
     ",
+    // 6: what a movies or shows library's home and grid filter and sort on
+    // (`titles.rs`), as columns copied from `data`: reading them parses no JSON (a
+    // movie's is tens of KB with its cast). Filled here, then by triggers on every write
+    // of `data`, whatever writes it (a sync, the user's change, the action queue).
+    // `seen` is a movie watched. Each order has its index, and the episodes' index
+    // holds what the next episode of a show needs, so it is read without the rows. The
+    // tags a movie or a show lists go in `movie_tags` and `serie_tags` (one row per
+    // listing), kept by triggers on every write and removal, for the genre shelves.
+    "
+    ALTER TABLE movies ADD COLUMN added INTEGER;
+    ALTER TABLE movies ADD COLUMN year INTEGER;
+    ALTER TABLE movies ADD COLUMN imdb REAL;
+    ALTER TABLE movies ADD COLUMN airdate INTEGER;
+    ALTER TABLE movies ADD COLUMN digital INTEGER;
+    ALTER TABLE movies ADD COLUMN duration INTEGER;
+    ALTER TABLE movies ADD COLUMN watched INTEGER;
+    ALTER TABLE movies ADD COLUMN progress INTEGER;
+    ALTER TABLE movies ADD COLUMN progress_modified INTEGER;
+    ALTER TABLE movies ADD COLUMN posterv INTEGER;
+    ALTER TABLE movies ADD COLUMN backgroundv INTEGER;
+    ALTER TABLE movies ADD COLUMN cardv INTEGER;
+    ALTER TABLE movies ADD COLUMN seen INTEGER GENERATED ALWAYS AS (IFNULL(watched, 0) > 0) VIRTUAL;
+    UPDATE movies SET added = json_extract(data, '$.added'), year = json_extract(data, '$.year'), imdb = json_extract(data, '$.imdbRating'), airdate = json_extract(data, '$.airdate'), digital = json_extract(data, '$.digitalairdate'), duration = json_extract(data, '$.duration'), watched = json_extract(data, '$.watched'), progress = json_extract(data, '$.progress'), progress_modified = json_extract(data, '$.progressModified'), posterv = json_extract(data, '$.posterv'), backgroundv = json_extract(data, '$.backgroundv'), cardv = json_extract(data, '$.cardv');
+    CREATE TRIGGER movies_columns_insert AFTER INSERT ON movies BEGIN
+        UPDATE movies SET added = json_extract(new.data, '$.added'), year = json_extract(new.data, '$.year'), imdb = json_extract(new.data, '$.imdbRating'), airdate = json_extract(new.data, '$.airdate'), digital = json_extract(new.data, '$.digitalairdate'), duration = json_extract(new.data, '$.duration'), watched = json_extract(new.data, '$.watched'), progress = json_extract(new.data, '$.progress'), progress_modified = json_extract(new.data, '$.progressModified'), posterv = json_extract(new.data, '$.posterv'), backgroundv = json_extract(new.data, '$.backgroundv'), cardv = json_extract(new.data, '$.cardv') WHERE rowid = new.rowid;
+    END;
+    CREATE TRIGGER movies_columns_update AFTER UPDATE OF data ON movies BEGIN
+        UPDATE movies SET added = json_extract(new.data, '$.added'), year = json_extract(new.data, '$.year'), imdb = json_extract(new.data, '$.imdbRating'), airdate = json_extract(new.data, '$.airdate'), digital = json_extract(new.data, '$.digitalairdate'), duration = json_extract(new.data, '$.duration'), watched = json_extract(new.data, '$.watched'), progress = json_extract(new.data, '$.progress'), progress_modified = json_extract(new.data, '$.progressModified'), posterv = json_extract(new.data, '$.posterv'), backgroundv = json_extract(new.data, '$.backgroundv'), cardv = json_extract(new.data, '$.cardv') WHERE rowid = new.rowid;
+    END;
+    CREATE INDEX movies_name ON movies(library, name COLLATE NOCASE, id);
+    CREATE INDEX movies_added ON movies(library, added);
+    CREATE INDEX movies_seen_added ON movies(library, seen, added);
+    CREATE INDEX movies_imdb ON movies(library, imdb);
+    CREATE INDEX movies_released ON movies(library, year, airdate);
+    CREATE INDEX movies_progress ON movies(library, progress);
+    CREATE INDEX movies_digital ON movies(library, digital);
+
+    ALTER TABLE series ADD COLUMN added INTEGER;
+    ALTER TABLE series ADD COLUMN year INTEGER;
+    ALTER TABLE series ADD COLUMN imdb REAL;
+    ALTER TABLE series ADD COLUMN posterv INTEGER;
+    ALTER TABLE series ADD COLUMN backgroundv INTEGER;
+    ALTER TABLE series ADD COLUMN cardv INTEGER;
+    UPDATE series SET added = json_extract(data, '$.added'), year = json_extract(data, '$.year'), imdb = json_extract(data, '$.imdbRating'), posterv = json_extract(data, '$.posterv'), backgroundv = json_extract(data, '$.backgroundv'), cardv = json_extract(data, '$.cardv');
+    CREATE TRIGGER series_columns_insert AFTER INSERT ON series BEGIN
+        UPDATE series SET added = json_extract(new.data, '$.added'), year = json_extract(new.data, '$.year'), imdb = json_extract(new.data, '$.imdbRating'), posterv = json_extract(new.data, '$.posterv'), backgroundv = json_extract(new.data, '$.backgroundv'), cardv = json_extract(new.data, '$.cardv') WHERE rowid = new.rowid;
+    END;
+    CREATE TRIGGER series_columns_update AFTER UPDATE OF data ON series BEGIN
+        UPDATE series SET added = json_extract(new.data, '$.added'), year = json_extract(new.data, '$.year'), imdb = json_extract(new.data, '$.imdbRating'), posterv = json_extract(new.data, '$.posterv'), backgroundv = json_extract(new.data, '$.backgroundv'), cardv = json_extract(new.data, '$.cardv') WHERE rowid = new.rowid;
+    END;
+    CREATE INDEX series_name ON series(library, name COLLATE NOCASE, id);
+    CREATE INDEX series_added ON series(library, added);
+    CREATE INDEX series_imdb ON series(library, imdb);
+    CREATE INDEX series_year ON series(library, year);
+
+    ALTER TABLE episodes ADD COLUMN airdate INTEGER;
+    ALTER TABLE episodes ADD COLUMN duration INTEGER;
+    ALTER TABLE episodes ADD COLUMN imdb REAL;
+    ALTER TABLE episodes ADD COLUMN watched INTEGER;
+    ALTER TABLE episodes ADD COLUMN progress INTEGER;
+    ALTER TABLE episodes ADD COLUMN progress_modified INTEGER;
+    UPDATE episodes SET airdate = json_extract(data, '$.airdate'), duration = json_extract(data, '$.duration'), imdb = json_extract(data, '$.imdbRating'), watched = json_extract(data, '$.watched'), progress = json_extract(data, '$.progress'), progress_modified = json_extract(data, '$.progressModified');
+    CREATE TRIGGER episodes_columns_insert AFTER INSERT ON episodes BEGIN
+        UPDATE episodes SET airdate = json_extract(new.data, '$.airdate'), duration = json_extract(new.data, '$.duration'), imdb = json_extract(new.data, '$.imdbRating'), watched = json_extract(new.data, '$.watched'), progress = json_extract(new.data, '$.progress'), progress_modified = json_extract(new.data, '$.progressModified') WHERE rowid = new.rowid;
+    END;
+    CREATE TRIGGER episodes_columns_update AFTER UPDATE OF data ON episodes BEGIN
+        UPDATE episodes SET airdate = json_extract(new.data, '$.airdate'), duration = json_extract(new.data, '$.duration'), imdb = json_extract(new.data, '$.imdbRating'), watched = json_extract(new.data, '$.watched'), progress = json_extract(new.data, '$.progress'), progress_modified = json_extract(new.data, '$.progressModified') WHERE rowid = new.rowid;
+    END;
+    DROP INDEX episodes_serie;
+    CREATE INDEX episodes_serie ON episodes(library, serie, season, number, watched, progress, airdate, progress_modified);
+    CREATE INDEX episodes_airdate ON episodes(library, airdate, season, number, serie);
+
+    CREATE TABLE movie_tags (library TEXT NOT NULL, title TEXT NOT NULL, tag TEXT NOT NULL);
+    CREATE INDEX movie_tags_tag ON movie_tags(library, tag, title);
+    CREATE INDEX movie_tags_title ON movie_tags(library, title);
+    CREATE TABLE serie_tags (library TEXT NOT NULL, title TEXT NOT NULL, tag TEXT NOT NULL);
+    CREATE INDEX serie_tags_tag ON serie_tags(library, tag, title);
+    CREATE INDEX serie_tags_title ON serie_tags(library, title);
+    INSERT INTO movie_tags (library, title, tag)
+        SELECT m.library, m.id, json_extract(t.value, '$.id') FROM movies m, json_each(m.data, '$.relations.tags') t
+        WHERE t.type = 'object' AND json_extract(t.value, '$.id') IS NOT NULL;
+    INSERT INTO serie_tags (library, title, tag)
+        SELECT s.library, s.id, json_extract(t.value, '$.id') FROM series s, json_each(s.data, '$.relations.tags') t
+        WHERE t.type = 'object' AND json_extract(t.value, '$.id') IS NOT NULL;
+    CREATE TRIGGER movie_tags_insert AFTER INSERT ON movies BEGIN
+        INSERT INTO movie_tags (library, title, tag)
+            SELECT new.library, new.id, json_extract(value, '$.id') FROM json_each(new.data, '$.relations.tags')
+            WHERE type = 'object' AND json_extract(value, '$.id') IS NOT NULL;
+    END;
+    CREATE TRIGGER movie_tags_update AFTER UPDATE OF data, library, id ON movies BEGIN
+        DELETE FROM movie_tags WHERE library = old.library AND title = old.id;
+        INSERT INTO movie_tags (library, title, tag)
+            SELECT new.library, new.id, json_extract(value, '$.id') FROM json_each(new.data, '$.relations.tags')
+            WHERE type = 'object' AND json_extract(value, '$.id') IS NOT NULL;
+    END;
+    CREATE TRIGGER movie_tags_delete AFTER DELETE ON movies BEGIN
+        DELETE FROM movie_tags WHERE library = old.library AND title = old.id;
+    END;
+    CREATE TRIGGER serie_tags_insert AFTER INSERT ON series BEGIN
+        INSERT INTO serie_tags (library, title, tag)
+            SELECT new.library, new.id, json_extract(value, '$.id') FROM json_each(new.data, '$.relations.tags')
+            WHERE type = 'object' AND json_extract(value, '$.id') IS NOT NULL;
+    END;
+    CREATE TRIGGER serie_tags_update AFTER UPDATE OF data, library, id ON series BEGIN
+        DELETE FROM serie_tags WHERE library = old.library AND title = old.id;
+        INSERT INTO serie_tags (library, title, tag)
+            SELECT new.library, new.id, json_extract(value, '$.id') FROM json_each(new.data, '$.relations.tags')
+            WHERE type = 'object' AND json_extract(value, '$.id') IS NOT NULL;
+    END;
+    CREATE TRIGGER serie_tags_delete AFTER DELETE ON series BEGIN
+        DELETE FROM serie_tags WHERE library = old.library AND title = old.id;
+    END;
+    ",
 ];
+
+/// Takes migration 6 back, for tests that make a copy of an older version from a new
+/// one (then `user_version` set back).
+#[cfg(test)]
+pub(crate) const UNDO_MIGRATION_6: &str = "
+    DROP TRIGGER movies_columns_insert;
+    DROP TRIGGER movies_columns_update;
+    DROP TRIGGER series_columns_insert;
+    DROP TRIGGER series_columns_update;
+    DROP TRIGGER episodes_columns_insert;
+    DROP TRIGGER episodes_columns_update;
+    DROP TRIGGER movie_tags_insert;
+    DROP TRIGGER movie_tags_update;
+    DROP TRIGGER movie_tags_delete;
+    DROP TABLE movie_tags;
+    DROP TRIGGER serie_tags_insert;
+    DROP TRIGGER serie_tags_update;
+    DROP TRIGGER serie_tags_delete;
+    DROP TABLE serie_tags;
+    DROP INDEX movies_name;
+    DROP INDEX movies_added;
+    DROP INDEX movies_seen_added;
+    DROP INDEX movies_imdb;
+    DROP INDEX movies_released;
+    DROP INDEX movies_progress;
+    DROP INDEX movies_digital;
+    DROP INDEX series_name;
+    DROP INDEX series_added;
+    DROP INDEX series_imdb;
+    DROP INDEX series_year;
+    DROP INDEX episodes_serie;
+    DROP INDEX episodes_airdate;
+    CREATE INDEX episodes_serie ON episodes(library, serie, season, number);
+    ALTER TABLE movies DROP COLUMN seen;
+    ALTER TABLE movies DROP COLUMN added;
+    ALTER TABLE movies DROP COLUMN year;
+    ALTER TABLE movies DROP COLUMN imdb;
+    ALTER TABLE movies DROP COLUMN airdate;
+    ALTER TABLE movies DROP COLUMN digital;
+    ALTER TABLE movies DROP COLUMN duration;
+    ALTER TABLE movies DROP COLUMN watched;
+    ALTER TABLE movies DROP COLUMN progress;
+    ALTER TABLE movies DROP COLUMN progress_modified;
+    ALTER TABLE movies DROP COLUMN posterv;
+    ALTER TABLE movies DROP COLUMN backgroundv;
+    ALTER TABLE movies DROP COLUMN cardv;
+    ALTER TABLE series DROP COLUMN added;
+    ALTER TABLE series DROP COLUMN year;
+    ALTER TABLE series DROP COLUMN imdb;
+    ALTER TABLE series DROP COLUMN posterv;
+    ALTER TABLE series DROP COLUMN backgroundv;
+    ALTER TABLE series DROP COLUMN cardv;
+    ALTER TABLE episodes DROP COLUMN airdate;
+    ALTER TABLE episodes DROP COLUMN duration;
+    ALTER TABLE episodes DROP COLUMN imdb;
+    ALTER TABLE episodes DROP COLUMN watched;
+    ALTER TABLE episodes DROP COLUMN progress;
+    ALTER TABLE episodes DROP COLUMN progress_modified;
+";
 
 const MEDIA_LINK_TABLES: [&str; 5] = [
     "media_tags",
@@ -1550,6 +1728,66 @@ impl MirrorStore for SqliteStore {
             Ok(over)
         })
         .await
+    }
+
+    async fn title_rows(
+        &self,
+        library: &str,
+        query: TitleQuery,
+    ) -> Result<Option<Ranked<TitleRow>>> {
+        let library = library.to_owned();
+        self.read(move |conn| titles::title_rows(conn, &library, &query).map(Some))
+            .await
+    }
+
+    async fn title_keys(
+        &self,
+        library: &str,
+        table: TitleTable,
+        conditions: Vec<TitleCondition>,
+    ) -> Result<Option<Vec<TitleKey>>> {
+        let library = library.to_owned();
+        self.read(move |conn| titles::title_keys(conn, &library, table, &conditions).map(Some))
+            .await
+    }
+
+    async fn episode_rows(
+        &self,
+        library: &str,
+        query: EpisodeQuery,
+    ) -> Result<Option<Ranked<EpisodeRow>>> {
+        let library = library.to_owned();
+        self.read(move |conn| titles::episode_rows(conn, &library, &query).map(Some))
+            .await
+    }
+
+    async fn next_up(
+        &self,
+        library: &str,
+        now: i64,
+        rule: NextUpRule,
+        limit: usize,
+    ) -> Result<Option<Ranked<NextUp>>> {
+        let library = library.to_owned();
+        self.read(move |conn| titles::next_up(conn, &library, now, rule, limit).map(Some))
+            .await
+    }
+
+    async fn tag_counts(&self, library: &str, table: TitleTable) -> Result<Option<Vec<TagCount>>> {
+        let library = library.to_owned();
+        self.read(move |conn| titles::tag_counts(conn, &library, table).map(Some))
+            .await
+    }
+
+    async fn tagged_count(
+        &self,
+        library: &str,
+        table: TitleTable,
+        tags: Vec<String>,
+    ) -> Result<Option<u64>> {
+        let library = library.to_owned();
+        self.read(move |conn| titles::tagged_count(conn, &library, table, &tags).map(Some))
+            .await
     }
 
     async fn close(&self) {

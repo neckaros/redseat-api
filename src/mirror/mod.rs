@@ -40,6 +40,7 @@ mod sqlite;
 mod store;
 mod sync;
 mod thumbs;
+pub mod titles;
 mod viewing;
 
 #[cfg(all(test, feature = "sqlite"))]
@@ -62,6 +63,9 @@ pub use reads::{Related, RelatedEpisode};
 pub use runtime::TokioRuntime;
 pub use runtime::{BoxFuture, Runtime};
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
+#[cfg(test)]
+pub(crate) use sqlite::UNDO_MIGRATION_6;
+#[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 pub use sqlite::{SCHEMA_VERSION, SqliteStore};
 pub use store::{
     BookFile, Changes, EpisodeSpan, FileLinks, ItemIds, MirrorStore, Removal, SyncKind, SyncState,
@@ -70,6 +74,10 @@ pub use store::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use thumbs::ThumbDir;
 pub use thumbs::ThumbStore;
+pub use titles::{
+    EpisodeQuery, EpisodeRow, NextUp, NextUpRule, RATING_TIE, Ranked, TagCount, TitleCondition,
+    TitleKey, TitleOrder, TitleQuery, TitleRow, TitleTable,
+};
 
 use crate::client::EventOptions;
 use crate::crypto::Key;

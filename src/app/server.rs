@@ -1467,7 +1467,7 @@ impl ServerCopy {
 
     /// `value` with the names of an encrypted library decrypted, once its passphrase is
     /// set (see [`Reveal`]); as stored otherwise.
-    fn reveal<T: Reveal>(&self, library: &str, mut value: T) -> T {
+    pub(super) fn reveal<T: Reveal>(&self, library: &str, mut value: T) -> T {
         if let Some(key) = self.shared.mirror.text_key(library) {
             value.reveal(&key);
         }

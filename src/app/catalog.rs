@@ -3,16 +3,18 @@
 //! added, unwatched, top rated, genres), every title in a chosen order, a movie's or a
 //! show's page, and what Play plays.
 //!
-//! [`Catalog`] holds a library's titles read from the copy ([`ServerCopy::catalog`]);
-//! [`Catalog::home`] and [`Catalog::titles`] build what the screens draw without
-//! reading again. [`ServerCopy::movie_page`] and [`ServerCopy::show_page`] read one
-//! title's page; [`ServerCopy::files`] the files Play can play; [`ServerCopy::set_watched`]
-//! and [`ServerCopy::save_progress`] change what the user watched. Read them again
-//! when a [`super::Change`] of the library comes.
-//!
-//! [`CombinedCatalog`] puts the catalogs of several libraries of several servers
-//! together, as the TV app's home, Movies and Shows pages and All grid show them; each
-//! tile says where its title lives ([`Location`]).
+//! [`ServerCopy::home`] and [`ServerCopy::titles`] give a library's home and All grid,
+//! [`CombinedHome`] those of several libraries of several servers together (the TV
+//! app's home, Movies and Shows pages); each reads only the titles it shows, with
+//! small queries of the copy (`queries`), and keeps nothing. [`Catalog`] holds every
+//! title of a library ([`ServerCopy::catalog`]), for a text search and its suggestions
+//! and a person's credits; its [`Catalog::home`] and [`Catalog::titles`], and
+//! [`CombinedCatalog`], are the same rules on whole catalogs, deprecated.
+//! [`ServerCopy::movie_page`] and [`ServerCopy::show_page`] read one title's page;
+//! [`ServerCopy::files`] the files Play can play; [`ServerCopy::set_watched`] and
+//! [`ServerCopy::save_progress`] change what the user watched. Read them again when a
+//! [`super::Change`] of the library comes. Each tile says where its title lives
+//! ([`Location`]).
 //!
 //! Units are the server's: a movie's or an episode's `duration` in minutes, `progress`
 //! in milliseconds, dates in Unix milliseconds.
@@ -653,7 +655,15 @@ impl Catalog {
     }
 
     /// The home: featured titles, then the shelves that have titles.
+    #[deprecated(
+        since = "0.52.0",
+        note = "read every title at once: use `ServerCopy::home`, which reads a shelf's titles only"
+    )]
     pub fn home(&self) -> Home {
+        self.home_rules()
+    }
+
+    fn home_rules(&self) -> Home {
         match self.kind {
             CatalogKind::Movies => self.movies_home(),
             CatalogKind::Shows => self.shows_home(),
@@ -661,6 +671,10 @@ impl Catalog {
     }
 
     /// Every title matching `filter`, in `order`, as poster tiles.
+    #[deprecated(
+        since = "0.52.0",
+        note = "read every title at once: use `ServerCopy::titles`, which reads light rows"
+    )]
     pub fn titles(&self, order: TitleSort, filter: WatchedFilter) -> Vec<Tile> {
         self.search(order, filter, &TitleSearch::default())
     }
@@ -781,11 +795,29 @@ impl Catalog {
     }
 
     fn movies_home(&self) -> Home {
+        let recent = self.by_added(|_| true);
+        let unwatched = self.by_added(|entry| !self.finished(entry));
+        let shelves = vec![
+            self.continue_watching(),
+            self.posters(ShelfKind::RecentlyAdded, &recent),
+            self.posters(ShelfKind::Unwatched, &unwatched),
+            self.posters(ShelfKind::TopRated, &self.top_rated()),
+        ];
+        // Featured: unwatched and recent ones in turn, with a backdrop and a file.
+        let featured = interleave_picks((&unwatched, true), (&recent, true), featurable)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|entry| self.featured_movie(entry))
+            .collect();
+        assemble(shelves, self.genre_shelves(), featured)
+    }
+
+    /// Continue watching: started, not watched nor done, stopped lately, with a file.
+    fn continue_watching(&self) -> Shelf {
         let movie = |entry: &Entry| match &entry.title {
             Title::Movie(movie) => Some(movie.clone()),
             Title::Show(_) => None,
         };
-        // Continue watching: started, not watched nor done, stopped lately.
         let mut resumed: Vec<(&Entry, Movie)> = (self.entries.iter())
             .filter_map(|entry| Some((entry, movie(entry)?)))
             .filter(|(entry, movie)| {
@@ -814,46 +846,33 @@ impl Catalog {
                 title: TitleSummary::from(&entry.title),
             })
             .collect();
+        self.shelf(
+            ShelfKind::ContinueWatching,
+            ShelfStyle::Landscape,
+            continuing,
+        )
+    }
 
-        let recent = self.by_added(|_| true);
-        let unwatched = self.by_added(|entry| !self.finished(entry));
-        let mut shelves = vec![
-            self.shelf(
-                ShelfKind::ContinueWatching,
-                ShelfStyle::Landscape,
-                continuing,
-            ),
-            self.posters(ShelfKind::RecentlyAdded, &recent),
-            self.posters(ShelfKind::Unwatched, &unwatched),
-            self.posters(ShelfKind::TopRated, &self.top_rated()),
-        ];
-        shelves.extend(self.genre_shelves());
-        shelves.retain(|shelf| !shelf.tiles.is_empty());
-
-        // Featured: unwatched and recent ones in turn, with a backdrop and a file.
-        let featured = interleave(&unwatched, &recent)
-            .filter(|entry| entry.available && entry.title.has_backdrop())
-            .take(FEATURED_LIMIT)
-            .filter_map(|entry| {
-                let movie = movie(entry)?;
-                Some(Featured {
-                    meta: self.meta(entry),
-                    imdb: imdb(entry.title.imdb_rating()),
-                    progress: movie_progress(&movie),
-                    play: Some(movie_play(&movie)),
-                    overview: entry.title.overview().map(str::to_owned),
-                    location: self.location.clone(),
-                    available: entry.available,
-                    title: TitleSummary::from(&entry.title),
-                })
-            })
-            .collect();
-        Home { featured, shelves }
+    /// A featured movie: it plays where the user stopped.
+    fn featured_movie(&self, entry: &Entry) -> Option<Featured> {
+        let Title::Movie(movie) = &entry.title else {
+            return None;
+        };
+        Some(Featured {
+            meta: self.meta(entry),
+            imdb: imdb(entry.title.imdb_rating()),
+            progress: movie_progress(movie),
+            play: Some(movie_play(movie)),
+            overview: entry.title.overview().map(str::to_owned),
+            location: self.location.clone(),
+            available: entry.available,
+            title: TitleSummary::from(&entry.title),
+        })
     }
 
     fn shows_home(&self) -> Home {
         // Up next: the next episode of every show the user started, the latest first.
-        let mut next: Vec<(i64, Tile)> = (self.entries.iter())
+        let next: Vec<(&Entry, &Episode, i64)> = (self.entries.iter())
             .filter_map(|entry| {
                 let regular: Vec<&Episode> =
                     (entry.episodes.iter()).filter(|e| e.season > 0).collect();
@@ -863,17 +882,40 @@ impl Catalog {
                     return None;
                 }
                 let episode = next_episode(&regular)?;
-                if !aired(episode, self.now) || !self.has_file(episode) {
-                    return None;
-                }
                 let last_watched = (regular.iter())
                     .filter_map(|e| e.watched.filter(|w| *w > 0))
                     .max()
                     .unwrap_or(0);
+                Some((entry, episode, last_watched))
+            })
+            .collect();
+        let up_next = self.up_next(next);
+
+        let recent = self.by_added(|_| true);
+        let shelves = vec![
+            up_next,
+            self.posters(ShelfKind::RecentlyAdded, &recent),
+            self.posters(ShelfKind::TopRated, &self.top_rated()),
+        ];
+        let featured = (recent.iter().copied())
+            .filter(|entry| featurable(entry))
+            .take(FEATURED_LIMIT)
+            .map(|entry| self.featured_show(entry))
+            .collect();
+        assemble(shelves, self.genre_shelves(), featured)
+    }
+
+    /// Up next: of the shows started (in the catalog's order), each with its next
+    /// episode and when it was last watched, those whose episode aired and has a file,
+    /// the latest first.
+    fn up_next(&self, started: Vec<(&Entry, &Episode, i64)>) -> Shelf {
+        let mut next: Vec<(i64, Tile)> = (started.into_iter())
+            .filter(|(_, episode, _)| aired(episode, self.now) && self.has_file(episode))
+            .map(|(entry, episode, last_watched)| {
                 let recency = last_watched
                     .max(episode.progress_modified.unwrap_or(0) as i64)
                     .max(episode.airdate.unwrap_or(0));
-                Some((recency, self.episode_tile(entry, episode)))
+                (recency, self.episode_tile(entry, episode))
             })
             .collect();
         next.sort_by_key(|(recency, _)| Reverse(*recency));
@@ -881,31 +923,21 @@ impl Catalog {
             .take(SHELF_LIMIT)
             .map(|(_, tile)| tile)
             .collect();
+        self.shelf(ShelfKind::UpNext, ShelfStyle::Landscape, up_next)
+    }
 
-        let recent = self.by_added(|_| true);
-        let mut shelves = vec![
-            self.shelf(ShelfKind::UpNext, ShelfStyle::Landscape, up_next),
-            self.posters(ShelfKind::RecentlyAdded, &recent),
-            self.posters(ShelfKind::TopRated, &self.top_rated()),
-        ];
-        shelves.extend(self.genre_shelves());
-        shelves.retain(|shelf| !shelf.tiles.is_empty());
-
-        let featured = (recent.iter().copied())
-            .filter(|entry| entry.available && entry.title.has_backdrop())
-            .take(FEATURED_LIMIT)
-            .map(|entry| Featured {
-                meta: self.meta(entry),
-                imdb: imdb(entry.title.imdb_rating()),
-                progress: None,
-                play: self.show_play(entry),
-                overview: entry.title.overview().map(str::to_owned),
-                location: self.location.clone(),
-                available: entry.available,
-                title: TitleSummary::from(&entry.title),
-            })
-            .collect();
-        Home { featured, shelves }
+    /// A featured show: it plays its next episode.
+    fn featured_show(&self, entry: &Entry) -> Featured {
+        Featured {
+            meta: self.meta(entry),
+            imdb: imdb(entry.title.imdb_rating()),
+            progress: None,
+            play: self.show_play(entry),
+            overview: entry.title.overview().map(str::to_owned),
+            location: self.location.clone(),
+            available: entry.available,
+            title: TitleSummary::from(&entry.title),
+        }
     }
 
     /// A landscape card of a show's next episode.
@@ -967,19 +999,39 @@ impl Catalog {
                 *counts.entry(genre).or_default() += 1;
             }
         }
-        let mut genres: Vec<(&str, usize)> = (counts.into_iter())
-            .filter(|(id, count)| *count >= GENRE_MIN && self.genres.contains_key(*id))
-            .collect();
-        genres.sort_by_key(|(id, count)| (Reverse(*count), self.genres[*id].to_lowercase()));
-        (genres.into_iter())
-            .take(GENRE_SHELVES)
-            .map(|(id, _)| {
-                let titles = self.by_added(|entry| entry.genres.iter().any(|g| g == id));
-                let mut shelf = self.posters(ShelfKind::Genre(id.to_owned()), &titles);
-                shelf.heading = self.genres[id].clone();
-                shelf
+        let counts = counts.into_iter().map(|(id, count)| (id.to_owned(), count));
+        (self.chosen_genres(counts).into_iter())
+            .map(|id| {
+                let titles = self.by_added(|entry| entry.genres.contains(&id));
+                self.genre_shelf(id, &titles)
             })
             .collect()
+    }
+
+    /// The genres a home has a shelf for, from how many times its titles list each tag
+    /// (by id): those named, listed [`GENRE_MIN`] times or more, the most first, ties
+    /// by name without case (then id), [`GENRE_SHELVES`] at most.
+    fn chosen_genres(&self, counts: impl IntoIterator<Item = (String, usize)>) -> Vec<String> {
+        let mut genres: Vec<(String, usize, String)> = (counts.into_iter())
+            .filter(|(_, count)| *count >= GENRE_MIN)
+            .filter_map(|(id, count)| {
+                let name = self.genres.get(&id)?.to_lowercase();
+                Some((id, count, name))
+            })
+            .collect();
+        genres.sort_by(|a, b| (Reverse(a.1), &a.2, &a.0).cmp(&(Reverse(b.1), &b.2, &b.0)));
+        (genres.into_iter())
+            .take(GENRE_SHELVES)
+            .map(|(id, _, _)| id)
+            .collect()
+    }
+
+    /// A genre's shelf: its titles, the last added first.
+    fn genre_shelf(&self, id: String, titles: &[&Entry]) -> Shelf {
+        let heading = self.genres.get(&id).cloned().unwrap_or_default();
+        let mut shelf = self.posters(ShelfKind::Genre(id), titles);
+        shelf.heading = heading;
+        shelf
     }
 
     fn posters(&self, kind: ShelfKind, entries: &[&Entry]) -> Shelf {
@@ -1717,14 +1769,48 @@ pub(super) fn status_label(status: &SerieStatus) -> Option<String> {
     )
 }
 
-/// The entries of `first` and `second` in turn, each once.
-fn interleave<'a>(first: &[&'a Entry], second: &[&'a Entry]) -> impl Iterator<Item = &'a Entry> {
+/// What a library's billboard features: a title with a file and a backdrop.
+fn featurable(entry: &Entry) -> bool {
+    entry.available && entry.title.has_backdrop()
+}
+
+/// The entries of `first` and `second` in turn, each once, that `keep` keeps,
+/// [`FEATURED_LIMIT`] at most. Each list comes with whether it is whole: `None` when
+/// a list that is not ran out before the end (read more of it).
+fn interleave_picks<'a>(
+    (first, first_whole): (&[&'a Entry], bool),
+    (second, second_whole): (&[&'a Entry], bool),
+    keep: impl Fn(&Entry) -> bool,
+) -> Option<Vec<&'a Entry>> {
     let mut seen = HashSet::new();
+    let mut picks = Vec::new();
     let longest = first.len().max(second.len());
-    (0..longest)
-        .flat_map(move |i| [first.get(i).copied(), second.get(i).copied()])
-        .flatten()
-        .filter(move |entry| seen.insert(entry.title.id().to_owned()))
+    for index in 0.. {
+        if picks.len() >= FEATURED_LIMIT {
+            break;
+        }
+        let more =
+            (!first_whole && index >= first.len()) || (!second_whole && index >= second.len());
+        if more {
+            return None;
+        }
+        if index >= longest {
+            break;
+        }
+        for entry in [first.get(index), second.get(index)].into_iter().flatten() {
+            if picks.len() < FEATURED_LIMIT && seen.insert(entry.title.id()) && keep(entry) {
+                picks.push(*entry);
+            }
+        }
+    }
+    Some(picks)
+}
+
+/// A library's home: the shelves that have titles, then its genres'.
+fn assemble(mut shelves: Vec<Shelf>, genres: Vec<Shelf>, featured: Vec<Featured>) -> Home {
+    shelves.extend(genres);
+    shelves.retain(|shelf| !shelf.tiles.is_empty());
+    Home { featured, shelves }
 }
 
 /// Files of a movie or an episode read at most: its versions.
@@ -1741,7 +1827,7 @@ pub(crate) const CATALOG_KINDS: [SyncKind; 6] = [
     SyncKind::Ratings,
 ];
 
-/// The catalogs read, by library, each with the copy's count of writes of
+/// The catalogs [`ServerCopy::catalog`] read (only it: homes and grids keep nothing), by library, each with the copy's count of writes of
 /// [`CATALOG_KINDS`] in its library ([`Mirror::write_count`](crate::Mirror::write_count))
 /// when it was read, and whether its library was unlocked (names read while locked are
 /// still encrypted). A catalog is served while its library's count has not moved;
@@ -1792,8 +1878,11 @@ impl CatalogCache {
 }
 
 impl ServerCopy {
-    /// A movies or shows library's titles, from the copy: what its home and its
-    /// grid show, its rules applied now. `None` for another kind of library.
+    /// A movies or shows library's titles, from the copy, every one of them, its rules
+    /// applied now: for what needs them all, a text search and its suggestions
+    /// ([`Catalog::search`], [`Catalog::suggestions`]) and a person's credits. A home
+    /// and a grid read only what they show: [`Self::home`], [`Self::titles`]. `None`
+    /// for another kind of library.
     ///
     /// Kept per library until the copy writes one of its movies, series, episodes,
     /// tags, medias or ratings ([`CATALOG_KINDS`]: a sync, a live event, the user's
@@ -1994,7 +2083,11 @@ impl ServerCopy {
 }
 
 mod combined;
-pub use combined::{CatalogSource, CombinedCatalog, HOME_GENRE_SHELVES, HomeKind, RELEASE_WINDOW};
+#[allow(deprecated)]
+pub use combined::{CatalogSource, CombinedCatalog};
+pub use combined::{HOME_GENRE_SHELVES, HomeKind, RELEASE_WINDOW};
+mod queries;
+pub use queries::{CombinedHome, LibrarySource, TitlePage};
 
 #[cfg(test)]
 mod tests;
