@@ -5734,3 +5734,40 @@ async fn live_channel_events_are_written_and_a_playlist_refresh_syncs_again() {
     let m6 = mirror.channels(lib()).await.unwrap().remove(0);
     assert_eq!(m6.variants.map(|v| v.len()), Some(2));
 }
+
+#[tokio::test]
+async fn a_channel_told_while_a_pass_reads_the_list_outlives_its_sweep() {
+    let mut library = catalog_library("iptv");
+    library.channels = vec![channel("tf1", "TF1", 10, &["HD"])];
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+
+    // The pass reads the list before the channel is added, and gets it after.
+    *setup.fake.late.lock().unwrap() = Some("/libraries/lib/channels".into());
+    let gate = setup.fake.gate.lock().await;
+    setup.fake.clear_requests();
+    let before = synced_at(mirror, "lib");
+    mirror.sync_library(lib());
+    until("the pass reads the channels", async || {
+        (setup.fake.requests().iter()).any(|r| r.path == "/libraries/lib/channels")
+    })
+    .await;
+    setup.fake.send_event(
+        "channels",
+        "channels",
+        json!({"library": "lib", "channels": [
+            {"action": "added", "channel": channel("m6", "M6", 20, &["SD"])}]}),
+    );
+    until("the live channel", async || {
+        mirror.channels(lib()).await.unwrap().len() == 2
+    })
+    .await;
+    drop(gate);
+    synced(mirror, "lib", before).await;
+    let ids: Vec<String> = (mirror.channels(lib()).await.unwrap().into_iter())
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(ids, ["m6", "tf1"]);
+}

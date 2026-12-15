@@ -107,9 +107,11 @@ pub fn default_quality(qualities: &[String], preferred: &str) -> Option<String> 
     let known: Vec<&String> = (sorted.iter())
         .filter(|quality| quality_level(quality) < UNKNOWN_LEVEL)
         .collect();
-    // Best first: the first at or under the limit, else the last above it.
+    // Best first: the first at or under the limit, else the main stream of the
+    // closest level above it (the worst there is: all are above).
+    let closest = known.iter().map(|quality| quality_level(quality)).max();
     (known.iter().find(|quality| quality_level(quality) >= limit))
-        .or(known.last())
+        .or_else(|| (known.iter()).find(|quality| Some(quality_level(quality)) == closest))
         .map(|quality| (*quality).clone())
         .or_else(|| sorted.first().cloned())
 }

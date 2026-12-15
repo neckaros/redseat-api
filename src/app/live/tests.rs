@@ -47,6 +47,13 @@ fn else_the_closest_above_it() {
 }
 
 #[test]
+fn above_it_the_main_stream_of_the_closest_level_plays() {
+    let quality = |qualities: &[&str]| default_quality(&names(qualities), "SD");
+    assert_eq!(quality(&["FHD", "FHD BKP"]).as_deref(), Some("FHD"));
+    assert_eq!(quality(&["4K", "FHD BKP", "FHD"]).as_deref(), Some("FHD"));
+}
+
+#[test]
 fn the_main_stream_plays_before_its_backup() {
     assert_eq!(
         default_quality(&names(&["HD BKP", "HD"]), "HD").as_deref(),

@@ -789,11 +789,16 @@ impl Inner {
             return Ok(());
         }
         // Stamped like the sync's rows, so a full sync running now keeps them.
-        let generation = self
+        let mut generation = self
             .store
             .sync_state(&library)
             .await?
             .map_or(0, |state| state.generation);
+        // Channels: at least as new as the stamp of a channel pass running now (see
+        // `sync_list`), so its sweep keeps a channel added after it read the list.
+        if !changes.channels.is_empty() {
+            generation = generation.max(now_ms());
+        }
         (self.write_fetched(&library, generation, changes, started, relations_kept)).await?;
         if catch_up {
             self.enqueue(&library, false);
