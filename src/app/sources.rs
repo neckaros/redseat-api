@@ -464,13 +464,13 @@ fn album_file(key: &str, album: &RsRequest, file: RsRequestFiles) -> Option<Prev
         mime: file.mime,
         kind: None,
         files: None,
-        thumbnail_url: None,
+        thumbnail: None,
         ..album.clone()
     };
     let kind = preview_kind(&one)?;
     // A video's stand-in is the album's picture; a picture is its own.
-    let thumbnail_url = match kind {
-        PreviewKind::Video => album.thumbnail_url.clone(),
+    let thumbnail = match kind {
+        PreviewKind::Video => album.thumbnail.clone(),
         PreviewKind::Image => None,
     };
     let preview = SourcePreview {
@@ -478,13 +478,7 @@ fn album_file(key: &str, album: &RsRequest, file: RsRequestFiles) -> Option<Prev
         name: file.name,
         kind,
     };
-    Some((
-        preview,
-        RsRequest {
-            thumbnail_url,
-            ..one
-        },
-    ))
+    Some((preview, RsRequest { thumbnail, ..one }))
 }
 
 /// What the viewer can show of a result found as `download` ([`SourceResult::previews`]).
@@ -1208,17 +1202,8 @@ impl Sources {
     pub async fn thumb(&self, key: &str) -> Result<Vec<u8>> {
         let request = (self.shared.request(key))
             .ok_or_else(|| Error::malformed("this result is gone", None))?;
-        let url = (request.thumbnail_url.clone())
+        let thumb = (request.thumbnail)
             .ok_or_else(|| Error::malformed("this result has no picture", None))?;
-        let thumb = RsRequest {
-            url,
-            mime: None,
-            filename: None,
-            files: None,
-            selected_file: None,
-            status: RsRequestStatus::Unprocessed,
-            ..request
-        };
         self.api()?.process_request_bytes(&thumb).await
     }
 
@@ -1241,16 +1226,10 @@ impl Sources {
     pub async fn preview_thumb(&self, preview: &SourcePreview) -> Result<Vec<u8>> {
         let request = self.preview_request(preview)?;
         let api = self.api()?;
-        if let Some(url) = &request.thumbnail_url {
-            let thumb = RsRequest {
-                url: url.clone(),
-                mime: None,
-                filename: None,
-                ..request.clone()
-            };
-            if let Ok(bytes) = api.process_request_bytes(&thumb).await {
-                return Ok(bytes);
-            }
+        if let Some(thumb) = &request.thumbnail
+            && let Ok(bytes) = api.process_request_bytes(thumb).await
+        {
+            return Ok(bytes);
         }
         api.process_request_bytes(&request).await
     }
@@ -1800,7 +1779,7 @@ fn source_result(download: &RsGroupDownload) -> Option<(SourceResult, Vec<Previe
         kind: request.kind.clone(),
         date: request.created.map(text::day),
         description: (request.description.clone()).filter(|d| !d.trim().is_empty()),
-        thumb: request.thumbnail_url.is_some(),
+        thumb: request.thumbnail.is_some(),
         action: SourceAction::Idle,
         upload: None,
         media: None,

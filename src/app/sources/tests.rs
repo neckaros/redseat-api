@@ -1936,7 +1936,9 @@ fn a_persons_post_shows_its_day_caption_and_picture() {
         // 2026-12-07
         created: Some(1_796_601_600_000),
         description: Some("Two pictures".into()),
-        thumbnail_url: Some("https://cdn.example.com/a1_640.jpg".into()),
+        thumbnail: Some(Box::new(RsRequest::from_url(
+            "https://cdn.example.com/a1_640.jpg",
+        ))),
         ..Default::default()
     };
     let mut view = SourcesView::default();
@@ -2003,7 +2005,9 @@ async fn an_album_s_pictures_and_videos_are_previewed_each() {
     let album = RsRequest {
         url: "https://www.instagram.com/p/A1/".into(),
         kind: Some(RsFileType::Album),
-        thumbnail_url: Some("https://cdn.example.com/a1_320.jpg".into()),
+        thumbnail: Some(Box::new(RsRequest::from_url(
+            "https://cdn.example.com/a1_320.jpg",
+        ))),
         ..Default::default()
     };
 
@@ -2014,7 +2018,7 @@ async fn an_album_s_pictures_and_videos_are_previewed_each() {
                 preview.name.as_str(),
                 preview.kind,
                 request.selected_file.as_deref(),
-                request.thumbnail_url.as_deref(),
+                request.thumbnail.as_ref().map(|t| t.url.as_str()),
             )
         })
         .collect();
