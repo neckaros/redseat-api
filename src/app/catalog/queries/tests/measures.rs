@@ -264,7 +264,7 @@ async fn migration(dir: &TempDir) {
         store.close().await;
     }
     let conn = rusqlite::Connection::open(&path).expect("opened");
-    conn.execute_batch(crate::mirror::UNDO_MIGRATION_6)
+    conn.execute_batch(crate::mirror::UNDO_MIGRATIONS_6_7)
         .expect("taken back");
     conn.pragma_update(None, "user_version", 5)
         .expect("the version");

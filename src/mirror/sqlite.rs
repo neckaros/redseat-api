@@ -239,12 +239,18 @@ const MIGRATIONS: &[&str] = &[
         DELETE FROM serie_tags WHERE library = old.library AND title = old.id;
     END;
     ",
+    // 7: the channels of live TV libraries, with their streams and groups in `data`.
+    "
+    CREATE TABLE channels (library TEXT NOT NULL, id TEXT NOT NULL, name TEXT,
+        modified INTEGER NOT NULL, gen INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (library, id));
+    ",
 ];
 
-/// Takes migration 6 back, for tests that make a copy of an older version from a new
-/// one (then `user_version` set back).
+/// Takes migrations 6 and 7 back, for tests that make a copy of an older version from
+/// a new one (then `user_version` set back).
 #[cfg(test)]
-pub(crate) const UNDO_MIGRATION_6: &str = "
+pub(crate) const UNDO_MIGRATIONS_6_7: &str = "
+    DROP TABLE channels;
     DROP TRIGGER movies_columns_insert;
     DROP TRIGGER movies_columns_update;
     DROP TRIGGER series_columns_insert;
@@ -323,6 +329,7 @@ fn table(kind: SyncKind) -> Option<&'static str> {
         SyncKind::Books => "books",
         SyncKind::Medias => "medias",
         SyncKind::Ratings => "ratings",
+        SyncKind::Channels => "channels",
         SyncKind::Deleted => return None,
     })
 }
@@ -851,6 +858,22 @@ fn apply_changes(
         note(&mut written, SyncKind::Ratings, &rating.id, done);
         note_rated(&mut written, &rating.id, done);
     }
+    for channel in &changes.channels {
+        let done = upsert(
+            tx,
+            "channels",
+            library,
+            generation,
+            Row {
+                id: &channel.id,
+                name: Some(&channel.name),
+                modified: channel.modified.unwrap_or(0),
+                data: to_json(channel)?,
+                extra: Vec::new(),
+            },
+        )?;
+        note(&mut written, SyncKind::Channels, &channel.id, done);
+    }
     for removal in &changes.removed {
         if remove(tx, library, removal.kind, &removal.id, removal.date)? {
             written.entry(removal.kind).or_default().merge(ItemIds {
@@ -879,7 +902,7 @@ fn note_rated(written: &mut Written, key: &str, upsert: Upsert) {
 
 fn remove_library_data(tx: &Transaction<'_>, library: &str) -> rusqlite::Result<()> {
     let tables = [
-        "medias", "tags", "people", "series", "movies", "episodes", "books", "ratings",
+        "medias", "tags", "people", "series", "movies", "episodes", "books", "ratings", "channels",
     ];
     for table in tables.iter().chain(MEDIA_LINK_TABLES.iter()) {
         tx.execute(

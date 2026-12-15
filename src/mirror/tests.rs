@@ -30,6 +30,8 @@ pub(crate) struct FakeLibrary {
     thumbs: HashMap<String, Vec<u8>>,
     /// The user's ratings (`RsMediaRating`), as `GET /ratings` lists them.
     pub(crate) ratings: Vec<Value>,
+    /// A live TV library's channels, as `GET /channels` lists them.
+    pub(crate) channels: Vec<Value>,
 }
 
 #[derive(Default)]
@@ -668,6 +670,7 @@ impl FakeServer {
             ["movies"] => list(&library.movies, request),
             ["series", "episodes"] => list(&library.episodes, request),
             ["books"] => list(&library.books, request),
+            ["channels"] => list(&library.channels, request),
             ["deleted"] => {
                 let after = param(request, "after").and_then(|v| v.parse::<i64>().ok());
                 let values: Vec<Value> = library
@@ -699,7 +702,7 @@ impl FakeServer {
                 json!({"count": medias(&library.medias, &query).len()})
             }
             [
-                kind @ ("medias" | "people" | "series" | "movies" | "books"),
+                kind @ ("medias" | "people" | "series" | "movies" | "books" | "channels"),
                 id,
                 "image",
             ]
@@ -714,6 +717,7 @@ impl FakeServer {
                     ("people", _) => format!("person.{id}"),
                     ("series", _) => format!("serie.{id}"),
                     ("books", _) => format!("book.{id}"),
+                    ("channels", _) => format!("channel.{id}"),
                     ("movies", _) => {
                         format!("movie.{id}.{}", param(request, "type").unwrap_or(""))
                     }
@@ -1041,6 +1045,7 @@ pub(crate) fn sample_library(id: &str) -> FakeLibrary {
         })],
         deleted: Vec::new(),
         ratings: Vec::new(),
+        channels: Vec::new(),
         thumbs: (1..=3)
             .map(|i| (format!("m{i}"), vec![i as u8; 10]))
             .collect(),
@@ -2546,7 +2551,8 @@ async fn removes_the_unversioned_thumbnails_of_an_older_mirror_at_open() {
     let folder = path.parent().unwrap().join("thumbs").join("lib");
     std::fs::rename(folder.join("m1-0_10"), folder.join("m1")).unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch(super::sqlite::UNDO_MIGRATION_6).unwrap();
+    conn.execute_batch(super::sqlite::UNDO_MIGRATIONS_6_7)
+        .unwrap();
     conn.pragma_update(None, "user_version", 4).unwrap();
     drop(conn);
 
@@ -5615,4 +5621,116 @@ async fn storage_bytes_count_the_database_and_the_thumbnails() {
     mirror.close().await;
     Mirror::delete_local_data(&setup.path).await.unwrap();
     assert_eq!(mirror.storage_bytes().await.unwrap(), 0);
+}
+
+/// A channel of a live TV library, with one stream per quality.
+fn channel(id: &str, name: &str, modified: i64, qualities: &[&str]) -> Value {
+    json!({"id": id, "name": name, "modified": modified, "tags": ["cats"],
+        "variants": qualities.iter().map(|q| json!({"id": format!("{id}-{q}"),
+            "channelRef": id, "quality": q, "streamUrl": "http://streams/1"}))
+            .collect::<Vec<_>>()})
+}
+
+#[tokio::test]
+async fn a_live_tv_library_s_channels_are_read_whole_at_every_sync() {
+    let mut library = catalog_library("iptv");
+    library.channels = vec![
+        channel("tf1", "TF1", 10, &["HD", "FHD"]),
+        channel("arte", "Arte", 10, &[]),
+    ];
+    library.thumbs.insert("channel.tf1".into(), vec![5u8; 4]);
+    let movies = sample_library("movies");
+    let setup = setup(vec![library, movies], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    synced(mirror, "movies", None).await;
+    let names = async || {
+        (mirror.channels(lib()).await.unwrap().into_iter())
+            .map(|c| c.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names().await, ["Arte", "TF1"]);
+    let tf1 = mirror.channels(lib()).await.unwrap().pop().unwrap();
+    assert_eq!(tf1.variants.as_ref().map(Vec::len), Some(2));
+    assert_eq!(tf1.tags, Some(vec!["cats".to_owned()]));
+    // Only a live TV library's are asked.
+    let asked = |path: &str| {
+        (setup.fake.requests().iter())
+            .filter(|r| r.path.ends_with(path))
+            .count()
+    };
+    assert_eq!(asked("/libraries/lib/channels"), 1);
+    assert_eq!(asked("/libraries/movies/channels"), 0);
+
+    // Its logo.
+    let logo = ItemImage::from(&tf1);
+    let image = mirror
+        .artwork(lib(), &logo, ImageType::Poster, None)
+        .await
+        .unwrap();
+    assert_eq!(image, Some(vec![5u8; 4]));
+
+    // Gone from the server, with no deletion listed and nothing newer: the next sync
+    // reads every channel again and removes it.
+    setup.fake.edit("lib", |library| {
+        library.channels.retain(|c| c["id"] != "arte");
+    });
+    sync_again(mirror, "lib").await;
+    assert_eq!(names().await, ["TF1"]);
+    let requests = setup.fake.requests();
+    let last = (requests.iter().rev())
+        .find(|r| r.path.ends_with("/libraries/lib/channels"))
+        .unwrap();
+    assert!(
+        !last.query.iter().any(|(name, _)| name == "after"),
+        "{last:?}"
+    );
+}
+
+#[tokio::test]
+async fn live_channel_events_are_written_and_a_playlist_refresh_syncs_again() {
+    let mut library = catalog_library("iptv");
+    library.channels = vec![channel("tf1", "TF1", 10, &["HD"])];
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let names = async || {
+        (mirror.channels(lib()).await.unwrap().into_iter())
+            .map(|c| c.name)
+            .collect::<Vec<_>>()
+    };
+
+    // A channel told whole (a group added): written as it comes.
+    setup.fake.send_event(
+        "channels",
+        "channels",
+        json!({"library": "lib", "channels": [
+            {"action": "added", "channel": channel("m6", "M6", 20, &["SD"])},
+            {"action": "deleted", "channel": channel("tf1", "TF1", 10, &[])}
+        ]}),
+    );
+    until("the live channel", async || names().await == ["M6"]).await;
+
+    // A playlist refresh tells its channels without their streams: the library syncs
+    // again, which reads them whole.
+    setup.fake.edit("lib", |library| {
+        library.channels = vec![
+            channel("m6", "M6", 30, &["SD", "HD"]),
+            channel("w9", "W9", 30, &[]),
+        ];
+    });
+    let before = synced_at(mirror, "lib");
+    let mut partial = channel("w9", "W9", 30, &[]);
+    partial.as_object_mut().unwrap().remove("variants");
+    setup.fake.send_event(
+        "channels",
+        "channels",
+        json!({"library": "lib", "channels": [{"action": "added", "channel": partial}]}),
+    );
+    synced(mirror, "lib", before).await;
+    assert_eq!(names().await, ["M6", "W9"]);
+    let m6 = mirror.channels(lib()).await.unwrap().remove(0);
+    assert_eq!(m6.variants.map(|v| v.len()), Some(2));
 }

@@ -17,6 +17,7 @@ use crate::events::ServerEvent;
 use crate::library::LibraryApi;
 use crate::types::ElementAction;
 use crate::types::book::BookQuery;
+use crate::types::channel::{Channel, ChannelQuery};
 use crate::types::deleted::DeletedQuery;
 use crate::types::element_type::ElementType;
 use crate::types::episode::EpisodeQuery;
@@ -254,10 +255,32 @@ pub(super) async fn fetch_page(
                 },
             }
         }
+        SyncKind::Channels => {
+            // No `after`: the server lists them all, by number then name.
+            let query = ChannelQuery {
+                limit,
+                offset,
+                ..Default::default()
+            };
+            Page::new(
+                api.get_channels(&query).await?,
+                |c| c.id.clone(),
+                |c| c.modified.unwrap_or(0),
+                |channels| Changes {
+                    channels,
+                    ..Default::default()
+                },
+            )
+        }
         SyncKind::Medias => {
             return Err(Error::transport("medias are not synced by offset"));
         }
     })
+}
+
+/// Whether a library has channels: live TV.
+fn has_channels(api: &LibraryApi) -> bool {
+    api.library().kind == LibraryType::Iptv
 }
 
 /// Whether a library has titles the user rates: movies, shows or books.
@@ -390,6 +413,7 @@ impl Inner {
             match kind {
                 SyncKind::Medias => self.sync_medias(api, &mut state).await?,
                 SyncKind::Ratings if !has_rated_titles(api) => {}
+                SyncKind::Channels if !has_channels(api) => {}
                 _ => self.sync_list(api, kind, &mut state).await?,
             }
         }
@@ -404,9 +428,19 @@ impl Inner {
         state: &mut SyncState,
     ) -> Result<()> {
         let library = api.id();
-        let watermark = state.watermarks.get(&kind).copied();
+        // Channels: always in full (see `SyncKind::Channels`), so the sweep removes
+        // those the server no longer has.
+        let watermark = (kind != SyncKind::Channels)
+            .then(|| state.watermarks.get(&kind).copied())
+            .flatten();
         let full = watermark.is_none();
         let after = after(watermark);
+        // Channels: a stamp of their own at each pass, newer than the rows of the
+        // last one, so the sweep removes what this one did not read again.
+        let generation = match kind {
+            SyncKind::Channels => now_ms().max(state.generation),
+            _ => state.generation,
+        };
         let mut restarts = 0;
         let max = 'scan: loop {
             let mut max = watermark.unwrap_or(0);
@@ -449,7 +483,7 @@ impl Inner {
                 fetched += fresh as u64;
                 let len = page.len;
                 previous = page.ids.first().cloned().zip(page.ids.last().cloned());
-                (self.write_fetched(library, state.generation, page.changes, started, Vec::new()))
+                (self.write_fetched(library, generation, page.changes, started, Vec::new()))
                     .await?;
                 if len < PAGE_SIZE as usize {
                     break 'scan max;
@@ -461,7 +495,10 @@ impl Inner {
             self.keep_unsent_ratings(library, state.generation).await?;
         }
         if full && kind != SyncKind::Deleted {
-            self.sweep(library, kind, state.generation).await?;
+            self.sweep(library, kind, generation).await?;
+        }
+        if kind == SyncKind::Channels {
+            return Ok(());
         }
         state.watermarks.insert(kind, max);
         self.store.set_sync_state(library, state.clone()).await
@@ -720,6 +757,28 @@ impl Inner {
                     message.library,
                     Changes {
                         ratings: vec![rating],
+                        ..Default::default()
+                    },
+                )
+            }
+            ServerEvent::Channels(message) => {
+                let (kept, removed) = split(
+                    message.channels,
+                    SyncKind::Channels,
+                    |c| &c.action,
+                    |c| c.channel.id.clone(),
+                );
+                // A playlist refresh tells its channels without their streams: the
+                // library's sync reads them again (every channel, every time).
+                let (whole, partial): (Vec<Channel>, Vec<Channel>) = (kept.into_iter())
+                    .map(|c| c.channel)
+                    .partition(|c| c.variants.is_some());
+                catch_up = !partial.is_empty();
+                (
+                    message.library,
+                    Changes {
+                        channels: whole,
+                        removed,
                         ..Default::default()
                     },
                 )
