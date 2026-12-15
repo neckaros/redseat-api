@@ -73,6 +73,10 @@ pub struct Upload {
     pub total: Option<u64>,
     /// Seconds left, when the server says.
     pub remaining: Option<u64>,
+    /// Where it stands, in a few words ([`Self::status_text`]): what an app shows.
+    pub status_text: String,
+    /// From 0 to 1, when the size is known ([`Self::progress`]).
+    pub progress: Option<f64>,
 }
 
 impl Upload {
@@ -84,7 +88,7 @@ impl Upload {
             .or(known)
             .unwrap_or_else(|| "File".to_owned());
         let status = UploadStatus::from_server(progress.kind);
-        Upload {
+        let mut upload = Upload {
             id: progress.id,
             library: message.library,
             filename,
@@ -92,23 +96,33 @@ impl Upload {
             status,
             current: progress.current,
             total: progress.total,
-        }
-    }
-
-    /// From 0 to 1, when the size is known.
-    pub fn progress(&self) -> Option<f64> {
-        match (self.current, self.total) {
+            status_text: String::new(),
+            progress: None,
+        };
+        upload.progress = match (upload.current, upload.total) {
             (Some(current), Some(total)) if total > 0 => {
                 Some((current as f64 / total as f64).clamp(0.0, 1.0))
             }
             _ => None,
-        }
+        };
+        upload.status_text = upload.line();
+        upload
+    }
+
+    /// From 0 to 1, when the size is known.
+    pub fn progress(&self) -> Option<f64> {
+        self.progress
     }
 
     /// Where it stands, in a few words: "Downloading · 12 MB of 40 MB · 0:30 left",
     /// "Uploading · 3.2 MB", "Analyzing…", "Added", "Already in the library",
     /// "Failed: …".
     pub fn status_text(&self) -> String {
+        self.status_text.clone()
+    }
+
+    /// [`Self::status_text`], from the other fields.
+    fn line(&self) -> String {
         let going = |verb: &str| {
             let mut parts = vec![verb.to_owned()];
             match (self.current, self.total) {
@@ -310,6 +324,12 @@ mod tests {
             list[0].status_text(),
             "Downloading · 2.0 MB of 8.0 MB · 0:30 left"
         );
+        // The same as fields, for an app built with UniFFI.
+        assert_eq!(list[0].progress, Some(0.25));
+        assert_eq!(
+            list[0].status_text,
+            "Downloading · 2.0 MB of 8.0 MB · 0:30 left"
+        );
 
         // A later event without a name keeps the one known.
         put(&mut list, message("a", RsProgressType::Analysing, 8, 8));
@@ -328,6 +348,7 @@ mod tests {
         put(&mut list, message("b", failed, 1, 1));
         assert_eq!(list[1].filename, "File");
         assert_eq!(list[1].status_text(), "Failed: Not found");
+        assert_eq!(list[1].status_text, "Failed: Not found");
         assert_eq!(progress(&list), None);
     }
 

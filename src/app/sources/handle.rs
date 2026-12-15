@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::{mpsc, oneshot};
 
-use super::{SourcePreview, SourceStream, SourceTarget, Sources, SourcesView, lock};
+use super::{QualityOrder, SourcePreview, SourceStream, SourceTarget, Sources, SourcesView, lock};
 use crate::app::ServerCopy;
 use crate::mirror::runtime::{Task, spawn};
 
@@ -177,6 +177,15 @@ impl SourcesHandle {
     pub fn search_again(&self) {
         if let Some(sources) = self.sources() {
             sources.search_again();
+        }
+    }
+
+    /// Sets the viewer's order of quality classes ([`Sources::set_quality`]): the
+    /// view's `best`, Play Best and Add Best follow it. The app sets it once made, and
+    /// again when the viewer changes it while the screen is open.
+    pub fn set_quality(&self, quality: QualityOrder) {
+        if let Some(sources) = self.sources() {
+            sources.set_quality(quality);
         }
     }
 
