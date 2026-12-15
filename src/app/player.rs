@@ -6,7 +6,7 @@
 //! The audio and subtitle tracks are [`super::tracks`]'; the page a title opens on,
 //! what Play plays and what the user watched are [`super::catalog`]'s.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::ServerCopy;
@@ -123,10 +123,11 @@ pub fn episode_after<'a>(
 /// A movie or an episode playing: saves what the user watched of it as the player
 /// reports where its file is ([`Self::report`]). Before [`WATCHED_AT`] of the file,
 /// the resume position; past it, every title the file covers is marked watched (a
-/// file of several episodes marks each), once: the next reports past the end change
-/// nothing until one comes before the end (a rewind, or another of its files), as a
-/// player reports every few seconds. Clones share that state (a picture-in-picture
-/// window). Offline too: the copy's action queue sends it once reached.
+/// file of several episodes marks each), once: the next reports past the end of the
+/// files marked change nothing until one comes before the end (a rewind, or another
+/// of its files), as a player reports every few seconds. Clones share that state (a
+/// picture-in-picture window). Offline too: the copy's action queue sends it once
+/// reached.
 #[derive(Clone)]
 pub struct Playback {
     copy: ServerCopy,
@@ -134,9 +135,9 @@ pub struct Playback {
     target: Playable,
     /// Media id → what its file covers ([`PlayFile::covers`]).
     covers: HashMap<String, Vec<Playable>>,
-    /// The file last marked watched, until a report before the end (of any file: they
-    /// all save `target`'s position).
-    watched: Arc<Mutex<Option<String>>>,
+    /// The files marked watched (or being marked), until a report before the end (of
+    /// any file: they all save `target`'s position).
+    watched: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Playback {
@@ -176,30 +177,46 @@ impl Playback {
     /// report marked it watched.
     pub async fn report(&self, media: &str, position: u64, duration: u64) -> Result<bool> {
         if !is_watched_at(position, duration) {
-            *self.mark() = None;
+            self.marks().clear();
             let (library, target) = (&self.library, &self.target);
             self.copy.save_progress(library, target, position).await?;
             return Ok(false);
         }
-        {
-            let mut watched = self.mark();
-            if watched.as_deref() == Some(media) {
-                return Ok(false);
-            }
-            *watched = Some(media.to_owned());
+        if !self.marks().insert(media.to_owned()) {
+            return Ok(false);
         }
+        // Released unless every title is marked: a failure, or a report dropped
+        // midway, lets the next report try again.
+        let mut mark = Mark {
+            playback: self,
+            media,
+            done: false,
+        };
         for title in self.covers(media) {
-            if let Err(error) = self.copy.set_watched(&self.library, &title, true).await {
-                // The next report tries again.
-                *self.mark() = None;
-                return Err(error);
-            }
+            self.copy.set_watched(&self.library, &title, true).await?;
         }
+        mark.done = true;
         Ok(true)
     }
 
-    fn mark(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+    fn marks(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
         self.watched.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A file being marked watched by [`Playback::report`]: forgotten when dropped before
+/// `done`.
+struct Mark<'a> {
+    playback: &'a Playback,
+    media: &'a str,
+    done: bool,
+}
+
+impl Drop for Mark<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.playback.marks().remove(self.media);
+        }
     }
 }
 

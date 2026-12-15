@@ -246,8 +246,31 @@ mod playback {
         // one's end marks it again.
         assert!(!playback.report("single", 200, 1000).await.unwrap());
         assert!(playback.report("double", 990, 1000).await.unwrap());
-        // The other version past its end: the episode asked alone.
+        // The other version past its end: the episode asked alone. Both stay marked,
+        // whichever reports, until a report before the end.
         assert!(playback.report("single", 1000, 1000).await.unwrap());
+        assert!(!playback.report("double", 1000, 1000).await.unwrap());
+        assert!(!playback.clone().report("single", 1000, 1000).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_report_dropped_while_marking_lets_the_next_one_mark() {
+        let dir = TempDir::new();
+        let copy = show(&dir).await;
+        let playback = copy
+            .playback("shows", &episode(1))
+            .await
+            .expect("a playback");
+        // Dropped before it ran: nothing marked, nothing reserved.
+        drop(playback.report("double", 1000, 1000));
+        // Dropped once it started (its first poll), before the end of its work.
+        let mut report = Box::pin(playback.report("double", 1000, 1000));
+        let waker = std::task::Waker::noop();
+        let polled = (report.as_mut()).poll(&mut std::task::Context::from_waker(waker));
+        assert!(polled.is_pending(), "stopped midway");
+        drop(report);
+        assert!(playback.report("double", 1000, 1000).await.unwrap());
+        assert_eq!(state(&copy).await.0, [true, true, false]);
     }
 
     #[tokio::test]
