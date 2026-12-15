@@ -1248,4 +1248,4 @@ impl CombinedHome {
 }
 
 #[cfg(all(test, feature = "sqlite"))]
-mod tests;
+pub(crate) mod tests;
