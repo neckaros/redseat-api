@@ -5702,7 +5702,11 @@ async fn live_channel_events_are_written_and_a_playlist_refresh_syncs_again() {
             .collect::<Vec<_>>()
     };
 
-    // A channel told whole (a group added): written as it comes.
+    // A channel told whole (a group added): written as it comes. The server holds
+    // what it tells: a removal queues a sync, which reads its list.
+    setup.fake.edit("lib", |library| {
+        library.channels = vec![channel("m6", "M6", 20, &["SD"])];
+    });
     setup.fake.send_event(
         "channels",
         "channels",
