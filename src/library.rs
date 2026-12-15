@@ -54,6 +54,18 @@ use rs_plugin_common_interfaces::video::{VideoConvertPlugin, VideoConvertRequest
 /// ends). The stream ends when every source answered; drop it to stop the search.
 pub type SearchStream<T> = BoxStream<Result<T>>;
 
+/// What the server answers when it processes a request
+/// ([`LibraryApi::process_request_answer`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProcessedRequest {
+    /// The request processed: its status says what to do next.
+    Request(Box<RsRequest>),
+    /// Only the server can read the source: it reads it itself (it answers
+    /// `{"stream": true}`), so a player cannot open it. Added to the library, the
+    /// server downloads it.
+    ServerOnly,
+}
+
 /// Timeout of [`LibraryApi::get_media`]: a whole file can take long to download.
 pub const MEDIA_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
@@ -1524,8 +1536,21 @@ impl LibraryApi {
 
     /// Runs a request through the library's plugins and returns it processed: a link
     /// turned into a direct one, a status that says what to do next
-    /// ([`RsRequest::status`])...
+    /// ([`RsRequest::status`])... A source only the server can read is an error here:
+    /// [`Self::process_request_answer`] tells it apart.
     pub async fn process_request(&self, request: &RsRequest) -> Result<RsRequest> {
+        match self.process_request_answer(request).await? {
+            ProcessedRequest::Request(request) => Ok(*request),
+            ProcessedRequest::ServerOnly => Err(Error::malformed(
+                "Only your server can read this source: add it to the library.",
+                None,
+            )),
+        }
+    }
+
+    /// [`Self::process_request`], with the answer of a source only the server can
+    /// read ([`ProcessedRequest::ServerOnly`]).
+    pub async fn process_request_answer(&self, request: &RsRequest) -> Result<ProcessedRequest> {
         self.client
             .run(calls::process_request(self.id(), request)?)
             .await
@@ -1663,9 +1688,9 @@ pub mod calls {
     use serde_json::Value;
 
     use super::{
-        DOWNLOAD_TIMEOUT, MEDIA_TIMEOUT, MediaItem, MediaPage, episode_path, image_params,
-        item_path, library_path, media_file_params, media_path, multipart_file, next_page_key,
-        path_segment, query_params, with_json,
+        DOWNLOAD_TIMEOUT, MEDIA_TIMEOUT, MediaItem, MediaPage, ProcessedRequest, episode_path,
+        image_params, item_path, library_path, media_file_params, media_path, multipart_file,
+        next_page_key, path_segment, query_params, with_json,
     };
     use crate::call::Call;
     use crate::error::{Error, Result};
@@ -2602,10 +2627,19 @@ pub mod calls {
         Call::json(Request::get(library_path(library, "/plugins/url/parse")).query("url", url))
     }
 
-    /// [`super::LibraryApi::process_request`].
-    pub fn process_request(library: &str, request: &RsRequest) -> Result<Call<RsRequest>> {
+    /// [`super::LibraryApi::process_request_answer`]: `{"stream": true}` is a source
+    /// only the server can read, anything else the request processed.
+    pub fn process_request(library: &str, request: &RsRequest) -> Result<Call<ProcessedRequest>> {
         let path = library_path(library, "/plugins/requests/process");
-        Ok(Call::json(with_json(Request::post(path), request)?))
+        let call: Call<Value> = Call::json(with_json(Request::post(path.clone()), request)?);
+        Ok(call.map(move |answer| {
+            if answer.get("stream") == Some(&Value::Bool(true)) {
+                return Ok(ProcessedRequest::ServerOnly);
+            }
+            serde_json::from_value(answer)
+                .map(|request| ProcessedRequest::Request(Box::new(request)))
+                .map_err(|e| Error::malformed(format!("unexpected answer: {e}"), Some(&path)))
+        }))
     }
 
     /// [`super::LibraryApi::process_request_bytes`].
@@ -3967,6 +4001,28 @@ mod tests {
         assert_eq!(
             hls.with_token_query(),
             format!("https://host:7080{channel}/hls/playlist.m3u8?quality=720p&token=t")
+        );
+    }
+
+    #[tokio::test]
+    async fn processing_tells_a_source_only_the_server_reads() {
+        let fake =
+            FakeTransport::new(|_| Ok(FakeTransport::json(serde_json::json!({"stream": true}))));
+        let api = LibraryApi::new(client(fake), library(false));
+        let request = RsRequest {
+            url: "https://e.com/f".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            api.process_request_answer(&request).await.unwrap(),
+            ProcessedRequest::ServerOnly
+        );
+        let error = api.process_request(&request).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Only your server can read this source"),
+            "{error}"
         );
     }
 

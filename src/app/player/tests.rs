@@ -21,6 +21,7 @@ fn row(season: u32, number: u32, available: bool) -> EpisodeRow {
         details: String::new(),
         overview: None,
         imdb: None,
+        runtime: None,
         watched: false,
         progress: None,
         upcoming: false,

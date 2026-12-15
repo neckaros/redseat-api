@@ -1095,6 +1095,8 @@ pub struct MoviePage {
     pub meta: String,
     /// Its IMDb rating, "7.8", for a chip beside the meta line.
     pub imdb: Option<String>,
+    /// Its runtime in minutes, when the server has it: shown with no file too.
+    pub runtime: Option<u32>,
     /// The user's rating, 1 to 10 ([`ServerCopy::title_rating`]).
     pub rating: Option<u8>,
     pub genres: Vec<String>,
@@ -1240,6 +1242,8 @@ pub struct EpisodeRow {
     pub overview: Option<String>,
     /// Its IMDb rating, "7.8".
     pub imdb: Option<String>,
+    /// Its runtime in minutes, when the server has it: shown with no file too.
+    pub runtime: Option<u32>,
     pub watched: bool,
     pub progress: Option<f32>,
     /// It has not aired yet.
@@ -1344,6 +1348,7 @@ pub fn movie_page(
     let watched = is_watched(movie.watched);
     let left = progress.and(minutes_left(movie.progress, movie.duration.map(u64::from)));
     let lang = movie.lang.clone();
+    let runtime = movie.duration.filter(|m| *m > 0);
     let title = Title::Movie(movie);
     MoviePage {
         title: TitleSummary::from(&title),
@@ -1351,6 +1356,7 @@ pub fn movie_page(
         meta,
         rating: None,
         imdb: imdb(title.imdb_rating()),
+        runtime,
         genres,
         watched,
         progress,
@@ -1402,6 +1408,8 @@ pub fn show_page(
             details: details.join(" · "),
             overview: (episode.overview.clone()).filter(|o| !o.trim().is_empty()),
             imdb: imdb(episode.imdb_rating.filter(|r| *r > 0.)),
+            runtime: (episode.duration.filter(|m| *m > 0))
+                .map(|m| u32::try_from(m).unwrap_or(u32::MAX)),
             watched: is_watched(episode.watched),
             progress,
             upcoming,

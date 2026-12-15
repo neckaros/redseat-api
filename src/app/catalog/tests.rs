@@ -467,6 +467,7 @@ fn a_show_page_groups_its_seasons_specials_last() {
     first.watched = Some(NOW - DAY);
     first.imdb_rating = Some(8.26);
     first.overview = Some("It begins.".into());
+    first.duration = Some(45);
     let mut upcoming = episode("show", 2, 2);
     upcoming.airdate = Some(NOW + DAY);
     let episodes = vec![
@@ -495,6 +496,12 @@ fn a_show_page_groups_its_seasons_specials_last() {
     assert_eq!(season.episodes[0].imdb.as_deref(), Some("8.3"));
     assert_eq!(season.episodes[1].imdb, None, "no rating");
     assert_eq!(season.episodes[0].overview.as_deref(), Some("It begins."));
+    assert_eq!(
+        season.episodes[0].runtime,
+        Some(45),
+        "in minutes, with a file"
+    );
+    assert_eq!(season.episodes[1].runtime, Some(50));
     assert_eq!(season.episodes[0].episode.id(), "showx1x1");
     assert_eq!(
         (page.title.id.as_str(), page.title.name.as_str()),
@@ -506,6 +513,27 @@ fn a_show_page_groups_its_seasons_specials_last() {
     assert!(!later[0].available && later[0].play.is_none());
     assert!(later[1].upcoming);
     assert_eq!(later[1].name, "2. Episode 2");
+
+    // No file: its runtime still shows; 0 is unknown.
+    let mut no_file = episode("show", 1, 1);
+    no_file.duration = Some(52);
+    let mut zero = episode("show", 1, 2);
+    zero.duration = Some(0);
+    let serie = Serie {
+        id: "show".into(),
+        ..Default::default()
+    };
+    let page = show_page(
+        plain(serie),
+        vec![no_file, zero],
+        &[],
+        FileLinks::default(),
+        NOW,
+    );
+    let rows = &page.seasons[0].episodes;
+    assert!(!rows[0].available);
+    assert_eq!(rows[0].runtime, Some(52));
+    assert_eq!(rows[1].runtime, None);
 }
 
 #[test]
@@ -530,6 +558,7 @@ fn a_movie_page_resumes_or_starts_over() {
     assert_eq!(page.meta, "2019 · 2h 5m");
     assert_eq!(page.imdb.as_deref(), Some("7.8"));
     assert_eq!(page.left.as_deref(), Some("2h left"));
+    assert_eq!(page.runtime, Some(125), "in minutes, with no file");
     let fact = |label: &str, value: &str| Fact {
         label: label.to_owned(),
         value: value.to_owned(),

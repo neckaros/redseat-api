@@ -13,6 +13,8 @@
 //! prepares it in the background first ([`Sources::add`]). A source holding several
 //! files has one picked: the episode's, or a movie's main video; else the user
 //! chooses ([`SourceAction::ChooseFile`]).
+//! A source only the server can read, or whose link a player cannot open (a magnet
+//! link), is added instead of played ([`SourceAction::AddToWatch`]).
 //!
 //! "Play Best" and "Add Best" ([`Sources::play_best`], [`Sources::add_best`]) wait
 //! for every source to answer, then try the results from best to worst
@@ -60,7 +62,7 @@ use super::catalog::Playable;
 use super::text;
 use super::uploads::Upload;
 use crate::error::{Error, Result};
-use crate::library::LibraryApi;
+use crate::library::{LibraryApi, ProcessedRequest};
 use crate::mirror::MirrorEvent;
 use crate::mirror::runtime::{Task, spawn};
 use crate::types::library::{LibraryType, ServerLibraryForRead};
@@ -2255,6 +2257,10 @@ async fn resolve_url(
         }
         // Search results are processed once at least: the URL depends on the file.
         if pass > 0 && current.status == RsRequestStatus::FinalPublic {
+            // A magnet link: the server downloads it, a player cannot open it.
+            if !player_opens(&current.url) {
+                return Ok(Playable_::Add);
+            }
             return Ok(Playable_::Play(stream(current.url.clone(), &current)));
         }
         if pass > 0 && current.status == RsRequestStatus::FinalPrivate {
@@ -2265,12 +2271,22 @@ async fn resolve_url(
             break;
         }
         let chosen = current.selected_file.clone();
-        current = api.process_request(&current).await?;
+        current = match api.process_request_answer(&current).await? {
+            ProcessedRequest::Request(request) => *request,
+            ProcessedRequest::ServerOnly => return Ok(Playable_::Add),
+        };
         if current.selected_file.is_none() {
             current.selected_file = chosen;
         }
     }
     Err(Error::malformed("This source can’t be played.", None))
+}
+
+/// Whether a player opens a public URL: http, https or a file. Any other (a
+/// `magnet:` link) needs the server to download it first.
+fn player_opens(url: &str) -> bool {
+    let scheme = (url.split_once(':')).map(|(scheme, _)| scheme.to_ascii_lowercase());
+    matches!(scheme.as_deref(), Some("http" | "https" | "file"))
 }
 
 /// A processed source as a player opens it from `url`: its chosen file's name and
@@ -2380,7 +2396,11 @@ async fn resolve_add(
             break;
         }
         let chosen = resolved.selected_file.clone();
-        resolved = api.process_request(&resolved).await?;
+        resolved = match api.process_request_answer(&resolved).await? {
+            ProcessedRequest::Request(request) => *request,
+            // Only the server can read it: it reads the request as it is.
+            ProcessedRequest::ServerOnly => return Ok(AddStep::Save(resolved)),
+        };
         keep_upload(&mut resolved);
         if resolved.selected_file.is_none() {
             resolved.selected_file = chosen;
