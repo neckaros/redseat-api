@@ -661,10 +661,21 @@ async fn edge_cases_have_the_homes_of_whole_catalogs() {
     for (n, episode) in coming.episodes.iter_mut().enumerate() {
         episode.airdate = (n % 3 > 0).then_some(NOW + (n as i64 + 1) * DAY);
     }
+    // Few titles rated above 0, the others rated 0: Top Rated keeps a 0 rating.
+    let mut zero_movies = movies_library(23, 30);
+    for (n, movie) in zero_movies.movies.iter_mut().enumerate() {
+        movie.item.imdb_rating = Some(if n < 5 { 6.0 + n as f32 / 10. } else { 0.0 });
+    }
+    let mut zero_shows = shows_library(23, 10);
+    for serie in &mut zero_shows.series {
+        serie.item.imdb_rating = Some(0.0);
+    }
     let copy = copy_of(
         &dir,
         "server",
         vec![
+            (library("zero-movies", "movies", false), zero_movies),
+            (library("zero-shows", "shows", false), zero_shows),
             (library("empty-movies", "movies", false), Changes::default()),
             (library("empty-shows", "shows", false), Changes::default()),
             (library("unwatched", "movies", false), unwatched),
@@ -674,6 +685,8 @@ async fn edge_cases_have_the_homes_of_whole_catalogs() {
     )
     .await;
     for library in [
+        "zero-movies",
+        "zero-shows",
         "empty-movies",
         "empty-shows",
         "unwatched",
@@ -683,6 +696,8 @@ async fn edge_cases_have_the_homes_of_whole_catalogs() {
         check_library(&copy, library, library).await;
     }
     let sources: Vec<LibrarySource> = [
+        "zero-movies",
+        "zero-shows",
         "empty-movies",
         "empty-shows",
         "unwatched",
@@ -693,7 +708,8 @@ async fn edge_cases_have_the_homes_of_whole_catalogs() {
     .map(|library| source("s", library, &copy))
     .collect();
     check_combined(&sources, "combined").await;
-    check_combined(&sources[..2], "empty").await;
+    check_combined(&sources[..2], "zero rated").await;
+    check_combined(&sources[2..4], "empty").await;
     // Not a movies or shows library: no home.
     let photos = copy_of(
         &dir,
