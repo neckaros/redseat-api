@@ -2054,7 +2054,7 @@ impl ServerCopy {
         position: u64,
         duration: u64,
     ) -> Result<()> {
-        if duration > 0 && position as f64 >= duration as f64 * WATCHED_AT {
+        if super::player::is_watched_at(position, duration) {
             self.set_watched(library, target, true).await
         } else {
             self.save_progress(library, target, position).await
@@ -2094,7 +2094,7 @@ mod combined;
 #[allow(deprecated)]
 pub use combined::{CatalogSource, CombinedCatalog};
 pub use combined::{HOME_GENRE_SHELVES, HomeKind, RELEASE_WINDOW};
-mod queries;
+pub(crate) mod queries;
 pub use queries::{CombinedHome, LibrarySource, TitlePage};
 
 #[cfg(test)]

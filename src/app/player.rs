@@ -1,12 +1,16 @@
 //! What a video player needs of a movie or an episode, like the Redseat TV app's
 //! player: its files as a player reads them ([`PlayFile`]), where a file streams from
-//! ([`ServerCopy::stream_url`]) and the episode that comes after ([`episode_after`]).
+//! ([`ServerCopy::stream_url`]), what the user watched of it ([`Playback`]) and the
+//! episode that comes after ([`episode_after`]).
 //!
 //! The audio and subtitle tracks are [`super::tracks`]'; the page a title opens on,
 //! what Play plays and what the user watched are [`super::catalog`]'s.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
 use super::ServerCopy;
-use super::catalog::{EpisodeRow, Playable, ShowPage};
+use super::catalog::{EpisodeRow, Playable, ShowPage, WATCHED_AT};
 use crate::error::{Error, Result};
 use crate::library::MediaItem;
 
@@ -116,6 +120,95 @@ pub fn episode_after<'a>(
         .min_by_key(|row| (row.episode.season, row.episode.number))
 }
 
+/// A movie or an episode playing: saves what the user watched of it as the player
+/// reports where its file is ([`Self::report`]). Before [`WATCHED_AT`] of the file,
+/// the resume position; past it, every title the file covers is marked watched (a
+/// file of several episodes marks each), once: the next reports past the end change
+/// nothing until one comes before the end (a rewind, or another of its files), as a
+/// player reports every few seconds. Clones share that state (a picture-in-picture
+/// window). Offline too: the copy's action queue sends it once reached.
+#[derive(Clone)]
+pub struct Playback {
+    copy: ServerCopy,
+    library: String,
+    target: Playable,
+    /// Media id → what its file covers ([`PlayFile::covers`]).
+    covers: HashMap<String, Vec<Playable>>,
+    /// The file last marked watched, until a report before the end (of any file: they
+    /// all save `target`'s position).
+    watched: Arc<Mutex<Option<String>>>,
+}
+
+impl Playback {
+    /// `target` of `library`, played from `files` (its files as
+    /// [`ServerCopy::play_files`] reads them; none for a file never in the copy, such as
+    /// a source played from its address: it covers `target` alone).
+    pub fn new(
+        copy: ServerCopy,
+        library: impl Into<String>,
+        target: Playable,
+        files: &[PlayFile],
+    ) -> Playback {
+        let covers = (files.iter())
+            .map(|file| (file.id.clone(), file.covers.clone()))
+            .collect();
+        Playback {
+            copy,
+            library: library.into(),
+            target,
+            covers,
+            watched: Arc::default(),
+        }
+    }
+
+    /// The movie or the episode asked.
+    pub fn target(&self) -> &Playable {
+        &self.target
+    }
+
+    /// What the file `media` covers: the titles it marks watched.
+    pub fn covers(&self, media: &str) -> Vec<Playable> {
+        (self.covers.get(media).cloned()).unwrap_or_else(|| vec![self.target.clone()])
+    }
+
+    /// Saves where the file `media` is, `position` of `duration` in milliseconds:
+    /// the resume position, or what it covers watched (see [`Playback`]). Whether this
+    /// report marked it watched.
+    pub async fn report(&self, media: &str, position: u64, duration: u64) -> Result<bool> {
+        if !is_watched_at(position, duration) {
+            *self.mark() = None;
+            let (library, target) = (&self.library, &self.target);
+            self.copy.save_progress(library, target, position).await?;
+            return Ok(false);
+        }
+        {
+            let mut watched = self.mark();
+            if watched.as_deref() == Some(media) {
+                return Ok(false);
+            }
+            *watched = Some(media.to_owned());
+        }
+        for title in self.covers(media) {
+            if let Err(error) = self.copy.set_watched(&self.library, &title, true).await {
+                // The next report tries again.
+                *self.mark() = None;
+                return Err(error);
+            }
+        }
+        Ok(true)
+    }
+
+    fn mark(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.watched.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Whether `position` of `duration` (in the same unit) marks a video watched: past
+/// [`WATCHED_AT`] of a known length ([`ServerCopy::record_playback`]'s rule).
+pub fn is_watched_at(position: u64, duration: u64) -> bool {
+    duration > 0 && position as f64 >= duration as f64 * WATCHED_AT
+}
+
 impl ShowPage {
     /// The episode with a file after episode `number` of `season` ([`episode_after`]).
     pub fn episode_after(&self, season: u32, number: u32) -> Option<&EpisodeRow> {
@@ -134,6 +227,13 @@ impl ServerCopy {
         Ok((files.iter())
             .map(|media| PlayFile::new(media, target, crypt))
             .collect())
+    }
+
+    /// Playing `target` from its files ([`Self::play_files`]): what the user watched
+    /// of it is saved as the player reports ([`Playback`]).
+    pub async fn playback(&self, library: &str, target: &Playable) -> Result<Playback> {
+        let files = self.play_files(library, target).await?;
+        Ok(Playback::new(self.clone(), library, target.clone(), &files))
     }
 
     /// The episode with a file that plays after `playing`, from the copy: its row on
