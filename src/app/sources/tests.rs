@@ -8,7 +8,7 @@ use rs_plugin_common_interfaces::video::{RsAudio, RsResolution};
 use super::{
     AudioChoice, AudioTier, Found, PreviewKind, QualityOrder, SourceAction, SourcesView,
     VideoChoice, VideoTier, apply as apply_found, audio_tiers, best_file, display_name,
-    file_episode, pack_for, preview_kind, sort_files, source_label, video_tier,
+    file_episode, pack_for, player_opens, preview_kind, sort_files, source_label, video_tier,
 };
 use crate::app::sources::SourceTarget;
 
@@ -1011,6 +1011,94 @@ mod best {
         assert_eq!(sources.view().best_run, nothing("No sources found."));
     }
 
+    /// The URLs a player could not open stay off the player: a magnet link processing
+    /// gives (`A.`), a source only the server reads (`B.`, `{"stream": true}`). Both
+    /// are added instead, the server downloading them.
+    #[tokio::test]
+    async fn a_magnet_link_or_a_source_only_the_server_reads_is_added_not_played() {
+        let setup = Setup::new(|request, mut sent| {
+            let path = request.path.as_str();
+            if path.ends_with("/plugins/requests/process") {
+                return match sent.filename.as_deref() {
+                    Some(name) if name.starts_with("A.") => {
+                        sent.status = RsRequestStatus::FinalPublic;
+                        sent.url = "magnet:?xt=urn:btih:abc".into();
+                        Some(Ok(serde_json::to_value(sent).unwrap()))
+                    }
+                    Some(name) if name.starts_with("B.") => {
+                        Some(Ok(serde_json::json!({ "stream": true })))
+                    }
+                    _ => streams(sent),
+                };
+            }
+            if path.ends_with("/plugins/requests/permanent") {
+                sent.permanent = true;
+                return Some(Ok(serde_json::to_value(sent).unwrap()));
+            }
+            if path == "/libraries/photos/movies/film/search" {
+                let media = Media {
+                    id: "added".into(),
+                    ..Default::default()
+                };
+                return Some(Ok(serde_json::to_value(media).unwrap()));
+            }
+            None
+        })
+        .await;
+        setup.finds(vec![
+            request("A.2160p.mkv"),
+            request("B.1080p.mkv"),
+            request("C.720p.mkv"),
+        ]);
+        let sources = setup.sources(film());
+        searched(&sources).await;
+        let key = |name: &str| {
+            let view = sources.view();
+            let found = (view.groups.iter().flat_map(|g| &g.results)).find(|r| r.name == name);
+            found.unwrap().key.clone()
+        };
+        let action = |key: &str| sources.view().result(key).unwrap().action.clone();
+
+        // Play: not handed to a player, added to watch.
+        for name in ["A.2160p.mkv", "B.1080p.mkv"] {
+            let key = key(name);
+            assert_eq!(sources.play(&key, None).await.unwrap(), SourcePlay::NotYet);
+            assert_eq!(action(&key), SourceAction::AddToWatch, "{name}");
+        }
+
+        // Play Best passes both over, as a source that must be added.
+        let url = sources.play_best().await;
+        assert_eq!(url.as_deref(), Some("https://cdn.test/C.720p.mkv"));
+        assert_eq!(
+            setup.sent("/process"),
+            [
+                "A.2160p.mkv",
+                "B.1080p.mkv",
+                "A.2160p.mkv",
+                "B.1080p.mkv",
+                "C.720p.mkv"
+            ]
+        );
+
+        // Added: the server downloads the magnet link, and reads the other itself.
+        for name in ["A.2160p.mkv", "B.1080p.mkv"] {
+            let key = key(name);
+            sources.add(&key, None);
+            until("added", async || action(&key) == SourceAction::Added).await;
+        }
+        let saved: Vec<String> = (setup.fake.requests().iter())
+            .filter(|r| r.path == "/libraries/photos/movies/film/search")
+            .map(|r| match &r.body {
+                Some(Body::Json(body)) => body["url"].as_str().unwrap_or_default().to_owned(),
+                _ => panic!("a JSON body"),
+            })
+            .collect();
+        assert_eq!(
+            saved,
+            ["magnet:?xt=urn:btih:abc", "https://source.test/B.1080p.mkv"]
+        );
+    }
+
     #[tokio::test]
     async fn play_best_follows_the_viewers_quality_order() {
         let setup = Setup::new(|request, _| {
@@ -1689,6 +1777,20 @@ mod best {
             assert_eq!(call.await.unwrap(), Err(SourcesError::Stopped));
             assert!(dropped.load(Ordering::SeqCst));
         }
+    }
+}
+
+#[test]
+fn a_player_opens_web_and_file_links_not_magnet_links() {
+    for url in [
+        "https://cdn.test/a.mkv",
+        "HTTP://cdn.test/a.mkv",
+        "file:///a.mkv",
+    ] {
+        assert!(player_opens(url), "{url}");
+    }
+    for url in ["magnet:?xt=urn:btih:abc", "ftp://a.test/a.mkv", "a.mkv", ""] {
+        assert!(!player_opens(url), "{url}");
     }
 }
 

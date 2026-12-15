@@ -1,6 +1,8 @@
 //! The combined catalogs, on items built here: the TV app's cases
 //! (`apps/tv/src/catalog/__tests__/rows.test.ts` and `helpers.test.ts`).
 
+#![allow(deprecated)]
+
 use crate::app::catalog::{
     Catalog, CatalogSource, CombinedCatalog, Home, HomeKind, Location, ShelfKind, ShelfStyle, Tile,
     TitleKind, TitleSort, WatchedFilter, next_episode,

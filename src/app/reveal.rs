@@ -99,6 +99,18 @@ impl Reveal for Movie {
     }
 }
 
+impl Reveal for crate::mirror::TitleKey {
+    fn reveal(&mut self, key: &Key) {
+        text(key, &mut self.name);
+    }
+}
+
+impl Reveal for crate::mirror::TitleRow {
+    fn reveal(&mut self, key: &Key) {
+        text(key, &mut self.name);
+    }
+}
+
 impl Reveal for Book {
     fn reveal(&mut self, key: &Key) {
         text(key, &mut self.name);

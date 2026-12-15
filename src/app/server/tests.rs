@@ -1,5 +1,7 @@
 //! A server copy against the mirror's fake server.
 
+#![allow(deprecated)]
+
 use serde_json::json;
 
 use super::*;

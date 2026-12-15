@@ -97,7 +97,7 @@ pub use cloud::{CloudClient, CloudServer, CloudSession, CloudUser, ServerToken};
 pub use encrypted::EncryptedMediaReader;
 pub use error::{Error, ErrorKind, Result};
 pub use events::ServerEvent;
-pub use library::{LibraryApi, MediaItem, MediaPage, SearchStream};
+pub use library::{LibraryApi, MediaItem, MediaPage, ProcessedRequest, SearchStream};
 #[cfg(feature = "mirror")]
 pub use mirror::{ArtworkRequest, ItemImage, LibraryFilter, Mirror, MirrorEvent, MirrorOptions};
 pub use server::ServerApi;
