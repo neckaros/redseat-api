@@ -12,12 +12,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::app::ServerCopy;
+use crate::app::sources::{Previews, SourcePreview, SourceTarget};
 use crate::error::{Error, Result};
 use crate::library::LibraryApi;
 use crate::mirror::runtime::{Task, spawn};
 use crate::mirror::{ConnectionState, MirrorEvent};
 use crate::types::ElementAction;
-use crate::types::person_follow::{PersonQueueMessage, PersonQueued};
+use crate::types::person_follow::{PersonQueueMessage, PersonQueued, PersonQueuedContent};
 
 /// A person's items in the queue.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +50,8 @@ pub struct PersonQueue {
 struct Shared {
     copy: ServerCopy,
     library: String,
+    /// What the items' previews load ([`PersonQueue::item_previews`]).
+    previews: Previews,
     listener: Arc<dyn Fn() + Send + Sync>,
     state: Mutex<State>,
     follow: Mutex<Option<Task>>,
@@ -130,10 +133,12 @@ impl PersonQueue {
         library: &str,
         listener: impl Fn() + Send + Sync + 'static,
     ) -> PersonQueue {
+        let previews = Previews::new(copy.clone(), library);
         let queue = PersonQueue {
             shared: Arc::new(Shared {
                 copy,
                 library: library.to_owned(),
+                previews,
                 listener: Arc::new(listener),
                 state: Mutex::default(),
                 follow: Mutex::default(),
@@ -191,6 +196,25 @@ impl PersonQueue {
         let request = (item.thumbnail.as_ref())
             .ok_or_else(|| Error::malformed("this item has no picture", None))?;
         self.shared.api()?.process_request_bytes(request).await
+    }
+
+    /// What the viewer can show of an item before it is imported, in order, as a found
+    /// post's on the person's page ([`crate::app::sources::SourceResult::previews`]):
+    /// its photo or video, or each of an album's, asked from the server. They load
+    /// through [`Self::previews`]. None for a title (`Metadata`).
+    pub async fn item_previews(&self, item: &PersonQueued) -> Result<Vec<SourcePreview>> {
+        let PersonQueuedContent::Requests { requests } = &item.content else {
+            return Ok(vec![]);
+        };
+        let target = SourceTarget::Person(item.person.clone());
+        (self.shared.previews)
+            .of_requests(&item.id, requests, &target)
+            .await
+    }
+
+    /// What the items' previews load ([`Self::item_previews`]), for a viewer.
+    pub fn previews(&self) -> Previews {
+        self.shared.previews.clone()
     }
 
     /// Takes items out of the queue (but those being imported): no check queues them
@@ -462,5 +486,49 @@ mod live {
         );
         until("dismissed", async || queue.count() == 1).await;
         assert_eq!(queue.groups()[0].items[0].id, "q2");
+    }
+
+    #[tokio::test]
+    async fn an_item_previews_its_photos_and_videos_as_a_found_post() {
+        use crate::app::sources::PreviewKind;
+        use crate::types::person_follow::{PersonQueued, PersonQueuedContent};
+
+        let dir = TempDir::new();
+        let copy = ServerCopy::open(MirrorOptions::new(dir.0.join("mirror.db")), |_: &_| {})
+            .await
+            .unwrap();
+        let queue = PersonQueue::open(copy, "lib", || {});
+        let item: PersonQueued = serde_json::from_value(json!({
+            "id": "q1", "person": "p1", "follow": "f1", "plugin": "ig", "key": "k", "found": 1,
+            "content": {"type": "requests", "requests": [
+                {"url": "https://site.example/p/1/", "kind": "photo"},
+                {"url": "https://site.example/p/2/", "mime": "video/mp4"},
+                {"url": "https://site.example/p/3/", "mime": "application/pdf"},
+            ]}
+        }))
+        .unwrap();
+
+        let previews = queue.item_previews(&item).await.unwrap();
+        let shown: Vec<(&str, PreviewKind)> = (previews.iter())
+            .map(|preview| (preview.id.as_str(), preview.kind))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("q1\nhttps://site.example/p/1/", PreviewKind::Image),
+                ("q1\nhttps://site.example/p/2/", PreviewKind::Video),
+            ]
+        );
+        // They load through the queue's previews: the server, not connected here.
+        let error = queue.previews().image(&previews[0]).await.unwrap_err();
+        assert!(!error.to_string().contains("gone"), "{error}");
+
+        let title = PersonQueued {
+            content: PersonQueuedContent::Metadata {
+                result: Default::default(),
+            },
+            ..item
+        };
+        assert!(queue.item_previews(&title).await.unwrap().is_empty());
     }
 }

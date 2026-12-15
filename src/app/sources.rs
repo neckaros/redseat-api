@@ -44,6 +44,7 @@
 
 #[cfg(all(feature = "uniffi", not(target_arch = "wasm32")))]
 mod handle;
+mod previews;
 #[cfg(test)]
 mod tests;
 
@@ -56,6 +57,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 #[cfg(all(feature = "uniffi", not(target_arch = "wasm32")))]
 pub use handle::{SourcesError, SourcesHandle, SourcesListener};
+pub use previews::Previews;
 
 use super::ServerCopy;
 use super::catalog::Playable;
@@ -733,6 +735,8 @@ struct Shared {
     target: SourceTarget,
     listener: Arc<dyn Fn() + Send + Sync>,
     state: Mutex<State>,
+    /// What the results' previews load, by id.
+    previews: Previews,
     /// Told when the search ends and when a best run is cancelled or replaced: a run
     /// waiting for the search looks again.
     best_signal: Arc<Notify>,
@@ -761,8 +765,6 @@ struct Found {
     downloads: HashMap<String, RsGroupDownload>,
     /// Each source's next page, by source id.
     pages: HashMap<String, String>,
-    /// What each preview loads, by id.
-    previews: HashMap<String, RsRequest>,
     /// The result each download the server makes is for, by upload id.
     uploads: HashMap<String, String>,
 }
@@ -884,10 +886,12 @@ impl Sources {
         target: impl Into<SourceTarget>,
         listener: impl Fn() + Send + Sync + 'static,
     ) -> Sources {
+        let previews = Previews::new(copy.clone(), library);
         let sources = Sources {
             shared: Arc::new(Shared {
                 copy,
                 library: library.to_owned(),
+                previews,
                 target: target.into(),
                 listener: Arc::new(listener),
                 state: Mutex::default(),
@@ -926,6 +930,7 @@ impl Sources {
             state.generation += 1;
             state.best_generation += 1;
             state.found = Found::default();
+            self.shared.previews.clear();
             state.view = SourcesView {
                 searching: true,
                 quality: std::mem::take(&mut state.view.quality),
@@ -1055,7 +1060,8 @@ impl Sources {
                             return Ok(());
                         }
                         let state = &mut *state;
-                        apply(&mut state.view, &mut state.found, event);
+                        let previews = apply(&mut state.view, &mut state.found, event);
+                        shared.previews.insert(previews, &shared.target);
                     }
                     shared.tell();
                 }
@@ -1207,42 +1213,29 @@ impl Sources {
         self.api()?.process_request_bytes(&thumb).await
     }
 
-    /// What a preview loads.
-    fn preview_request(&self, preview: &SourcePreview) -> Result<RsRequest> {
-        let state = lock(&self.shared.state);
-        (state.found.previews.get(&preview.id).cloned())
-            .ok_or_else(|| Error::malformed("this preview is gone", None))
+    /// What the results' previews load ([`SourceResult::previews`],
+    /// [`Self::album_previews`]), for a viewer: the same as [`Self::preview_image`],
+    /// [`Self::preview_thumb`] and [`Self::preview_url`].
+    pub fn previews(&self) -> Previews {
+        self.shared.previews.clone()
     }
 
     /// A picture of a source, whole ([`PreviewKind::Image`]), through the server and
-    /// its plugins.
+    /// its plugins ([`Previews::image`]).
     pub async fn preview_image(&self, preview: &SourcePreview) -> Result<Vec<u8>> {
-        let request = self.preview_request(preview)?;
-        self.api()?.process_request_bytes(&request).await
+        self.shared.previews.image(preview).await
     }
 
     /// A picture of a source, small: the source's thumbnail when it has one, else the
-    /// picture.
+    /// picture ([`Previews::thumb`]).
     pub async fn preview_thumb(&self, preview: &SourcePreview) -> Result<Vec<u8>> {
-        let request = self.preview_request(preview)?;
-        let api = self.api()?;
-        if let Some(thumb) = &request.thumbnail
-            && let Ok(bytes) = api.process_request_bytes(thumb).await
-        {
-            return Ok(bytes);
-        }
-        api.process_request_bytes(&request).await
+        self.shared.previews.thumb(preview).await
     }
 
     /// The URL a player opens for a video of a source ([`PreviewKind::Video`]), even
-    /// for a title whose files are never played here (a book).
+    /// for a title whose files are never played here (a book) ([`Previews::url`]).
     pub async fn preview_url(&self, preview: &SourcePreview) -> Result<String> {
-        let request = self.preview_request(preview)?;
-        let api = self.api()?;
-        match resolve_url(request, &api, &self.shared.target).await? {
-            Playable_::Play(stream) => Ok(stream.url),
-            _ => Err(Error::malformed("This video can’t be previewed.", None)),
-        }
+        self.shared.previews.url(preview).await
     }
 
     /// The pictures and videos of an album ([`SourceResult::album`]), in order: asks
@@ -1252,13 +1245,12 @@ impl Sources {
             return Ok(vec![]);
         };
         let previews = album_previews(&self.api()?, key, request).await?;
-        let mut state = lock(&self.shared.state);
-        Ok((previews.into_iter())
-            .map(|(preview, request)| {
-                state.found.previews.insert(preview.id.clone(), request);
-                preview
-            })
-            .collect())
+        let shown = previews
+            .iter()
+            .map(|(preview, _)| preview.clone())
+            .collect();
+        self.shared.previews.insert(previews, &self.shared.target);
+        Ok(shown)
     }
 
     /// Puts a result back to Play and Add to Library (after a failure, or to leave
@@ -1584,8 +1576,9 @@ async fn add_best(shared: Weak<Shared>, signal: Arc<Notify>, run: u64, target: S
 }
 
 /// Adds a search event to the view: a new source's group, or more of a source's; what
-/// its results were found as goes to `found`.
-fn apply(view: &mut SourcesView, found: &mut Found, event: SseLookupSearchEvent) {
+/// its results were found as goes to `found`. Gives what their previews load.
+#[must_use]
+fn apply(view: &mut SourcesView, found: &mut Found, event: SseLookupSearchEvent) -> Vec<Preview> {
     let downloads = if event.downloads.is_empty() {
         // An older server sends each request alone.
         (event.results.into_iter())
@@ -1599,13 +1592,12 @@ fn apply(view: &mut SourcesView, found: &mut Found, event: SseLookupSearchEvent)
         event.downloads
     };
     let mut results = Vec::new();
+    let mut previews = Vec::new();
     for download in downloads {
-        let Some((result, previews)) = source_result(&download) else {
+        let Some((result, shown)) = source_result(&download) else {
             continue;
         };
-        for (preview, request) in previews {
-            found.previews.insert(preview.id, request);
-        }
+        previews.extend(shown);
         found.downloads.insert(result.key.clone(), download);
         results.push(result);
     }
@@ -1624,7 +1616,7 @@ fn apply(view: &mut SourcesView, found: &mut Found, event: SseLookupSearchEvent)
             group.has_more = has_more;
             group.loading_more = false;
         }
-        None if results.is_empty() => return,
+        None if results.is_empty() => return previews,
         None => view.groups.push(SourceGroup {
             name: source_label(&event.source_name),
             source_id: event.source_id.clone(),
@@ -1639,6 +1631,7 @@ fn apply(view: &mut SourcesView, found: &mut Found, event: SseLookupSearchEvent)
     };
     view.best = view.ranked().first().map(|result| result.key.clone());
     view.summary = summary(view);
+    previews
 }
 
 fn summary(view: &SourcesView) -> String {

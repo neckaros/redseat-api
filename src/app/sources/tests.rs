@@ -14,7 +14,7 @@ use crate::app::sources::SourceTarget;
 
 /// Adds a search event to `view`, what its results were found as left out.
 fn apply(view: &mut SourcesView, event: SseLookupSearchEvent) {
-    apply_found(view, &mut Found::default(), event);
+    let _ = apply_found(view, &mut Found::default(), event);
 }
 
 fn request(filename: &str) -> RsRequest {
@@ -1885,15 +1885,22 @@ fn what_the_view_does_not_show_stays_apart_by_key() {
     let mut view = SourcesView::default();
     let mut found = Found::default();
     // Two sources find the same file: a preview of each.
-    apply_found(
+    let mut loaded: Vec<String> = apply_found(
         &mut view,
         &mut found,
         event("a", vec![request("film.mkv")], Some("2")),
-    );
-    apply_found(
-        &mut view,
-        &mut found,
-        event("b", vec![request("film.mkv"), request("other.mkv")], None),
+    )
+    .into_iter()
+    .map(|(preview, _)| preview.id)
+    .collect();
+    loaded.extend(
+        apply_found(
+            &mut view,
+            &mut found,
+            event("b", vec![request("film.mkv"), request("other.mkv")], None),
+        )
+        .into_iter()
+        .map(|(preview, _)| preview.id),
     );
     let key = view.groups[0].results[0].key.clone();
     assert_eq!(
@@ -1907,9 +1914,9 @@ fn what_the_view_does_not_show_stays_apart_by_key() {
         .flat_map(|result| result.previews.iter().map(|p| p.id.clone()))
         .collect();
     assert_eq!(previews.len(), 3);
-    assert!(previews.iter().all(|id| found.previews.contains_key(id)));
+    assert_eq!(previews, loaded);
     // Its last page: no more.
-    apply_found(&mut view, &mut found, event("a", vec![], None));
+    let _ = apply_found(&mut view, &mut found, event("a", vec![], None));
     assert!(!found.pages.contains_key("a"));
     assert!(!view.groups[0].has_more);
 }
