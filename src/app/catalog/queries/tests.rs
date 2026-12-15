@@ -728,3 +728,75 @@ async fn edge_cases_have_the_homes_of_whole_catalogs() {
 }
 
 mod measures;
+
+/// A library of the copy at `path` whose titles no longer read: their names are not
+/// text.
+fn break_library(path: &std::path::Path, table: &str, library: &str) {
+    let db = rusqlite::Connection::open(path).expect("the store");
+    db.execute(
+        &format!(
+            "UPDATE {table} SET data = json_set(data, '$.name', 5), name = x'ff' WHERE library = ?1"
+        ),
+        [library],
+    )
+    .expect("broken titles");
+}
+
+#[tokio::test]
+async fn a_library_that_fails_is_left_out_of_combined_homes_and_grids() {
+    let dir = TempDir::new();
+    let copy = copy_of(
+        &dir,
+        "server",
+        vec![
+            (library("movies", "movies", false), movies_library(3, 80)),
+            (library("shows", "shows", false), shows_library(3, 20)),
+            (library("films", "movies", false), movies_library(4, 40)),
+            (library("series", "shows", false), shows_library(4, 10)),
+        ],
+    )
+    .await;
+    let path = dir.0.join("server.db");
+    break_library(&path, "movies", "films");
+    break_library(&path, "series", "series");
+    let all = [
+        source("s", "movies", &copy),
+        source("s", "films", &copy),
+        source("s", "shows", &copy),
+        source("s", "series", &copy),
+    ];
+    let readable = [source("s", "movies", &copy), source("s", "shows", &copy)];
+    let home = |sources: &[LibrarySource]| CombinedHome::new(sources.to_vec()).with_now(NOW);
+
+    // Each broken library fails alone.
+    for broken in [&all[1], &all[3]] {
+        let alone = home(std::slice::from_ref(broken));
+        assert!(alone.home(HomeKind::MoviesAndShows).await.is_err());
+    }
+    // Together with others, it is left out.
+    for kind in [HomeKind::MoviesAndShows, HomeKind::Movies, HomeKind::Shows] {
+        let expected = home(&readable).home(kind).await.expect("a home");
+        let got = home(&all).home(kind).await.expect("a home");
+        same_home(
+            &expected,
+            &got,
+            &format!("{kind:?} without the broken libraries"),
+        );
+    }
+    for kind in [TitleKind::Movie, TitleKind::Show] {
+        let expected = (home(&readable))
+            .titles_page(kind, TitleSort::Name, WatchedFilter::All, 3, 10)
+            .await
+            .expect("a page");
+        let got = (home(&all))
+            .titles_page(kind, TitleSort::Name, WatchedFilter::All, 3, 10)
+            .await
+            .expect("a page");
+        assert_eq!(got, expected, "{kind:?} grid without the broken libraries");
+    }
+    // Only broken libraries: an error.
+    let broken = home(&[all[1].clone(), all[3].clone()]);
+    assert!(broken.home(HomeKind::MoviesAndShows).await.is_err());
+    let grid = broken.titles_page(TitleKind::Show, TitleSort::Name, WatchedFilter::All, 0, 10);
+    assert!(grid.await.is_err());
+}
