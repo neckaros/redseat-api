@@ -64,7 +64,7 @@ pub use runtime::TokioRuntime;
 pub use runtime::{BoxFuture, Runtime};
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 #[cfg(test)]
-pub(crate) use sqlite::UNDO_MIGRATION_6;
+pub(crate) use sqlite::UNDO_MIGRATIONS_6_7;
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 pub use sqlite::{SCHEMA_VERSION, SqliteStore};
 pub use store::{
@@ -88,6 +88,7 @@ use crate::server::ServerApi;
 use crate::types::ItemWithRelations;
 use crate::types::backup::{BackupFileProgress, BackupMessage};
 use crate::types::book::Book;
+use crate::types::channel::Channel;
 use crate::types::embedding::EmbeddingProgressMessage;
 use crate::types::episode::Episode;
 use crate::types::external_images::ImageType;
@@ -951,6 +952,11 @@ impl Mirror {
         self.items(library, SyncKind::Books, None).await
     }
 
+    /// The channels of a live TV library, by name, with their streams and groups.
+    pub async fn channels(&self, library: &str) -> Result<Vec<Channel>> {
+        self.items(library, SyncKind::Channels, None).await
+    }
+
     /// The text key of an encrypted library whose passphrase is set: what decrypts
     /// its names (see `app::reveal`).
     #[cfg(feature = "app")]
@@ -1208,6 +1214,7 @@ async fn fetch_artwork(
         ItemImage::Serie { id, .. } => api.get_serie_image(id, &options).await,
         ItemImage::Movie { id, .. } => api.get_movie_image(id, &options).await,
         ItemImage::Book { id, .. } => api.get_book_image(id, &options).await,
+        ItemImage::Channel { id, .. } => api.get_channel_image(id, &options).await,
         ItemImage::Episode {
             serie,
             season,
@@ -1263,6 +1270,8 @@ pub enum ItemImage {
     },
     /// A book's cover (its poster).
     Book { id: String, version: String },
+    /// A live TV channel's logo (its poster).
+    Channel { id: String, version: String },
 }
 
 impl From<&Person> for ItemImage {
@@ -1323,6 +1332,21 @@ impl From<&Book> for ItemImage {
     }
 }
 
+impl From<&Channel> for ItemImage {
+    fn from(channel: &Channel) -> Self {
+        // A logo uploaded raises `posterv`; a new one in the playlist changes the
+        // channel (`modified`).
+        ItemImage::Channel {
+            id: channel.id.clone(),
+            version: format!(
+                "{}.{}",
+                channel.posterv.unwrap_or(0),
+                channel.modified.unwrap_or(0)
+            ),
+        }
+    }
+}
+
 impl ItemImage {
     /// The version of its images: raised by the server with each new one.
     pub fn version(&self) -> &str {
@@ -1331,7 +1355,8 @@ impl ItemImage {
             | ItemImage::Serie { version, .. }
             | ItemImage::Movie { version, .. }
             | ItemImage::Episode { version, .. }
-            | ItemImage::Book { version, .. } => version,
+            | ItemImage::Book { version, .. }
+            | ItemImage::Channel { version, .. } => version,
         }
     }
 
@@ -1349,6 +1374,7 @@ impl ItemImage {
                 ..
             } => format!("episode.{serie}x{season}x{number}"),
             ItemImage::Book { id, .. } => format!("book.{id}"),
+            ItemImage::Channel { id, .. } => format!("channel.{id}"),
         };
         let size = match size {
             Some(size) => size.to_string(),

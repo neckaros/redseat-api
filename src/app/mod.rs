@@ -31,6 +31,8 @@
 //!   progress, cloud errors.
 //! - [`tracks`]: a video's audio and subtitle tracks: their labels and the ones to
 //!   play first.
+//! - [`live`]: live TV: a library's channel groups, the channels of one with their
+//!   qualities and logos, and the stream a channel plays first.
 //! - [`player`]: what a video player needs of a movie or an episode: its files as a
 //!   player reads them, where one streams from, and the episode that comes after.
 //! - [`downloads`] (native): files kept offline to play without the server (in-process
@@ -73,6 +75,8 @@ pub mod details;
 pub mod downloads;
 pub mod filter;
 pub mod library_settings;
+#[cfg(feature = "mirror")]
+pub mod live;
 #[cfg(feature = "mirror")]
 pub mod lookup;
 pub mod overview;
