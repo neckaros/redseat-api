@@ -579,10 +579,7 @@ async fn picks_a_file_the_server_lists_only_once_processed() {
     let action = add_request(&api, request, &SourceTarget::Movie("film".into()))
         .await
         .unwrap();
-    assert_eq!(
-        action,
-        Added::Done(SourceAction::Added, Some("m1".to_owned()))
-    );
+    assert_eq!(action, Added::Done(SourceAction::Added));
     let processed = (fake.requests().iter())
         .filter(|r| r.path.ends_with("/process"))
         .count();
@@ -1044,11 +1041,7 @@ mod best {
                 };
             }
             if path == "/libraries/photos/movies/film/search" {
-                let media = Media {
-                    id: "added".into(),
-                    ..Default::default()
-                };
-                return Some(Ok(serde_json::to_value(media).unwrap()));
+                return Some(Ok(downloading("added")));
             }
             None
         })
@@ -1252,11 +1245,7 @@ mod best {
                 ));
             }
             if path == "/libraries/photos/movies/film/search" {
-                let media = Media {
-                    id: "added".into(),
-                    ..Default::default()
-                };
-                return Some(Ok(serde_json::to_value(media).unwrap()));
+                return Some(Ok(downloading("added")));
             }
             None
         })
@@ -1273,14 +1262,14 @@ mod best {
             panic!("not added: {:?}", sources.view().best_run);
         };
         assert!(!queued);
-        assert_eq!(message, "Added 1080p to your library.");
+        assert_eq!(message, "Adding 1080p to your library.");
         assert_eq!(
             sources.view().best_message.as_deref(),
             Some(message.as_str())
         );
         let added = sources.view().result(&key).cloned().unwrap();
         assert_eq!(added.name, "B.1080p.mkv");
-        assert_eq!(added.media.as_deref(), Some("added"), "Play Now");
+        assert_eq!(added.media, None, "Play Now once downloaded");
         assert_eq!(setup.sent("/process"), ["A.2160p.mkv", "B.1080p.mkv"]);
         assert_eq!(setup.sent("/film/search"), ["B.1080p.mkv"]);
 
@@ -1444,6 +1433,37 @@ mod best {
         })
         .await;
         assert_eq!(result(&b).preparing, None, "ended before the answer");
+
+        // Its download failing before the server's answer arrives: the failure is
+        // kept, not the answer's start.
+        assert_eq!(sources.play(&a, None).await.unwrap(), SourcePlay::NotYet);
+        let gate = setup.fake.gate.lock().await;
+        sources.prepare(&a);
+        let waiting = || {
+            let waited = setup.fake.waited.lock().unwrap();
+            let add = (waited.iter().rev()).find(|r| r.path.ends_with("/requests/add"));
+            add.and_then(|sent| match &sent.body {
+                Some(Body::Json(body)) => body["request"]["uploadId"].as_str().map(str::to_owned),
+                _ => None,
+            })
+        };
+        setup.fake.waited.lock().unwrap().clear();
+        until("asked again", async || waiting().is_some()).await;
+        let failed = serde_json::json!({"library": "photos", "progress": {
+            "id": waiting().unwrap(), "type": {"failed": "the host is down"}
+        }});
+        (setup.fake).send_event("upload_progress", "uploadProgress", failed);
+        until("failed", async || {
+            matches!(result(&a).action, SourceAction::Failed(_))
+        })
+        .await;
+        drop(gate);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            result(&a).action,
+            SourceAction::Failed("the host is down".into())
+        );
+        assert_eq!(result(&a).preparing, None);
     }
 
     #[tokio::test]
@@ -1561,11 +1581,7 @@ mod best {
                 return Some(Ok(serde_json::to_value(sent).unwrap()));
             }
             if path == "/libraries/photos/medias/download" {
-                let media = Media {
-                    id: "added".into(),
-                    ..Default::default()
-                };
-                return Some(Ok(serde_json::to_value(vec![media]).unwrap()));
+                return Some(Ok(downloading("added")));
             }
             None
         })
@@ -1630,11 +1646,8 @@ mod best {
                 return Some(Ok(serde_json::to_value(sent).unwrap()));
             }
             if path == "/libraries/photos/movies/film/search" {
-                let media = Media {
-                    id: "m1".into(),
-                    ..Default::default()
-                };
-                return Some(Ok(serde_json::to_value(media).unwrap()));
+                assert_eq!(request.query, [("spawn".to_owned(), "true".to_owned())]);
+                return Some(Ok(downloading("m1")));
             }
             None
         })
@@ -1649,10 +1662,8 @@ mod best {
             sources.view().result(&key).unwrap().action == SourceAction::Added
         })
         .await;
-        assert_eq!(
-            sources.view().result(&key).unwrap().media.as_deref(),
-            Some("m1")
-        );
+        // The server accepted it: Play Now once downloaded.
+        assert_eq!(sources.view().result(&key).unwrap().media, None);
         let id = upload_id(&setup, "/film/search");
 
         let progress = |id: &str, current: u64| {
@@ -1681,6 +1692,93 @@ mod best {
         assert_eq!(upload.filename, "B.1080p.mkv", "the result's name");
         let others = (view.groups.iter()).flat_map(|g| &g.results);
         assert_eq!(others.filter(|r| r.upload.is_some()).count(), 1);
+
+        // Downloaded: the media it became, Play Now.
+        setup.fake.send_event(
+            "upload_progress",
+            "uploadProgress",
+            serde_json::json!({"library": "photos", "progress": {
+                "id": id, "type": "finished", "media": "m1"
+            }}),
+        );
+        until("media", async || {
+            sources.view().result(&key).unwrap().media.is_some()
+        })
+        .await;
+        let result = sources.view().result(&key).cloned().unwrap();
+        assert_eq!(result.media.as_deref(), Some("m1"));
+        assert_eq!(result.action, SourceAction::Added);
+        assert_eq!(result.upload.unwrap().status, UploadStatus::Added);
+    }
+
+    #[tokio::test]
+    async fn a_download_failing_or_asking_for_a_file_moves_its_result() {
+        let setup = Setup::new(|request, mut sent| {
+            let path = request.path.as_str();
+            if path.ends_with("/plugins/requests/process") {
+                sent.status = RsRequestStatus::FinalPublic;
+                return Some(Ok(serde_json::to_value(sent).unwrap()));
+            }
+            if path == "/libraries/photos/movies/film/search" {
+                return Some(Ok(downloading("m1")));
+            }
+            None
+        })
+        .await;
+        until("events", async || setup.fake.has_event_stream()).await;
+        setup.finds(vec![request("B.1080p.mkv"), request("C.720p.mkv")]);
+        let sources = setup.sources(film());
+        searched(&sources).await;
+        let ranked: Vec<String> = (sources.view().ranked().iter())
+            .map(|r| r.key.clone())
+            .collect();
+        let action = |key: &str| sources.view().result(key).unwrap().action.clone();
+        let ended = |id: &str, kind: Value| {
+            setup.fake.send_event(
+                "upload_progress",
+                "uploadProgress",
+                serde_json::json!({"library": "photos", "progress": {"id": id, "type": kind}}),
+            );
+        };
+
+        sources.add(&ranked[0], None);
+        until("added", async || action(&ranked[0]) == SourceAction::Added).await;
+        ended(
+            &upload_id(&setup, "/film/search"),
+            serde_json::json!({"failed": "the host is down"}),
+        );
+        until("failed", async || {
+            action(&ranked[0]) == SourceAction::Failed("the host is down".into())
+        })
+        .await;
+
+        // A pack of files the server read with none chosen: the files to choose.
+        sources.add(&ranked[1], None);
+        until("added", async || action(&ranked[1]) == SourceAction::Added).await;
+        let asked = RsRequest {
+            files: Some(vec![file("sample.txt", 10), file("Film.mkv", 9000)]),
+            ..request("C.720p.mkv")
+        };
+        ended(
+            &upload_id(&setup, "/film/search"),
+            serde_json::json!({"needFileSelection": asked}),
+        );
+        until("a file to choose", async || {
+            matches!(action(&ranked[1]), SourceAction::ChooseFile(_))
+        })
+        .await;
+        let SourceAction::ChooseFile(files) = action(&ranked[1]) else {
+            unreachable!()
+        };
+        assert_eq!(files[0].name, "Film.mkv", "the likeliest first");
+        let result = sources.view().result(&ranked[1]).cloned().unwrap();
+        assert_eq!(result.upload.unwrap().status, UploadStatus::ChooseFile);
+        assert_eq!(result.media, None);
+    }
+
+    /// The server's answer to a download in the background: the media it makes.
+    fn downloading(media: &str) -> Value {
+        serde_json::json!({"downloading": true, "medias": [media]})
     }
 
     #[cfg(feature = "uniffi")]
@@ -2069,7 +2167,7 @@ fn a_persons_post_keeps_its_files_in_order_and_picks_none() {
 }
 
 #[test]
-fn a_persons_post_shows_its_day_caption_and_picture() {
+fn a_persons_post_shows_its_day_title_caption_and_picture() {
     use rs_plugin_common_interfaces::RsFileType;
 
     let post = RsRequest {
@@ -2077,6 +2175,7 @@ fn a_persons_post_shows_its_day_caption_and_picture() {
         kind: Some(RsFileType::Album),
         // 2026-12-07
         created: Some(1_796_601_600_000),
+        title: Some("At the beach".into()),
         description: Some("Two pictures".into()),
         thumbnail: Some(Box::new(RsRequest::from_url(
             "https://cdn.example.com/a1_640.jpg",
@@ -2091,6 +2190,7 @@ fn a_persons_post_shows_its_day_caption_and_picture() {
         result.date.as_deref(),
         Some(crate::app::text::day(1_796_601_600_000).as_str())
     );
+    assert_eq!(result.title.as_deref(), Some("At the beach"));
     assert_eq!(result.description.as_deref(), Some("Two pictures"));
     assert!(result.thumb);
     assert!(
@@ -2258,10 +2358,7 @@ async fn a_persons_post_of_several_files_adds_them_all_tagged() {
     };
     let target = SourceTarget::Person("p1".into());
     let outcome = add_request(&api, post, &target).await.unwrap();
-    assert!(matches!(
-        outcome,
-        super::Added::Done(SourceAction::Added, _)
-    ));
+    assert!(matches!(outcome, super::Added::Done(SourceAction::Added)));
     assert_eq!(
         *added.lock().unwrap(),
         [

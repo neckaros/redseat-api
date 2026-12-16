@@ -63,16 +63,15 @@ use super::ServerCopy;
 use super::catalog::Playable;
 use super::readiness::{self, PrepareProgress, SourceChoice};
 use super::text;
-use super::uploads::Upload;
+use super::uploads::{Upload, UploadStatus};
 use crate::error::{Error, Result};
 use crate::library::{LibraryApi, ProcessedRequest};
 use crate::mirror::MirrorEvent;
 use crate::mirror::runtime::{Task, spawn};
 use crate::types::ElementAction;
 use crate::types::library::{LibraryType, ServerLibraryForRead};
-use crate::types::media::{
-    FileEpisode, Media, MediaForUpdate, MediaItemReference, UploadProgressMessage,
-};
+use crate::types::media::{FileEpisode, MediaForUpdate, MediaItemReference, UploadProgressMessage};
+use crate::types::progress::RsProgressType;
 use crate::types::request_processing::{RequestProcessingMessage, RsRequestProcessing};
 use rs_plugin_common_interfaces::RsFileType;
 use rs_plugin_common_interfaces::lookup::{RsLookupMatchType, SseLookupSearchEvent};
@@ -403,6 +402,9 @@ pub struct SourceResult {
     pub kind: Option<RsFileType>,
     /// When it was made (a post's day): "Dec 7, 2026".
     pub date: Option<String>,
+    /// Its title, as its source gave it (a post's link text, a video's name), when it
+    /// has one: [`Self::name`] is a file's name first.
+    pub title: Option<String>,
     /// Its caption, as its source gave it.
     pub description: Option<String>,
     /// It has a small picture: [`Sources::thumb`].
@@ -414,7 +416,8 @@ pub struct SourceResult {
     /// The server's preparation of it (Prepare): its progress, from the server's
     /// events; `None` once done (the download follows).
     pub preparing: Option<PrepareProgress>,
-    /// The library's media it became, once added and the server answered: Play Now.
+    /// The library's media it became, once the server added it (or found it there
+    /// already), as its `upload_progress` events tell: Play Now.
     pub media: Option<String>,
 }
 
@@ -710,7 +713,7 @@ impl BestRun {
         let message = if queued {
             format!("The server is preparing {label}. It appears in your library when it is ready.")
         } else {
-            format!("Added {label} to your library.")
+            format!("Adding {label} to your library.")
         };
         BestRun::Added {
             key: result.key.clone(),
@@ -901,8 +904,17 @@ impl Shared {
         }
     }
 
-    /// Moves the download of the result an upload event is for.
+    /// Moves the download of the result an upload event is for. Its end moves the
+    /// result too: added (or there already), the media it became; failed; or a file to
+    /// choose, the files its event lists.
     fn uploaded(&self, message: UploadProgressMessage) {
+        let files = match &message.progress.kind {
+            RsProgressType::NeedFileSelection(asked) => Some(sort_files(
+                asked.files.as_deref().unwrap_or_default(),
+                &self.target,
+            )),
+            _ => None,
+        };
         {
             let mut state = lock(&self.state);
             let state = &mut *state;
@@ -919,6 +931,21 @@ impl Shared {
             let known = (first.upload.as_ref()).map_or(&first.name, |upload| &upload.filename);
             let upload = Upload::from_message(message, Some(known.clone()));
             for result in results {
+                match &upload.status {
+                    UploadStatus::Added => result.media = upload.media.clone(),
+                    UploadStatus::Duplicate(there) => {
+                        result.media = upload.media.clone().or(Some(there.clone()));
+                    }
+                    UploadStatus::Failed(error) => {
+                        result.action = SourceAction::Failed(error.clone());
+                        result.preparing = None;
+                    }
+                    UploadStatus::ChooseFile => {
+                        result.action = SourceAction::ChooseFile(files.clone().unwrap_or_default());
+                        result.preparing = None;
+                    }
+                    _ => {}
+                }
                 result.upload = Some(upload.clone());
             }
         }
@@ -1237,10 +1264,10 @@ impl Sources {
         }
     }
 
-    /// Adds a result to the library: the server downloads it (the file joins the
-    /// title once there; its progress is [`SourceResult::upload`], the media it
-    /// becomes [`SourceResult::media`]), or prepares it in the background first. A
-    /// pack is added whole. Runs in the background; the result's action follows it.
+    /// Adds a result to the library: the server downloads it in the background (the
+    /// file joins the title once there; its progress is [`SourceResult::upload`], the
+    /// media it becomes [`SourceResult::media`]), or prepares it first. A pack is added
+    /// whole. The result's action follows it, its download's end included.
     pub fn add(&self, key: &str, file: Option<&str>) {
         let found = {
             let state = lock(&self.shared.state);
@@ -1269,26 +1296,26 @@ impl Sources {
                 if pack {
                     let group = pack_for(&download, &target);
                     api.download_medias_in_background(&group).await?;
-                    return Ok(Added::Done(SourceAction::Added, None));
+                    return Ok(Added::Done(SourceAction::Added));
                 }
                 add_request(&api, request, &target).await
             }
             .await;
-            let (action, media) = match outcome {
-                Ok(Added::Done(action, media)) => (action, media),
+            let action = match outcome {
+                Ok(Added::Done(action)) => action,
                 Ok(Added::Wait(request)) => {
                     if let Some(shared) = weak.upgrade() {
                         shared.wait(&key, *request);
                     }
                     return;
                 }
-                Err(error) => (SourceAction::Failed(error.to_string()), None),
+                Err(error) => SourceAction::Failed(error.to_string()),
             };
             if let Some(shared) = weak.upgrade() {
                 shared.update(&key, |result| {
-                    result.action = action.clone();
-                    if media.is_some() {
-                        result.media = media.clone();
+                    // Its download may have ended already (failed, a file to choose).
+                    if matches!(result.action, SourceAction::Working(_)) {
+                        result.action = action.clone();
                     }
                 });
             }
@@ -1396,6 +1423,10 @@ impl Sources {
                         None => (Some(PrepareProgress::of(&processing)), None),
                     };
                     shared.update(&key, |result| {
+                        // Its download may have ended already (failed, a file to choose).
+                        if !matches!(result.action, SourceAction::Working(_)) {
+                            return;
+                        }
                         result.action = match &failed {
                             Some(failed) => SourceAction::Failed(failed.clone()),
                             None => SourceAction::Preparing,
@@ -1404,7 +1435,9 @@ impl Sources {
                     });
                 }
                 Err(error) => shared.update(&key, |result| {
-                    result.action = SourceAction::Failed(error.to_string());
+                    if matches!(result.action, SourceAction::Working(_)) {
+                        result.action = SourceAction::Failed(error.to_string());
+                    }
                 }),
             }
         };
@@ -1701,22 +1734,17 @@ async fn add_best(shared: Weak<Shared>, signal: Arc<Notify>, run: u64, target: S
                 if !is_current(&shared, run) {
                     return;
                 }
-                prepare(&api, request, &target).await.map(|_| (true, None))
+                prepare(&api, request, &target).await.map(|_| true)
             }
             AddStep::Save(request) => {
                 if !set_best(&shared, run, BestRun::saving(result, index, total)) {
                     return;
                 }
-                save(&api, &request, &target)
-                    .await
-                    .map(|media| (false, media))
+                save(&api, &request, &target).await.map(|()| false)
             }
         };
         match added {
-            Ok((queued, media)) => {
-                if let (Some(media), Some(shared)) = (media, shared.upgrade()) {
-                    shared.update(&result.key, |result| result.media = Some(media.clone()));
-                }
+            Ok(queued) => {
                 set_best(&shared, run, BestRun::added(result, queued));
                 return;
             }
@@ -1926,6 +1954,7 @@ fn source_result(download: &RsGroupDownload) -> Option<(SourceResult, Vec<Previe
         pack,
         kind: request.kind.clone(),
         date: request.created.map(text::day),
+        title: (request.title.clone()).filter(|t| !t.trim().is_empty()),
         description: (request.description.clone()).filter(|d| !d.trim().is_empty()),
         thumb: request.thumbnail.is_some(),
         action: SourceAction::Idle,
@@ -2434,8 +2463,8 @@ fn stream(url: String, request: &RsRequest) -> SourceStream {
 /// What adding a source came to.
 #[derive(Debug, PartialEq)]
 enum Added {
-    /// The result's action, and the media it became when the server says.
-    Done(SourceAction, Option<String>),
+    /// The result's action.
+    Done(SourceAction),
     /// It waits for the user's choice: what Prepare would send.
     Wait(Box<RsRequest>),
 }
@@ -2446,23 +2475,22 @@ async fn add_request(api: &LibraryApi, request: RsRequest, target: &SourceTarget
     Ok(match resolve_add(api, request.clone(), target).await? {
         AddStep::Wait(request) => Added::Wait(Box::new(request)),
         AddStep::Save(request) => {
-            let media = save(api, &request, target).await?;
-            Added::Done(SourceAction::Added, media)
+            save(api, &request, target).await?;
+            Added::Done(SourceAction::Added)
         }
         // A person's post of several files: every one, in its order.
         AddStep::ChooseFile(files) if matches!(target, SourceTarget::Person(_)) => {
-            let mut media = None;
             for file in files {
                 let mut one = request.clone();
                 one.selected_file = Some(file.name);
                 match Box::pin(add_request(api, one, target)).await? {
-                    Added::Done(SourceAction::Added, added) => media = added.or(media),
+                    Added::Done(SourceAction::Added) => {}
                     other => return Ok(other),
                 }
             }
-            Added::Done(SourceAction::Added, media)
+            Added::Done(SourceAction::Added)
         }
-        AddStep::ChooseFile(files) => Added::Done(SourceAction::ChooseFile(files), None),
+        AddStep::ChooseFile(files) => Added::Done(SourceAction::ChooseFile(files)),
     })
 }
 
@@ -2539,15 +2567,14 @@ async fn resolve_add(
     Ok(AddStep::Save(resolved))
 }
 
-/// Has the server download a checked source into the library, joined to `target`:
-/// the media it became, when the server says.
-async fn save(
-    api: &LibraryApi,
-    request: &RsRequest,
-    target: &SourceTarget,
-) -> Result<Option<String>> {
-    let media: Media = match target {
-        SourceTarget::Movie(movie) => api.add_searched_movie_media(movie, request).await?,
+/// Has the server download a checked source into the library, joined to `target`, in
+/// the background: the request's `upload_progress` events tell the rest.
+async fn save(api: &LibraryApi, request: &RsRequest, target: &SourceTarget) -> Result<()> {
+    match target {
+        SourceTarget::Movie(movie) => {
+            api.add_searched_movie_media_in_background(movie, request)
+                .await?
+        }
         SourceTarget::Book(book) => {
             let mut request = request.clone();
             link_to(&mut request, target);
@@ -2559,20 +2586,22 @@ async fn save(
                 }),
                 ..Default::default()
             };
-            let medias = api.download_medias(&group).await?;
-            return Ok(medias.into_iter().next().map(|media| media.id));
+            api.download_medias_in_background(&group).await?
         }
         SourceTarget::Episode {
             serie,
             season,
             number,
         } => {
-            api.add_searched_episode_media(serie, *season, *number, request)
+            api.add_searched_episode_media_in_background(serie, *season, *number, request)
                 .await?
         }
-        SourceTarget::Person(person) => api.add_searched_person_media(person, request).await?,
+        SourceTarget::Person(person) => {
+            api.add_searched_person_media_in_background(person, request)
+                .await?
+        }
     };
-    Ok(Some(media.id))
+    Ok(())
 }
 
 /// Has a plugin prepare a request in the background (Prepare): the preparation, whose
