@@ -938,9 +938,11 @@ impl Shared {
                     }
                     UploadStatus::Failed(error) => {
                         result.action = SourceAction::Failed(error.clone());
+                        result.preparing = None;
                     }
                     UploadStatus::ChooseFile => {
                         result.action = SourceAction::ChooseFile(files.clone().unwrap_or_default());
+                        result.preparing = None;
                     }
                     _ => {}
                 }
@@ -1421,6 +1423,10 @@ impl Sources {
                         None => (Some(PrepareProgress::of(&processing)), None),
                     };
                     shared.update(&key, |result| {
+                        // Its download may have ended already (failed, a file to choose).
+                        if !matches!(result.action, SourceAction::Working(_)) {
+                            return;
+                        }
                         result.action = match &failed {
                             Some(failed) => SourceAction::Failed(failed.clone()),
                             None => SourceAction::Preparing,
@@ -1429,7 +1435,9 @@ impl Sources {
                     });
                 }
                 Err(error) => shared.update(&key, |result| {
-                    result.action = SourceAction::Failed(error.to_string());
+                    if matches!(result.action, SourceAction::Working(_)) {
+                        result.action = SourceAction::Failed(error.to_string());
+                    }
                 }),
             }
         };

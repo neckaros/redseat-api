@@ -1433,6 +1433,37 @@ mod best {
         })
         .await;
         assert_eq!(result(&b).preparing, None, "ended before the answer");
+
+        // Its download failing before the server's answer arrives: the failure is
+        // kept, not the answer's start.
+        assert_eq!(sources.play(&a, None).await.unwrap(), SourcePlay::NotYet);
+        let gate = setup.fake.gate.lock().await;
+        sources.prepare(&a);
+        let waiting = || {
+            let waited = setup.fake.waited.lock().unwrap();
+            let add = (waited.iter().rev()).find(|r| r.path.ends_with("/requests/add"));
+            add.and_then(|sent| match &sent.body {
+                Some(Body::Json(body)) => body["request"]["uploadId"].as_str().map(str::to_owned),
+                _ => None,
+            })
+        };
+        setup.fake.waited.lock().unwrap().clear();
+        until("asked again", async || waiting().is_some()).await;
+        let failed = serde_json::json!({"library": "photos", "progress": {
+            "id": waiting().unwrap(), "type": {"failed": "the host is down"}
+        }});
+        (setup.fake).send_event("upload_progress", "uploadProgress", failed);
+        until("failed", async || {
+            matches!(result(&a).action, SourceAction::Failed(_))
+        })
+        .await;
+        drop(gate);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            result(&a).action,
+            SourceAction::Failed("the host is down".into())
+        );
+        assert_eq!(result(&a).preparing, None);
     }
 
     #[tokio::test]

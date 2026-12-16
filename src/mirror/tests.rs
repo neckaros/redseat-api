@@ -48,6 +48,8 @@ pub(crate) struct FakeServer {
     state: Mutex<FakeState>,
     pub(crate) gate: tokio::sync::Mutex<()>,
     pub(crate) gated: Mutex<Option<String>>,
+    /// The requests of the `gated` library that waited at the gate, as they came.
+    pub(crate) waited: Mutex<Vec<Request>>,
     /// Reads of this path are answered at once but returned once the gate opens:
     /// an answer that is old when it arrives.
     late: Mutex<Option<String>>,
@@ -808,6 +810,7 @@ impl Transport for FakeServer {
         let gated = self.gated.lock().unwrap().clone();
         let library = request.path.split('/').nth(2).map(str::to_owned);
         if gated.is_some() && gated == library {
+            self.waited.lock().unwrap().push(request.clone());
             let _open = self.gate.lock().await;
         }
         let plugins = self.plugins.lock().unwrap().clone();
