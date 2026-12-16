@@ -37,6 +37,10 @@
 //!   player reads them, where one streams from, and the episode that comes after.
 //! - [`downloads`] (native): files kept offline to play without the server (in-process
 //!   or handed to a mobile OS downloader), and copies saved where the user chose.
+//! - [`readiness`]: what a source waits for before it reads (a service must fetch it,
+//!   a person must act) and the user's choice then (Prepare, Open in Browser, Verify,
+//!   Play Another Source, Cancel); with `mirror`, a media's readiness before it plays
+//!   and its preparation's progress.
 //! - [`sources`]: a movie's or an episode's files found online by the server's
 //!   plugins: grouped, ranked, played or added to the library, or the best one that
 //!   works played or added (Play Best, Add Best); and a person's media (what they
@@ -91,6 +95,7 @@ pub mod photos;
 #[cfg(feature = "mirror")]
 pub mod player;
 pub mod plugins;
+pub mod readiness;
 #[cfg(feature = "mirror")]
 mod reveal;
 #[cfg(feature = "mirror")]

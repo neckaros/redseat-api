@@ -1,6 +1,8 @@
 //! The error type of the crate. Its kinds follow the TypeScript `RedseatErrorKind`
 //! (`@redseat/api` `transport.ts`), plus a few for sign-in and encryption.
 
+use crate::types::request_processing::MediaReadiness;
+
 /// What went wrong, without the details. Mirrors the TS `RedseatErrorKind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -33,6 +35,9 @@ pub enum ErrorKind {
     Crypto,
     /// The local copy of a server (feature `mirror`) could not be read or written.
     Storage,
+    /// 409 from a read of a media or a source that waits: for the user's choice, or
+    /// being prepared ([`Error::readiness`]).
+    NotReady,
 }
 
 /// The error of every fallible call of the crate.
@@ -94,6 +99,10 @@ pub enum Error {
     Crypto(#[from] redseat_crypto::Error),
     #[error("{message}")]
     Storage { message: String },
+    /// A read the server refused with 409 and a `MediaReadiness`: what the media or
+    /// the source waits for ([`Error::readiness`]).
+    #[error("This media isn’t ready to play.")]
+    NotReady(Box<MediaReadiness>),
 }
 
 /// Result type of the crate.
@@ -117,6 +126,7 @@ impl Error {
             Error::InvalidPassphrase => ErrorKind::InvalidPassphrase,
             Error::Crypto(_) => ErrorKind::Crypto,
             Error::Storage { .. } => ErrorKind::Storage,
+            Error::NotReady(_) => ErrorKind::NotReady,
         }
     }
 
@@ -127,6 +137,7 @@ impl Error {
             Error::Forbidden { .. } => Some(403),
             Error::NotFound { .. } => Some(404),
             Error::Server { status, .. } => Some(*status),
+            Error::NotReady(_) => Some(409),
             _ => None,
         }
     }
@@ -174,10 +185,25 @@ impl Error {
         }
     }
 
+    /// What a read refused with 409 waits for: the user's choice, or a preparation
+    /// under way.
+    pub fn readiness(&self) -> Option<&MediaReadiness> {
+        match self {
+            Error::NotReady(readiness) => Some(readiness),
+            _ => None,
+        }
+    }
+
     /// The error for a non-success HTTP status. The message is the `message`, `code` or
     /// `error` field of a JSON body when there is one, as in the mobile app's `failure()`.
     pub fn from_status(status: u16, path: Option<&str>, body: &[u8]) -> Self {
         let path = path.map(str::to_owned);
+        // Not ready: the server's body is the readiness itself.
+        if status == 409
+            && let Ok(readiness) = serde_json::from_slice::<MediaReadiness>(body)
+        {
+            return Error::NotReady(Box::new(readiness));
+        }
         let message = body_message(body).unwrap_or_else(|| format!("HTTP {status}"));
         match status {
             401 => Error::Unauthorized {
