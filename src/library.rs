@@ -37,7 +37,7 @@ use crate::types::movie::{Movie, MovieForUpdate, MovieQuery};
 use crate::types::person::{PeopleQuery, Person, PersonForAdd, PersonForUpdate, PersonWithRoles};
 use crate::types::person_follow::{PersonFollow, PersonFollowMode, PersonQueued};
 use crate::types::plugin_convert_queue::PluginConvertQueueItem;
-use crate::types::request_processing::RsRequestProcessing;
+use crate::types::request_processing::{MediaReadiness, RsRequestProcessing};
 use crate::types::serie::{Serie, SerieForUpdate, SerieQuery};
 use crate::types::tag::{Tag, TagForAdd, TagForUpdate, TagQuery};
 use rs_plugin_common_interfaces::lookup::{
@@ -484,6 +484,16 @@ impl LibraryApi {
     pub async fn get_media_metadata(&self, media_id: &str) -> Result<Option<MediaItem>> {
         self.client
             .run(calls::get_media_metadata(self.id(), media_id))
+            .await
+    }
+
+    /// Whether a media can be read now, asked before playing a virtual library's media:
+    /// ready, waiting for the user's choice (a service must fetch it, a person must act),
+    /// or being prepared. Asking starts nothing. A media of any other library is always
+    /// ready.
+    pub async fn media_readiness(&self, media_id: &str) -> Result<MediaReadiness> {
+        self.client
+            .run(calls::media_readiness(self.id(), media_id))
             .await
     }
 
@@ -1564,14 +1574,6 @@ impl LibraryApi {
             .await
     }
 
-    /// Asks the library's plugins for a link to `request` that does not expire, to
-    /// keep it. Returns the request with that link and `permanent` set.
-    pub async fn check_request_permanent(&self, request: &RsRequest) -> Result<RsRequest> {
-        self.client
-            .run(calls::check_request_permanent(self.id(), request)?)
-            .await
-    }
-
     /// Hands a request to a plugin that prepares it in the background (a debrid
     /// service fetching a torrent, for example). Returns the task; its progress comes
     /// with the `request_processing` events. `media_ref` ties it to a media.
@@ -1724,7 +1726,7 @@ pub mod calls {
         PersonFollow, PersonFollowForAdd, PersonFollowMode, PersonQueueIds, PersonQueued,
     };
     use crate::types::plugin_convert_queue::PluginConvertQueueItem;
-    use crate::types::request_processing::RsRequestProcessing;
+    use crate::types::request_processing::{MediaReadiness, RsRequestProcessing};
     use crate::types::serie::{Serie, SerieForUpdate, SerieQuery};
     use crate::types::tag::{Tag, TagForAdd, TagForUpdate, TagQuery};
     use crate::types::view_progress::ViewProgressLigh;
@@ -1849,6 +1851,18 @@ pub mod calls {
     pub fn get_media_metadata(library: &str, media_id: &str) -> Call<Option<MediaItem>> {
         let path = format!("{}/metadata", media_path(library, media_id));
         Call::json(Request::get(path))
+    }
+
+    /// [`super::LibraryApi::media_readiness`]: a 409 with a readiness (a read's answer)
+    /// is read as the same answer.
+    pub fn media_readiness(library: &str, media_id: &str) -> Call<MediaReadiness> {
+        let path = format!("{}/readiness", media_path(library, media_id));
+        let call: Call<MediaReadiness> = Call::json(Request::get(path));
+        let (request, read) = call.into_parts();
+        Call::new(request, move |result| match read(result) {
+            Err(Error::NotReady(readiness)) => Ok(*readiness),
+            other => other,
+        })
     }
 
     /// [`super::LibraryApi::get_media_by_hash`].
@@ -2648,12 +2662,6 @@ pub mod calls {
         let mut http = with_json(Request::post(path), request)?;
         http.timeout = Some(MEDIA_TIMEOUT);
         Ok(Call::bytes(http))
-    }
-
-    /// [`super::LibraryApi::check_request_permanent`].
-    pub fn check_request_permanent(library: &str, request: &RsRequest) -> Result<Call<RsRequest>> {
-        let path = library_path(library, "/plugins/requests/permanent");
-        Ok(Call::json(with_json(Request::post(path), request)?))
     }
 
     /// [`super::LibraryApi::add_request`].
@@ -4058,12 +4066,6 @@ mod tests {
         );
         let image = api.process_request_bytes(&request).await.unwrap();
         assert_eq!(image, b"\xff\xd8 jpeg");
-        assert!(
-            api.check_request_permanent(&request)
-                .await
-                .unwrap()
-                .permanent
-        );
         let task = api.add_request(&request, Some("m1")).await.unwrap();
         assert_eq!(task.id, "rp1");
         assert_eq!(task.media_ref.as_deref(), Some("m1"));
@@ -4071,10 +4073,7 @@ mod tests {
 
         let requests = fake.requests();
         let plugins = "/libraries/lib%201/plugins/requests";
-        for (request, rest) in requests
-            .iter()
-            .zip(["process", "process/stream", "permanent"])
-        {
+        for (request, rest) in requests.iter().zip(["process", "process/stream"]) {
             assert_eq!(request.method, Method::Post);
             assert_eq!(request.path, format!("{plugins}/{rest}"));
             let Some(Body::Json(sent)) = &request.body else {
@@ -4082,14 +4081,14 @@ mod tests {
             };
             assert_eq!(sent["url"], "https://e.com/f");
         }
-        assert_eq!(requests[3].method, Method::Post);
-        assert_eq!(requests[3].path, format!("{plugins}/add"));
-        let Some(Body::Json(sent)) = &requests[3].body else {
+        assert_eq!(requests[2].method, Method::Post);
+        assert_eq!(requests[2].path, format!("{plugins}/add"));
+        let Some(Body::Json(sent)) = &requests[2].body else {
             panic!("no JSON body");
         };
         assert_eq!(sent["request"]["url"], "https://e.com/f");
         assert_eq!(sent["mediaRef"], "m1");
-        let Some(Body::Json(sent)) = &requests[4].body else {
+        let Some(Body::Json(sent)) = &requests[3].body else {
             panic!("no JSON body");
         };
         assert_eq!(sent["mediaRef"], serde_json::Value::Null);

@@ -216,7 +216,16 @@ impl SourcesHandle {
         }
     }
 
-    /// Puts a result back to Play and Add to Library ([`Sources::reset`]).
+    /// Prepare, the user's choice on a result a service must fetch first
+    /// ([`Sources::prepare`]): in the background; its progress follows in the view.
+    pub fn prepare(&self, key: String) {
+        if let Some(sources) = self.sources() {
+            sources.prepare(&key);
+        }
+    }
+
+    /// Puts a result back to Play and Add to Library ([`Sources::reset`]): Cancel, or
+    /// Open in Browser once the app opened it.
     pub fn reset(&self, key: String) {
         if let Some(sources) = self.sources() {
             sources.reset(&key);

@@ -98,6 +98,7 @@ use crate::types::media::{ConvertMessage, Media, MediaQuery, UploadProgressMessa
 use crate::types::movie::Movie;
 use crate::types::person::Person;
 use crate::types::person_follow::{PersonFollowsMessage, PersonQueueMessage};
+use crate::types::request_processing::RequestProcessingMessage;
 use crate::types::serie::Serie;
 use crate::types::tag::Tag;
 use runtime::Task;
@@ -319,6 +320,10 @@ pub enum MirrorEvent {
     Backup(Box<BackupMessage>),
     /// A file of a backup's run moved on (the server's `backups-files` event).
     BackupFile(Box<BackupFileProgress>),
+    /// A plugin's preparation of a source moved on (the server's `request_processing`
+    /// event: added, updated, deleted once done): the copy keeps nothing of it. See
+    /// [`app::readiness`](crate::app::readiness) (feature `app`).
+    RequestProcessing(RequestProcessingMessage),
 }
 
 /// The state of a mirror, at once.
@@ -1944,6 +1949,9 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
                                 }
                                 Ok(ServerEvent::BackupsFiles(progress)) => {
                                     inner.emit(MirrorEvent::BackupFile(Box::new(progress)));
+                                }
+                                Ok(ServerEvent::RequestProcessing(message)) => {
+                                    inner.emit(MirrorEvent::RequestProcessing(message));
                                 }
                                 Ok(event) => {
                                     let _ = inner.apply_event(event).await;

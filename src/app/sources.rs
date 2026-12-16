@@ -61,20 +61,23 @@ pub use previews::Previews;
 
 use super::ServerCopy;
 use super::catalog::Playable;
+use super::readiness::{self, PrepareProgress, SourceChoice};
 use super::text;
 use super::uploads::Upload;
 use crate::error::{Error, Result};
 use crate::library::{LibraryApi, ProcessedRequest};
 use crate::mirror::MirrorEvent;
 use crate::mirror::runtime::{Task, spawn};
+use crate::types::ElementAction;
 use crate::types::library::{LibraryType, ServerLibraryForRead};
 use crate::types::media::{
     FileEpisode, Media, MediaForUpdate, MediaItemReference, UploadProgressMessage,
 };
+use crate::types::request_processing::{RequestProcessingMessage, RsRequestProcessing};
 use rs_plugin_common_interfaces::RsFileType;
 use rs_plugin_common_interfaces::lookup::{RsLookupMatchType, SseLookupSearchEvent};
 use rs_plugin_common_interfaces::request::{
-    RsGroupDownload, RsRequest, RsRequestFiles, RsRequestStatus,
+    RsGroupDownload, RsProcessingStatus, RsRequest, RsRequestFiles, RsRequestStatus,
 };
 
 /// What a search of sources finds files for.
@@ -333,9 +336,14 @@ pub enum SourceAction {
     ChooseFile(Vec<SourceFile>),
     /// Only the server can read it: add it to the library to watch it.
     AddToWatch,
+    /// It waits for the user (a service must fetch it, a person must act): the choice
+    /// to show ([`Sources::prepare`] for Prepare, [`Sources::play_best_stream`] for
+    /// Play Another Source, [`Sources::reset`] for the others).
+    Choice(SourceChoice),
     /// Added: the server downloads it and the file joins the title.
     Added,
-    /// The server prepares it in the background; it joins the library when ready.
+    /// The server prepares it in the background ([`SourceResult::preparing`]); it
+    /// joins the library when ready.
     Preparing,
     Failed(String),
 }
@@ -403,6 +411,9 @@ pub struct SourceResult {
     /// The server's download of it, once added as one file: its progress, from the
     /// server's events.
     pub upload: Option<Upload>,
+    /// The server's preparation of it (Prepare): its progress, from the server's
+    /// events; `None` once done (the download follows).
+    pub preparing: Option<PrepareProgress>,
     /// The library's media it became, once added and the server answered: Play Now.
     pub media: Option<String>,
 }
@@ -767,6 +778,10 @@ struct Found {
     pages: HashMap<String, String>,
     /// The result each download the server makes is for, by upload id.
     uploads: HashMap<String, String>,
+    /// What Prepare sends for a result waiting for the user's choice, by key.
+    waiting: HashMap<String, RsRequest>,
+    /// The result each preparation is for, by processing id.
+    processings: HashMap<String, String>,
 }
 
 impl Shared {
@@ -819,6 +834,49 @@ impl Shared {
             }
         }
         self.tell();
+    }
+
+    /// Result `key` waits for the user: keeps what Prepare sends and shows the choice.
+    fn wait(&self, key: &str, request: RsRequest) {
+        let choice = readiness::choice(&request, self.target.plays());
+        lock(&self.state)
+            .found
+            .waiting
+            .insert(key.to_owned(), request);
+        let action = choice.map_or(SourceAction::Idle, SourceAction::Choice);
+        self.update(key, |result| result.action = action.clone());
+    }
+
+    /// Moves the preparations of the results an event tells.
+    fn processed(&self, message: &RequestProcessingMessage) {
+        if message.library != self.library {
+            return;
+        }
+        let changes: Vec<(String, Option<PrepareProgress>, Option<String>)> = {
+            let state = lock(&self.state);
+            (message.processings.iter())
+                .filter_map(|item| {
+                    let key = state.found.processings.get(&item.processing.id)?.clone();
+                    let processing = &item.processing;
+                    Some(match (&item.action, &processing.status) {
+                        (ElementAction::Deleted, _) => (key, None, None),
+                        (_, RsProcessingStatus::Error) => {
+                            let progress = PrepareProgress::of(processing);
+                            (key, None, Some(progress.status))
+                        }
+                        _ => (key, Some(PrepareProgress::of(processing)), None),
+                    })
+                })
+                .collect()
+        };
+        for (key, progress, failed) in changes {
+            self.update(&key, |result| {
+                result.preparing = progress.clone();
+                if let Some(failed) = &failed {
+                    result.action = SourceAction::Failed(failed.clone());
+                }
+            });
+        }
     }
 
     /// Moves the download of the result an upload event is for.
@@ -990,7 +1048,8 @@ impl Sources {
         self.shared.tell();
     }
 
-    /// Follows the server's downloads of the results added, by their upload ids.
+    /// Follows the server's downloads of the results added, by their upload ids, and
+    /// their preparations, by their processing ids.
     fn follow_uploads(&self) {
         let mut events = self.shared.copy.mirror().subscribe();
         let weak = Arc::downgrade(&self.shared);
@@ -1002,6 +1061,7 @@ impl Sources {
                 };
                 match event {
                     Ok(MirrorEvent::Upload(message)) => shared.uploaded(*message),
+                    Ok(MirrorEvent::RequestProcessing(message)) => shared.processed(&message),
                     Ok(_) | Err(RecvError::Lagged(_)) => {}
                     Err(RecvError::Closed) => return,
                 }
@@ -1144,6 +1204,10 @@ impl Sources {
                 self.set_action(key, SourceAction::AddToWatch);
                 Ok(None)
             }
+            Ok(Playable_::Wait(request)) => {
+                self.shared.wait(key, *request);
+                Ok(None)
+            }
             Err(error) => {
                 self.set_action(key, SourceAction::Failed(error.to_string()));
                 Err(error)
@@ -1183,13 +1247,21 @@ impl Sources {
                 if pack {
                     let group = pack_for(&download, &target);
                     api.download_medias_in_background(&group).await?;
-                    return Ok((SourceAction::Added, None));
+                    return Ok(Added::Done(SourceAction::Added, None));
                 }
                 add_request(&api, request, &target).await
             }
             .await;
-            let (action, media) =
-                outcome.unwrap_or_else(|error| (SourceAction::Failed(error.to_string()), None));
+            let (action, media) = match outcome {
+                Ok(Added::Done(action, media)) => (action, media),
+                Ok(Added::Wait(request)) => {
+                    if let Some(shared) = weak.upgrade() {
+                        shared.wait(&key, *request);
+                    }
+                    return;
+                }
+                Err(error) => (SourceAction::Failed(error.to_string()), None),
+            };
             if let Some(shared) = weak.upgrade() {
                 shared.update(&key, |result| {
                     result.action = action.clone();
@@ -1253,10 +1325,50 @@ impl Sources {
         Ok(shown)
     }
 
-    /// Puts a result back to Play and Add to Library (after a failure, or to leave
-    /// the file choice).
+    /// Puts a result back to Play and Add to Library (after a failure, to leave the
+    /// file choice, or the user's choice: Cancel, Open in Browser).
     pub fn reset(&self, key: &str) {
+        lock(&self.shared.state).found.waiting.remove(key);
         self.set_action(key, SourceAction::Idle);
+    }
+
+    /// Prepare, the user's choice on a result a service must fetch first
+    /// ([`SourceAction::Choice`]): the server's add flow, in the background. Once
+    /// ready, the server downloads it into the library, joined to the title; its
+    /// progress is [`SourceResult::preparing`], then [`SourceResult::upload`]. Does
+    /// nothing for a result that does not wait.
+    pub fn prepare(&self, key: &str) {
+        let Some(mut request) = lock(&self.shared.state).found.waiting.remove(key) else {
+            return;
+        };
+        request.upload_id = Some(self.shared.upload_id(key));
+        self.set_action(key, SourceAction::Working("Preparing…".into()));
+        let weak = Arc::downgrade(&self.shared);
+        let api = self.api();
+        let (key, target) = (key.to_owned(), self.shared.target.clone());
+        let future = async move {
+            let outcome = async { prepare(&api?, request, &target).await }.await;
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok(processing) => {
+                    lock(&shared.state)
+                        .found
+                        .processings
+                        .insert(processing.id.clone(), key.clone());
+                    shared.update(&key, |result| {
+                        result.action = SourceAction::Preparing;
+                        result.preparing = Some(PrepareProgress::of(&processing));
+                    });
+                }
+                Err(error) => shared.update(&key, |result| {
+                    result.action = SourceAction::Failed(error.to_string());
+                }),
+            }
+        };
+        let task = spawn(self.shared.copy.runtime().as_ref(), Box::pin(future));
+        lock(&self.shared.state).tasks.push(task);
     }
 
     /// Play Best: once every source answered, tries the results from best to worst
@@ -1540,13 +1652,15 @@ async fn add_best(shared: Weak<Shared>, signal: Arc<Notify>, run: u64, target: S
             }
         };
         let added = match step {
-            // No file fits: the next one.
+            // No file fits, or a person must act: the next one.
             AddStep::ChooseFile(_) => continue,
-            AddStep::Prepare(request) => {
+            AddStep::Wait(request) if request.status != RsRequestStatus::RequireAdd => continue,
+            // Add Best is the user's choice to have the server get it: prepared.
+            AddStep::Wait(request) => {
                 if !is_current(&shared, run) {
                     return;
                 }
-                prepare(&api, request, &target).await.map(|()| (true, None))
+                prepare(&api, request, &target).await.map(|_| (true, None))
             }
             AddStep::Save(request) => {
                 if !set_best(&shared, run, BestRun::saving(result, index, total)) {
@@ -1775,6 +1889,7 @@ fn source_result(download: &RsGroupDownload) -> Option<(SourceResult, Vec<Previe
         thumb: request.thumbnail.is_some(),
         action: SourceAction::Idle,
         upload: None,
+        preparing: None,
         media: None,
         key,
     };
@@ -2181,6 +2296,8 @@ enum Playable_ {
     PickFile(Vec<SourceFile>),
     /// Only the server can read it.
     Add,
+    /// It waits for the user's choice (`requireAdd`, `requireUser`).
+    Wait(Box<RsRequest>),
 }
 
 /// Processes a source until it gives a URL a player opens: public URLs as they are,
@@ -2210,8 +2327,8 @@ async fn resolve_url(
         if current.selected_file.is_none() && files.len() == 1 {
             current.selected_file = Some(files[0].name.clone());
         }
-        if current.status == RsRequestStatus::RequireAdd {
-            return Ok(Playable_::Add);
+        if readiness::waits(&current) {
+            return Ok(Playable_::Wait(Box::new(current)));
         }
         if current.selected_file.is_none()
             && (files.len() > 1 || current.status == RsRequestStatus::NeedFileSelection)
@@ -2273,22 +2390,23 @@ fn stream(url: String, request: &RsRequest) -> SourceStream {
     }
 }
 
-/// Checks a source, processes it when needed, then has the server download it into
-/// the library, or prepare it first: the result's action, and the media it became
-/// when the server says.
-async fn add_request(
-    api: &LibraryApi,
-    request: RsRequest,
-    target: &SourceTarget,
-) -> Result<(SourceAction, Option<String>)> {
+/// What adding a source came to.
+#[derive(Debug, PartialEq)]
+enum Added {
+    /// The result's action, and the media it became when the server says.
+    Done(SourceAction, Option<String>),
+    /// It waits for the user's choice: what Prepare would send.
+    Wait(Box<RsRequest>),
+}
+
+/// Processes a source when needed, then has the server download it into the library,
+/// or says it waits for the user's choice.
+async fn add_request(api: &LibraryApi, request: RsRequest, target: &SourceTarget) -> Result<Added> {
     Ok(match resolve_add(api, request.clone(), target).await? {
-        AddStep::Prepare(request) => {
-            prepare(api, request, target).await?;
-            (SourceAction::Preparing, None)
-        }
+        AddStep::Wait(request) => Added::Wait(Box::new(request)),
         AddStep::Save(request) => {
             let media = save(api, &request, target).await?;
-            (SourceAction::Added, media)
+            Added::Done(SourceAction::Added, media)
         }
         // A person's post of several files: every one, in its order.
         AddStep::ChooseFile(files) if matches!(target, SourceTarget::Person(_)) => {
@@ -2297,51 +2415,41 @@ async fn add_request(
                 let mut one = request.clone();
                 one.selected_file = Some(file.name);
                 match Box::pin(add_request(api, one, target)).await? {
-                    (SourceAction::Added | SourceAction::Preparing, added) => {
-                        media = added.or(media);
-                    }
+                    Added::Done(SourceAction::Added, added) => media = added.or(media),
                     other => return Ok(other),
                 }
             }
-            (SourceAction::Added, media)
+            Added::Done(SourceAction::Added, media)
         }
-        AddStep::ChooseFile(files) => (SourceAction::ChooseFile(files), None),
+        AddStep::ChooseFile(files) => Added::Done(SourceAction::ChooseFile(files), None),
     })
 }
 
-/// What adding a checked source takes.
+/// What adding a source takes.
 enum AddStep {
-    /// The server prepares it in the background first: [`prepare`].
-    Prepare(RsRequest),
+    /// It waits for the user's choice (`requireAdd`, `requireUser`).
+    Wait(RsRequest),
     /// The server downloads it into the library: [`save`].
     Save(RsRequest),
     /// No file fits: the user chooses.
     ChooseFile(Vec<SourceFile>),
 }
 
-/// Checks a source and processes it when needed, its file picked: what adding it
-/// takes. The request keeps its upload id (the download the result follows).
+/// Processes a source when needed, its file picked: what adding it takes. Adding
+/// never asks for a permanent link: only a virtual library stores one, and the server
+/// makes it. The request keeps its upload id (the download the result follows).
 async fn resolve_add(
     api: &LibraryApi,
     request: RsRequest,
     target: &SourceTarget,
 ) -> Result<AddStep> {
-    let chosen = request.selected_file.clone();
     let upload_id = request.upload_id.clone();
     let keep_upload = |request: &mut RsRequest| {
         if request.upload_id.is_none() {
             request.upload_id = upload_id.clone();
         }
     };
-    let mut resolved = if request.permanent {
-        request
-    } else {
-        api.check_request_permanent(&request).await?
-    };
-    keep_upload(&mut resolved);
-    if resolved.selected_file.is_none() {
-        resolved.selected_file = chosen.clone();
-    }
+    let mut resolved = request;
     let needs_file = |request: &RsRequest| {
         request.selected_file.is_none()
             && (request.status == RsRequestStatus::NeedFileSelection
@@ -2350,8 +2458,8 @@ async fn resolve_add(
     let awaits_chosen = |request: &RsRequest| {
         request.status == RsRequestStatus::NeedFileSelection && request.selected_file.is_some()
     };
-    if resolved.status == RsRequestStatus::RequireAdd {
-        return Ok(AddStep::Prepare(resolved));
+    if readiness::waits(&resolved) {
+        return Ok(AddStep::Wait(resolved));
     }
     // Processing may list the files only then: a file is picked, and processed again.
     for pass in 0..2 {
@@ -2377,8 +2485,8 @@ async fn resolve_add(
         if resolved.selected_file.is_none() {
             resolved.selected_file = chosen;
         }
-        if resolved.status == RsRequestStatus::RequireAdd {
-            return Ok(AddStep::Prepare(resolved));
+        if readiness::waits(&resolved) {
+            return Ok(AddStep::Wait(resolved));
         }
     }
     if needs_file(&resolved) || awaits_chosen(&resolved) {
@@ -2426,12 +2534,16 @@ async fn save(
     Ok(Some(media.id))
 }
 
-/// Has a plugin prepare a request in the background. Once ready, the server downloads
-/// it into the library and links it to the title the request names (`target`).
-async fn prepare(api: &LibraryApi, mut request: RsRequest, target: &SourceTarget) -> Result<()> {
+/// Has a plugin prepare a request in the background (Prepare): the preparation, whose
+/// progress the server's events tell. Once ready, the server downloads it into the
+/// library and links it to the title the request names (`target`).
+async fn prepare(
+    api: &LibraryApi,
+    mut request: RsRequest,
+    target: &SourceTarget,
+) -> Result<RsRequestProcessing> {
     link_to(&mut request, target);
-    api.add_request(&request, None).await?;
-    Ok(())
+    api.add_request(&request, None).await
 }
 
 /// Names the title a request's file joins once the server downloads it: a movie, a

@@ -522,7 +522,7 @@ async fn picks_a_file_the_server_lists_only_once_processed() {
 
     use rs_plugin_common_interfaces::request::RsRequestStatus;
 
-    use super::add_request;
+    use super::{Added, add_request};
     use crate::client::{ClientOptions, RedseatClient};
     use crate::cloud::ServerToken;
     use crate::library::LibraryApi;
@@ -535,11 +535,8 @@ async fn picks_a_file_the_server_lists_only_once_processed() {
             panic!("a JSON body");
         };
         let mut sent: RsRequest = serde_json::from_value(body.clone()).unwrap();
+        // Adding never asks for a permanent link: any other path panics.
         Ok(match request.path.as_str() {
-            "/libraries/lib/plugins/requests/permanent" => {
-                sent.permanent = true;
-                FakeTransport::json(serde_json::to_value(&sent).unwrap())
-            }
             // Listed only once processed; the chosen file gives the final link.
             "/libraries/lib/plugins/requests/process" => {
                 match sent.selected_file {
@@ -582,7 +579,10 @@ async fn picks_a_file_the_server_lists_only_once_processed() {
     let action = add_request(&api, request, &SourceTarget::Movie("film".into()))
         .await
         .unwrap();
-    assert_eq!(action, (SourceAction::Added, Some("m1".to_owned())));
+    assert_eq!(
+        action,
+        Added::Done(SourceAction::Added, Some("m1".to_owned()))
+    );
     let processed = (fake.requests().iter())
         .filter(|r| r.path.ends_with("/process"))
         .count();
@@ -630,13 +630,13 @@ async fn the_listener_hears_on_the_runtime_whoever_calls() {
 }
 
 #[tokio::test]
-async fn a_source_prepared_first_names_the_title_it_joins() {
+async fn a_source_a_service_must_fetch_waits_for_the_choice_then_prepare_names_its_title() {
     use std::sync::Arc;
 
     use rs_plugin_common_interfaces::domain::request_processing::RsRequestProcessing;
     use rs_plugin_common_interfaces::request::RsRequestStatus;
 
-    use super::add_request;
+    use super::{Added, add_request, prepare};
     use crate::client::{ClientOptions, RedseatClient};
     use crate::cloud::ServerToken;
     use crate::library::LibraryApi;
@@ -649,10 +649,10 @@ async fn a_source_prepared_first_names_the_title_it_joins() {
         };
         Ok(match request.path.as_str() {
             // A torrent a plugin must fetch first.
-            "/libraries/lib/plugins/requests/permanent" => {
+            "/libraries/lib/plugins/requests/process" => {
                 let mut sent: RsRequest = serde_json::from_value(body.clone()).unwrap();
-                sent.permanent = true;
                 sent.status = RsRequestStatus::RequireAdd;
+                sent.plugin_name = Some("TorBox".into());
                 FakeTransport::json(serde_json::to_value(&sent).unwrap())
             }
             "/libraries/lib/plugins/requests/add" => {
@@ -682,9 +682,21 @@ async fn a_source_prepared_first_names_the_title_it_joins() {
         serde_json::from_value(body["request"].clone()).unwrap()
     };
 
+    let added = |name: &'static str, target: SourceTarget| {
+        let api = api.clone();
+        async move {
+            match add_request(&api, request(name), &target).await.unwrap() {
+                Added::Wait(waiting) => *waiting,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
     let movie = SourceTarget::Movie("film".into());
-    let action = add_request(&api, request("Film.torrent"), &movie).await;
-    assert_eq!(action.unwrap(), (SourceAction::Preparing, None));
+    let waiting = added("Film.torrent", movie.clone()).await;
+    assert_eq!(waiting.status, RsRequestStatus::RequireAdd);
+    // Nothing is added until the user chooses.
+    assert!(fake.requests().iter().all(|r| !r.path.ends_with("/add")));
+    prepare(&api, waiting, &movie).await.unwrap();
     assert_eq!(sent_to_prepare().movie.as_deref(), Some("film"));
 
     let episode = SourceTarget::Episode {
@@ -692,8 +704,8 @@ async fn a_source_prepared_first_names_the_title_it_joins() {
         season: 1,
         number: 2,
     };
-    let action = add_request(&api, request("Show.S01E02.torrent"), &episode).await;
-    assert_eq!(action.unwrap(), (SourceAction::Preparing, None));
+    let waiting = added("Show.S01E02.torrent", episode.clone()).await;
+    prepare(&api, waiting, &episode).await.unwrap();
     let sent = sent_to_prepare();
     assert_eq!(sent.albums, Some(vec!["show".to_owned()]));
     assert_eq!((sent.season, sent.episode), (Some(1), Some(2)));
@@ -1031,10 +1043,6 @@ mod best {
                     _ => streams(sent),
                 };
             }
-            if path.ends_with("/plugins/requests/permanent") {
-                sent.permanent = true;
-                return Some(Ok(serde_json::to_value(sent).unwrap()));
-            }
             if path == "/libraries/photos/movies/film/search" {
                 let media = Media {
                     id: "added".into(),
@@ -1159,8 +1167,7 @@ mod best {
     async fn add_best_skips_a_class_turned_off_and_says_when_every_result_is() {
         let setup = Setup::new(|request, mut sent| {
             let path = request.path.as_str();
-            if path.ends_with("/plugins/requests/permanent") {
-                sent.permanent = true;
+            if path.ends_with("/plugins/requests/process") {
                 sent.status = RsRequestStatus::FinalPublic;
                 return Some(Ok(serde_json::to_value(sent).unwrap()));
             }
@@ -1187,7 +1194,7 @@ mod best {
             sources.view().result(&key).unwrap().name,
             "B.1080p.Atmos.mkv"
         );
-        assert_eq!(setup.sent("/permanent"), ["B.1080p.Atmos.mkv"]);
+        assert_eq!(setup.sent("/process"), ["B.1080p.Atmos.mkv"]);
 
         // Every result in a class turned off (the pack aside): the TV's words, the
         // pack counted as the TV counts it.
@@ -1215,7 +1222,7 @@ mod best {
             }
         );
         assert_eq!(
-            setup.sent("/permanent"),
+            setup.sent("/process"),
             ["B.1080p.Atmos.mkv"],
             "nothing tried"
         );
@@ -1225,17 +1232,15 @@ mod best {
     async fn add_best_adds_the_first_that_works() {
         let setup = Setup::new(|request, mut sent| {
             let path = request.path.as_str();
-            if path.ends_with("/plugins/requests/permanent") {
+            if path.ends_with("/plugins/requests/process") {
                 return match sent.filename.as_deref() {
                     Some(name) if name.starts_with("A.") => failed(request),
                     // A torrent a plugin must fetch first.
                     Some(name) if name.starts_with("C.") => {
-                        sent.permanent = true;
                         sent.status = RsRequestStatus::RequireAdd;
                         Some(Ok(serde_json::to_value(sent).unwrap()))
                     }
                     _ => {
-                        sent.permanent = true;
                         sent.status = RsRequestStatus::FinalPublic;
                         Some(Ok(serde_json::to_value(sent).unwrap()))
                     }
@@ -1276,7 +1281,7 @@ mod best {
         let added = sources.view().result(&key).cloned().unwrap();
         assert_eq!(added.name, "B.1080p.mkv");
         assert_eq!(added.media.as_deref(), Some("added"), "Play Now");
-        assert_eq!(setup.sent("/permanent"), ["A.2160p.mkv", "B.1080p.mkv"]);
+        assert_eq!(setup.sent("/process"), ["A.2160p.mkv", "B.1080p.mkv"]);
         assert_eq!(setup.sent("/film/search"), ["B.1080p.mkv"]);
 
         // Prepared by the server first; no quality: its name.
@@ -1306,6 +1311,114 @@ mod best {
             message.starts_with("None of the 1 sources could be added. Last error: "),
             "{message}"
         );
+    }
+
+    /// A source a service must fetch first is neither played nor added without the
+    /// user: the choice shows, Prepare runs the add flow and its progress follows.
+    #[tokio::test]
+    async fn a_source_a_service_must_fetch_shows_the_choice_and_prepare_follows_it() {
+        use crate::app::readiness::ChoiceAction;
+        use crate::types::ElementAction;
+        use crate::types::request_processing::{
+            RequestProcessingMessage, RequestProcessingWithAction,
+        };
+        use rs_plugin_common_interfaces::request::RsProcessingStatus;
+
+        let setup = Setup::new(|request, mut sent| {
+            let path = request.path.as_str();
+            if path.ends_with("/plugins/requests/process") {
+                sent.status = RsRequestStatus::RequireAdd;
+                sent.plugin_name = Some("TorBox".into());
+                return Some(Ok(serde_json::to_value(sent).unwrap()));
+            }
+            if path.ends_with("/plugins/requests/add") {
+                let processing = RsRequestProcessing {
+                    id: "rp1".into(),
+                    ..Default::default()
+                };
+                return Some(Ok(serde_json::to_value(processing).unwrap()));
+            }
+            None
+        })
+        .await;
+        until("events", async || setup.fake.has_event_stream()).await;
+        setup.finds(vec![request("A.2160p.mkv"), request("B.1080p.mkv")]);
+        let sources = setup.sources(film());
+        searched(&sources).await;
+        let ranked = sources
+            .view()
+            .ranked()
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        let (a, b) = (ranked[0].key.clone(), ranked[1].key.clone());
+        let result = |key: &str| sources.view().result(key).cloned().unwrap();
+        let actions = |key: &str| match result(key).action {
+            SourceAction::Choice(choice) => (choice.options.into_iter())
+                .map(|o| o.action)
+                .collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+
+        // Play and Add both stop at the choice.
+        assert_eq!(sources.play(&a, None).await.unwrap(), SourcePlay::NotYet);
+        assert_eq!(
+            actions(&a),
+            [
+                ChoiceAction::Prepare,
+                ChoiceAction::PlayAnother,
+                ChoiceAction::Cancel
+            ]
+        );
+        sources.add(&b, None);
+        until("choice", async || {
+            matches!(result(&b).action, SourceAction::Choice(_))
+        })
+        .await;
+        assert!(setup.sent("/requests/add").is_empty(), "added unasked");
+        // Cancel: back to Play and Add, nothing to prepare.
+        sources.reset(&b);
+        assert_eq!(result(&b).action, SourceAction::Idle);
+        sources.prepare(&b);
+        assert_eq!(result(&b).action, SourceAction::Idle);
+
+        // Prepare: the add flow, joined to the title, then its progress.
+        sources.prepare(&a);
+        until("preparing", async || {
+            result(&a).action == SourceAction::Preparing
+        })
+        .await;
+        assert_eq!(setup.sent("/requests/add"), ["A.2160p.mkv"]);
+        assert_eq!(
+            result(&a).preparing.map(|p| p.status).as_deref(),
+            Some("Waiting to start…")
+        );
+        let tell = |action: ElementAction, progress: u32| {
+            let message = RequestProcessingMessage {
+                library: "photos".into(),
+                processings: vec![RequestProcessingWithAction {
+                    action,
+                    processing: RsRequestProcessing {
+                        id: "rp1".into(),
+                        progress,
+                        status: RsProcessingStatus::Processing,
+                        ..Default::default()
+                    },
+                }],
+            };
+            let payload = serde_json::to_value(message).unwrap();
+            (setup.fake).send_event("request_processing", "requestProcessing", payload);
+        };
+        tell(ElementAction::Updated, 42);
+        until("progress", async || {
+            result(&a)
+                .preparing
+                .is_some_and(|p| p.status == "Preparing… 42%")
+        })
+        .await;
+        tell(ElementAction::Deleted, 100);
+        until("done", async || result(&a).preparing.is_none()).await;
+        assert_eq!(result(&a).action, SourceAction::Preparing);
     }
 
     #[tokio::test]
@@ -1347,8 +1460,7 @@ mod best {
     #[tokio::test]
     async fn cancel_stops_a_run() {
         let setup = Setup::new(|request, mut sent| {
-            if request.path.ends_with("/plugins/requests/permanent") {
-                sent.permanent = true;
+            if request.path.ends_with("/plugins/requests/process") {
                 sent.status = RsRequestStatus::FinalPublic;
                 return Some(Ok(serde_json::to_value(sent).unwrap()));
             }
@@ -1370,10 +1482,10 @@ mod best {
         sources.cancel_best();
         assert_eq!(sources.view().best_run, BestRun::Idle);
         drop(gate);
-        until("checked", async || !setup.sent("/permanent").is_empty()).await;
+        until("checked", async || !setup.sent("/process").is_empty()).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(sources.view().best_run, BestRun::Idle);
-        assert_eq!(setup.sent("/permanent"), ["A.2160p.mkv"], "tried another");
+        assert_eq!(setup.sent("/process"), ["A.2160p.mkv"], "tried another");
         assert!(setup.sent("/film/search").is_empty(), "added after cancel");
 
         // Stopped while it waits for the search.
@@ -1391,7 +1503,7 @@ mod best {
         searched(&sources).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(sources.view().best_run, BestRun::Idle);
-        assert_eq!(setup.sent("/permanent").len(), 1);
+        assert_eq!(setup.sent("/process").len(), 1);
 
         // A new search stops a run too.
         let sources = Arc::new(sources);
@@ -1419,8 +1531,7 @@ mod best {
     async fn a_book_s_file_is_added_to_the_book_not_played() {
         let setup = Setup::new(|request, mut sent| {
             let path = request.path.as_str();
-            if path.ends_with("/plugins/requests/permanent") {
-                sent.permanent = true;
+            if path.ends_with("/plugins/requests/process") {
                 sent.status = RsRequestStatus::FinalPublic;
                 return Some(Ok(serde_json::to_value(sent).unwrap()));
             }
@@ -1487,8 +1598,7 @@ mod best {
     async fn an_added_result_follows_its_download_and_names_its_media() {
         let setup = Setup::new(|request, mut sent| {
             let path = request.path.as_str();
-            if path.ends_with("/plugins/requests/permanent") {
-                sent.permanent = true;
+            if path.ends_with("/plugins/requests/process") {
                 sent.status = RsRequestStatus::FinalPublic;
                 // The server forgets the upload id: the result keeps its own.
                 sent.upload_id = None;
@@ -2115,16 +2225,18 @@ async fn a_persons_post_of_several_files_adds_them_all_tagged() {
     }))
     .unwrap();
     let api = LibraryApi::new(client, library);
-    // A post link is permanent: no permanent link is asked.
     let post = RsRequest {
-        url: "https://www.instagram.com/p/A1/".into(),
+        url: "https://social.example/p/A1/".into(),
         permanent: true,
         people: Some(vec!["p1".into()]),
         ..Default::default()
     };
     let target = SourceTarget::Person("p1".into());
-    let (action, _) = add_request(&api, post, &target).await.unwrap();
-    assert_eq!(action, SourceAction::Added);
+    let outcome = add_request(&api, post, &target).await.unwrap();
+    assert!(matches!(
+        outcome,
+        super::Added::Done(SourceAction::Added, _)
+    ));
     assert_eq!(
         *added.lock().unwrap(),
         [
