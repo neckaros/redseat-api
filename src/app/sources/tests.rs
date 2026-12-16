@@ -1332,8 +1332,13 @@ mod best {
                 return Some(Ok(serde_json::to_value(sent).unwrap()));
             }
             if path.ends_with("/plugins/requests/add") {
+                let id = if sent.url.contains("B.1080p") {
+                    "rp2"
+                } else {
+                    "rp1"
+                };
                 let processing = RsRequestProcessing {
-                    id: "rp1".into(),
+                    id: id.into(),
                     ..Default::default()
                 };
                 return Some(Ok(serde_json::to_value(processing).unwrap()));
@@ -1393,13 +1398,13 @@ mod best {
             result(&a).preparing.map(|p| p.status).as_deref(),
             Some("Waiting to start…")
         );
-        let tell = |action: ElementAction, progress: u32| {
+        let tell_of = |id: &str, action: ElementAction, progress: u32| {
             let message = RequestProcessingMessage {
                 library: "photos".into(),
                 processings: vec![RequestProcessingWithAction {
                     action,
                     processing: RsRequestProcessing {
-                        id: "rp1".into(),
+                        id: id.into(),
                         progress,
                         status: RsProcessingStatus::Processing,
                         ..Default::default()
@@ -1409,6 +1414,7 @@ mod best {
             let payload = serde_json::to_value(message).unwrap();
             (setup.fake).send_event("request_processing", "requestProcessing", payload);
         };
+        let tell = |action: ElementAction, progress: u32| tell_of("rp1", action, progress);
         tell(ElementAction::Updated, 42);
         until("progress", async || {
             result(&a)
@@ -1419,6 +1425,25 @@ mod best {
         tell(ElementAction::Deleted, 100);
         until("done", async || result(&a).preparing.is_none()).await;
         assert_eq!(result(&a).action, SourceAction::Preparing);
+
+        // A fast preparation that ends before the server's answer arrives: its end
+        // is kept, not the answer's start.
+        assert_eq!(sources.play(&b, None).await.unwrap(), SourcePlay::NotYet);
+        *setup.fake.gated.lock().unwrap() = Some("photos".into());
+        let gate = setup.fake.gate.lock().await;
+        sources.prepare(&b);
+        until("asked", async || {
+            matches!(result(&b).action, SourceAction::Working(_))
+        })
+        .await;
+        tell_of("rp2", ElementAction::Deleted, 100);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(gate);
+        until("prepared", async || {
+            result(&b).action == SourceAction::Preparing
+        })
+        .await;
+        assert_eq!(result(&b).preparing, None, "ended before the answer");
     }
 
     #[tokio::test]

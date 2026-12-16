@@ -256,8 +256,8 @@ mod check {
     use crate::LibraryApi;
     use crate::app::ServerCopy;
     use crate::error::{Error, Result};
-    use crate::mirror::MirrorEvent;
     use crate::mirror::runtime::{Task, spawn};
+    use crate::mirror::{ConnectionState, MirrorEvent};
     use crate::types::ElementAction;
     use crate::types::request_processing::{MediaReadiness, RequestProcessingMessage};
 
@@ -402,7 +402,17 @@ mod check {
                                 shared.check().await;
                             }
                         }
-                        Ok(_) | Err(RecvError::Lagged(_)) => {}
+                        // Events may have been missed (a preparation ended meanwhile):
+                        // a preparation followed is asked again.
+                        Ok(MirrorEvent::Connection(ConnectionState::Connected))
+                        | Err(RecvError::Lagged(_)) => {
+                            let preparing =
+                                matches!(lock(&shared.state).view, PlayReadiness::Preparing(_));
+                            if preparing {
+                                shared.check().await;
+                            }
+                        }
+                        Ok(_) => {}
                         Err(RecvError::Closed) => return,
                     }
                 }

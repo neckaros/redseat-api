@@ -782,6 +782,27 @@ struct Found {
     waiting: HashMap<String, RsRequest>,
     /// The result each preparation is for, by processing id.
     processings: HashMap<String, String>,
+    /// Preparations asked whose answer has not come yet.
+    preparing: usize,
+    /// Meanwhile, the last event of each preparation not known yet, by processing id: a
+    /// fast one may tell its progress, or its end, before the answer.
+    early: HashMap<String, (ElementAction, RsRequestProcessing)>,
+}
+
+/// At most this many early preparation events are kept.
+const EARLY_EVENTS: usize = 32;
+
+/// What a preparation's event makes of its result: its progress (`None` once done), or
+/// why it failed.
+fn prepare_change(
+    action: &ElementAction,
+    processing: &RsRequestProcessing,
+) -> (Option<PrepareProgress>, Option<String>) {
+    match (action, &processing.status) {
+        (ElementAction::Deleted, _) => (None, None),
+        (_, RsProcessingStatus::Error) => (None, Some(PrepareProgress::of(processing).status)),
+        _ => (Some(PrepareProgress::of(processing)), None),
+    }
 }
 
 impl Shared {
@@ -853,21 +874,22 @@ impl Shared {
             return;
         }
         let changes: Vec<(String, Option<PrepareProgress>, Option<String>)> = {
-            let state = lock(&self.state);
-            (message.processings.iter())
-                .filter_map(|item| {
-                    let key = state.found.processings.get(&item.processing.id)?.clone();
-                    let processing = &item.processing;
-                    Some(match (&item.action, &processing.status) {
-                        (ElementAction::Deleted, _) => (key, None, None),
-                        (_, RsProcessingStatus::Error) => {
-                            let progress = PrepareProgress::of(processing);
-                            (key, None, Some(progress.status))
-                        }
-                        _ => (key, Some(PrepareProgress::of(processing)), None),
-                    })
-                })
-                .collect()
+            let mut state = lock(&self.state);
+            let found = &mut state.found;
+            let mut changes = Vec::new();
+            for item in &message.processings {
+                let id = &item.processing.id;
+                if let Some(key) = found.processings.get(id) {
+                    let (progress, failed) = prepare_change(&item.action, &item.processing);
+                    changes.push((key.clone(), progress, failed));
+                } else if found.preparing > 0
+                    && (found.early.len() < EARLY_EVENTS || found.early.contains_key(id))
+                {
+                    let event = (item.action.clone(), item.processing.clone());
+                    found.early.insert(id.clone(), event);
+                }
+            }
+            changes
         };
         for (key, progress, failed) in changes {
             self.update(&key, |result| {
@@ -1342,6 +1364,7 @@ impl Sources {
             return;
         };
         request.upload_id = Some(self.shared.upload_id(key));
+        lock(&self.shared.state).found.preparing += 1;
         self.set_action(key, SourceAction::Working("Preparing…".into()));
         let weak = Arc::downgrade(&self.shared);
         let api = self.api();
@@ -1351,15 +1374,33 @@ impl Sources {
             let Some(shared) = weak.upgrade() else {
                 return;
             };
+            let early = {
+                let mut state = lock(&shared.state);
+                let found = &mut state.found;
+                found.preparing = found.preparing.saturating_sub(1);
+                let early = (outcome.as_ref().ok()).and_then(|p| found.early.remove(&p.id));
+                if found.preparing == 0 {
+                    found.early.clear();
+                }
+                early
+            };
             match outcome {
                 Ok(processing) => {
                     lock(&shared.state)
                         .found
                         .processings
                         .insert(processing.id.clone(), key.clone());
+                    // An event that came before the answer is newer than it.
+                    let (progress, failed) = match &early {
+                        Some((action, latest)) => prepare_change(action, latest),
+                        None => (Some(PrepareProgress::of(&processing)), None),
+                    };
                     shared.update(&key, |result| {
-                        result.action = SourceAction::Preparing;
-                        result.preparing = Some(PrepareProgress::of(&processing));
+                        result.action = match &failed {
+                            Some(failed) => SourceAction::Failed(failed.clone()),
+                            None => SourceAction::Preparing,
+                        };
+                        result.preparing = progress.clone();
                     });
                 }
                 Err(error) => shared.update(&key, |result| {

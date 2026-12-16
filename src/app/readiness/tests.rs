@@ -296,14 +296,9 @@ mod check {
         )
         .await;
 
-        // Done: asked again, it plays.
+        // Done while the events were cut: asked again once reconnected, it plays.
         *readiness.lock().unwrap() = json!({"state": "ready"});
-        event(
-            &fake,
-            ElementAction::Deleted,
-            RsProcessingStatus::Finished,
-            100,
-        );
+        fake.close_events();
         until("ready", async || check.view() == PlayReadiness::Ready).await;
 
         // Another library's media plays without asking.
