@@ -2391,3 +2391,83 @@ fn a_persons_media_are_found_in_a_photos_library_one_can_add_to() {
     )));
     assert!(!person_media(&library(LibraryType::Movies, None, None)));
 }
+
+#[tokio::test]
+async fn a_private_source_plays_its_processed_request_as_it_is() {
+    use std::sync::Arc;
+
+    use rs_plugin_common_interfaces::request::{
+        RsManifestKind, RsRequestManifest, RsRequestStatus,
+    };
+
+    use super::{Playable_, resolve_url};
+    use crate::client::{ClientOptions, RedseatClient};
+    use crate::cloud::ServerToken;
+    use crate::library::LibraryApi;
+    use crate::test_support::FakeTransport;
+    use crate::transport::Body;
+
+    let manifest = RsRequestManifest {
+        kind: RsManifestKind::Dash,
+        data: Some("<MPD/>".into()),
+        fallback: Some("https://cdn.source.test/720.mp4".into()),
+    };
+    let processed = {
+        let manifest = manifest.clone();
+        move |mut sent: RsRequest| {
+            sent.status = RsRequestStatus::FinalPrivate;
+            sent.manifest = Some(manifest.clone());
+            sent.headers = Some(vec![("User-Agent".into(), "Mozilla/5.0".into())]);
+            sent
+        }
+    };
+    let fake = FakeTransport::new(move |request| {
+        let Some(Body::Json(body)) = &request.body else {
+            panic!("a JSON body");
+        };
+        let sent: RsRequest = serde_json::from_value(body.clone()).unwrap();
+        Ok(match request.path.as_str() {
+            "/libraries/lib/plugins/requests/process" => {
+                FakeTransport::json(serde_json::to_value(processed(sent)).unwrap())
+            }
+            // The processed request itself, never its link alone.
+            "/libraries/lib/plugins/requests/sharetoken" => {
+                assert_eq!(sent.status, RsRequestStatus::FinalPrivate);
+                assert!(sent.manifest.is_some() && sent.headers.is_some());
+                FakeTransport::bytes(b"share".to_vec())
+            }
+            path => panic!("unexpected {path}"),
+        })
+    });
+    fake.set_base_url("http://fake.test");
+    let client = RedseatClient::new(ClientOptions::new(Arc::clone(&fake) as _));
+    client.set_token(ServerToken {
+        token: "t".into(),
+        expires: i64::MAX,
+    });
+    let library = serde_json::from_value(serde_json::json!({
+        "id": "lib", "name": "Videos", "source": "PathProvider", "type": "photos"
+    }))
+    .unwrap();
+    let api = LibraryApi::new(client, library);
+    let request = RsRequest {
+        status: RsRequestStatus::Unprocessed,
+        ..request("post")
+    };
+    let Playable_::Play(stream) = resolve_url(request, &api, &SourceTarget::Movie("film".into()))
+        .await
+        .unwrap()
+    else {
+        panic!("not played");
+    };
+    assert_eq!(
+        stream.url,
+        "http://fake.test/libraries/lib/plugins/requests/shared/stream?sharetoken=share"
+    );
+    let shared = fake.requests().pop().unwrap();
+    let Some(Body::Json(sent)) = &shared.body else {
+        panic!("a JSON body");
+    };
+    let sent: RsRequest = serde_json::from_value(sent.clone()).unwrap();
+    assert_eq!(sent.manifest, Some(manifest));
+}
