@@ -2136,7 +2136,7 @@ fn a_persons_post_keeps_its_files_in_order_and_picks_none() {
 }
 
 #[test]
-fn a_persons_post_shows_its_day_caption_and_picture() {
+fn a_persons_post_shows_its_day_title_caption_and_picture() {
     use rs_plugin_common_interfaces::RsFileType;
 
     let post = RsRequest {
@@ -2144,6 +2144,7 @@ fn a_persons_post_shows_its_day_caption_and_picture() {
         kind: Some(RsFileType::Album),
         // 2026-12-07
         created: Some(1_796_601_600_000),
+        title: Some("At the beach".into()),
         description: Some("Two pictures".into()),
         thumbnail: Some(Box::new(RsRequest::from_url(
             "https://cdn.example.com/a1_640.jpg",
@@ -2158,6 +2159,7 @@ fn a_persons_post_shows_its_day_caption_and_picture() {
         result.date.as_deref(),
         Some(crate::app::text::day(1_796_601_600_000).as_str())
     );
+    assert_eq!(result.title.as_deref(), Some("At the beach"));
     assert_eq!(result.description.as_deref(), Some("Two pictures"));
     assert!(result.thumb);
     assert!(

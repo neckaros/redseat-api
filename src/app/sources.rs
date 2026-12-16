@@ -402,6 +402,9 @@ pub struct SourceResult {
     pub kind: Option<RsFileType>,
     /// When it was made (a post's day): "Dec 7, 2026".
     pub date: Option<String>,
+    /// Its title, as its source gave it (a post's link text, a video's name), when it
+    /// has one: [`Self::name`] is a file's name first.
+    pub title: Option<String>,
     /// Its caption, as its source gave it.
     pub description: Option<String>,
     /// It has a small picture: [`Sources::thumb`].
@@ -1943,6 +1946,7 @@ fn source_result(download: &RsGroupDownload) -> Option<(SourceResult, Vec<Previe
         pack,
         kind: request.kind.clone(),
         date: request.created.map(text::day),
+        title: (request.title.clone()).filter(|t| !t.trim().is_empty()),
         description: (request.description.clone()).filter(|d| !d.trim().is_empty()),
         thumb: request.thumbnail.is_some(),
         action: SourceAction::Idle,
