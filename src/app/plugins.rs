@@ -9,7 +9,9 @@
 
 use rs_plugin_common_interfaces::{CredentialType, CustomParam, CustomParamTypes, PluginType};
 
+use crate::app::sites::is_site;
 use crate::types::credential::Credential;
+use crate::types::library::{LibrarySignIn, ServerLibraryForRead};
 use crate::types::plugin::{Plugin, PluginForInstall, PluginForUpdate};
 use crate::{Error, ErrorKind};
 
@@ -62,9 +64,10 @@ pub fn version(plugin: &Plugin) -> String {
     format!("v{}", plugin.version)
 }
 
-/// The plugins, installed first, each by name.
+/// The plugins, installed first, each by name. The gallery-dl sites' are left out:
+/// they are on the Sites page ([`sites`](crate::app::sites)).
 pub fn sorted(plugins: &[Plugin]) -> Vec<&Plugin> {
-    let mut list: Vec<_> = plugins.iter().collect();
+    let mut list: Vec<_> = plugins.iter().filter(|plugin| !is_site(plugin)).collect();
     list.sort_by_key(|plugin| (!plugin.installed, plugin.name.to_lowercase()));
     list
 }
@@ -165,12 +168,43 @@ pub fn credential_kind_label(kind: &CredentialType) -> &'static str {
         CredentialType::Url => "An address",
         CredentialType::Password => "A login and password",
         CredentialType::Oauth { .. } => "A sign-in",
+        CredentialType::Cookies { .. } => "A browser's cookies",
         CredentialType::Token => "A token",
     }
 }
 
 /// What the credential row says without credentials of its kind.
 pub const NO_CREDENTIALS: &str = "No credential of this kind yet. Add one from the web app.";
+
+// --- Signing in again
+
+/// The title of a library's notice when a plugin's credential was refused.
+pub const SIGN_IN_AGAIN: &str = "Sign in again";
+
+/// A library's plugins whose credential the site refused (they answered 401): none
+/// of them is used until an admin signs in again, which changes the credential.
+pub fn sign_in_again(library: &ServerLibraryForRead) -> &[LibrarySignIn] {
+    &library.sign_in
+}
+
+/// What a library's notice says, `None` when no plugin needs signing in again:
+/// "“Bluesky (gallery-dl)” stopped: the site refused its sign-in. An admin of the
+/// server has to sign in again."
+pub fn sign_in_again_notice(library: &ServerLibraryForRead) -> Option<String> {
+    let names: Vec<String> = (library.sign_in.iter())
+        .map(|plugin| format!("“{}”", plugin.name))
+        .collect();
+    let (last, first) = names.split_last()?;
+    let names = if first.is_empty() {
+        last.clone()
+    } else {
+        format!("{} and {last}", first.join(", "))
+    };
+    let its = if first.is_empty() { "its" } else { "their" };
+    Some(format!(
+        "{names} stopped: the site refused {its} sign-in. An admin of the server has to sign in again."
+    ))
+}
 
 // --- Parameters
 

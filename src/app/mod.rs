@@ -26,7 +26,10 @@
 //! - [`backups`]: a server's backups in its settings: their cards, live status and
 //!   files, when they run, and the form that creates or changes one.
 //! - [`plugins`]: a server's plugins in its settings: their cards, the changes their
-//!   buttons make, their parameters, and adding one from its repository.
+//!   buttons make, their parameters, adding one from its repository, and a library's
+//!   plugins to sign in again.
+//! - [`sites`]: a server's gallery-dl sites in its settings: the list and its search,
+//!   adding one, and signing in to one in a browser (its cookies as a credential).
 //! - [`text`]: what the screens say: durations, sizes, times ago, the sync's
 //!   progress, cloud errors.
 //! - [`tracks`]: a video's audio and subtitle tracks: their labels and the ones to
@@ -100,6 +103,7 @@ pub mod readiness;
 mod reveal;
 #[cfg(feature = "mirror")]
 mod server;
+pub mod sites;
 #[cfg(feature = "mirror")]
 pub mod sources;
 pub mod text;
