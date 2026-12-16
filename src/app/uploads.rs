@@ -34,6 +34,10 @@ pub enum UploadStatus {
     Duplicate(String),
     /// Why it failed.
     Failed(String),
+    /// Nothing downloaded: its source holds several files and none was chosen. The
+    /// add's own screen asks: a source result's
+    /// [`crate::app::sources::SourceAction::ChooseFile`].
+    ChooseFile,
 }
 
 impl UploadStatus {
@@ -41,7 +45,10 @@ impl UploadStatus {
     pub fn ended(&self) -> bool {
         matches!(
             self,
-            UploadStatus::Added | UploadStatus::Duplicate(_) | UploadStatus::Failed(_)
+            UploadStatus::Added
+                | UploadStatus::Duplicate(_)
+                | UploadStatus::Failed(_)
+                | UploadStatus::ChooseFile
         )
     }
 
@@ -53,6 +60,7 @@ impl UploadStatus {
             RsProgressType::Finished => Self::Added,
             RsProgressType::Duplicate(media) => Self::Duplicate(media),
             RsProgressType::Failed(error) => Self::Failed(error),
+            RsProgressType::NeedFileSelection(_) => Self::ChooseFile,
         }
     }
 }
@@ -67,6 +75,9 @@ pub struct Upload {
     /// The file's name, "File" until the server says.
     pub filename: String,
     pub status: UploadStatus,
+    /// The media it becomes, given when the server accepted it; once a duplicate, the
+    /// media already there. `None` from an older server, or for a device's upload.
+    pub media: Option<String>,
     /// Bytes done, when the server says.
     pub current: Option<u64>,
     /// Bytes in all, when the server knows (a download's may be a guess).
@@ -94,6 +105,7 @@ impl Upload {
             filename,
             remaining: message.remaining_secondes.filter(|_| !status.ended()),
             status,
+            media: progress.media,
             current: progress.current,
             total: progress.total,
             status_text: String::new(),
@@ -147,6 +159,7 @@ impl Upload {
             UploadStatus::Duplicate(_) => "Already in the library".to_owned(),
             UploadStatus::Failed(error) if error.is_empty() => "Failed".to_owned(),
             UploadStatus::Failed(error) => format!("Failed: {error}"),
+            UploadStatus::ChooseFile => "Choose a file to add".to_owned(),
         }
     }
 }
@@ -302,6 +315,7 @@ mod tests {
                 current: Some(current),
                 filename: None,
                 kind,
+                media: None,
             },
             remaining_secondes: Some(30),
         }

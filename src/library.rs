@@ -814,8 +814,14 @@ impl LibraryApi {
     }
 
     /// Like [`Self::download_medias`], without waiting: the server downloads in the
-    /// background, and the medias come with the `medias` events.
-    pub async fn download_medias_in_background(&self, download: &RsGroupDownload) -> Result<()> {
+    /// background. Gives the ids of the medias it makes, given up front, in the requests'
+    /// order (an album is one); its `upload_progress` events carry them (`media`), and
+    /// end with `finished`, `duplicate`, `failed` or `needFileSelection`. An older server
+    /// gives none.
+    pub async fn download_medias_in_background(
+        &self,
+        download: &RsGroupDownload,
+    ) -> Result<Vec<String>> {
         self.client
             .run(calls::download_medias_in_background(self.id(), download)?)
             .await
@@ -1067,6 +1073,21 @@ impl LibraryApi {
         self.client.run(call).await
     }
 
+    /// Like [`Self::add_searched_episode_media`], without waiting: see
+    /// [`Self::download_medias_in_background`].
+    pub async fn add_searched_episode_media_in_background(
+        &self,
+        serie_id: &str,
+        season: u32,
+        number: u32,
+        request: &RsRequest,
+    ) -> Result<Vec<String>> {
+        let path = self.episode_path(serie_id, season, number, "/search");
+        self.client
+            .run(calls::post_searched_media_in_background(path, request)?)
+            .await
+    }
+
     /// The movies of the library matching `query`, with their relations, like
     /// [`Self::get_tags`].
     pub async fn get_movies(&self, query: &MovieQuery) -> Result<Vec<ItemWithRelations<Movie>>> {
@@ -1145,6 +1166,19 @@ impl LibraryApi {
                 movie_id,
                 request,
             )?)
+            .await
+    }
+
+    /// Like [`Self::add_searched_movie_media`], without waiting: see
+    /// [`Self::download_medias_in_background`].
+    pub async fn add_searched_movie_media_in_background(
+        &self,
+        movie_id: &str,
+        request: &RsRequest,
+    ) -> Result<Vec<String>> {
+        let path = self.item_path("movies", movie_id, "/search");
+        self.client
+            .run(calls::post_searched_media_in_background(path, request)?)
             .await
     }
 
@@ -1544,6 +1578,19 @@ impl LibraryApi {
             .await
     }
 
+    /// Like [`Self::add_searched_person_media`], without waiting: see
+    /// [`Self::download_medias_in_background`].
+    pub async fn add_searched_person_media_in_background(
+        &self,
+        person_id: &str,
+        request: &RsRequest,
+    ) -> Result<Vec<String>> {
+        let path = self.item_path("people", person_id, "/search");
+        self.client
+            .run(calls::post_searched_media_in_background(path, request)?)
+            .await
+    }
+
     /// Runs a request through the library's plugins and returns it processed: a link
     /// turned into a direct one, a status that says what to do next
     /// ([`RsRequest::status`])... A source only the server can read is an error here:
@@ -1776,6 +1823,29 @@ pub mod calls {
         let mut http = with_json(Request::post(path), request)?;
         http.timeout = Some(DOWNLOAD_TIMEOUT);
         Ok(Call::json(http))
+    }
+
+    /// [`post_searched_media`] without waiting (`spawn`): the ids of the medias the
+    /// server makes.
+    pub(super) fn post_searched_media_in_background(
+        path: String,
+        request: &RsRequest,
+    ) -> Result<Call<Vec<String>>> {
+        Ok(downloading(with_json(
+            Request::post(path).query("spawn", "true"),
+            request,
+        )?))
+    }
+
+    /// The answer of a download in the background: `{"downloading": true, "medias":
+    /// [...]}`, the ids of the medias it makes (none from an older server).
+    fn downloading(request: Request) -> Call<Vec<String>> {
+        #[derive(serde::Deserialize)]
+        struct Downloading {
+            #[serde(default)]
+            medias: Vec<String>,
+        }
+        Call::json(request).map(|answer: Downloading| Ok(answer.medias))
     }
 
     /// `DELETE` of a title (`kind`: `series`, `movies` or `books`), the answer read as
@@ -2160,10 +2230,10 @@ pub mod calls {
     pub fn download_medias_in_background(
         library: &str,
         download: &RsGroupDownload,
-    ) -> Result<Call<()>> {
+    ) -> Result<Call<Vec<String>>> {
         let request =
             Request::post(library_path(library, "/medias/download")).query("spawn", "true");
-        Ok(Call::empty(with_json(request, download)?))
+        Ok(downloading(with_json(request, download)?))
     }
 
     /// [`super::LibraryApi::count_medias`].
@@ -3924,6 +3994,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adds_searched_files_in_the_background() {
+        let (api, fake) = api_answering(serde_json::json!({"downloading": true, "medias": ["m1"]}));
+        let request = RsRequest {
+            url: "https://example.com/m.mkv".into(),
+            ..Default::default()
+        };
+        let movie = api.add_searched_movie_media_in_background("m 1", &request);
+        assert_eq!(movie.await.unwrap(), ["m1"]);
+        let episode = api.add_searched_episode_media_in_background("s 1", 2, 3, &request);
+        assert_eq!(episode.await.unwrap(), ["m1"]);
+        let person = api.add_searched_person_media_in_background("p 1", &request);
+        assert_eq!(person.await.unwrap(), ["m1"]);
+
+        let requests = fake.requests();
+        let paths: Vec<&str> = requests.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/libraries/lib%201/movies/m%201/search",
+                "/libraries/lib%201/series/s%201/seasons/2/episodes/3/search",
+                "/libraries/lib%201/people/p%201/search",
+            ]
+        );
+        for sent in &requests {
+            assert_eq!(sent.method, Method::Post);
+            assert_eq!(sent.query, [("spawn".to_owned(), "true".to_owned())]);
+            // Answered at once: no download's wait.
+            assert_eq!(sent.timeout, None);
+        }
+    }
+
+    #[tokio::test]
     async fn downloads_medias_from_urls() {
         let fake = FakeTransport::new(|request| {
             let url = match &request.body {
@@ -3931,7 +4033,12 @@ mod tests {
                 _ => panic!("no JSON body"),
             };
             Ok(FakeTransport::json(if !request.query.is_empty() {
-                serde_json::json!({"downloading": true})
+                if url.ends_with(".old") {
+                    // An older server: no ids.
+                    serde_json::json!({"downloading": true})
+                } else {
+                    serde_json::json!({"downloading": true, "medias": ["m9"]})
+                }
             } else if url.ends_with(".zip") {
                 serde_json::json!({"needFileSelection": true, "request": {"url": url}})
             } else {
@@ -3953,9 +4060,16 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("file selection"));
-        api.download_medias_in_background(&download("https://e.com/a.jpg"))
+        let given = api
+            .download_medias_in_background(&download("https://e.com/a.jpg"))
             .await
             .unwrap();
+        assert_eq!(given, ["m9"]);
+        let given = api
+            .download_medias_in_background(&download("https://e.com/a.old"))
+            .await
+            .unwrap();
+        assert!(given.is_empty());
 
         let requests = fake.requests();
         for request in &requests {
