@@ -797,6 +797,46 @@ async fn creates_a_relation_on_the_server_when_connected() {
 }
 
 #[tokio::test]
+async fn creates_a_person_of_a_media_s_account() {
+    use rs_plugin_common_interfaces::url::RsLink;
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let (copy, _) = open(&dir).await;
+    let origin = RsLink {
+        platform: "site".into(),
+        id: "post-1".into(),
+        user: Some("alice".into()),
+        user_name: Some("Alice A.".into()),
+        ..Default::default()
+    };
+    let person = crate::app::details::OriginAccount::new(&origin)
+        .unwrap()
+        .person();
+    let offline = copy.create_person("photos", &person).await.unwrap_err();
+    assert_eq!(offline.kind(), crate::ErrorKind::Network);
+
+    connect(&copy, &fake);
+    synced(&copy, "photos").await;
+    let id = copy.create_person("photos", &person).await.unwrap();
+    assert!(id.starts_with("new-people-"));
+    let body = (fake.requests().into_iter())
+        .filter(|r| r.method == crate::transport::Method::Post)
+        .find_map(|r| match r.body {
+            Some(crate::transport::Body::Json(body)) if r.path == "/libraries/photos/people" => {
+                Some(body)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(body["name"], "Alice A.");
+    assert_eq!(body["socials"][0]["platform"], "site");
+    assert_eq!(body["socials"][0]["id"], "alice");
+    assert_eq!(body["socials"][0]["type"], "profile");
+    let unnamed = crate::types::person::PersonForAdd::default();
+    assert!(copy.create_person("photos", &unnamed).await.is_err());
+}
+
+#[tokio::test]
 async fn a_person_s_page_reads_the_copy() {
     use crate::app::PersonChange;
     use crate::app::person::PersonWorks;
