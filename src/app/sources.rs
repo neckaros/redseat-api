@@ -556,6 +556,9 @@ pub struct SourceGroup {
     /// It has more results: [`Sources::more`].
     pub has_more: bool,
     pub loading_more: bool,
+    /// When the server read the source (ms), for results it keeps for a while (a
+    /// person's medias): [`Sources::refresh`] reads it again.
+    pub checked: Option<i64>,
 }
 
 /// What a search shows.
@@ -1029,6 +1032,16 @@ impl Sources {
 
     /// Searches again from scratch. A best run under way stops.
     pub fn search_again(&self) {
+        self.search(false);
+    }
+
+    /// [`Self::search_again`], the server reading the sources again instead of answering
+    /// what it keeps of them (a person's medias, see [`SourceGroup::checked`]).
+    pub fn refresh(&self) {
+        self.search(true);
+    }
+
+    fn search(&self, refresh: bool) {
         let generation = {
             let mut state = lock(&self.shared.state);
             for task in state.tasks.drain(..) {
@@ -1048,7 +1061,7 @@ impl Sources {
         };
         self.shared.best_signal.notify_waiters();
         self.follow_uploads();
-        self.run(generation, None, None);
+        self.run(generation, None, None, refresh);
         self.shared.tell();
     }
 
@@ -1093,7 +1106,12 @@ impl Sources {
             group.loading_more = true;
             (generation, page_key)
         };
-        self.run(generation, Some(source_id.to_owned()), Some(page_key));
+        self.run(
+            generation,
+            Some(source_id.to_owned()),
+            Some(page_key),
+            false,
+        );
         self.shared.tell();
     }
 
@@ -1120,7 +1138,14 @@ impl Sources {
         lock(&self.shared.state).tasks.push(task);
     }
 
-    fn run(&self, generation: u64, source: Option<String>, page_key: Option<String>) {
+    /// `refresh`: see [`Self::refresh`].
+    fn run(
+        &self,
+        generation: u64,
+        source: Option<String>,
+        page_key: Option<String>,
+        refresh: bool,
+    ) {
         let weak = Arc::downgrade(&self.shared);
         let shared = &self.shared;
         let api = shared.copy.mirror().library_api(&shared.library);
@@ -1139,8 +1164,14 @@ impl Sources {
                             .await?
                     }
                     SourceTarget::Person(person) => {
-                        api.search_person_medias_stream(person, None, &sources, page_key.as_deref())
-                            .await?
+                        api.search_person_medias_stream(
+                            person,
+                            None,
+                            &sources,
+                            page_key.as_deref(),
+                            refresh,
+                        )
+                        .await?
                     }
                     SourceTarget::Episode {
                         serie,
@@ -1806,6 +1837,7 @@ fn apply(view: &mut SourcesView, found: &mut Found, event: SseLookupSearchEvent)
             results,
             has_more,
             loading_more: false,
+            checked: event.checked,
         }),
     }
     match event.next_page_key {

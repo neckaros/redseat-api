@@ -1492,15 +1492,20 @@ impl LibraryApi {
     /// Searches the library's sources (plugins) for media of a person: photos and
     /// videos they posted, found from their links (an Instagram profile...). Like
     /// [`Self::search_movie_medias_stream`]; every result is tagged with the person.
-    /// Add one with [`Self::add_searched_person_media`].
+    /// Add one with [`Self::add_searched_person_media`]. The server keeps what a source
+    /// found for a day or so ([`SseLookupSearchEvent::checked`] says when it was read):
+    /// `refresh` reads the sources again.
     pub async fn search_person_medias_stream(
         &self,
         person_id: &str,
         name: Option<&str>,
         sources: &[String],
         page_key: Option<&str>,
+        refresh: bool,
     ) -> Result<SearchStream<SseLookupSearchEvent>> {
-        let query = search_params(&[("name", name), ("pageKey", page_key)], sources);
+        let refresh = refresh.then_some("true");
+        let fields = [("name", name), ("pageKey", page_key), ("refresh", refresh)];
+        let query = search_params(&fields, sources);
         self.search_stream(self.item_path("people", person_id, "/searchstream"), query)
             .await
     }
@@ -4838,7 +4843,7 @@ mod tests {
     #[tokio::test]
     async fn searches_and_adds_media_of_a_person() {
         let event = results_event(serde_json::json!({
-            "sourceId": "instagram", "sourceName": "instagram",
+            "sourceId": "instagram", "sourceName": "instagram", "checked": 1000,
             "results": [{"request": {"url": "https://www.instagram.com/p/A1/",
                 "people": ["p 1"], "permanent": true}}],
             "downloads": [{"group": false,
@@ -4846,7 +4851,7 @@ mod tests {
                 "infos": {"addPeople": [{"id": "p 1", "conf": 100}]}}]
         }));
         let (api, fake) = api_streaming(vec![event]);
-        let stream = api.search_person_medias_stream("p 1", None, &[], None);
+        let stream = api.search_person_medias_stream("p 1", None, &[], None, false);
         let items: Vec<_> = stream.await.unwrap().collect().await;
         let found = items[0].as_ref().unwrap();
         assert_eq!(
@@ -4854,13 +4859,17 @@ mod tests {
             Some(vec!["p 1".to_owned()])
         );
         assert!(found.results[0].request.permanent);
-        assert_eq!(
-            subscribed(&fake),
-            (
-                "/libraries/lib%201/people/p%201/searchstream".to_owned(),
-                Vec::new()
-            )
-        );
+        assert_eq!(found.checked, Some(1000));
+        let path = "/libraries/lib%201/people/p%201/searchstream";
+        assert_eq!(subscribed(&fake), (path.to_owned(), Vec::new()));
+
+        // Read again, whatever the server keeps.
+        let (api, fake) = api_streaming(vec![]);
+        let stream = api.search_person_medias_stream("p 1", None, &[], None, true);
+        let items: Vec<_> = stream.await.unwrap().collect().await;
+        assert!(items.is_empty());
+        let refresh = vec![("refresh".to_owned(), "true".to_owned())];
+        assert_eq!(subscribed(&fake), (path.to_owned(), refresh));
 
         let fake = FakeTransport::new(|_| Ok(FakeTransport::json(media_json("m1", 100))));
         let api = LibraryApi::new(client(fake.clone()), library(false));
