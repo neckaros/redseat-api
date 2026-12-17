@@ -8,6 +8,7 @@ use crate::error::Result;
 use crate::library::LibraryApi;
 use crate::types::backup::{Backup, BackupForAdd, BackupForUpdate, BackupWithStatus};
 use crate::types::credential::Credential;
+use crate::types::gallery_dl::GalleryDlSite;
 use crate::types::library::{ServerLibraryForAdd, ServerLibraryForRead};
 use crate::types::plugin::{Plugin, PluginForInstall, PluginForUpdate};
 use crate::types::watched::Watched;
@@ -158,6 +159,30 @@ impl ServerApi {
         self.client.run(calls::get_credentials()).await
     }
 
+    /// Creates a credential (the server gives its id, `credential.id` is not read) and
+    /// returns it.
+    pub async fn add_credential(&self, credential: &Credential) -> Result<Credential> {
+        self.client.run(calls::add_credential(credential)?).await
+    }
+
+    /// Changes the credential `credential.id` (its kind stays) and returns it. Any
+    /// change is signing in again: the server clears its refusal.
+    pub async fn update_credential(&self, credential: &Credential) -> Result<Credential> {
+        self.client.run(calls::update_credential(credential)?).await
+    }
+
+    /// The sites gallery-dl reads, each with its plugin's id once added (the server's
+    /// admins). A 503 while the server downloads the list.
+    pub async fn get_gallery_dl_sites(&self) -> Result<Vec<GalleryDlSite>> {
+        self.client.run(calls::get_gallery_dl_sites()).await
+    }
+
+    /// Adds a gallery-dl site (its `category`): the server makes its plugin and
+    /// returns it, or returns it when it is added already.
+    pub async fn add_gallery_dl_site(&self, category: &str) -> Result<Plugin> {
+        self.client.run(calls::add_gallery_dl_site(category)).await
+    }
+
     /// A [`LibraryApi`] for `library`.
     pub fn library(&self, library: ServerLibraryForRead) -> LibraryApi {
         LibraryApi::new(self.client.clone(), library)
@@ -175,6 +200,7 @@ pub mod calls {
     use crate::transport::{Body, Request};
     use crate::types::backup::{Backup, BackupForAdd, BackupForUpdate, BackupWithStatus};
     use crate::types::credential::Credential;
+    use crate::types::gallery_dl::GalleryDlSite;
     use crate::types::library::{ServerLibraryForAdd, ServerLibraryForRead};
     use crate::types::plugin::{Plugin, PluginForInstall, PluginForUpdate, PluginRepoAdd};
     use crate::types::watched::Watched;
@@ -348,6 +374,32 @@ pub mod calls {
     /// [`super::ServerApi::get_credentials`].
     pub fn get_credentials() -> Call<Vec<Credential>> {
         Call::json(Request::get("/credentials"))
+    }
+
+    /// [`super::ServerApi::add_credential`].
+    pub fn add_credential(credential: &Credential) -> Result<Call<Credential>> {
+        Ok(Call::json(
+            Request::post("/credentials").json(body(credential)?),
+        ))
+    }
+
+    /// [`super::ServerApi::update_credential`].
+    pub fn update_credential(credential: &Credential) -> Result<Call<Credential>> {
+        let path = format!("/credentials/{}", path_segment(&credential.id));
+        Ok(Call::json(Request::patch(path).json(body(credential)?)))
+    }
+
+    /// [`super::ServerApi::get_gallery_dl_sites`].
+    pub fn get_gallery_dl_sites() -> Call<Vec<GalleryDlSite>> {
+        Call::json(Request::get("/plugins/gallerydl/sites"))
+    }
+
+    /// [`super::ServerApi::add_gallery_dl_site`].
+    pub fn add_gallery_dl_site(category: &str) -> Call<Plugin> {
+        Call::json(Request::post(format!(
+            "/plugins/gallerydl/sites/{}",
+            path_segment(category)
+        )))
     }
 }
 

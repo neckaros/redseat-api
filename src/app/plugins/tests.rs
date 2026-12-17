@@ -36,6 +36,8 @@ fn credential(id: &str, kind: CredentialType) -> Credential {
         user_ref: None,
         refresh_token: None,
         expires: None,
+        refused: None,
+        refused_reason: None,
     }
 }
 
