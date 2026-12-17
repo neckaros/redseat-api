@@ -2369,6 +2369,23 @@ async fn a_persons_post_of_several_files_adds_them_all_tagged() {
 }
 
 #[test]
+fn a_source_says_when_its_first_page_was_read() {
+    let mut view = SourcesView::default();
+    let read = |name: &str, checked| SseLookupSearchEvent {
+        checked,
+        ..event("ig", vec![request(name)], Some("next"))
+    };
+    apply(&mut view, read("a.jpg", Some(1000)));
+    apply(&mut view, read("b.jpg", Some(2000)));
+    assert_eq!(view.groups[0].results.len(), 2);
+    assert_eq!(view.groups[0].checked, Some(1000));
+    // A server that keeps nothing.
+    let mut view = SourcesView::default();
+    apply(&mut view, read("a.jpg", None));
+    assert_eq!(view.groups[0].checked, None);
+}
+
+#[test]
 fn a_persons_media_are_found_in_a_photos_library_one_can_add_to() {
     use super::person_media;
     use crate::types::library::{LibraryRole, LibraryType, ServerLibraryForRead};
