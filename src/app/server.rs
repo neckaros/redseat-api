@@ -37,6 +37,12 @@ use crate::types::tag::{Tag, TagForAdd};
 /// a screen reads a library again at most about four times a second.
 pub const BURST: Duration = Duration::from_millis(250);
 
+const BURST_WINDOW: Duration = if cfg!(test) {
+    Duration::from_millis(30)
+} else {
+    BURST
+};
+
 /// How long [`ServerCopy::ready`] waits for a server never connected before.
 pub const FIRST_WAIT: Duration = Duration::from_secs(10);
 
@@ -50,12 +56,12 @@ const BASE_WAIT: Duration = Duration::from_secs(10);
 /// asks its connector again; the delay doubles each time, up to [`MAX_RECONNECT_DELAY`],
 /// and starts over once connected.
 const RECONNECT_DELAY: Duration = if cfg!(test) {
-    Duration::from_millis(100)
+    Duration::from_millis(20)
 } else {
     Duration::from_secs(10)
 };
 const MAX_RECONNECT_DELAY: Duration = if cfg!(test) {
-    Duration::from_millis(400)
+    Duration::from_millis(80)
 } else {
     Duration::from_secs(300)
 };
@@ -1724,7 +1730,7 @@ async fn follow(
             Err(broadcast::error::RecvError::Closed) => break,
         }
         if timer.is_none() {
-            timer = Some(runtime.sleep(BURST));
+            timer = Some(runtime.sleep(BURST_WINDOW));
         }
         woken.notify_waiters();
     }

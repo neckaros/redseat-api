@@ -464,16 +464,21 @@ connection: close
             member: None,
             uid: None,
         };
-        let url = resolve_server_url(&server, &ConnectOptions::default())
-            .await
-            .unwrap();
+        let fast_probe = ConnectOptions {
+            probe: ProbeOptions {
+                timeout: Duration::from_millis(50),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let url = resolve_server_url(&server, &fast_probe).await.unwrap();
         assert_eq!(url, "https://media.example.org:8443");
 
         let unreachable = CloudServer {
             url: String::new(),
             ..server
         };
-        let error = resolve_server_url(&unreachable, &ConnectOptions::default())
+        let error = resolve_server_url(&unreachable, &fast_probe)
             .await
             .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Network);

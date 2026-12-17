@@ -121,10 +121,12 @@ name = "sign_in"
 required-features = ["http", "desktop-auth"]
 
 # Debug builds keep file:line in backtraces, not full variable info, and dependencies
-# carry none: each build kept in target/ is several times smaller.
+# carry none and optimize CPU-heavy work (SQLite, crypto, image decoders): each build
+# kept in target/ is smaller and tests run faster.
 [profile.dev]
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+opt-level = 2
 
