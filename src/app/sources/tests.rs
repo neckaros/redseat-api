@@ -2386,6 +2386,30 @@ fn a_source_says_when_its_first_page_was_read() {
 }
 
 #[test]
+fn a_post_the_library_has_is_found_added() {
+    let mut event = event("Photos", vec![request("new.jpg"), request("had.jpg")], None);
+    event.downloads = (event.results.drain(..))
+        .map(|result| RsGroupDownload {
+            in_library: result.request.filename.as_deref() == Some("had.jpg"),
+            requests: vec![result.request],
+            ..Default::default()
+        })
+        .collect();
+    let mut view = SourcesView::default();
+    apply(&mut view, event);
+    let actions: Vec<_> = (view.groups[0].results.iter())
+        .map(|result| (result.name.as_str(), result.action.clone()))
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            ("new.jpg", SourceAction::Idle),
+            ("had.jpg", SourceAction::Added)
+        ]
+    );
+}
+
+#[test]
 fn a_persons_media_are_found_in_a_photos_library_one_can_add_to() {
     use super::person_media;
     use crate::types::library::{LibraryRole, LibraryType, ServerLibraryForRead};

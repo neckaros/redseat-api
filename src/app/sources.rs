@@ -27,7 +27,8 @@
 //!
 //! A person's media are added tagged with them, not played either: each result is a
 //! post (its picture, [`Sources::thumb`], its day and caption), and a post of several
-//! files (a carousel) adds them all, or the one chosen.
+//! files (a carousel) adds them all, or the one chosen. One the library already has is
+//! found [`SourceAction::Added`].
 //!
 //! A result added as one file follows the server's download of it
 //! ([`SourceResult::upload`], from the server's `upload_progress` events), and once
@@ -339,7 +340,8 @@ pub enum SourceAction {
     /// to show ([`Sources::prepare`] for Prepare, [`Sources::play_best_stream`] for
     /// Play Another Source, [`Sources::reset`] for the others).
     Choice(SourceChoice),
-    /// Added: the server downloads it and the file joins the title.
+    /// Added: the server downloads it and the file joins the title. Also a person's post
+    /// the library already had when it was found (every file of it).
     Added,
     /// The server prepares it in the background ([`SourceResult::preparing`]); it
     /// joins the library when ready.
@@ -1989,7 +1991,10 @@ fn source_result(download: &RsGroupDownload) -> Option<(SourceResult, Vec<Previe
         title: (request.title.clone()).filter(|t| !t.trim().is_empty()),
         description: (request.description.clone()).filter(|d| !d.trim().is_empty()),
         thumb: request.thumbnail.is_some(),
-        action: SourceAction::Idle,
+        action: match download.in_library {
+            true => SourceAction::Added,
+            false => SourceAction::Idle,
+        },
         upload: None,
         preparing: None,
         media: None,
