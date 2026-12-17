@@ -289,6 +289,10 @@ fn account(user: Option<&str>, name: Option<&str>) -> OriginAccount {
 fn an_origin_names_the_account_that_posted_it() {
     assert_eq!(origin(&posted(None, None)).account, None);
     assert_eq!(origin(&posted(Some(" "), Some(""))).account, None);
+    // A link kept as the account by older servers is none.
+    let link = Some("https://files.example/d/1");
+    assert_eq!(origin(&posted(link, None)).account, None);
+    assert_eq!(account(link, Some("Alice A.")).user, None);
     assert_eq!(
         origin(&posted(Some("alice"), Some(" Alice A. "))).account,
         Some(OriginAccount {

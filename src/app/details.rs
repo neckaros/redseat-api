@@ -323,7 +323,8 @@ impl OriginAccount {
                 .filter(|v| !v.is_empty())
                 .map(str::to_owned)
         };
-        let user = text(&link.user);
+        // Older medias of a plain link may hold the link itself as their account.
+        let user = text(&link.user).filter(|user| !user.contains("://"));
         let name = text(&link.user_name);
         (user.is_some() || name.is_some()).then(|| OriginAccount {
             platform: link.platform.clone(),
