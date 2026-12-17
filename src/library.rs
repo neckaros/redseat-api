@@ -1661,6 +1661,29 @@ impl LibraryApi {
             .await
     }
 
+    /// A URL that streams `request`, a request the server processed (`finalPrivate`),
+    /// as it is: its link, headers, cookies and manifest, without running the plugins
+    /// again. Anyone can open it for 6 hours without the user's token: for a player.
+    /// A server without this route gets [`Self::request_share_url`] of its link. Needs
+    /// an HTTP transport.
+    pub async fn request_share_stream_url(&self, request: &RsRequest) -> Result<String> {
+        let token = match self
+            .client
+            .run(calls::request_share_token(self.id(), request)?)
+            .await
+        {
+            Ok(token) => token,
+            // An older server: the link only.
+            Err(error) if matches!(error.status(), Some(404 | 405)) => {
+                return self.request_share_url(&request.url).await;
+            }
+            Err(error) => return Err(error),
+        };
+        let query = [("sharetoken".to_owned(), token)];
+        self.url(&self.path("/plugins/requests/shared/stream"), &query)
+            .await
+    }
+
     /// What was deleted from the library: with `after`, strictly after it (Unix
     /// milliseconds). Page with `limit` and `offset`.
     pub async fn get_deleted(&self, query: &DeletedQuery) -> Result<Vec<RsDeleted>> {
@@ -2724,6 +2747,12 @@ pub mod calls {
                 .map(|request| ProcessedRequest::Request(Box::new(request)))
                 .map_err(|e| Error::malformed(format!("unexpected answer: {e}"), Some(&path)))
         }))
+    }
+
+    /// [`super::LibraryApi::request_share_stream_url`]: the share token of a request.
+    pub fn request_share_token(library: &str, request: &RsRequest) -> Result<Call<String>> {
+        let path = library_path(library, "/plugins/requests/sharetoken");
+        Ok(share_token(with_json(Request::post(path), request)?))
     }
 
     /// [`super::LibraryApi::process_request_bytes`].
@@ -4224,6 +4253,71 @@ mod tests {
             &format!("{plugins}/url/sharetoken"),
             &[("url", "https://e.com/f?a=1")],
             None,
+        );
+    }
+
+    #[tokio::test]
+    async fn shares_a_processed_request_as_it_is() {
+        use rs_plugin_common_interfaces::request::{
+            RsManifestKind, RsRequestManifest, RsRequestStatus,
+        };
+        let fake = FakeTransport::new(|request| {
+            Ok(match request.path.as_str() {
+                "/libraries/lib%201/plugins/requests/sharetoken" => {
+                    FakeTransport::bytes(b"v4.local.share".to_vec())
+                }
+                path => panic!("unexpected {path}"),
+            })
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        fake.set_base_url("https://host:7080");
+        let request = RsRequest {
+            url: "https://www.site.example/p/abc/1.mp4".into(),
+            status: RsRequestStatus::FinalPrivate,
+            headers: Some(vec![("User-Agent".into(), "Mozilla/5.0".into())]),
+            manifest: Some(RsRequestManifest {
+                kind: RsManifestKind::Dash,
+                data: Some("<MPD/>".into()),
+                fallback: Some("https://cdn.site.example/720.mp4".into()),
+            }),
+            ..Default::default()
+        };
+        let plugins = "/libraries/lib%201/plugins/requests";
+        assert_eq!(
+            api.request_share_stream_url(&request).await.unwrap(),
+            format!("https://host:7080{plugins}/shared/stream?sharetoken=v4.local.share")
+        );
+        let sent = fake.requests().pop().unwrap();
+        assert_eq!(sent.method, Method::Post);
+        assert_eq!(sent.path, format!("{plugins}/sharetoken"));
+        let Some(Body::Json(sent)) = &sent.body else {
+            panic!("no JSON body");
+        };
+        // The whole request, its manifest and headers with it.
+        assert_eq!(
+            serde_json::from_value::<RsRequest>(sent.clone()).unwrap(),
+            request
+        );
+    }
+
+    #[tokio::test]
+    async fn an_older_server_shares_the_link_only() {
+        let fake = FakeTransport::new(|request| match request.path.as_str() {
+            "/libraries/lib%201/plugins/requests/url/sharetoken" => {
+                Ok(FakeTransport::bytes(b"v4.local.share".to_vec()))
+            }
+            path => Err(Error::from_status(404, Some(path), b"")),
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        fake.set_base_url("https://host:7080");
+        let request = RsRequest {
+            url: "https://e.com/f".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            api.request_share_stream_url(&request).await.unwrap(),
+            "https://host:7080/libraries/lib%201/plugins/requests/url/stream\
+             ?sharetoken=v4.local.share&url=https%3A%2F%2Fe.com%2Ff"
         );
     }
 

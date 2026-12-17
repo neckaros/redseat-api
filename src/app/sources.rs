@@ -2423,7 +2423,8 @@ async fn resolve_url(
             return Ok(Playable_::Play(stream(current.url.clone(), &current)));
         }
         if pass > 0 && current.status == RsRequestStatus::FinalPrivate {
-            let url = api.request_share_url(&current.url).await?;
+            // The request itself (headers, cookies, manifest): no plugin runs again.
+            let url = api.request_share_stream_url(&current).await?;
             return Ok(Playable_::Play(stream(url, &current)));
         }
         if pass == 3 {
