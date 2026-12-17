@@ -379,13 +379,13 @@ async fn a_sync_with_nothing_new_tells_no_items() {
     connect(&copy, &fake);
     synced(&copy, "photos").await;
     until_told(&changes, "photos").await;
-    tokio::time::sleep(BURST * 2).await;
+    tokio::time::sleep(BURST_WINDOW * 2).await;
     changes.lock().unwrap().clear();
 
     // The server sends the last items again (its pages overlap): nothing changed.
     copy.mirror().sync_library("photos");
     synced(&copy, "photos").await;
-    tokio::time::sleep(BURST * 2).await;
+    tokio::time::sleep(BURST_WINDOW * 2).await;
     let told: Vec<Change> = changes.lock().unwrap().clone();
     assert!(
         told.iter()
@@ -508,7 +508,7 @@ async fn a_new_token_is_told_as_a_server_change() {
     let first = copy.base().unwrap();
 
     // Read again, the same: nothing told.
-    tokio::time::sleep(BURST * 2).await;
+    tokio::time::sleep(BURST_WINDOW * 2).await;
     changes.lock().unwrap().clear();
     copy.refresh_base().await;
     tokio::time::sleep(Duration::from_millis(50)).await;
