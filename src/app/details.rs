@@ -324,7 +324,8 @@ impl OriginAccount {
                 .map(str::to_owned)
         };
         // Older medias of a plain link may hold the link itself as their account.
-        let user = text(&link.user).filter(|user| !user.contains("://"));
+        let user = (text(&link.user))
+            .filter(|user| !user.contains("://") && !user.trim_start_matches('@').is_empty());
         let name = text(&link.user_name);
         (user.is_some() || name.is_some()).then(|| OriginAccount {
             platform: link.platform.clone(),
@@ -372,12 +373,41 @@ impl OriginAccount {
     /// The account as a link of a person: a profile on its platform, by its handle.
     /// `None` without a handle: a person cannot be given an account by its name.
     pub fn social(&self) -> Option<RsLink> {
+        // A plain link's id is an address: no account of a platform.
+        let platform = self.platform.trim();
+        if platform.is_empty() || platform.eq_ignore_ascii_case("link") {
+            return None;
+        }
         Some(RsLink {
             platform: self.platform.clone(),
             kind: Some(RsLinkType::Profile),
             id: self.user.clone()?,
             ..Default::default()
         })
+    }
+
+    /// The people of `names` who have this account among their links, as the server
+    /// compares accounts: on its platform (`x` is `twitter`), the case and a leading `@`
+    /// aside. A client offers to make a person of an account no one has.
+    pub fn people(&self, names: &Names) -> Vec<String> {
+        let Some(account) = self.social() else {
+            return vec![];
+        };
+        let key = |link: &RsLink| {
+            let platform = link.platform.trim().to_lowercase();
+            let platform = if platform == "x" {
+                "twitter".into()
+            } else {
+                platform
+            };
+            let id = link.id.trim().trim_start_matches('@').to_lowercase();
+            (platform, id)
+        };
+        let wanted = key(&account);
+        (names.people.list.iter())
+            .filter(|person| (person.socials.iter().flatten()).any(|link| key(link) == wanted))
+            .map(|person| person.id.clone())
+            .collect()
     }
 
     /// A person of this account, to create ([`super::ServerCopy::create_person`]):

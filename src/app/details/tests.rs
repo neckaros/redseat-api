@@ -293,6 +293,7 @@ fn an_origin_names_the_account_that_posted_it() {
     let link = Some("https://files.example/d/1");
     assert_eq!(origin(&posted(link, None)).account, None);
     assert_eq!(account(link, Some("Alice A.")).user, None);
+    assert_eq!(origin(&posted(Some("@"), None)).account, None);
     assert_eq!(
         origin(&posted(Some("alice"), Some(" Alice A. "))).account,
         Some(OriginAccount {
@@ -334,6 +335,51 @@ fn a_person_made_of_an_account_has_it_among_their_links() {
         assert_eq!(change.unwrap().add_socials, Some(vec![profile]));
         assert_eq!(account(None, Some("Alice A.")).add_to_person(), None);
     }
+    // A plain link's account has no link of a platform.
+    let plain = OriginAccount {
+        platform: "link".into(),
+        ..account(Some("alice"), None)
+    };
+    assert_eq!(plain.social(), None);
+    assert_eq!(plain.person().socials, None);
+}
+
+#[test]
+fn an_account_tells_who_has_it() {
+    let with = |id: &str, platform: &str, handle: &str| Person {
+        socials: Some(vec![RsLink {
+            platform: platform.into(),
+            id: handle.into(),
+            ..Default::default()
+        }]),
+        ..person(id, id)
+    };
+    let names = Names::new(
+        vec![
+            with("p1", "site", "@Alice"),
+            with("p2", "other", "alice"),
+            person("p3", "alice"),
+        ],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+    );
+    assert_eq!(account(Some("alice"), None).people(&names), ["p1"]);
+    assert!(account(Some("bob"), None).people(&names).is_empty());
+    assert!(account(None, Some("alice")).people(&names).is_empty());
+    let on_x = OriginAccount {
+        platform: "twitter".into(),
+        ..account(Some("alice"), None)
+    };
+    let names = Names::new(
+        vec![with("p4", "x", "alice")],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+    );
+    assert_eq!(on_x.people(&names), ["p4"]);
 }
 
 fn choices(typed: &str, media: &MediaItem, generated: bool) -> Vec<(RelationKind, String)> {
