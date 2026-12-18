@@ -465,4 +465,83 @@ mod live {
         assert_eq!(blockers.count(), 0);
         assert_eq!(blockers.error(), None);
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refresh_that_reads_the_list_shows_it_again() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = TempDir::new();
+        let fake = FakeServer::new(vec![sample_library("lib")]);
+        let admin = Arc::new(AtomicBool::new(false));
+        let is_admin = Arc::clone(&admin);
+        *fake.plugins.lock().unwrap() = Some(Arc::new(move |request: &Request| {
+            match (request.path.as_str(), is_admin.load(Ordering::SeqCst)) {
+                ("/blockers", false) => Some(Err(Error::from_status(
+                    403,
+                    Some("/blockers"),
+                    br#"{"message":"admins only"}"#,
+                ))),
+                ("/blockers", true) => ok(json!([blocker("b1", 10)])),
+                ("/plugins", _) => ok(json!([])),
+                _ => None,
+            }
+        }));
+        let copy = connected(&fake, &dir).await;
+        let blockers = Blockers::open(copy, || {});
+        until("read", async || blockers.loaded()).await;
+        assert!(blockers.hidden());
+
+        // Made an admin: read again, the list shows.
+        admin.store(true, Ordering::SeqCst);
+        blockers.refresh().await;
+        assert!(!blockers.hidden());
+        assert_eq!(blockers.count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_event_met_while_a_refresh_reads_is_kept() {
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+        let dir = TempDir::new();
+        let fake = FakeServer::new(vec![sample_library("lib")]);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let live: Arc<OnceLock<Blockers>> = Arc::new(OnceLock::new());
+        let (handler_reads, handler_live) = (Arc::clone(&reads), Arc::clone(&live));
+        let weak_fake = Arc::downgrade(&fake);
+        *fake.plugins.lock().unwrap() = Some(Arc::new(move |request: &Request| {
+            match request.path.as_str() {
+                "/blockers" => ok(json!([blocker("b1", 10)])),
+                "/plugins" => {
+                    // The refresh's read: b1 is solved after its list was read, before
+                    // it ends; the event is applied meanwhile.
+                    if handler_reads.fetch_add(1, Ordering::SeqCst) == 1
+                        && let (Some(fake), Some(blockers)) =
+                            (weak_fake.upgrade(), handler_live.get())
+                    {
+                        fake.send_event(
+                            "blockers",
+                            "blockers",
+                            json!({"blockers": [{"action": "deleted", "blocker": blocker("b1", 10)}]}),
+                        );
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while blockers.count() != 0 && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                    ok(json!([]))
+                }
+                _ => None,
+            }
+        }));
+        let copy = connected(&fake, &dir).await;
+        let blockers = Blockers::open(copy, || {});
+        assert!(live.set(blockers.clone()).is_ok());
+        until("connected", async || fake.has_event_stream()).await;
+        until("read", async || blockers.count() == 1).await;
+
+        blockers.refresh().await;
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        // Its list had b1; the deletion met meanwhile still wins.
+        assert_eq!(blockers.count(), 0);
+    }
 }

@@ -610,7 +610,7 @@ mod live {
 
     use tokio::sync::broadcast::error::RecvError;
 
-    use super::{BlockerList, BlockerRow, PluginSite, badge, hidden};
+    use super::{BlockerList, BlockerRow, BlockersMessage, PluginSite, badge, hidden};
     use crate::app::ServerCopy;
     use crate::error::{Error, Result};
     use crate::mirror::runtime::{Task, spawn};
@@ -635,6 +635,8 @@ mod live {
         listener: Arc<dyn Fn() + Send + Sync>,
         state: Mutex<State>,
         follow: Mutex<Option<Task>>,
+        /// One read at a time, so the events it replays are those met since it began.
+        reading: tokio::sync::Mutex<()>,
     }
 
     #[derive(Default)]
@@ -643,9 +645,13 @@ mod live {
         plugins: Vec<Plugin>,
         loaded: bool,
         /// The server refused the list: the user isn't an admin, or the server has
-        /// no blockers. Not read again.
+        /// no blockers. Not read again on reconnecting; a refresh that reads it shows
+        /// it again.
         hidden: bool,
         error: Option<String>,
+        /// The events applied while a read is under way, replayed on the list it
+        /// reads: the server's list may predate them.
+        during_read: Option<Vec<BlockersMessage>>,
     }
 
     impl Drop for Shared {
@@ -666,6 +672,7 @@ mod live {
                     listener: Arc::new(listener),
                     state: Mutex::default(),
                     follow: Mutex::default(),
+                    reading: tokio::sync::Mutex::default(),
                 }),
             };
             blockers.follow();
@@ -766,7 +773,12 @@ mod live {
                     };
                     match event {
                         Ok(MirrorEvent::Blockers(message)) => {
-                            lock(&shared.state).list.apply(message);
+                            let mut state = lock(&shared.state);
+                            if let Some(during) = state.during_read.as_mut() {
+                                during.push(message.clone());
+                            }
+                            state.list.apply(message);
+                            drop(state);
                             shared.tell();
                         }
                         Ok(MirrorEvent::Connection(ConnectionState::Connected))
@@ -802,6 +814,8 @@ mod live {
                     return;
                 }
             };
+            let _reading = self.reading.lock().await;
+            lock(&self.state).during_read = Some(Vec::new());
             let read = api.get_blockers().await;
             // Only for their names: a failure leaves the ids.
             let plugins = match &read {
@@ -810,13 +824,21 @@ mod live {
             };
             {
                 let mut state = lock(&self.state);
+                let during = state.during_read.take().unwrap_or_default();
                 match read {
                     Ok(blockers) => {
-                        state.list = BlockerList::new(blockers);
+                        let mut list = BlockerList::new(blockers);
+                        // Each event says a blocker's state whole: replayed in order on
+                        // a list read after some of them, the last one wins.
+                        for message in during {
+                            list.apply(message);
+                        }
+                        state.list = list;
                         if let Some(plugins) = plugins {
                             state.plugins = plugins;
                         }
                         state.loaded = true;
+                        state.hidden = false;
                         state.error = None;
                     }
                     Err(error) if hidden(&error) => {
