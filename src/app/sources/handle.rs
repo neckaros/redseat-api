@@ -113,7 +113,7 @@ impl SourcesHandle {
                     let Some(shared) = weak.upgrade() else {
                         return;
                     };
-                    let view = shared.view();
+                    let view = shared.view().without_browser();
                     drop(shared);
                     let _ = listener.on_change(view).await;
                 }
@@ -169,7 +169,7 @@ impl SourcesHandle {
     /// What the search found so far ([`Sources::view`]); empty once stopped.
     pub fn view(&self) -> SourcesView {
         self.sources()
-            .map(|sources| sources.view())
+            .map(|sources| sources.view().without_browser())
             .unwrap_or_default()
     }
 

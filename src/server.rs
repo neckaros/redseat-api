@@ -7,6 +7,7 @@ use crate::client::RedseatClient;
 use crate::error::Result;
 use crate::library::LibraryApi;
 use crate::types::backup::{Backup, BackupForAdd, BackupForUpdate, BackupWithStatus};
+use crate::types::blocker::{Blocker, SiteSession};
 use crate::types::credential::Credential;
 use crate::types::gallery_dl::GalleryDlSite;
 use crate::types::library::{ServerLibraryForAdd, ServerLibraryForRead};
@@ -183,6 +184,41 @@ impl ServerApi {
         self.client.run(calls::add_gallery_dl_site(category)).await
     }
 
+    // --- Blockers and site sessions (the server's admins)
+
+    /// What the server needs a person for before some of its work goes on (an
+    /// anti-bot check, a sign-in), oldest first, each with the work waiting on it.
+    /// The `blockers` events tell the changes. See [`app::blockers`](crate::app::blockers)
+    /// (feature `app`).
+    pub async fn get_blockers(&self) -> Result<Vec<Blocker>> {
+        self.client.run(calls::get_blockers()).await
+    }
+
+    /// Closes a blocker without solving it: its waiting work fails. The blocker
+    /// closed; `NotFound` when it is not open.
+    pub async fn dismiss_blocker(&self, blocker: &str) -> Result<Blocker> {
+        self.client.run(calls::dismiss_blocker(blocker)).await
+    }
+
+    /// The sites' sessions (a site's anti-bot check passed in a browser: its cookies
+    /// and that browser's user agent), by domain.
+    pub async fn get_site_sessions(&self) -> Result<Vec<SiteSession>> {
+        self.client.run(calls::get_site_sessions()).await
+    }
+
+    /// Stores a site's session, replacing the one of its domain: the session stored
+    /// (its domain as the server keeps it, `stored` set). The server closes the
+    /// `verify` blockers it solves and runs their work again.
+    pub async fn set_site_session(&self, session: &SiteSession) -> Result<SiteSession> {
+        self.client.run(calls::set_site_session(session)?).await
+    }
+
+    /// Removes the session of `domain`: the session removed; `NotFound` when there is
+    /// none.
+    pub async fn remove_site_session(&self, domain: &str) -> Result<SiteSession> {
+        self.client.run(calls::remove_site_session(domain)).await
+    }
+
     /// A [`LibraryApi`] for `library`.
     pub fn library(&self, library: ServerLibraryForRead) -> LibraryApi {
         LibraryApi::new(self.client.clone(), library)
@@ -199,6 +235,7 @@ pub mod calls {
     use crate::library::path_segment;
     use crate::transport::{Body, Request};
     use crate::types::backup::{Backup, BackupForAdd, BackupForUpdate, BackupWithStatus};
+    use crate::types::blocker::{Blocker, SiteSession};
     use crate::types::credential::Credential;
     use crate::types::gallery_dl::GalleryDlSite;
     use crate::types::library::{ServerLibraryForAdd, ServerLibraryForRead};
@@ -401,6 +438,37 @@ pub mod calls {
             path_segment(category)
         )))
     }
+
+    /// [`super::ServerApi::get_blockers`].
+    pub fn get_blockers() -> Call<Vec<Blocker>> {
+        Call::json(Request::get("/blockers"))
+    }
+
+    /// [`super::ServerApi::dismiss_blocker`].
+    pub fn dismiss_blocker(blocker: &str) -> Call<Blocker> {
+        Call::json(Request::delete(format!(
+            "/blockers/{}",
+            path_segment(blocker)
+        )))
+    }
+
+    /// [`super::ServerApi::get_site_sessions`].
+    pub fn get_site_sessions() -> Call<Vec<SiteSession>> {
+        Call::json(Request::get("/sessions"))
+    }
+
+    /// [`super::ServerApi::set_site_session`].
+    pub fn set_site_session(session: &SiteSession) -> Result<Call<SiteSession>> {
+        Ok(Call::json(Request::put("/sessions").json(body(session)?)))
+    }
+
+    /// [`super::ServerApi::remove_site_session`].
+    pub fn remove_site_session(domain: &str) -> Call<SiteSession> {
+        Call::json(Request::delete(format!(
+            "/sessions/{}",
+            path_segment(domain)
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -490,6 +558,81 @@ mod tests {
             "--redseat-plugin-upload\r\nContent-Disposition: form-data; name=\"file\"; filename=\"my _plugin_.wasm\"\r\n"
         ));
         assert!(data.ends_with("\0asm\r\n--redseat-plugin-upload--\r\n"));
+    }
+
+    #[tokio::test]
+    async fn blocker_and_session_calls() {
+        use crate::types::blocker::{BlockerNeed, SiteSession};
+        let blocker = serde_json::json!({"id": "b/1", "need": {"type": "verify",
+            "domain": "a.example", "url": "https://a.example/check"}, "opened": 5});
+        let session = serde_json::json!({"domain": "a.example", "userAgent": "UA",
+            "cookies": [], "stored": 7});
+        let fake = FakeTransport::new(move |request| {
+            Ok(FakeTransport::json(
+                match (request.method, request.path.as_str()) {
+                    (Method::Get, "/blockers") => serde_json::json!([blocker]),
+                    (Method::Delete, "/blockers/b%2F1") => blocker.clone(),
+                    (Method::Get, "/sessions") => serde_json::json!([session]),
+                    (Method::Put, "/sessions") | (Method::Delete, "/sessions/a.example") => {
+                        session.clone()
+                    }
+                    other => panic!("unexpected {other:?}"),
+                },
+            ))
+        });
+        let client = crate::RedseatClient::new(ClientOptions::new(fake.clone()));
+        client.set_token(ServerToken {
+            token: "t".into(),
+            expires: i64::MAX,
+        });
+        let server = ServerApi::new(client);
+        let blockers = server.get_blockers().await.unwrap();
+        assert!(
+            matches!(&blockers[0].need, BlockerNeed::Verify { domain, .. } if domain == "a.example")
+        );
+        assert_eq!(server.dismiss_blocker("b/1").await.unwrap().id, "b/1");
+        assert_eq!(server.get_site_sessions().await.unwrap()[0].stored, 7);
+        let sent = SiteSession {
+            domain: "a.example".into(),
+            user_agent: "UA".into(),
+            ..Default::default()
+        };
+        assert_eq!(server.set_site_session(&sent).await.unwrap().stored, 7);
+        assert_eq!(
+            server
+                .remove_site_session("a.example")
+                .await
+                .unwrap()
+                .domain,
+            "a.example"
+        );
+
+        let requests = fake.requests();
+        let calls: Vec<_> = (requests.iter())
+            .map(|r| (r.method, r.path.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                (Method::Get, "/blockers"),
+                (Method::Delete, "/blockers/b%2F1"),
+                (Method::Get, "/sessions"),
+                (Method::Put, "/sessions"),
+                (Method::Delete, "/sessions/a.example"),
+            ]
+        );
+        assert_eq!(
+            requests[3].body,
+            Some(Body::Json(serde_json::json!({
+                "domain": "a.example", "userAgent": "UA", "cookies": [], "stored": 0
+            })))
+        );
+        assert!(
+            requests
+                .iter()
+                .enumerate()
+                .all(|(i, r)| i == 3 || r.body.is_none())
+        );
     }
 
     #[tokio::test]

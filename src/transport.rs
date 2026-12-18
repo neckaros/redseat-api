@@ -126,6 +126,10 @@ impl Request {
         Self::new(Method::Post, path)
     }
 
+    pub fn put(path: impl Into<String>) -> Self {
+        Self::new(Method::Put, path)
+    }
+
     pub fn patch(path: impl Into<String>) -> Self {
         Self::new(Method::Patch, path)
     }

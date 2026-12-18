@@ -590,6 +590,17 @@ pub struct SourcesView {
 }
 
 impl SourcesView {
+    /// For an app without a browser: each choice's Verify shown, not usable
+    /// ([`SourceChoice::without_browser`](readiness::SourceChoice::without_browser)).
+    pub fn without_browser(mut self) -> Self {
+        for result in (self.groups.iter_mut()).flat_map(|g| g.results.iter_mut()) {
+            if let SourceAction::Choice(choice) = &mut result.action {
+                *choice = choice.clone().without_browser();
+            }
+        }
+        self
+    }
+
     /// A result by key.
     pub fn result(&self, key: &str) -> Option<&SourceResult> {
         (self.groups.iter())

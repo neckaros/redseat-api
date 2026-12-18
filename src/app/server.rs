@@ -803,8 +803,10 @@ impl ServerCopy {
                 }
                 match result {
                     Ok(api) => {
-                        copy.shared.mirror.connect(api.clone());
-                        *lock(&copy.shared.api) = Some((attempt, api));
+                        // Set first: the mirror's Connected event can come at once, and
+                        // what hears it reads `api()`.
+                        *lock(&copy.shared.api) = Some((attempt, api.clone()));
+                        copy.shared.mirror.connect(api);
                         *link = Link::Connected;
                         true
                     }
@@ -952,8 +954,9 @@ impl ServerCopy {
         }
         let install = |api: ServerApi| {
             let attempt = self.shared.attempt.fetch_add(1, Ordering::SeqCst) + 1;
-            self.shared.mirror.connect(api.clone());
-            *lock(&self.shared.api) = Some((attempt, api));
+            // Set first, as in `start_connect`.
+            *lock(&self.shared.api) = Some((attempt, api.clone()));
+            self.shared.mirror.connect(api);
             attempt
         };
         match (&*link, result) {
@@ -1741,7 +1744,8 @@ async fn follow(
             }
             Ok(MirrorEvent::Libraries | MirrorEvent::Connection(_)) => server = true,
             // Not the copy's: `convert::Conversions`, `uploads::Uploads`, a
-            // library's settings, the backups' and `readiness::ReadyCheck` follow them.
+            // library's settings, the backups', `readiness::ReadyCheck` and
+            // `blockers::Blockers` follow them.
             Ok(
                 MirrorEvent::Convert(_)
                 | MirrorEvent::Upload(_)
@@ -1751,7 +1755,8 @@ async fn follow(
                 | MirrorEvent::PersonQueue(_)
                 | MirrorEvent::Backup(_)
                 | MirrorEvent::BackupFile(_)
-                | MirrorEvent::RequestProcessing(_),
+                | MirrorEvent::RequestProcessing(_)
+                | MirrorEvent::Blockers(_),
             ) => continue,
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 lock(&names).forget(None);
