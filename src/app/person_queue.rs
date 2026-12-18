@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::app::ServerCopy;
-use crate::app::sources::{Previews, SourcePreview, SourceTarget};
+use crate::app::sources::{Previews, SourcePreview, SourceTarget, source_label, web_link};
 use crate::error::{Error, Result};
 use crate::library::LibraryApi;
 use crate::mirror::runtime::{Task, spawn};
@@ -343,6 +343,27 @@ fn groups(items: &[PersonQueued]) -> Vec<PersonQueueGroup> {
     groups
 }
 
+/// The page of a queued post on its site, to open in a browser ([`web_link`]); none
+/// for a book or a title.
+pub fn queued_link(item: &PersonQueued) -> Option<String> {
+    match &item.content {
+        PersonQueuedContent::Requests { requests } => requests.first().and_then(web_link),
+        PersonQueuedContent::Metadata { .. } => None,
+    }
+}
+
+/// The source that found a queued post, named as on the person's page
+/// ([`source_label`]); none for a book or a title, or when its plugin isn't named.
+pub fn queued_source(item: &PersonQueued) -> Option<String> {
+    match &item.content {
+        PersonQueuedContent::Requests { requests } => (requests.iter())
+            .find_map(|request| request.plugin_name.as_deref())
+            .map(source_label)
+            .filter(|name| !name.is_empty()),
+        PersonQueuedContent::Metadata { .. } => None,
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -360,6 +381,38 @@ mod tests {
             date,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_queued_post_tells_its_source_and_its_page() {
+        use rs_plugin_common_interfaces::request::RsRequest;
+        let post = PersonQueued {
+            content: PersonQueuedContent::Requests {
+                requests: vec![RsRequest {
+                    url: "https://cdn.site.example/a.jpg".into(),
+                    origin_url: Some("https://site.example/alice/post/1".into()),
+                    plugin_name: Some("Site (gallery-dl)".into()),
+                    ..Default::default()
+                }],
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            queued_link(&post).as_deref(),
+            Some("https://site.example/alice/post/1")
+        );
+        assert_eq!(queued_source(&post).as_deref(), Some("Site (gallery-dl)"));
+        // A request without a web page or a plugin's name: neither.
+        let bare = PersonQueued {
+            content: PersonQueuedContent::Requests {
+                requests: vec![RsRequest {
+                    url: "magnet:?xt=urn:btih:0".into(),
+                    ..Default::default()
+                }],
+            },
+            ..Default::default()
+        };
+        assert_eq!((queued_link(&bare), queued_source(&bare)), (None, None));
     }
 
     #[test]

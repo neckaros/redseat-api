@@ -9,6 +9,7 @@ use super::{
     AudioChoice, AudioTier, Found, PreviewKind, QualityOrder, SourceAction, SourcesView,
     VideoChoice, VideoTier, apply as apply_found, audio_tiers, best_file, display_name,
     file_episode, pack_for, player_opens, preview_kind, sort_files, source_label, video_tier,
+    web_link,
 };
 use crate::app::sources::SourceTarget;
 
@@ -398,6 +399,22 @@ fn reads_an_older_servers_results_and_packs() {
 #[test]
 fn names_a_source_and_its_result() {
     assert_eq!(source_label("jackett_lookup"), "Jackett Lookup");
+    assert_eq!(source_label("Twitter (gallery-dl)"), "Twitter (gallery-dl)");
+    // A post's page, not its file; a magnet is no page.
+    let post = RsRequest {
+        url: "https://cdn.site.example/a.jpg".into(),
+        origin_url: Some("https://site.example/post/1".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        web_link(&post).as_deref(),
+        Some("https://site.example/post/1")
+    );
+    let magnet = RsRequest {
+        url: "magnet:?xt=urn:btih:0".into(),
+        ..Default::default()
+    };
+    assert_eq!(web_link(&magnet), None);
     assert_eq!(display_name(&request("a.mkv")), "a.mkv");
     let from_files = RsRequest {
         url: "https://x.test/".into(),
