@@ -2,6 +2,7 @@ use serde_json::json;
 
 use super::*;
 use crate::types::blocker::BlockerWithAction;
+use rs_plugin_common_interfaces::PluginSignIn;
 
 fn verify(id: &str, opened: i64, domain: &str) -> Blocker {
     Blocker {
@@ -208,7 +209,7 @@ fn a_row_says_how_to_solve_it() {
     // Domains only for check sessions (`None`): still its credential.
     let checks_only = PluginSite {
         domains: vec!["a.example".into()],
-        sign_in: SiteSignIn::None,
+        sign_in: PluginSignIn::None,
     };
     assert!(matches!(
         BlockerRow::new(&blocker, &plugins, &checks_only).solve,
@@ -223,7 +224,7 @@ fn a_row_says_how_to_solve_it() {
             "b.example".into(),
             "bad".into(),
         ],
-        sign_in: SiteSignIn::Required,
+        sign_in: PluginSignIn::Required,
     };
     assert_eq!(site.sign_in_button(), SignInButton::Shown);
     let Solve::SignInOnSite(flow) = BlockerRow::new(&blocker, &plugins, &site).solve else {
@@ -233,7 +234,7 @@ fn a_row_says_how_to_solve_it() {
     assert_eq!(flow.domains, ["a.example", "b.example"]);
     assert_eq!(flow.title(), "Sign in for Some plugin");
     let optional = PluginSite {
-        sign_in: SiteSignIn::Optional,
+        sign_in: PluginSignIn::Optional,
         ..site.clone()
     };
     assert_eq!(optional.sign_in_button(), SignInButton::Offered);
@@ -245,6 +246,23 @@ fn a_row_says_how_to_solve_it() {
         .sign_in_button(),
         SignInButton::Hidden
     );
+
+    // As a server reports its plugins: their domains and how much they sign in.
+    let read: Plugin = serde_json::from_value(json!({
+        "id": "p3", "name": "Site plugin", "description": "", "path": "p3.wasm",
+        "repo": null, "repov": null, "capabilities": [], "settings": {}, "libraries": [],
+        "installed": true, "publisher": null, "version": 1,
+        "domains": ["a.example"], "signIn": "optional"
+    }))
+    .unwrap();
+    assert_eq!(
+        PluginSite::of(&read),
+        PluginSite {
+            domains: vec!["a.example".into()],
+            sign_in: PluginSignIn::Optional
+        }
+    );
+    assert_eq!(PluginSite::of(&plugins[0]), PluginSite::default());
 
     // The list's rows, the site given by plugin id.
     let list = BlockerList::new(vec![check, blocker]);
@@ -338,7 +356,7 @@ mod live {
 
     use serde_json::{Value, json};
 
-    use super::{Blockers, Solve};
+    use super::{Blockers, PluginSite, SignInButton, Solve};
     use crate::Error;
     use crate::app::ServerCopy;
     use crate::mirror::MirrorOptions;
@@ -373,7 +391,8 @@ mod live {
                 (Method::Get, "/plugins") => ok(json!([{
                     "id": "p1", "name": "Some plugin", "description": "", "path": "p1.wasm",
                     "repo": null, "repov": null, "capabilities": [], "settings": {},
-                    "libraries": [], "installed": true, "publisher": null, "version": 1}])),
+                    "libraries": [], "installed": true, "publisher": null, "version": 1,
+                    "domains": ["a.example"], "signIn": "required"}])),
                 (Method::Delete, "/blockers/b2") => ok(blocker("b2", 5)),
                 (Method::Put, "/sessions") => match &request.body {
                     Some(Body::Json(sent)) => ok(sent.clone()),
@@ -390,7 +409,16 @@ mod live {
         let rows = blockers.rows();
         assert_eq!(rows[0].title, "Sign in for Some plugin");
         assert_eq!(rows[0].waiting.as_deref(), Some("1 download waits"));
-        assert!(matches!(rows[0].solve, Solve::Credential { .. }));
+        // The plugin signs in on its site, as the server reports it: no `rows_with`.
+        let Solve::SignInOnSite(flow) = &rows[0].solve else {
+            panic!("on its site: {:?}", rows[0].solve);
+        };
+        assert_eq!(flow.url, "https://a.example/");
+        assert_eq!(flow.domains, ["a.example"]);
+        assert_eq!(
+            PluginSite::of(&blockers.plugins()[0]).sign_in_button(),
+            SignInButton::Shown
+        );
         assert!(!blockers.hidden());
 
         fake.send_event(

@@ -13,7 +13,8 @@
 //!   browser's cookies and user agent, stored with
 //!   [`crate::ServerApi::set_site_session`]: the server closes the blocker, and its
 //!   `deleted` event follows. A sign-in is done on the plugin's site the same way when
-//!   the plugin signs in there ([`PluginSite`], [`SiteSignIn`]), else with the
+//!   the plugin signs in there ([`PluginSite`], the plugin's `domains` and
+//!   `sign_in`), else with the
 //!   plugin's credential (the Plugins and Sites pages, `update_credential`).
 //! - [`Blockers`] (with `mirror`): a server's list followed live through its copy,
 //!   with its plugins for their names, dismissing one, storing a session.
@@ -28,6 +29,7 @@ use crate::types::blocker::{
 };
 use crate::types::plugin::Plugin;
 use crate::{Error, ErrorKind};
+use rs_plugin_common_interfaces::PluginSignIn;
 use rs_plugin_common_interfaces::request::RsCookie;
 
 #[cfg(test)]
@@ -266,21 +268,6 @@ pub fn failure(action: &str, error: &Error) -> String {
 
 // --- A plugin's sign-in on its site
 
-/// How much a plugin's site wants the user signed in through a session of its domains
-/// (shared crate 0.71.0's `PluginSignIn`, `Plugin::sign_in`, declared here until this
-/// crate takes it).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum SiteSignIn {
-    /// The plugin never signs in on its site: its domains, if any, only take the
-    /// sessions of anti-bot checks.
-    #[default]
-    None,
-    /// It reads more when signed in.
-    Optional,
-    /// It reads nothing without.
-    Required,
-}
-
 /// How a plugin's page shows Sign in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignInButton {
@@ -292,23 +279,26 @@ pub enum SignInButton {
     Shown,
 }
 
-/// What a plugin's sign-in on its own site takes: the sites it reads (shared crate
-/// 0.71.0's `Plugin::domains`), where a session stored for one signs it in, and how
-/// much it wants it ([`SiteSignIn`]). The default (no domains, `None`) signs in with a
-/// credential only, as before.
+/// What a plugin's sign-in on its own site takes: the sites it reads
+/// (`Plugin::domains`), where a session stored for one signs it in, and how much it
+/// wants it (`Plugin::sign_in`, a [`PluginSignIn`]: `None` when its domains only take
+/// the sessions of anti-bot checks). The default (no domains, `None`) signs in with a
+/// credential only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PluginSite {
     /// Each a domain covering its subdomains (`a.example`).
     pub domains: Vec<String>,
-    pub sign_in: SiteSignIn,
+    pub sign_in: PluginSignIn,
 }
 
 impl PluginSite {
-    /// The plugin's, as the server reports it. With shared crate 0.70.0 a plugin
-    /// carries neither: the default. With 0.71.0, `plugin.domains` and
-    /// `plugin.sign_in`.
-    pub fn of(_plugin: &Plugin) -> PluginSite {
-        PluginSite::default()
+    /// The plugin's, as the server reports it (`get_plugins`): its `domains` and
+    /// `sign_in`. A server older than them reports neither: the default.
+    pub fn of(plugin: &Plugin) -> PluginSite {
+        PluginSite {
+            domains: plugin.domains.clone(),
+            sign_in: plugin.sign_in,
+        }
     }
 
     /// The domains a session can be stored for ([`normalize_domain`]), each once.
@@ -325,7 +315,7 @@ impl PluginSite {
     /// Whether it signs in on its site: domains to store a session for, and a site
     /// that takes a sign-in.
     pub fn signs_in_on_site(&self) -> bool {
-        self.sign_in != SiteSignIn::None && !self.session_domains().is_empty()
+        self.sign_in != PluginSignIn::None && !self.session_domains().is_empty()
     }
 
     /// How its page shows Sign in on its site: by default when required, as an option
@@ -335,9 +325,9 @@ impl PluginSite {
             return SignInButton::Hidden;
         }
         match self.sign_in {
-            SiteSignIn::Required => SignInButton::Shown,
-            SiteSignIn::Optional => SignInButton::Offered,
-            SiteSignIn::None => SignInButton::Hidden,
+            PluginSignIn::Required => SignInButton::Shown,
+            PluginSignIn::Optional => SignInButton::Offered,
+            PluginSignIn::None => SignInButton::Hidden,
         }
     }
 
