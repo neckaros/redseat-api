@@ -409,6 +409,8 @@ pub struct SourceResult {
     pub title: Option<String>,
     /// Its caption, as its source gave it.
     pub description: Option<String>,
+    /// Its page on its site (a post's), to open in a browser: [`web_link`].
+    pub link: Option<String>,
     /// It has a small picture: [`Sources::thumb`].
     pub thumb: bool,
     pub action: SourceAction,
@@ -1874,9 +1876,10 @@ fn summary(view: &SourcesView) -> String {
     }
 }
 
-/// "jackett_lookup" → "Jackett Lookup".
+/// "jackett_lookup" → "Jackett Lookup"; a word with a hyphen is kept ("Twitter
+/// (gallery-dl)").
 pub fn source_label(name: &str) -> String {
-    name.split(['_', '-', ' '])
+    name.split(['_', ' '])
         .filter(|word| !word.is_empty())
         .map(|word| {
             let mut chars = word.chars();
@@ -1887,6 +1890,18 @@ pub fn source_label(name: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The page of a request on its site, to open in a browser: its `origin_url` (a post's
+/// page, when its URL is a file), else its URL; none when neither is a web address (a
+/// magnet).
+pub fn web_link(request: &RsRequest) -> Option<String> {
+    [request.origin_url.as_deref(), Some(request.url.as_str())]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|url| url.starts_with("https://") || url.starts_with("http://"))
+        .map(str::to_owned)
 }
 
 /// A download found as a result, and its previews with what they load; `None` for a
@@ -1990,6 +2005,7 @@ fn source_result(download: &RsGroupDownload) -> Option<(SourceResult, Vec<Previe
         date: request.created.map(text::day),
         title: (request.title.clone()).filter(|t| !t.trim().is_empty()),
         description: (request.description.clone()).filter(|d| !d.trim().is_empty()),
+        link: web_link(request),
         thumb: request.thumbnail.is_some(),
         action: match download.in_library {
             true => SourceAction::Added,
