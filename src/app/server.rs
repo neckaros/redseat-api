@@ -1741,7 +1741,8 @@ async fn follow(
             }
             Ok(MirrorEvent::Libraries | MirrorEvent::Connection(_)) => server = true,
             // Not the copy's: `convert::Conversions`, `uploads::Uploads`, a
-            // library's settings, the backups' and `readiness::ReadyCheck` follow them.
+            // library's settings, the backups', `readiness::ReadyCheck` and
+            // `blockers::Blockers` follow them.
             Ok(
                 MirrorEvent::Convert(_)
                 | MirrorEvent::Upload(_)
@@ -1751,7 +1752,8 @@ async fn follow(
                 | MirrorEvent::PersonQueue(_)
                 | MirrorEvent::Backup(_)
                 | MirrorEvent::BackupFile(_)
-                | MirrorEvent::RequestProcessing(_),
+                | MirrorEvent::RequestProcessing(_)
+                | MirrorEvent::Blockers(_),
             ) => continue,
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 lock(&names).forget(None);

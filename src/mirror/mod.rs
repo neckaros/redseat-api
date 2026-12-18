@@ -87,6 +87,7 @@ use crate::library::{LibraryApi, MediaItem, MediaPage, check_passphrase, decrypt
 use crate::server::ServerApi;
 use crate::types::ItemWithRelations;
 use crate::types::backup::{BackupFileProgress, BackupMessage};
+use crate::types::blocker::BlockersMessage;
 use crate::types::book::Book;
 use crate::types::channel::Channel;
 use crate::types::embedding::EmbeddingProgressMessage;
@@ -324,6 +325,11 @@ pub enum MirrorEvent {
     /// event: added, updated, deleted once done): the copy keeps nothing of it. See
     /// [`app::readiness`](crate::app::readiness) (feature `app`).
     RequestProcessing(RequestProcessingMessage),
+    /// Something only a person can do (an anti-bot check, a sign-in) was met, its
+    /// waiting work changed, or it was solved or dismissed (the server's `blockers`
+    /// event, to its admins): the copy keeps nothing of it. See
+    /// [`app::blockers`](crate::app::blockers) (feature `app`).
+    Blockers(BlockersMessage),
 }
 
 /// The state of a mirror, at once.
@@ -1952,6 +1958,9 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
                                 }
                                 Ok(ServerEvent::RequestProcessing(message)) => {
                                     inner.emit(MirrorEvent::RequestProcessing(message));
+                                }
+                                Ok(ServerEvent::Blockers(message)) => {
+                                    inner.emit(MirrorEvent::Blockers(message));
                                 }
                                 Ok(event) => {
                                     let _ = inner.apply_event(event).await;

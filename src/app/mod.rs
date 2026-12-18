@@ -28,6 +28,9 @@
 //! - [`plugins`]: a server's plugins in its settings: their cards, the changes their
 //!   buttons make, their parameters, adding one from its repository, and a library's
 //!   plugins to sign in again.
+//! - [`blockers`]: what the server needs a person for (an anti-bot check, a sign-in)
+//!   and the work waiting on it: the list kept current, its wording and badge, and
+//!   what solving each takes (a site's session from a browser, or a credential).
 //! - [`sites`]: a server's gallery-dl sites in its settings: the list and its search,
 //!   adding one, and signing in to one in a browser (its cookies as a credential).
 //! - [`text`]: what the screens say: durations, sizes, times ago, the sync's
@@ -72,6 +75,7 @@
 
 pub mod account;
 pub mod backups;
+pub mod blockers;
 #[cfg(feature = "mirror")]
 pub mod books;
 #[cfg(feature = "mirror")]

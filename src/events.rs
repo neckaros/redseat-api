@@ -8,6 +8,7 @@ use crate::error::{Error, Result};
 use crate::transport::RawEvent;
 use crate::types::{
     backup::{BackupFileProgress, BackupMessage},
+    blocker::BlockersMessage,
     book::BooksMessage,
     channel::ChannelMessage,
     embedding::EmbeddingProgressMessage,
@@ -79,6 +80,10 @@ pub enum ServerEvent {
     /// `person_queue`: the people import queue changed: items queued, being imported
     /// or failing to (`Updated`), imported or dismissed (`Deleted`).
     PersonQueue(PersonQueueMessage),
+    /// `blockers`: something only a person can do (an anti-bot check, a sign-in) met
+    /// by the server's work: opened (`Added`), its waiting work changed (`Updated`),
+    /// solved or dismissed (`Deleted`). To the server's admins only.
+    Blockers(BlockersMessage),
     /// Any other event, with its payload unwrapped but not typed: events newer than
     /// this crate.
     Other { name: String, data: Value },
@@ -110,6 +115,7 @@ pub mod names {
     pub const EMBEDDING_PROGRESS: &str = "embedding_progress";
     pub const PERSON_FOLLOWS: &str = "person_follows";
     pub const PERSON_QUEUE: &str = "person_queue";
+    pub const BLOCKERS: &str = "blockers";
 }
 
 impl ServerEvent {
@@ -140,6 +146,7 @@ impl ServerEvent {
             ServerEvent::EmbeddingProgress(_) => EMBEDDING_PROGRESS,
             ServerEvent::PersonFollows(_) => PERSON_FOLLOWS,
             ServerEvent::PersonQueue(_) => PERSON_QUEUE,
+            ServerEvent::Blockers(_) => BLOCKERS,
             ServerEvent::Other { name, .. } => name,
         }
     }
@@ -206,6 +213,7 @@ impl ServerEvent {
             EMBEDDING_PROGRESS => ServerEvent::EmbeddingProgress(typed(&raw.event, data)?),
             PERSON_FOLLOWS => ServerEvent::PersonFollows(typed(&raw.event, data)?),
             PERSON_QUEUE => ServerEvent::PersonQueue(typed(&raw.event, data)?),
+            BLOCKERS => ServerEvent::Blockers(typed(&raw.event, data)?),
             _ => ServerEvent::Other {
                 name: raw.event.clone(),
                 data,
@@ -242,6 +250,7 @@ fn wrapper_key(event: &str) -> Option<&'static str> {
         EMBEDDING_PROGRESS => "embeddingProgress",
         PERSON_FOLLOWS => "personFollows",
         PERSON_QUEUE => "personQueue",
+        BLOCKERS => "blockers",
         _ => return None,
     })
 }
@@ -391,6 +400,44 @@ mod tests {
         assert!(matches!(event, ServerEvent::PersonQueue(ref m) if m.items[0].item.id == "q1"));
         assert_eq!(event.name(), "person_queue");
         assert_eq!(event.library_id(), Some("lib1"));
+    }
+
+    #[test]
+    fn reads_blockers_events() {
+        let event = ServerEvent::from_raw(&raw(
+            "blockers",
+            serde_json::json!({"blockers": {"blockers": [
+                {"action": "added", "blocker": {
+                    "id": "b1",
+                    "need": {"type": "verify", "domain": "a.example", "url": "https://www.a.example/check"},
+                    "opened": 1765086400000_i64,
+                    "waiting": [{"kind": "queueImport", "library": "lib1", "name": "A post"}]}},
+                {"action": "deleted", "blocker": {
+                    "id": "b2", "need": {"type": "signIn", "plugin": "p1"}, "opened": 5}}
+            ]}}),
+        ))
+        .unwrap()
+        .unwrap();
+        let ServerEvent::Blockers(message) = &event else {
+            panic!("not a blockers event: {event:?}");
+        };
+        use crate::types::blocker::{BlockedWorkKind, BlockerNeed};
+        assert_eq!(message.blockers[0].action, ElementAction::Added);
+        assert_eq!(
+            message.blockers[0].blocker.need,
+            BlockerNeed::Verify {
+                domain: "a.example".into(),
+                url: "https://www.a.example/check".into()
+            }
+        );
+        assert_eq!(
+            message.blockers[0].blocker.waiting[0].kind,
+            BlockedWorkKind::QueueImport
+        );
+        assert_eq!(message.blockers[1].action, ElementAction::Deleted);
+        assert!(message.blockers[1].blocker.waiting.is_empty());
+        assert_eq!(event.name(), "blockers");
+        assert_eq!(event.library_id(), None);
     }
 
     #[test]

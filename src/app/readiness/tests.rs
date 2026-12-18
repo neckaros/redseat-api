@@ -2,7 +2,7 @@ use rs_plugin_common_interfaces::request::{
     RsProcessingStatus, RsRequest, RsRequestStatus, RsRequireUser, RsUserAction,
 };
 
-use super::{ChoiceAction, PlayReadiness, PrepareProgress, choice, waits};
+use super::{CHECK_UNUSABLE, ChoiceAction, PlayReadiness, PrepareProgress, choice, waits};
 use crate::types::request_processing::{MediaReadiness, RsRequestProcessing};
 
 fn waiting(status: RsRequestStatus, require_user: Option<RsRequireUser>) -> RsRequest {
@@ -51,7 +51,7 @@ fn a_source_a_service_must_fetch_offers_prepare() {
 }
 
 #[test]
-fn a_person_must_act_open_in_browser_or_verify_not_available_yet() {
+fn a_person_must_act_open_in_browser_or_verify() {
     let url = "https://site.example/file/1".to_owned();
     let browser = waiting(
         RsRequestStatus::RequireUser,
@@ -77,10 +77,45 @@ fn a_person_must_act_open_in_browser_or_verify_not_available_yet() {
     );
     let shown = choice(&verify, true).unwrap();
     let first = &shown.options[0];
-    assert_eq!(first.action, ChoiceAction::Verify { url });
-    assert!(!first.available);
-    assert_eq!(first.note.as_deref(), Some("Not available yet"));
+    // Usable: the check's page, and the domain the server stores its session under.
+    assert_eq!(
+        first.action,
+        ChoiceAction::Verify {
+            url: url.clone(),
+            domain: "site.example".into()
+        }
+    );
+    assert!(first.available);
+    assert_eq!(first.note, None);
     assert_eq!(shown.options.len(), 3);
+    // The server's domain: lower case, without `www.` nor a trailing dot.
+    let www = waiting(
+        RsRequestStatus::RequireUser,
+        Some(RsRequireUser {
+            action: RsUserAction::Verify,
+            url: "https://WWW.Site.Example./check?x=1".into(),
+        }),
+    );
+    let www = choice(&www, false).unwrap();
+    assert!(matches!(&www.options[0].action,
+        ChoiceAction::Verify { domain, .. } if domain == "site.example"));
+    // An address no session can be stored for: shown, not usable.
+    for unusable in [
+        "https://192.168.1.2/check",
+        "ftp://site.example/",
+        "https://localhost/",
+    ] {
+        let request = waiting(
+            RsRequestStatus::RequireUser,
+            Some(RsRequireUser {
+                action: RsUserAction::Verify,
+                url: unusable.into(),
+            }),
+        );
+        let first = choice(&request, false).unwrap().options.remove(0);
+        assert!(!first.available, "{unusable}");
+        assert_eq!(first.note.as_deref(), Some(CHECK_UNUSABLE));
+    }
     // No action said: only another source, or Cancel.
     let unknown = waiting(RsRequestStatus::RequireUser, None);
     assert_eq!(
@@ -308,6 +343,86 @@ mod check {
             (fake.requests().iter()).all(|r| !r.path.starts_with("/libraries/photos/medias/m2")),
             "asked"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn verify_stores_the_browser_s_session_then_asks_again() {
+        use crate::app::blockers::SiteCheck;
+        use crate::app::sites::BrowserCookie;
+        use crate::transport::Method;
+
+        let dir = TempDir::new();
+        let mut virtual_library = sample_library("v");
+        virtual_library.info["source"] = json!("virtual");
+        let fake = FakeServer::new(vec![virtual_library]);
+        let readiness = Arc::new(Mutex::new(json!({"state": "requireUser", "request": {
+            "url": "https://www.a.example/v/1", "status": "requireUser",
+            "requireUser": {"action": "verify", "url": "https://www.a.example/check"}}})));
+        *fake.plugins.lock().unwrap() = Some(Arc::new({
+            let readiness = Arc::clone(&readiness);
+            move |request: &Request| match (request.method, request.path.as_str()) {
+                (Method::Get, "/libraries/v/medias/m1/readiness") => {
+                    ok(readiness.lock().unwrap().clone())
+                }
+                (Method::Put, "/sessions") => {
+                    // The server solves the check: the media reads now.
+                    *readiness.lock().unwrap() = json!({"state": "ready"});
+                    let Some(Body::Json(sent)) = &request.body else {
+                        return None;
+                    };
+                    let mut stored = sent.clone();
+                    stored["stored"] = json!(5);
+                    ok(stored)
+                }
+                _ => None,
+            }
+        }));
+        let copy = ServerCopy::open(MirrorOptions::new(dir.0.join("mirror.db")), |_: &_| {})
+            .await
+            .unwrap();
+        let server = Arc::clone(&fake);
+        copy.connect(async move { Ok::<_, Error>(server_api(server)) });
+        until("connected", async || {
+            copy.api().is_some() && copy.mirror().library("v").await.unwrap().is_some()
+        })
+        .await;
+
+        let check = ReadyCheck::new(copy.clone(), "v", "m1", false, || {});
+        let PlayReadiness::Choice(shown) = check.check().await else {
+            panic!("a choice: {:?}", check.view());
+        };
+        let ChoiceAction::Verify { url, domain } = shown.options[0].action.clone() else {
+            panic!("verify: {shown:?}");
+        };
+        assert!(shown.options[0].available);
+        assert_eq!(
+            (url.as_str(), domain.as_str()),
+            ("https://www.a.example/check", "a.example")
+        );
+
+        // The browser passed it: its cookies and user agent make the session.
+        let cookies = [BrowserCookie {
+            name: "check".into(),
+            value: "v".into(),
+            domain: ".a.example".into(),
+            path: "/".into(),
+            secure: true,
+            expires: None,
+        }];
+        let site = SiteCheck::of_url(&url).unwrap();
+        assert_eq!(site.domain, domain);
+        let session = site.session(&cookies, "Mozilla/5.0 Test").unwrap();
+        assert_eq!(check.store_session(&session).await, PlayReadiness::Ready);
+        let requests = fake.requests();
+        let put = (requests.iter())
+            .find(|r| r.method == Method::Put)
+            .expect("stored");
+        let Some(Body::Json(sent)) = &put.body else {
+            panic!("a JSON body");
+        };
+        assert_eq!(sent["domain"], "a.example");
+        assert_eq!(sent["userAgent"], "Mozilla/5.0 Test");
+        assert_eq!(sent["cookies"][0]["name"], "check");
     }
 
     #[tokio::test(flavor = "multi_thread")]

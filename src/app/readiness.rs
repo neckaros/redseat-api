@@ -3,9 +3,9 @@
 //! (`requireUser`: an anti-bot check, or only the user's own browser can get it).
 //!
 //! - [`choice`]: what the user can do about a request waiting for them, in the apps'
-//!   wording ([`SourceChoice`]): Prepare, Open in Browser, Verify (not available yet:
-//!   the server's sessions per site, redseat_rust #107, come later), Play Another
-//!   Source, Cancel. The sources screen shows it on a result
+//!   wording ([`SourceChoice`]): Prepare, Open in Browser, Verify (the check's page
+//!   and the domain to store the browser's session under, see
+//!   [`blockers`](crate::app::blockers)), Play Another Source, Cancel. The sources screen shows it on a result
 //!   ([`SourceAction::Choice`](crate::app::sources::SourceAction::Choice)), a media's
 //!   page before playing a virtual library's media ([`ReadyCheck`]).
 //! - [`ReadyCheck`] (with `mirror`): a media's readiness before it plays, asked of the
@@ -14,7 +14,11 @@
 //!   `request_processing` events until the media reads.
 //!
 //! The app draws the choice and does what only it can: open a URL in the browser,
-//! play another source (its Play Best of the title's sources), close the dialog.
+//! pass a check there and hand over its cookies and user agent
+//! ([`SiteCheck::session`](crate::app::blockers::SiteCheck::session), stored with
+//! `set_site_session`, then the request processed again: [`ReadyCheck::store_session`]
+//! does both for a media), play another source (its Play Best of the title's
+//! sources), close the dialog.
 //! Playing another source only plays: the media's stored link stays.
 
 use crate::types::request_processing::{MediaReadiness, RsRequestProcessing};
@@ -49,9 +53,10 @@ pub struct ChoiceOption {
     pub action: ChoiceAction,
     /// "Prepare", "Open in Browser", "Verify", "Play Another Source", "Cancel".
     pub label: String,
-    /// Shown but not usable yet (Verify): `note` says so.
+    /// Shown but not usable (a Verify whose site the server can't keep a session
+    /// for): `note` says why.
     pub available: bool,
-    /// "Not available yet".
+    /// [`CHECK_UNUSABLE`].
     pub note: Option<String>,
 }
 
@@ -67,10 +72,15 @@ pub enum ChoiceAction {
     OpenInBrowser {
         url: String,
     },
-    /// An anti-bot check on the site of `url`, solved through the server. Not
-    /// available yet (redseat_rust #107): shown, not usable.
+    /// An anti-bot check on the site of `url`, solved through the server: the app
+    /// opens `url` in a browser, the user passes the check, and the browser's session
+    /// is stored under `domain` (exactly as the server matches it;
+    /// [`SiteCheck`](crate::app::blockers::SiteCheck) makes it). Then the request is
+    /// processed again (the server answers it at once while the check waits). `domain`
+    /// is empty when the option isn't `available`.
     Verify {
         url: String,
+        domain: String,
     },
     /// Plays another of the title's sources: the app's Play Best. Only plays: a
     /// media's stored link stays.
@@ -83,7 +93,11 @@ pub const OPEN_IN_BROWSER: &str = "Open in Browser";
 pub const VERIFY: &str = "Verify";
 pub const PLAY_ANOTHER: &str = "Play Another Source";
 pub const CANCEL: &str = "Cancel";
+/// Formerly Verify's note, before the server kept sessions per site.
 pub const NOT_AVAILABLE_YET: &str = "Not available yet";
+/// Verify's note when the server can't keep a session for the check's site (its
+/// address isn't an http(s) URL of a domain).
+pub const CHECK_UNUSABLE: &str = "The check's address can't be used";
 
 /// Whether a request waits for the user's choice before it reads: `requireAdd` or
 /// `requireUser`.
@@ -135,12 +149,28 @@ pub fn choice(request: &RsRequest, play_another: bool) -> Option<SourceChoice> {
                 url,
             }) => (
                 "The site wants a check".to_owned(),
-                "The site asks for an anti-bot check before your server can read this source."
+                "The site asks for an anti-bot check before your server can read this source. \
+                 Pass it in the window Verify opens: your server keeps what the browser got."
                     .to_owned(),
-                Some(ChoiceOption {
-                    note: Some(NOT_AVAILABLE_YET.to_owned()),
-                    available: false,
-                    ..option(ChoiceAction::Verify { url: url.clone() }, VERIFY)
+                Some(match crate::app::blockers::check_domain(url) {
+                    Some(domain) => option(
+                        ChoiceAction::Verify {
+                            url: url.clone(),
+                            domain,
+                        },
+                        VERIFY,
+                    ),
+                    None => ChoiceOption {
+                        note: Some(CHECK_UNUSABLE.to_owned()),
+                        available: false,
+                        ..option(
+                            ChoiceAction::Verify {
+                                url: url.clone(),
+                                domain: String::new(),
+                            },
+                            VERIFY,
+                        )
+                    },
                 }),
             ),
             None => (
@@ -259,6 +289,7 @@ mod check {
     use crate::mirror::runtime::{Task, spawn};
     use crate::mirror::{ConnectionState, MirrorEvent};
     use crate::types::ElementAction;
+    use crate::types::blocker::SiteSession;
     use crate::types::request_processing::{MediaReadiness, RequestProcessingMessage};
 
     /// A media's readiness before it plays, kept up to date: ask it ([`Self::check`]),
@@ -377,6 +408,31 @@ mod check {
             }
             shared.tell();
             self.view()
+        }
+
+        /// Verify, once the user passed the check in a browser: stores the session made
+        /// of it ([`SiteCheck::session`](crate::app::blockers::SiteCheck::session),
+        /// the choice's `domain`), then asks again whether the media plays (the server
+        /// processes its request again). A failure to store it (not an admin, the server
+        /// refused the session) is [`PlayReadiness::Failed`]. The new view.
+        pub async fn store_session(&self, session: &SiteSession) -> PlayReadiness {
+            let shared = &self.shared;
+            let stored = async {
+                let api = shared.copy.api().ok_or_else(|| Error::Network {
+                    message: "Connect to the server to play this file.".to_owned(),
+                    path: None,
+                })?;
+                api.set_site_session(session).await
+            }
+            .await;
+            match stored {
+                Ok(_) => shared.check().await,
+                Err(error) => {
+                    let failure = crate::app::blockers::failure("save the check", &error);
+                    shared.set(PlayReadiness::Failed(failure));
+                    self.view()
+                }
+            }
         }
 
         /// Stops following the server's events (a foreign app cannot count on a drop).
