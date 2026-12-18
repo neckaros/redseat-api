@@ -257,7 +257,11 @@ fn wrapper_key(event: &str) -> Option<&'static str> {
 
 fn unwrap_payload(event: &str, data: Value) -> Value {
     match (wrapper_key(event), data) {
-        (Some(key), Value::Object(mut map)) if map.len() == 1 && map.contains_key(key) => {
+        // Only an object: `blockers` wraps `{"blockers": [...]}`, whose own field
+        // shares its name.
+        (Some(key), Value::Object(mut map))
+            if map.len() == 1 && map.get(key).is_some_and(Value::is_object) =>
+        {
             map.remove(key).unwrap_or(Value::Null)
         }
         (_, data) => data,
@@ -438,6 +442,16 @@ mod tests {
         assert!(message.blockers[1].blocker.waiting.is_empty());
         assert_eq!(event.name(), "blockers");
         assert_eq!(event.library_id(), None);
+
+        // Not wrapped: its own field isn't taken for the wrapper.
+        let bare = ServerEvent::from_raw(&raw(
+            "blockers",
+            serde_json::json!({"blockers": [{"action": "deleted", "blocker": {
+                "id": "b2", "need": {"type": "signIn", "plugin": "p1"}, "opened": 5}}]}),
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(matches!(&bare, ServerEvent::Blockers(m) if m.blockers.len() == 1));
     }
 
     #[test]

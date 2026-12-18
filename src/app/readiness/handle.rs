@@ -4,7 +4,8 @@
 //! and hears its changes through a [`ReadyListener`] it implements. As
 //! [`SourcesHandle`](crate::app::sources::SourcesHandle): async calls run on the
 //! copy's runtime, the listener is called one call at a time with the view then, and
-//! [`ReadyHandle::stop`] stops it at once.
+//! [`ReadyHandle::stop`] stops it at once. Its app has no browser to pass a check in:
+//! Verify shows, not usable ([`PlayReadiness::without_browser`]).
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -69,7 +70,7 @@ impl ReadyHandle {
                     let Some(check) = weak.upgrade() else {
                         return;
                     };
-                    let view = check.view();
+                    let view = check.view().without_browser();
                     drop(check);
                     let _ = listener.on_change(view).await;
                 }
@@ -103,7 +104,7 @@ impl ReadyHandle {
                 let _ = done.send(work.await);
             }),
         );
-        answer.await.unwrap_or_default()
+        answer.await.unwrap_or_default().without_browser()
     }
 }
 
@@ -111,7 +112,9 @@ impl ReadyHandle {
 impl ReadyHandle {
     /// Where the media stands, as last known ([`ReadyCheck::view`]).
     pub fn view(&self) -> PlayReadiness {
-        self.check().map(|check| check.view()).unwrap_or_default()
+        (self.check())
+            .map(|check| check.view().without_browser())
+            .unwrap_or_default()
     }
 
     /// Asks whether the media plays now ([`ReadyCheck::check`]): the new view.

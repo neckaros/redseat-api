@@ -803,8 +803,10 @@ impl ServerCopy {
                 }
                 match result {
                     Ok(api) => {
-                        copy.shared.mirror.connect(api.clone());
-                        *lock(&copy.shared.api) = Some((attempt, api));
+                        // Set first: the mirror's Connected event can come at once, and
+                        // what hears it reads `api()`.
+                        *lock(&copy.shared.api) = Some((attempt, api.clone()));
+                        copy.shared.mirror.connect(api);
                         *link = Link::Connected;
                         true
                     }
@@ -952,8 +954,9 @@ impl ServerCopy {
         }
         let install = |api: ServerApi| {
             let attempt = self.shared.attempt.fetch_add(1, Ordering::SeqCst) + 1;
-            self.shared.mirror.connect(api.clone());
-            *lock(&self.shared.api) = Some((attempt, api));
+            // Set first, as in `start_connect`.
+            *lock(&self.shared.api) = Some((attempt, api.clone()));
+            self.shared.mirror.connect(api);
             attempt
         };
         match (&*link, result) {

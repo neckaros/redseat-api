@@ -98,6 +98,23 @@ pub const NOT_AVAILABLE_YET: &str = "Not available yet";
 /// Verify's note when the server can't keep a session for the check's site (its
 /// address isn't an http(s) URL of a domain).
 pub const CHECK_UNUSABLE: &str = "The check's address can't be used";
+/// Verify's note in an app without a browser to pass the check in (the UniFFI
+/// handles: the TV app).
+pub const CHECK_ELSEWHERE: &str = "Pass the check in the desktop app";
+
+impl SourceChoice {
+    /// For an app without a browser: Verify shown but not usable, [`CHECK_ELSEWHERE`]
+    /// (unless it isn't already).
+    pub fn without_browser(mut self) -> Self {
+        for option in &mut self.options {
+            if matches!(option.action, ChoiceAction::Verify { .. }) && option.available {
+                option.available = false;
+                option.note = Some(CHECK_ELSEWHERE.to_owned());
+            }
+        }
+        self
+    }
+}
 
 /// Whether a request waits for the user's choice before it reads: `requireAdd` or
 /// `requireUser`.
@@ -249,6 +266,14 @@ pub enum PlayReadiness {
 }
 
 impl PlayReadiness {
+    /// For an app without a browser ([`SourceChoice::without_browser`]).
+    pub fn without_browser(self) -> Self {
+        match self {
+            PlayReadiness::Choice(choice) => PlayReadiness::Choice(choice.without_browser()),
+            other => other,
+        }
+    }
+
     /// The server's answer as the app shows it. `play_another` offers Play Another
     /// Source in a choice.
     pub fn of(readiness: &MediaReadiness, play_another: bool) -> Self {
@@ -428,7 +453,13 @@ mod check {
             match stored {
                 Ok(_) => shared.check().await,
                 Err(error) => {
-                    let failure = crate::app::blockers::failure("save the check", &error);
+                    let failure = crate::app::blockers::session_failure("save the check", &error);
+                    {
+                        // Over any check under way, as a newer answer.
+                        let mut state = lock(&shared.state);
+                        state.generation += 1;
+                        state.waiting = None;
+                    }
                     shared.set(PlayReadiness::Failed(failure));
                     self.view()
                 }

@@ -290,6 +290,12 @@ fn a_session_keeps_the_cookies_the_server_stores() {
             path: "relative".into(),
             ..cookie("path", "a.example")
         },
+        // Not ASCII: no header carries it.
+        cookie("café", "a.example"),
+        BrowserCookie {
+            value: "München".into(),
+            ..cookie("city", "a.example")
+        },
     ];
     let check = SiteCheck::of_url("https://www.a.example/check").unwrap();
     let session = check
@@ -322,6 +328,11 @@ fn a_session_keeps_the_cookies_the_server_stores() {
         Err(NO_SESSION_COOKIES)
     );
     assert_eq!(check.session(&cookies, "  "), Err(NO_USER_AGENT));
+    assert_eq!(check.session(&cookies, "Mozilla/5.0 é"), Err(NO_USER_AGENT));
+    assert_eq!(
+        check.session(&cookies, "Mozilla/5.0\tTest"),
+        Err(NO_USER_AGENT)
+    );
 
     // A sign-in on a site: a session per domain the browser has cookies of.
     let flow = SiteSignInFlow {
@@ -348,6 +359,16 @@ fn says_why_an_action_failed() {
         "Couldn’t save the check: only the server's admins can do this."
     );
     assert!(!hidden(&Error::from_status(500, None, b"{}")));
+    // A 404: a blocker closed already, a server without sessions.
+    let missing = Error::from_status(404, Some("/blockers/b1"), b"{}");
+    assert_eq!(
+        failure("dismiss it", &missing),
+        "Couldn’t dismiss it: it is done already."
+    );
+    assert_eq!(
+        session_failure("save the check", &missing),
+        format!("Couldn’t save the check: {NO_SESSIONS}")
+    );
 }
 
 #[cfg(feature = "sqlite")]
@@ -356,7 +377,7 @@ mod live {
 
     use serde_json::{Value, json};
 
-    use super::{Blockers, PluginSite, SignInButton, Solve};
+    use super::{Blockers, PluginSite, SignInButton, SiteCheck, Solve, cookie};
     use crate::Error;
     use crate::app::ServerCopy;
     use crate::mirror::MirrorOptions;
@@ -430,6 +451,14 @@ mod live {
         assert_eq!(blockers.blockers()[0].id, "b2");
         assert_eq!(blockers.badge().as_deref(), Some("2"));
 
+        // A session stored: as the server stored it.
+        let session = SiteCheck::of_url("https://a.example/")
+            .unwrap()
+            .session(&[cookie("c", ".a.example")], "UA")
+            .unwrap();
+        let stored = blockers.store_session(&session).await.unwrap();
+        assert_eq!(stored.domain, "a.example");
+
         // Dismissed: out at once.
         let closed = blockers.dismiss("b2").await.unwrap();
         assert_eq!(closed.id, "b2");
@@ -464,6 +493,57 @@ mod live {
         assert!(blockers.hidden());
         assert_eq!(blockers.count(), 0);
         assert_eq!(blockers.error(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn not_signed_in_isn_t_a_refusal() {
+        let dir = TempDir::new();
+        let fake = FakeServer::new(vec![sample_library("lib")]);
+        *fake.plugins.lock().unwrap() = Some(Arc::new(|request: &Request| {
+            (request.path == "/blockers")
+                .then(|| Err(Error::from_status(401, Some("/blockers"), b"{}")))
+        }));
+        let copy = connected(&fake, &dir).await;
+        let blockers = Blockers::open(copy, || {});
+        until("read", async || blockers.error().is_some()).await;
+        // Read again on reconnecting.
+        assert!(!blockers.hidden());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sign_in_of_a_plugin_installed_since_reads_the_plugins_again() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = TempDir::new();
+        let fake = FakeServer::new(vec![sample_library("lib")]);
+        let installed = Arc::new(AtomicBool::new(false));
+        let is_installed = Arc::clone(&installed);
+        *fake.plugins.lock().unwrap() = Some(Arc::new(move |request: &Request| {
+            match request.path.as_str() {
+                "/blockers" => ok(json!([])),
+                "/plugins" if is_installed.load(Ordering::SeqCst) => ok(json!([{
+                    "id": "p1", "name": "Some plugin", "description": "", "path": "p1.wasm",
+                    "repo": null, "repov": null, "capabilities": [], "settings": {},
+                    "libraries": [], "installed": true, "publisher": null, "version": 1,
+                    "domains": ["a.example"], "signIn": "required"}])),
+                "/plugins" => ok(json!([])),
+                _ => None,
+            }
+        }));
+        let copy = connected(&fake, &dir).await;
+        let blockers = Blockers::open(copy, || {});
+        until("connected", async || fake.has_event_stream()).await;
+        until("read", async || blockers.loaded()).await;
+
+        installed.store(true, Ordering::SeqCst);
+        fake.send_event(
+            "blockers",
+            "blockers",
+            json!({"blockers": [{"action": "added", "blocker": blocker("b1", 10)}]}),
+        );
+        until("its plugin read", async || blockers.plugins().len() == 1).await;
+        let rows = blockers.rows();
+        assert_eq!(rows[0].title, "Sign in for Some plugin");
+        assert!(matches!(rows[0].solve, Solve::SignInOnSite(_)));
     }
 
     #[tokio::test(flavor = "multi_thread")]

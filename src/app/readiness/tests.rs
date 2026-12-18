@@ -2,7 +2,9 @@ use rs_plugin_common_interfaces::request::{
     RsProcessingStatus, RsRequest, RsRequestStatus, RsRequireUser, RsUserAction,
 };
 
-use super::{CHECK_UNUSABLE, ChoiceAction, PlayReadiness, PrepareProgress, choice, waits};
+use super::{
+    CHECK_ELSEWHERE, CHECK_UNUSABLE, ChoiceAction, PlayReadiness, PrepareProgress, choice, waits,
+};
 use crate::types::request_processing::{MediaReadiness, RsRequestProcessing};
 
 fn waiting(status: RsRequestStatus, require_user: Option<RsRequireUser>) -> RsRequest {
@@ -115,7 +117,20 @@ fn a_person_must_act_open_in_browser_or_verify() {
         let first = choice(&request, false).unwrap().options.remove(0);
         assert!(!first.available, "{unusable}");
         assert_eq!(first.note.as_deref(), Some(CHECK_UNUSABLE));
+        // Its note stays in an app without a browser.
+        let first = choice(&request, false)
+            .unwrap()
+            .without_browser()
+            .options
+            .remove(0);
+        assert_eq!(first.note.as_deref(), Some(CHECK_UNUSABLE));
     }
+    // An app without a browser (the TV app's handle): shown, not usable.
+    let PlayReadiness::Choice(tv) = PlayReadiness::Choice(www.clone()).without_browser() else {
+        panic!("a choice");
+    };
+    assert!(!tv.options[0].available);
+    assert_eq!(tv.options[0].note.as_deref(), Some(CHECK_ELSEWHERE));
     // No action said: only another source, or Cancel.
     let unknown = waiting(RsRequestStatus::RequireUser, None);
     assert_eq!(

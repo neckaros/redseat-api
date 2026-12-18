@@ -252,19 +252,31 @@ pub fn hidden(error: &Error) -> bool {
     )
 }
 
-/// Why an action failed: "Couldn’t save the session: only the server's admins can do
-/// this."
+/// Why closing a blocker failed: "Couldn’t dismiss it: only the server's admins can
+/// do this." A 404 is a blocker closed already.
 pub fn failure(action: &str, error: &Error) -> String {
+    match error.kind() {
+        ErrorKind::NotFound => format!("Couldn’t {action}: it is done already."),
+        _ => session_failure(action, error),
+    }
+}
+
+/// Why storing a session failed: "Couldn’t save the check: only the server's admins
+/// can do this." A 404 is a server that keeps no sessions ([`NO_SESSIONS`]).
+pub fn session_failure(action: &str, error: &Error) -> String {
     let reason = match error.kind() {
         ErrorKind::Network | ErrorKind::Timeout => "the server can’t be reached.".to_owned(),
         ErrorKind::Forbidden | ErrorKind::Unauthorized => {
             "only the server's admins can do this.".to_owned()
         }
-        ErrorKind::NotFound => "it is done already.".to_owned(),
+        ErrorKind::NotFound => NO_SESSIONS.to_owned(),
         _ => error.to_string(),
     };
     format!("Couldn’t {action}: {reason}")
 }
+
+/// A server without sessions (older): update it.
+pub const NO_SESSIONS: &str = "the server can’t keep sessions; update it.";
 
 // --- A plugin's sign-in on its site
 
@@ -543,7 +555,9 @@ pub fn session(
     user_agent: &str,
 ) -> std::result::Result<SiteSession, &'static str> {
     let user_agent = session_user_agent(user_agent);
-    if user_agent.is_empty() || user_agent.chars().any(char::is_control) {
+    // A header value: visible ASCII and spaces only (the server refuses the session
+    // otherwise).
+    if user_agent.is_empty() || !user_agent.chars().all(|c| c == ' ' || c.is_ascii_graphic()) {
         return Err(NO_USER_AGENT);
     }
     let domain = normalize_domain(domain).ok_or(NO_SESSION_COOKIES)?;
@@ -565,11 +579,13 @@ pub fn session(
 /// would refuse it.
 fn session_cookie(cookie: &BrowserCookie, domain: &str) -> Option<RsCookie> {
     let name = cookie.name.trim();
-    let bad_name = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '=' | ';');
+    // What a `Cookie` header carries: visible ASCII (and spaces in a value), no `;`.
+    let bad_name = |c: char| !c.is_ascii_graphic() || matches!(c, '=' | ';');
     if name.is_empty() || name.chars().any(bad_name) {
         return None;
     }
-    if cookie.value.chars().any(|c| c.is_control() || c == ';') {
+    let bad_value = |c: char| !(c == ' ' || c.is_ascii_graphic()) || c == ';';
+    if cookie.value.chars().any(bad_value) {
         return None;
     }
     let cookie_domain = cookie.domain.trim().to_ascii_lowercase();
@@ -612,11 +628,11 @@ mod live {
 
     use super::{BlockerList, BlockerRow, BlockersMessage, PluginSite, badge, hidden};
     use crate::app::ServerCopy;
-    use crate::error::{Error, Result};
+    use crate::error::{Error, ErrorKind, Result};
     use crate::mirror::runtime::{Task, spawn};
     use crate::mirror::{ConnectionState, MirrorEvent};
     use crate::server::ServerApi;
-    use crate::types::blocker::{Blocker, SiteSession};
+    use crate::types::blocker::{Blocker, BlockerNeed, SiteSession};
     use crate::types::plugin::Plugin;
 
     /// A server's open blockers, followed live: read once the copy is connected, read
@@ -773,13 +789,18 @@ mod live {
                     };
                     match event {
                         Ok(MirrorEvent::Blockers(message)) => {
-                            let mut state = lock(&shared.state);
-                            if let Some(during) = state.during_read.as_mut() {
-                                during.push(message.clone());
-                            }
-                            state.list.apply(message);
-                            drop(state);
+                            let unknown = {
+                                let mut state = lock(&shared.state);
+                                if let Some(during) = state.during_read.as_mut() {
+                                    during.push(message.clone());
+                                }
+                                state.list.apply(message);
+                                state.unknown_plugin()
+                            };
                             shared.tell();
+                            if unknown {
+                                shared.read_plugins().await;
+                            }
                         }
                         Ok(MirrorEvent::Connection(ConnectionState::Connected))
                         | Err(RecvError::Lagged(_)) => {
@@ -841,7 +862,8 @@ mod live {
                         state.hidden = false;
                         state.error = None;
                     }
-                    Err(error) if hidden(&error) => {
+                    // Not signed in (401) is no refusal: read again on reconnecting.
+                    Err(error) if hidden(&error) && error.kind() != ErrorKind::Unauthorized => {
                         state.list = BlockerList::default();
                         state.hidden = true;
                         state.loaded = true;
@@ -853,6 +875,18 @@ mod live {
             self.tell();
         }
 
+        /// Reads the plugins again: a blocker names one not known yet (installed
+        /// since, or their read failed), whose name and sign-in they give.
+        async fn read_plugins(&self) {
+            let Ok(api) = self.api() else {
+                return;
+            };
+            if let Ok(plugins) = api.get_plugins().await {
+                lock(&self.state).plugins = plugins;
+                self.tell();
+            }
+        }
+
         /// Tells the listener on the copy's runtime, never inside the app's own call.
         fn tell(&self) {
             let listener = Arc::clone(&self.listener);
@@ -860,6 +894,18 @@ mod live {
                 self.copy.runtime().as_ref(),
                 Box::pin(async move { listener() }),
             );
+        }
+    }
+
+    impl State {
+        /// A sign-in blocker names a plugin the list doesn't know.
+        fn unknown_plugin(&self) -> bool {
+            (self.list.blockers().iter()).any(|blocker| match &blocker.need {
+                BlockerNeed::SignIn { plugin, .. } => {
+                    !self.plugins.iter().any(|known| &known.id == plugin)
+                }
+                _ => false,
+            })
         }
     }
 
