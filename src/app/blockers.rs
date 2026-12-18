@@ -474,15 +474,38 @@ pub enum Solve {
     /// ([`SiteSignInFlow::sessions`]).
     SignInOnSite(SiteSignInFlow),
     /// Change or give the plugin's credential: the Plugins page, or the Sites page for
-    /// a gallery-dl site ([`crate::app::sites::Sites::site_of_plugin`]).
-    /// `credential`, the refused one, when it has one.
+    /// a gallery-dl site (`site`, [`crate::app::sites::is_site`]; false when the plugin
+    /// isn't in the list). `credential`, the refused one, when it has one.
     Credential {
         plugin: String,
         credential: Option<String>,
+        site: bool,
     },
 }
 
+/// The button that closes a blocker without solving it.
+pub const DISMISS: &str = "Dismiss";
+/// What Dismiss does.
+pub const DISMISS_HELP: &str = "Close it without doing it: the work waiting on it fails";
+
+/// What the app says once a plugin is signed in on its site: "Signed in to Some
+/// plugin. Its waiting work runs again."
+pub fn signed_in_on_site(name: &str) -> String {
+    format!("Signed in to {name}. Its waiting work runs again.")
+}
+
 impl Solve {
+    /// Its button: "Verify…", "Sign in…" (both open a browser), "Open Sites" for a
+    /// gallery-dl site's credential, else "Open Plugins".
+    pub fn label(&self) -> &'static str {
+        match self {
+            Solve::Verify(_) => "Verify…",
+            Solve::SignInOnSite(_) => "Sign in…",
+            Solve::Credential { site: true, .. } => "Open Sites",
+            Solve::Credential { site: false, .. } => "Open Plugins",
+        }
+    }
+
     /// How to solve `blocker`; `site` is what its plugin's sign-in takes (ignored for a
     /// check).
     pub fn of(blocker: &Blocker, plugins: &[Plugin], site: &PluginSite) -> Solve {
@@ -495,6 +518,9 @@ impl Solve {
                 None => Solve::Credential {
                     plugin: plugin.clone(),
                     credential: credential.clone(),
+                    site: (plugins.iter())
+                        .find(|known| &known.id == plugin)
+                        .is_some_and(crate::app::sites::is_site),
                 },
             },
         }
