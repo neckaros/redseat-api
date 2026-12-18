@@ -1471,6 +1471,38 @@ impl ServerCopy {
         Ok(id)
     }
 
+    /// Creates a person on the server and returns their id: one made of a media's
+    /// account ([`super::details::OriginAccount::person`]), for which the server tags
+    /// the medias of their links' accounts. Online only, like [`Self::create_relation`].
+    /// In an encrypted library their names and their links' platform and id are
+    /// encrypted with the library's text key ([`Error::PassphraseRequired`] while
+    /// locked), as a person's update sends them. The copy gets the person from the
+    /// server's event, or the next sync.
+    pub async fn create_person(&self, library: &str, person: &PersonForAdd) -> Result<String> {
+        let mut person = person.clone();
+        person.name = person.name.trim().to_owned();
+        if person.name.is_empty() {
+            return Err(Error::transport("a person needs a name"));
+        }
+        let api = (self.shared.mirror.library_api(library)).ok_or_else(|| Error::Network {
+            message: "Connect to the server to create a person.".to_owned(),
+            path: None,
+        })?;
+        if api.is_encrypted() {
+            let key = (self.shared.mirror.text_key(library)).ok_or(Error::PassphraseRequired)?;
+            let encrypt = |text: &str| redseat_crypto::encrypt_text(&key, text);
+            person.name = encrypt(&person.name)?;
+            for alt in person.alt.iter_mut().flatten() {
+                *alt = encrypt(alt)?;
+            }
+            for link in person.socials.iter_mut().flatten() {
+                link.platform = encrypt(&link.platform)?;
+                link.id = encrypt(&link.id)?;
+            }
+        }
+        Ok(api.create_person(&person).await?.id)
+    }
+
     /// `value` with the names of an encrypted library decrypted, once its passphrase is
     /// set (see [`Reveal`]); as stored otherwise.
     pub(super) fn reveal<T: Reveal>(&self, library: &str, mut value: T) -> T {

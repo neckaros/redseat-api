@@ -10,23 +10,27 @@
 //! for a book's page), and the panel builds the others itself (`MediaRename`,
 //! `MediaDescription`, `MediaCreated`, `MediaLocation`, `MediaRating`...). Faces, the
 //! "AI tag", a refresh and image uploads are calls on the server
-//! ([`crate::LibraryApi`]).
+//! ([`crate::LibraryApi`]). The account that posted a media ([`OriginAccount`]) can be
+//! made a person (`ServerCopy::create_person`, online) or added to one
+//! ([`OriginAccount::add_to_person`], through the queue): the server tags its medias.
 
 use std::collections::HashMap;
 
 use crate::library::MediaItem;
 #[cfg(feature = "mirror")]
 use crate::mirror::Action;
+#[cfg(feature = "mirror")]
+use crate::mirror::PersonChange;
 use crate::types::book::Book;
 use crate::types::library::{LibraryRole, ServerLibraryForRead};
 use crate::types::media::{FaceEmbedding, FileType, Media};
 #[cfg(feature = "mirror")]
 use crate::types::media::{FileEpisode, MediaItemReference};
 use crate::types::movie::Movie;
-use crate::types::person::Person;
+use crate::types::person::{Person, PersonForAdd};
 use crate::types::serie::Serie;
 use crate::types::tag::Tag;
-use rs_plugin_common_interfaces::url::RsLink;
+use rs_plugin_common_interfaces::url::{RsLink, RsLinkType};
 
 use super::filter::{Candidate, Found, best, fold, words_rank};
 use super::text;
@@ -293,6 +297,139 @@ pub struct Origin {
     /// A link's address, when the origin is one. Other platforms' need the server's
     /// plugins to make one.
     pub url: Option<String>,
+    /// The account that posted it, when the origin names one.
+    pub account: Option<OriginAccount>,
+}
+
+/// The account that posted a media, as its origin names it (`RsLink::user` and
+/// `RsLink::user_name`). The server tags a media with the people who have its account
+/// among their links, and gives a person the medias of an account added to them: a
+/// person made of it ([`Self::person`]), or one it is added to ([`Self::add_to_person`]),
+/// gets them without any change to the medias.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OriginAccount {
+    pub platform: String,
+    /// Its id on the platform (its handle), as the origin has it.
+    pub user: Option<String>,
+    /// The name it shows.
+    pub name: Option<String>,
+}
+
+impl OriginAccount {
+    /// The account of `link`: `None` when it names none.
+    pub fn new(link: &RsLink) -> Option<OriginAccount> {
+        let text = |value: &Option<String>| {
+            (value.as_deref().map(str::trim))
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        };
+        // Older medias of a plain link may hold the link itself as their account.
+        let user = (text(&link.user))
+            .filter(|user| !user.contains("://") && !user.trim_start_matches('@').is_empty());
+        let name = text(&link.user_name);
+        (user.is_some() || name.is_some()).then(|| OriginAccount {
+            platform: link.platform.clone(),
+            user,
+            name,
+        })
+    }
+
+    /// Its handle, with one `@`: "@alice".
+    pub fn handle(&self) -> Option<String> {
+        (self.user.as_deref())
+            .map(|user| user.trim_start_matches('@'))
+            .filter(|user| !user.is_empty())
+            .map(|user| format!("@{user}"))
+    }
+
+    /// "Alice A. (@alice)", or the one of them it has: "Alice A.", "@alice". The
+    /// handle alone when the name is the handle.
+    pub fn label(&self) -> String {
+        match (self.name.as_deref(), self.handle()) {
+            (Some(name), Some(handle))
+                if !name
+                    .trim_start_matches('@')
+                    .eq_ignore_ascii_case(&handle[1..]) =>
+            {
+                format!("{name} ({handle})")
+            }
+            (_, Some(handle)) => handle,
+            (Some(name), None) => name.to_owned(),
+            (None, None) => String::new(),
+        }
+    }
+
+    /// The name of a person made of it: the name it shows, else its handle.
+    pub fn person_name(&self) -> String {
+        (self.name.clone())
+            .or_else(|| {
+                self.user
+                    .as_deref()
+                    .map(|u| u.trim_start_matches('@').to_owned())
+            })
+            .unwrap_or_default()
+    }
+
+    /// The account as a link of a person: a profile on its platform, by its handle.
+    /// `None` without a handle: a person cannot be given an account by its name.
+    pub fn social(&self) -> Option<RsLink> {
+        // A plain link's id is an address: no account of a platform.
+        let platform = self.platform.trim();
+        if platform.is_empty() || platform.eq_ignore_ascii_case("link") {
+            return None;
+        }
+        Some(RsLink {
+            platform: self.platform.clone(),
+            kind: Some(RsLinkType::Profile),
+            id: self.user.clone()?,
+            ..Default::default()
+        })
+    }
+
+    /// The people of `names` who have this account among their links, as the server
+    /// compares accounts: on its platform (`x` is `twitter`), the case and a leading `@`
+    /// aside. A client offers to make a person of an account no one has.
+    pub fn people(&self, names: &Names) -> Vec<String> {
+        let Some(account) = self.social() else {
+            return vec![];
+        };
+        let key = |link: &RsLink| {
+            let platform = link.platform.trim().to_lowercase();
+            let platform = if platform == "x" {
+                "twitter".into()
+            } else {
+                platform
+            };
+            let id = link.id.trim().trim_start_matches('@').to_lowercase();
+            (platform, id)
+        };
+        let wanted = key(&account);
+        (names.people.list.iter())
+            .filter(|person| (person.socials.iter().flatten()).any(|link| key(link) == wanted))
+            .map(|person| person.id.clone())
+            .collect()
+    }
+
+    /// A person of this account, to create ([`super::ServerCopy::create_person`]):
+    /// named as [`Self::person_name`], with the account as their link when it has a
+    /// handle.
+    pub fn person(&self) -> PersonForAdd {
+        PersonForAdd {
+            name: self.person_name(),
+            socials: self.social().map(|link| vec![link]),
+            ..Default::default()
+        }
+    }
+
+    /// What adds the account to a person's links: queue it with
+    /// [`super::ServerCopy::update_person`]. `None` without a handle ([`Self::social`]).
+    #[cfg(feature = "mirror")]
+    pub fn add_to_person(&self) -> Option<PersonChange> {
+        Some(PersonChange {
+            add_socials: Some(vec![self.social()?]),
+            ..Default::default()
+        })
+    }
 }
 
 /// What the user may do with a media (the web app's role checks, `hasRolesAccess`:
@@ -493,12 +630,15 @@ fn tag_label(confidence: Option<u16>, path: Option<&str>) -> Option<String> {
 }
 
 /// The web app's `linkString`: a link's host (without `www.`), else its platform.
+/// With the account that posted it ([`OriginAccount::new`]).
 pub(crate) fn origin(link: &RsLink) -> Origin {
+    let account = OriginAccount::new(link);
     let id = link.id.trim();
     if link.platform != "link" || id.is_empty() {
         return Origin {
             label: link.platform.clone(),
             url: None,
+            account,
         };
     }
     match url::Url::parse(id) {
@@ -507,10 +647,12 @@ pub(crate) fn origin(link: &RsLink) -> Origin {
                 .map(|host| host.trim_start_matches("www.").to_owned())
                 .unwrap_or_else(|| id.to_owned()),
             url: matches!(url.scheme(), "http" | "https").then(|| id.to_owned()),
+            account,
         },
         Err(_) => Origin {
             label: id.to_owned(),
             url: None,
+            account,
         },
     }
 }

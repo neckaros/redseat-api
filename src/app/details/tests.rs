@@ -155,7 +155,8 @@ fn a_photo_shows_its_rows_dates_place_and_origin() {
         details.origin,
         Some(Origin {
             label: "example.com".into(),
-            url: Some("https://www.example.com/p/1".into())
+            url: Some("https://www.example.com/p/1".into()),
+            account: None,
         })
     );
     assert_eq!(details.original.as_deref(), Some("orig"));
@@ -262,11 +263,123 @@ fn an_origin_names_its_platform_or_host() {
         origin(&link("twitter", "123")),
         Origin {
             label: "twitter".into(),
-            url: None
+            url: None,
+            account: None,
         }
     );
     assert_eq!(origin(&link("link", "not a url")).label, "not a url");
     assert_eq!(origin(&link("link", " ")).label, "link");
+}
+
+fn posted(user: Option<&str>, name: Option<&str>) -> RsLink {
+    RsLink {
+        platform: "site".into(),
+        id: "post-1".into(),
+        user: user.map(Into::into),
+        user_name: name.map(Into::into),
+        ..Default::default()
+    }
+}
+
+fn account(user: Option<&str>, name: Option<&str>) -> OriginAccount {
+    origin(&posted(user, name)).account.unwrap()
+}
+
+#[test]
+fn an_origin_names_the_account_that_posted_it() {
+    assert_eq!(origin(&posted(None, None)).account, None);
+    assert_eq!(origin(&posted(Some(" "), Some(""))).account, None);
+    // A link kept as the account by older servers is none.
+    let link = Some("https://files.example/d/1");
+    assert_eq!(origin(&posted(link, None)).account, None);
+    assert_eq!(account(link, Some("Alice A.")).user, None);
+    assert_eq!(origin(&posted(Some("@"), None)).account, None);
+    assert_eq!(
+        origin(&posted(Some("alice"), Some(" Alice A. "))).account,
+        Some(OriginAccount {
+            platform: "site".into(),
+            user: Some("alice".into()),
+            name: Some("Alice A.".into()),
+        })
+    );
+    assert_eq!(
+        account(Some("alice"), Some("Alice A.")).label(),
+        "Alice A. (@alice)"
+    );
+    assert_eq!(account(Some("@alice"), None).label(), "@alice");
+    assert_eq!(account(Some("alice"), Some("Alice")).label(), "@alice");
+    assert_eq!(account(None, Some("Alice A.")).label(), "Alice A.");
+    assert_eq!(account(None, Some("Alice A.")).handle(), None);
+}
+
+#[test]
+fn a_person_made_of_an_account_has_it_among_their_links() {
+    let profile = RsLink {
+        platform: "site".into(),
+        kind: Some(RsLinkType::Profile),
+        id: "alice".into(),
+        ..Default::default()
+    };
+    let person = account(Some("alice"), Some("Alice A.")).person();
+    assert_eq!(person.name, "Alice A.");
+    assert_eq!(person.socials, Some(vec![profile.clone()]));
+    let person = account(Some("@alice"), None).person();
+    assert_eq!(person.name, "alice");
+    assert_eq!(person.socials.unwrap()[0].id, "@alice");
+    let person = account(None, Some("Alice A.")).person();
+    assert_eq!(person.name, "Alice A.");
+    assert_eq!(person.socials, None);
+    #[cfg(feature = "mirror")]
+    {
+        let change = account(Some("alice"), Some("Alice A.")).add_to_person();
+        assert_eq!(change.unwrap().add_socials, Some(vec![profile]));
+        assert_eq!(account(None, Some("Alice A.")).add_to_person(), None);
+    }
+    // A plain link's account has no link of a platform.
+    let plain = OriginAccount {
+        platform: "link".into(),
+        ..account(Some("alice"), None)
+    };
+    assert_eq!(plain.social(), None);
+    assert_eq!(plain.person().socials, None);
+}
+
+#[test]
+fn an_account_tells_who_has_it() {
+    let with = |id: &str, platform: &str, handle: &str| Person {
+        socials: Some(vec![RsLink {
+            platform: platform.into(),
+            id: handle.into(),
+            ..Default::default()
+        }]),
+        ..person(id, id)
+    };
+    let names = Names::new(
+        vec![
+            with("p1", "site", "@Alice"),
+            with("p2", "other", "alice"),
+            person("p3", "alice"),
+        ],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+    );
+    assert_eq!(account(Some("alice"), None).people(&names), ["p1"]);
+    assert!(account(Some("bob"), None).people(&names).is_empty());
+    assert!(account(None, Some("alice")).people(&names).is_empty());
+    let on_x = OriginAccount {
+        platform: "twitter".into(),
+        ..account(Some("alice"), None)
+    };
+    let names = Names::new(
+        vec![with("p4", "x", "alice")],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+    );
+    assert_eq!(on_x.people(&names), ["p4"]);
 }
 
 fn choices(typed: &str, media: &MediaItem, generated: bool) -> Vec<(RelationKind, String)> {
