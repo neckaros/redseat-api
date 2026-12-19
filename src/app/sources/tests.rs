@@ -8,8 +8,8 @@ use rs_plugin_common_interfaces::video::{RsAudio, RsResolution};
 use super::{
     AudioChoice, AudioTier, Found, PreviewKind, QualityOrder, SourceAction, SourcesView,
     VideoChoice, VideoTier, apply as apply_found, audio_tiers, best_file, display_name,
-    file_episode, pack_for, player_opens, preview_kind, sort_files, source_label, video_tier,
-    web_link,
+    file_episode, link_host, pack_for, player_opens, preview_kind, sort_files, source_label,
+    video_tier, web_link,
 };
 use crate::app::sources::SourceTarget;
 
@@ -415,6 +415,15 @@ fn names_a_source_and_its_result() {
         ..Default::default()
     };
     assert_eq!(web_link(&magnet), None);
+    // Where its file is, not its post's page: `www.` aside, never a magnet's.
+    assert_eq!(link_host(&post).as_deref(), Some("cdn.site.example"));
+    let page = RsRequest {
+        url: " https://WWW.Files.example/f/a1 ".into(),
+        origin_url: Some("https://forum.example/posts/1".into()),
+        ..Default::default()
+    };
+    assert_eq!(link_host(&page).as_deref(), Some("files.example"));
+    assert_eq!(link_host(&magnet), None);
     assert_eq!(display_name(&request("a.mkv")), "a.mkv");
     let from_files = RsRequest {
         url: "https://x.test/".into(),
