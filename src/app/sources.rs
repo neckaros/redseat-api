@@ -411,6 +411,8 @@ pub struct SourceResult {
     pub description: Option<String>,
     /// Its page on its site (a post's), to open in a browser: [`web_link`].
     pub link: Option<String>,
+    /// Where its file is, "bunkr.example": [`link_host`]. Shown even when it has no title.
+    pub host: Option<String>,
     /// It has a small picture: [`Sources::thumb`].
     pub thumb: bool,
     pub action: SourceAction,
@@ -1936,6 +1938,18 @@ pub fn web_link(request: &RsRequest) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Where a request's file is: the host of its URL (`www.` aside), not of its post's page;
+/// none when its URL isn't a web address (a magnet).
+pub fn link_host(request: &RsRequest) -> Option<String> {
+    let url = url::Url::parse(request.url.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?.to_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
 /// A download found as a result, and its previews with what they load; `None` for a
 /// download of nothing.
 fn source_result(download: &RsGroupDownload) -> Option<(SourceResult, Vec<Preview>)> {
@@ -2038,6 +2052,7 @@ fn source_result(download: &RsGroupDownload) -> Option<(SourceResult, Vec<Previe
         title: (request.title.clone()).filter(|t| !t.trim().is_empty()),
         description: (request.description.clone()).filter(|d| !d.trim().is_empty()),
         link: web_link(request),
+        host: link_host(request),
         thumb: request.thumbnail.is_some(),
         action: match download.in_library {
             true => SourceAction::Added,

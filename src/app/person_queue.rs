@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::app::ServerCopy;
-use crate::app::sources::{Previews, SourcePreview, SourceTarget, source_label, web_link};
+use crate::app::sources::{
+    Previews, SourcePreview, SourceTarget, link_host, source_label, web_link,
+};
 use crate::error::{Error, Result};
 use crate::library::LibraryApi;
 use crate::mirror::runtime::{Task, spawn};
@@ -352,6 +354,14 @@ pub fn queued_link(item: &PersonQueued) -> Option<String> {
     }
 }
 
+/// Where a queued post's file is ([`link_host`]); none for a book or a title.
+pub fn queued_host(item: &PersonQueued) -> Option<String> {
+    match &item.content {
+        PersonQueuedContent::Requests { requests } => requests.first().and_then(link_host),
+        PersonQueuedContent::Metadata { .. } => None,
+    }
+}
+
 /// The source that found a queued post, named as on the person's page
 /// ([`source_label`]); none for a book or a title, or when its plugin isn't named.
 pub fn queued_source(item: &PersonQueued) -> Option<String> {
@@ -384,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_post_tells_its_source_and_its_page() {
+    fn a_queued_post_tells_its_source_its_page_and_its_host() {
         use rs_plugin_common_interfaces::request::RsRequest;
         let post = PersonQueued {
             content: PersonQueuedContent::Requests {
@@ -402,6 +412,7 @@ mod tests {
             Some("https://site.example/alice/post/1")
         );
         assert_eq!(queued_source(&post).as_deref(), Some("Site (gallery-dl)"));
+        assert_eq!(queued_host(&post).as_deref(), Some("cdn.site.example"));
         // A request without a web page or a plugin's name: neither.
         let bare = PersonQueued {
             content: PersonQueuedContent::Requests {
@@ -413,6 +424,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!((queued_link(&bare), queued_source(&bare)), (None, None));
+        assert_eq!(queued_host(&bare), None);
     }
 
     #[test]
