@@ -5,7 +5,8 @@
 //! they make ([`LibraryForm`], [`NewLibrary`]), the media embeddings
 //! ([`EmbeddingsView`]), the password protection ([`EncryptionView`],
 //! [`PasswordChange`]), the stats ([`stat_rows`]), the server's `library-status`
-//! messages ([`status_text`]) and deleting a library ([`LibraryRemoval`]).
+//! messages ([`status_text`]) and deleting a library ([`LibraryRemoval`]). Its AI
+//! tags (the image classification models and the tagging pass) are in [`tagging`].
 
 use std::time::Duration;
 
@@ -20,6 +21,8 @@ use crate::types::library::{
     ServerLibraryForUpdate, ServerLibrarySettings, ServerLibrarySettingsPatch,
 };
 use crate::types::library_stats::LibraryStats;
+
+pub mod tagging;
 
 #[cfg(test)]
 mod tests;

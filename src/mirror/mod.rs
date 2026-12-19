@@ -102,6 +102,7 @@ use crate::types::person_follow::{PersonFollowsMessage, PersonQueueMessage};
 use crate::types::request_processing::RequestProcessingMessage;
 use crate::types::serie::Serie;
 use crate::types::tag::Tag;
+use crate::types::tagging::TaggingProgressMessage;
 use runtime::Task;
 use thumbs::Thumbs;
 
@@ -307,6 +308,11 @@ pub enum MirrorEvent {
     /// A background embedding pass moved on, as the server told it: the copy keeps
     /// nothing of it.
     EmbeddingProgress(EmbeddingProgressMessage),
+    /// A background tagging pass of one model over a library moved on, as the server
+    /// told it: the copy keeps nothing of it (the medias it tags come as their own
+    /// changes). See [`app::library_settings::tagging`](crate::app::library_settings::tagging)
+    /// (feature `app`).
+    TaggingProgress(TaggingProgressMessage),
     /// People followed on a lookup plugin were followed, unfollowed or checked (the
     /// server's `person_follows` event, with the medias a check added): the copy keeps
     /// nothing of it, the medias come as their own changes.
@@ -1943,6 +1949,9 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
                                 }
                                 Ok(ServerEvent::EmbeddingProgress(message)) => {
                                     inner.emit(MirrorEvent::EmbeddingProgress(message));
+                                }
+                                Ok(ServerEvent::TaggingProgress(message)) => {
+                                    inner.emit(MirrorEvent::TaggingProgress(message));
                                 }
                                 Ok(ServerEvent::PersonFollows(message)) => {
                                     inner.emit(MirrorEvent::PersonFollows(message));

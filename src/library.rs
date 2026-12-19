@@ -40,6 +40,7 @@ use crate::types::plugin_convert_queue::PluginConvertQueueItem;
 use crate::types::request_processing::{MediaReadiness, RsRequestProcessing};
 use crate::types::serie::{Serie, SerieForUpdate, SerieQuery};
 use crate::types::tag::{Tag, TagForAdd, TagForUpdate, TagQuery};
+use crate::types::tagging::{MediaTaggingProcessResult, MediaTaggingStatus};
 use rs_plugin_common_interfaces::lookup::{
     RsLookupBook, RsLookupMovie, RsLookupPerson, RsLookupPersonFilter, RsLookupSerie,
     RsLookupSerieFilter, RsLookupTagFilter, SearchResultGroup, SseLookupSearchEvent,
@@ -719,6 +720,45 @@ impl LibraryApi {
     pub async fn set_embeddings_paused(&self, paused: bool) -> Result<MediaEmbeddingStatus> {
         self.client
             .run(calls::set_embeddings_paused(self.id(), paused))
+            .await
+    }
+
+    /// Where the background tagging of the library stands: its image classification
+    /// models, each with its counts, and whether a pass runs on the server.
+    pub async fn tagging(&self) -> Result<MediaTaggingStatus> {
+        self.client.run(calls::tagging_status(self.id())).await
+    }
+
+    /// Queues a tagging pass over the library now (with `retry_failed`, the medias
+    /// given up on are forgotten first and tried again). Refused when no model is
+    /// assigned to the library. Needs the admin role.
+    pub async fn process_tagging(&self, retry_failed: bool) -> Result<MediaTaggingProcessResult> {
+        self.client
+            .run(calls::process_tagging(self.id(), retry_failed))
+            .await
+    }
+
+    /// Clears the start date of a model (`plugin`, its plugin id) in the library, so
+    /// the medias added before it get tagged too: a pass is queued. Needs the admin
+    /// role.
+    pub async fn clear_tagging_start(&self, plugin: &str) -> Result<MediaTaggingStatus> {
+        self.client
+            .run(calls::clear_tagging_start(self.id(), plugin))
+            .await
+    }
+
+    /// Tags medias again with a model: those an older version of it tagged, or with
+    /// `all` every media it tagged. A pass is queued. Needs the admin role.
+    pub async fn retag(&self, plugin: &str, all: bool) -> Result<MediaTaggingStatus> {
+        self.client.run(calls::retag(self.id(), plugin, all)).await
+    }
+
+    /// Removes the tags a model gave in the library (never tags added by hand or
+    /// edited by a person), and the AI tags left without medias. Refused while the
+    /// model is assigned to the library: take it off first. Needs the admin role.
+    pub async fn remove_model_tags(&self, plugin: &str) -> Result<MediaTaggingStatus> {
+        self.client
+            .run(calls::remove_model_tags(self.id(), plugin))
             .await
     }
 
@@ -1804,6 +1844,7 @@ pub mod calls {
     use crate::types::request_processing::{MediaReadiness, RsRequestProcessing};
     use crate::types::serie::{Serie, SerieForUpdate, SerieQuery};
     use crate::types::tag::{Tag, TagForAdd, TagForUpdate, TagQuery};
+    use crate::types::tagging::{MediaTaggingProcessResult, MediaTaggingStatus};
     use crate::types::view_progress::ViewProgressLigh;
     use crate::types::watched::WatchedLight;
     use rs_plugin_common_interfaces::request::{RsGroupDownload, RsRequest};
@@ -2197,6 +2238,47 @@ pub mod calls {
         let action = if paused { "pause" } else { "resume" };
         let rest = format!("/medias/embeddings/{action}");
         Call::json(Request::post(library_path(library, &rest)))
+    }
+
+    /// [`super::LibraryApi::tagging`].
+    pub fn tagging_status(library: &str) -> Call<MediaTaggingStatus> {
+        Call::json(Request::get(library_path(
+            library,
+            "/medias/tagging/status",
+        )))
+    }
+
+    /// [`super::LibraryApi::process_tagging`].
+    pub fn process_tagging(library: &str, retry_failed: bool) -> Call<MediaTaggingProcessResult> {
+        let mut request = Request::post(library_path(library, "/medias/tagging/process"));
+        if retry_failed {
+            request = request.query("retryFailed", "true");
+        }
+        Call::json(request)
+    }
+
+    fn tagging_model(library: &str, plugin: &str, rest: &str) -> String {
+        let rest = format!("/medias/tagging/models/{}/{rest}", path_segment(plugin));
+        library_path(library, &rest)
+    }
+
+    /// [`super::LibraryApi::clear_tagging_start`].
+    pub fn clear_tagging_start(library: &str, plugin: &str) -> Call<MediaTaggingStatus> {
+        Call::json(Request::delete(tagging_model(library, plugin, "start")))
+    }
+
+    /// [`super::LibraryApi::retag`].
+    pub fn retag(library: &str, plugin: &str, all: bool) -> Call<MediaTaggingStatus> {
+        let mut request = Request::post(tagging_model(library, plugin, "retag"));
+        if all {
+            request = request.query("all", "true");
+        }
+        Call::json(request)
+    }
+
+    /// [`super::LibraryApi::remove_model_tags`].
+    pub fn remove_model_tags(library: &str, plugin: &str) -> Call<MediaTaggingStatus> {
+        Call::json(Request::delete(tagging_model(library, plugin, "tags")))
     }
 
     /// [`super::LibraryApi::video_convert_plugins`].
@@ -5079,6 +5161,97 @@ mod tests {
         let body = person_json("p1", "Ann").to_string();
         let person = call.parse(answer(200, body.as_bytes())).unwrap();
         assert_eq!(person.unwrap().name, "Ann");
+    }
+
+    #[tokio::test]
+    async fn manages_the_tagging_of_a_library() {
+        let status = serde_json::json!({
+            "running": true,
+            "models": [{
+                "plugin": "p 1", "path": "tagger:wd-v3", "name": "WD v3",
+                "version": "wd-v3/385e7f992534", "start": 1797000000000_i64,
+                "model": "downloading", "total": 12, "done": 9, "outdated": 2,
+                "pending": 1, "failed": 1, "skipped": 1
+            }]
+        });
+        let answer = status.clone();
+        let fake = FakeTransport::new(move |request| {
+            Ok(match request.path.as_str() {
+                "/libraries/lib%201/medias/tagging/process" => {
+                    FakeTransport::json(serde_json::json!({
+                        "status": "started", "message": "queued"
+                    }))
+                }
+                _ => FakeTransport::json(answer.clone()),
+            })
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        let read = api.tagging().await.unwrap();
+        assert!(read.running);
+        let model = &read.models[0];
+        assert_eq!(model.start, Some(1797000000000));
+        assert_eq!(
+            model.model,
+            crate::types::tagging::TaggingModelState::Downloading
+        );
+        assert_eq!((model.counts.done, model.counts.outdated), (9, 2));
+        let started = api.process_tagging(false).await.unwrap();
+        assert_eq!(
+            started.status,
+            crate::types::tagging::MediaTaggingProcessStatus::Started
+        );
+        api.process_tagging(true).await.unwrap();
+        api.clear_tagging_start("p 1").await.unwrap();
+        api.retag("p 1", false).await.unwrap();
+        api.retag("p 1", true).await.unwrap();
+        api.remove_model_tags("p 1").await.unwrap();
+
+        let requests = fake.requests();
+        let sent = |i: usize, method, path: &str, query: &[(&str, &str)]| {
+            assert_sent(&requests[i], method, path, query, None)
+        };
+        sent(
+            0,
+            Method::Get,
+            "/libraries/lib%201/medias/tagging/status",
+            &[],
+        );
+        sent(
+            1,
+            Method::Post,
+            "/libraries/lib%201/medias/tagging/process",
+            &[],
+        );
+        sent(
+            2,
+            Method::Post,
+            "/libraries/lib%201/medias/tagging/process",
+            &[("retryFailed", "true")],
+        );
+        sent(
+            3,
+            Method::Delete,
+            "/libraries/lib%201/medias/tagging/models/p%201/start",
+            &[],
+        );
+        sent(
+            4,
+            Method::Post,
+            "/libraries/lib%201/medias/tagging/models/p%201/retag",
+            &[],
+        );
+        sent(
+            5,
+            Method::Post,
+            "/libraries/lib%201/medias/tagging/models/p%201/retag",
+            &[("all", "true")],
+        );
+        sent(
+            6,
+            Method::Delete,
+            "/libraries/lib%201/medias/tagging/models/p%201/tags",
+            &[],
+        );
     }
 
     #[tokio::test]

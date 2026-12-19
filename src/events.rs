@@ -23,6 +23,7 @@ use crate::types::{
     request_processing::RequestProcessingMessage,
     serie::SeriesMessage,
     tag::TagMessage,
+    tagging::TaggingProgressMessage,
     view_progress::ViewProgress,
     watched::{Unwatched, Watched},
 };
@@ -74,6 +75,9 @@ pub enum ServerEvent {
     MediaRating(MediasRatingMessage),
     /// `embedding_progress`: a background embedding pass over a library advanced.
     EmbeddingProgress(EmbeddingProgressMessage),
+    /// `tagging_progress`: a background tagging pass of one model over a library
+    /// advanced.
+    TaggingProgress(TaggingProgressMessage),
     /// `person_follows`: people followed on a lookup plugin, followed, unfollowed or
     /// checked (with the medias a check added).
     PersonFollows(PersonFollowsMessage),
@@ -113,6 +117,7 @@ pub mod names {
     pub const VIEW_PROGRESS: &str = "view_progress";
     pub const REQUEST_PROCESSING: &str = "request_processing";
     pub const EMBEDDING_PROGRESS: &str = "embedding_progress";
+    pub const TAGGING_PROGRESS: &str = "tagging_progress";
     pub const PERSON_FOLLOWS: &str = "person_follows";
     pub const PERSON_QUEUE: &str = "person_queue";
     pub const BLOCKERS: &str = "blockers";
@@ -144,6 +149,7 @@ impl ServerEvent {
             ServerEvent::MediaProgress(_) => MEDIA_PROGRESS,
             ServerEvent::MediaRating(_) => MEDIA_RATING,
             ServerEvent::EmbeddingProgress(_) => EMBEDDING_PROGRESS,
+            ServerEvent::TaggingProgress(_) => TAGGING_PROGRESS,
             ServerEvent::PersonFollows(_) => PERSON_FOLLOWS,
             ServerEvent::PersonQueue(_) => PERSON_QUEUE,
             ServerEvent::Blockers(_) => BLOCKERS,
@@ -170,6 +176,7 @@ impl ServerEvent {
             ServerEvent::MediaProgress(m) => Some(&m.library),
             ServerEvent::MediaRating(m) => Some(&m.library),
             ServerEvent::EmbeddingProgress(m) => Some(&m.library),
+            ServerEvent::TaggingProgress(m) => Some(&m.library),
             ServerEvent::PersonFollows(m) => Some(&m.library),
             ServerEvent::PersonQueue(m) => Some(&m.library),
             ServerEvent::Other { data, .. } => data.get("library").and_then(Value::as_str),
@@ -211,6 +218,7 @@ impl ServerEvent {
             MEDIA_PROGRESS => ServerEvent::MediaProgress(typed(&raw.event, data)?),
             MEDIA_RATING => ServerEvent::MediaRating(typed(&raw.event, data)?),
             EMBEDDING_PROGRESS => ServerEvent::EmbeddingProgress(typed(&raw.event, data)?),
+            TAGGING_PROGRESS => ServerEvent::TaggingProgress(typed(&raw.event, data)?),
             PERSON_FOLLOWS => ServerEvent::PersonFollows(typed(&raw.event, data)?),
             PERSON_QUEUE => ServerEvent::PersonQueue(typed(&raw.event, data)?),
             BLOCKERS => ServerEvent::Blockers(typed(&raw.event, data)?),
@@ -248,6 +256,7 @@ fn wrapper_key(event: &str) -> Option<&'static str> {
         VIEW_PROGRESS => "viewProgress",
         REQUEST_PROCESSING => "requestProcessing",
         EMBEDDING_PROGRESS => "embeddingProgress",
+        TAGGING_PROGRESS => "taggingProgress",
         PERSON_FOLLOWS => "personFollows",
         PERSON_QUEUE => "personQueue",
         BLOCKERS => "blockers",
@@ -350,7 +359,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_progress_rating_and_embedding_events() {
+    fn reads_progress_rating_embedding_and_tagging_events() {
         let event = ServerEvent::from_raw(&raw(
             "media_progress",
             serde_json::json!({"mediaProgress": {"library": "lib1", "progress": {
@@ -379,6 +388,19 @@ mod tests {
         .unwrap();
         assert!(matches!(event, ServerEvent::EmbeddingProgress(ref m) if m.total == 2));
         assert_eq!(event.name(), "embedding_progress");
+
+        let event = ServerEvent::from_raw(&raw(
+            "tagging_progress",
+            serde_json::json!({"taggingProgress": {"library": "lib1", "model": "tagger:wd-v3",
+                "state": "completed", "processed": 3, "tagged": 2, "total": 3}}),
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(matches!(event, ServerEvent::TaggingProgress(ref m)
+            if m.model == "tagger:wd-v3" && m.tagged == 2
+                && m.state == crate::types::tagging::TaggingPassState::Completed));
+        assert_eq!(event.name(), "tagging_progress");
+        assert_eq!(event.library_id(), Some("lib1"));
 
         let event = ServerEvent::from_raw(&raw(
             "person_follows",
