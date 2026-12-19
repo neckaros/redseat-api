@@ -3053,6 +3053,7 @@ async fn a_book_s_tags_people_and_series_change_in_the_copy_then_on_the_server()
     let reference = |id: &str| MediaItemReference {
         id: id.into(),
         conf: None,
+        model: None,
     };
     let book = "book".to_owned();
     let ids = |list: &Option<Vec<MediaItemReference>>| -> Vec<String> {
@@ -4005,6 +4006,7 @@ fn reference(id: &str) -> crate::types::media::MediaItemReference {
     crate::types::media::MediaItemReference {
         id: id.into(),
         conf: None,
+        model: None,
     }
 }
 

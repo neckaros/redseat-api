@@ -40,7 +40,10 @@ use crate::types::plugin_convert_queue::PluginConvertQueueItem;
 use crate::types::request_processing::{MediaReadiness, RsRequestProcessing};
 use crate::types::serie::{Serie, SerieForUpdate, SerieQuery};
 use crate::types::tag::{Tag, TagForAdd, TagForUpdate, TagQuery};
-use crate::types::tagging::{MediaTaggingProcessResult, MediaTaggingStatus};
+use crate::types::tagging::{
+    MediaTaggingProcessResult, MediaTaggingStatus, ModelTag, ModelTagsCopyResult, ModelTagsPage,
+    ModelTagsQuery,
+};
 use rs_plugin_common_interfaces::lookup::{
     RsLookupBook, RsLookupMovie, RsLookupPerson, RsLookupPersonFilter, RsLookupSerie,
     RsLookupSerieFilter, RsLookupTagFilter, SearchResultGroup, SseLookupSearchEvent,
@@ -759,6 +762,46 @@ impl LibraryApi {
     pub async fn remove_model_tags(&self, plugin: &str) -> Result<MediaTaggingStatus> {
         self.client
             .run(calls::remove_model_tags(self.id(), plugin))
+            .await
+    }
+
+    /// The tags of the library holding a model's ids (`plugin`, its plugin id, assigned
+    /// or not), one row per tag and id, most medias first: generated, validated (a
+    /// person's, still in the model's folder) or merged (anywhere else), and with
+    /// `all` the ids of the model's tag list no tag holds. Paged by `offset` and
+    /// `limit` (100 by default, 500 at most). Needs the admin role.
+    pub async fn model_tags(&self, plugin: &str, query: &ModelTagsQuery) -> Result<ModelTagsPage> {
+        self.client
+            .run(calls::model_tags(self.id(), plugin, query)?)
+            .await
+    }
+
+    /// Moves a model's id (`model_tag`, `wd-v3:444`) to the tag `tag`: the model's own
+    /// tag holding only that id is merged into it (its medias follow); any other tag
+    /// holding it keeps its medias and loses the id, so the model's next predictions
+    /// go to `tag`. Answers the id's row, held by `tag`. Needs the admin role.
+    pub async fn move_model_tag(
+        &self,
+        plugin: &str,
+        model_tag: &str,
+        tag: &str,
+    ) -> Result<ModelTag> {
+        self.client
+            .run(calls::move_model_tag(self.id(), plugin, model_tag, tag)?)
+            .await
+    }
+
+    /// Gives the model `plugin` the choices people made on the tags of the model
+    /// `from`, matched by name; with `dry_run`, only what would be done. A 409 when
+    /// the model's tag list can't be read. Needs the admin role.
+    pub async fn copy_model_tags(
+        &self,
+        plugin: &str,
+        from: &str,
+        dry_run: bool,
+    ) -> Result<ModelTagsCopyResult> {
+        self.client
+            .run(calls::copy_model_tags(self.id(), plugin, from, dry_run)?)
             .await
     }
 
@@ -1844,7 +1887,10 @@ pub mod calls {
     use crate::types::request_processing::{MediaReadiness, RsRequestProcessing};
     use crate::types::serie::{Serie, SerieForUpdate, SerieQuery};
     use crate::types::tag::{Tag, TagForAdd, TagForUpdate, TagQuery};
-    use crate::types::tagging::{MediaTaggingProcessResult, MediaTaggingStatus};
+    use crate::types::tagging::{
+        MediaTaggingProcessResult, MediaTaggingStatus, ModelTag, ModelTagMove,
+        ModelTagsCopyRequest, ModelTagsCopyResult, ModelTagsPage, ModelTagsQuery,
+    };
     use crate::types::view_progress::ViewProgressLigh;
     use crate::types::watched::WatchedLight;
     use rs_plugin_common_interfaces::request::{RsGroupDownload, RsRequest};
@@ -2282,6 +2328,51 @@ pub mod calls {
         let mut request = Request::delete(tagging_model(library, plugin, "tags"));
         request.timeout = Some(MEDIA_TIMEOUT);
         Call::json(request)
+    }
+
+    /// [`super::LibraryApi::model_tags`].
+    pub fn model_tags(
+        library: &str,
+        plugin: &str,
+        query: &ModelTagsQuery,
+    ) -> Result<Call<ModelTagsPage>> {
+        let mut request = Request::get(tagging_model(library, plugin, "tags"));
+        request.query = query_params(query)?;
+        Ok(Call::json(request))
+    }
+
+    /// [`super::LibraryApi::move_model_tag`]: the model's id is one path segment (its
+    /// `:` encoded). A merge moves the tag's medias, which can take a while.
+    pub fn move_model_tag(
+        library: &str,
+        plugin: &str,
+        model_tag: &str,
+        tag: &str,
+    ) -> Result<Call<ModelTag>> {
+        let rest = format!("tags/{}", path_segment(model_tag));
+        let mut request = Request::put(tagging_model(library, plugin, &rest));
+        request.timeout = Some(MEDIA_TIMEOUT);
+        let body = ModelTagMove {
+            tag: tag.to_owned(),
+        };
+        Ok(Call::json(with_json(request, &body)?))
+    }
+
+    /// [`super::LibraryApi::copy_model_tags`]: applied, it merges tags, which can
+    /// take a while on a large library.
+    pub fn copy_model_tags(
+        library: &str,
+        plugin: &str,
+        from: &str,
+        dry_run: bool,
+    ) -> Result<Call<ModelTagsCopyResult>> {
+        let mut request = Request::post(tagging_model(library, plugin, "tags/copy"));
+        request.timeout = Some(MEDIA_TIMEOUT);
+        let body = ModelTagsCopyRequest {
+            from: from.to_owned(),
+            dry_run,
+        };
+        Ok(Call::json(with_json(request, &body)?))
     }
 
     /// [`super::LibraryApi::video_convert_plugins`].
@@ -5258,6 +5349,104 @@ mod tests {
         // The removal cleans the whole library before it answers.
         assert_eq!(requests[6].timeout, Some(MEDIA_TIMEOUT));
         assert_eq!(requests[5].timeout, None);
+    }
+
+    #[tokio::test]
+    async fn manages_a_models_tags() {
+        let fake = FakeTransport::new(move |request| {
+            Ok(FakeTransport::json(match request.path.as_str() {
+                "/libraries/lib%201/medias/tagging/models/p%201/tags" => serde_json::json!({
+                    "tags": [{
+                        "id": "wd-v3:444", "name": "long hair", "state": "merged",
+                        "tag": {"id": "t1", "name": "Hair", "path": "/people/"},
+                        "medias": 12
+                    }, {"id": "wd-v3:9", "name": "sky", "state": "absent", "medias": 0}],
+                    "total": 2,
+                    "counts": {"generated": 0, "validated": 0, "merged": 1, "absent": 1},
+                    "listAvailable": true
+                }),
+                "/libraries/lib%201/medias/tagging/models/p%201/tags/copy" => {
+                    serde_json::json!({
+                        "copied": [{
+                            "tag": {"id": "t1", "name": "Hair", "path": "/people/"},
+                            "sourceId": "ram-plus:3", "targetId": "wd-v3:444",
+                            "name": "long hair"
+                        }],
+                        "merged": [], "conflicts": [], "unmatched": [],
+                        "sourceAssigned": true, "applied": false
+                    })
+                }
+                _ => serde_json::json!({
+                    "id": "wd-v3:444", "name": "long hair", "state": "merged",
+                    "tag": {"id": "t 2", "name": "Hair", "path": "/"}, "medias": 3
+                }),
+            }))
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        let query = ModelTagsQuery {
+            q: Some("hair".into()),
+            state: Some(crate::types::tagging::ModelTagState::Merged),
+            all: true,
+            offset: Some(100),
+            limit: Some(50),
+        };
+        let page = api.model_tags("p 1", &query).await.unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.tags[0].tag.as_ref().unwrap().path, "/people/");
+        assert!(page.tags[1].tag.is_none());
+        api.model_tags("p 1", &ModelTagsQuery::default())
+            .await
+            .unwrap();
+        let moved = api.move_model_tag("p 1", "wd-v3:444", "t 2").await.unwrap();
+        assert_eq!(moved.tag.unwrap().id, "t 2");
+        let copy = api.copy_model_tags("p 1", "p 2", true).await.unwrap();
+        assert!(copy.source_assigned && !copy.applied);
+        assert_eq!(copy.copied[0].target_id.as_deref(), Some("wd-v3:444"));
+        api.copy_model_tags("p 1", "p 2", false).await.unwrap();
+
+        let requests = fake.requests();
+        let tags = "/libraries/lib%201/medias/tagging/models/p%201/tags";
+        assert_sent(
+            &requests[0],
+            Method::Get,
+            tags,
+            &[
+                ("all", "true"),
+                ("limit", "50"),
+                ("offset", "100"),
+                ("q", "hair"),
+                ("state", "merged"),
+            ],
+            None,
+        );
+        assert_sent(&requests[1], Method::Get, tags, &[], None);
+        // The model's id is one path segment, its `:` encoded.
+        assert_sent(
+            &requests[2],
+            Method::Put,
+            "/libraries/lib%201/medias/tagging/models/p%201/tags/wd-v3%3A444",
+            &[],
+            Some(serde_json::json!({"tag": "t 2"})),
+        );
+        let copy = "/libraries/lib%201/medias/tagging/models/p%201/tags/copy";
+        assert_sent(
+            &requests[3],
+            Method::Post,
+            copy,
+            &[],
+            Some(serde_json::json!({"from": "p 2", "dryRun": true})),
+        );
+        assert_sent(
+            &requests[4],
+            Method::Post,
+            copy,
+            &[],
+            Some(serde_json::json!({"from": "p 2", "dryRun": false})),
+        );
+        // A merge or a copy moves medias: as slow as a removal on a large library.
+        assert_eq!(requests[0].timeout, None);
+        assert_eq!(requests[2].timeout, Some(MEDIA_TIMEOUT));
+        assert_eq!(requests[4].timeout, Some(MEDIA_TIMEOUT));
     }
 
     #[tokio::test]

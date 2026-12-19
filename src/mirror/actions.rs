@@ -1570,6 +1570,7 @@ mod tests {
                         .map(|t| MediaItemReference {
                             id: (*t).into(),
                             conf: None,
+                            model: None,
                         })
                         .collect(),
                 ),
@@ -1603,6 +1604,7 @@ mod tests {
         MediaItemReference {
             id: id.into(),
             conf: None,
+            model: None,
         }
     }
 

@@ -6,6 +6,15 @@ fn reference(id: &str, conf: Option<u16>) -> MediaItemReference {
     MediaItemReference {
         id: id.into(),
         conf,
+        model: None,
+    }
+}
+
+/// A model's score.
+fn scored(id: &str, conf: u16) -> MediaItemReference {
+    MediaItemReference {
+        model: Some("wd-v3".into()),
+        ..reference(id, Some(conf))
     }
 }
 
@@ -92,10 +101,10 @@ fn photo() -> MediaItem {
             people: Some(vec![reference("p1", None), reference("gone", None)]),
             tags: Some(vec![
                 reference("t1", None),
-                reference("t2", Some(85)),
-                reference("t4", Some(100)),
-                reference("t3", Some(60)),
-                reference("t5", Some(90)),
+                scored("t2", 85),
+                scored("t4", 100),
+                scored("t3", 60),
+                scored("t5", 90),
             ]),
             series: Some(vec![
                 FileEpisode {
@@ -179,7 +188,8 @@ fn relations_show_as_chips_with_their_names() {
     assert_eq!(details.movie.as_ref().unwrap().name, "Alien");
     assert_eq!(details.book.as_ref().unwrap().name, "unknown-book");
 
-    // By confidence (none as above 100), then name; generated ones apart.
+    // By confidence (none as above 100), then name; generated ones apart. A model's
+    // score is to validate, 100 % included, and names the model.
     let tags: Vec<(&str, Option<&str>, bool)> = (details.tags.iter())
         .map(|t| {
             (
@@ -193,15 +203,101 @@ fn relations_show_as_chips_with_their_names() {
         tags,
         [
             ("beach", None, false),
-            ("summer", Some("100%"), false),
-            ("cat", Some("85% · /animals"), true),
+            ("summer", Some("100% · wd-v3"), true),
+            ("cat", Some("85% · wd-v3 · /animals"), true),
         ]
     );
+    assert_eq!(details.tags[2].model.as_deref(), Some("wd-v3"));
     let generated: Vec<&str> = (details.generated_tags.iter())
         .map(|t| t.chip.name.as_str())
         .collect();
     assert_eq!(generated, ["alpine", "sunset"]);
     assert!(details.generated_tags.iter().all(|t| t.generated));
+}
+
+#[test]
+fn a_score_without_a_model_is_a_persons() {
+    let mut media = photo();
+    let tags = (media.relations.as_mut())
+        .and_then(|r| r.tags.as_mut())
+        .unwrap();
+    *tags = vec![reference("t2", Some(40))];
+    let details = MediaDetails::new(&media, &names());
+    let cat = &details.tags[0];
+    assert_eq!(cat.chip.detail.as_deref(), Some("40% · /animals"));
+    assert!(!cat.to_validate && cat.model.is_none());
+    // Set for good: the Add field shows it present.
+    let cat = (add_choices("cat", &names(), &media, false, 2).into_iter())
+        .find(|c| c.name == "cat")
+        .unwrap();
+    assert!(cat.present);
+}
+
+#[test]
+fn a_tag_picker_offers_tags_only() {
+    let names = names();
+    let found = |typed: &str, skip: &[&str]| -> Vec<String> {
+        (tag_choices(typed, &names, skip, 5).into_iter())
+            .map(|c| c.name)
+            .collect()
+    };
+    // Generated ones too, never people, series, movies or books.
+    assert_eq!(found("al", &[]), ["alpine", "cat"]);
+    assert_eq!(found("al", &["t5"]), ["cat"], "the tag itself left out");
+    assert_eq!(found("anim", &[]), ["cat"]);
+    assert!(found(" ", &[]).is_empty());
+    assert!(tag_choices("al", &names, &[], 0).is_empty());
+    let cat = tag_choices("cat", &names, &[], 5);
+    assert_eq!(
+        (
+            cat[0].kind,
+            cat[0].id.as_str(),
+            cat[0].detail.as_deref(),
+            cat[0].present
+        ),
+        (RelationKind::Tag, "t2", Some("/animals"), false)
+    );
+    assert!(can_create("cats", &names, RelationKind::Tag));
+}
+
+#[test]
+fn a_tag_chips_menu_is_for_library_admins() {
+    let details = MediaDetails::new(&photo(), &names());
+    let admin = Access {
+        edit: true,
+        delete: true,
+        admin: true,
+    };
+    let writer = Access {
+        admin: false,
+        ..admin
+    };
+    let sunset = (details.generated_tags.iter())
+        .find(|t| t.chip.name == "sunset")
+        .unwrap();
+    let labels = |chip: &TagChip, access: Access| -> Vec<&str> {
+        (tag_menu(chip, access).into_iter())
+            .map(TagMenuItem::label)
+            .collect()
+    };
+    assert_eq!(labels(sunset, admin), ["Validate tag", "Merge into a tag…"]);
+    assert_eq!(labels(&details.tags[0], admin), ["Merge into a tag…"]);
+    assert!(labels(sunset, writer).is_empty());
+    assert_eq!(validate_tag().generated, Some(false));
+    assert!(validate_tag().name.is_none());
+    assert_eq!(
+        TagMerge::title("sunset", "Sunsets"),
+        "Merge “sunset” into “Sunsets”?"
+    );
+    assert_eq!(
+        TagMerge::description("sunset", "Sunsets"),
+        "Its medias, other names and ids go to “Sunsets”, then “sunset” is deleted. This can’t be undone."
+    );
+    let refused = crate::Error::from_status(403, None, b"{}");
+    assert_eq!(
+        TagMerge::failure(&refused),
+        "Couldn’t merge the tag: you need to be an admin of this library."
+    );
 }
 
 #[test]
@@ -424,8 +520,8 @@ fn the_add_field_marks_what_the_media_has() {
         [found(RelationKind::Person, "Élodie")]
     );
 
-    // What the media has is there, marked present, but a tag below 100 % is offered
-    // to validate.
+    // What the media has is there, marked present, but a model's score is offered to
+    // validate.
     let media = photo();
     let present = |typed: &str, generated: bool| -> Vec<(RelationKind, String, bool)> {
         (add_choices(typed, &names(), &media, generated, 2).into_iter())
