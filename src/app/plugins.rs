@@ -1,6 +1,6 @@
 //! The Plugins page of a server's settings: the web app's `settings/extensions` page
 //! with `PluginCard.svelte`. What a plugin's card says ([`capability_label`],
-//! [`version`]), the changes its buttons make ([`install`], [`add_library`],
+//! [`version`]), the type filter ([`kinds`], [`of_kind`]), the changes its buttons make ([`install`], [`add_library`],
 //! [`set_credential`]...), its parameters as typed ([`ParamsForm`]), and adding a
 //! plugin from its GitHub repository ([`repo_error`]).
 //!
@@ -24,6 +24,9 @@ pub const DESCRIPTION: &str =
 
 /// What the page says without plugins.
 pub const EMPTY: &str = "No plugins yet. Add one from its GitHub repository or from a file.";
+
+/// What the type filter says when it shows every plugin.
+pub const ALL_KINDS: &str = "All types";
 
 /// What the repository field shows while empty.
 pub const REPO_PLACEHOLDER: &str = "https://github.com/owner/plugin-name";
@@ -69,6 +72,69 @@ pub fn version(plugin: &Plugin) -> String {
 pub fn sorted(plugins: &[Plugin]) -> Vec<&Plugin> {
     let mut list: Vec<_> = plugins.iter().filter(|plugin| !is_site(plugin)).collect();
     list.sort_by_key(|plugin| (!plugin.installed, plugin.name.to_lowercase()));
+    list
+}
+
+/// Every kind of plugin, in the order the type filter lists them.
+pub const KINDS: [PluginType; 8] = [
+    PluginType::LookupMetadata,
+    PluginType::Lookup,
+    PluginType::Request,
+    PluginType::UrlParser,
+    PluginType::Provider,
+    PluginType::VideoConvert,
+    PluginType::ImageClassification,
+    PluginType::Other,
+];
+
+/// The type filter's choices: the kinds of the plugins the page shows ([`sorted`]),
+/// each with how many have it, in [`KINDS`] order. A plugin of several kinds counts
+/// in each.
+pub fn kinds(plugins: &[Plugin]) -> Vec<(PluginType, usize)> {
+    let shown = sorted(plugins);
+    KINDS
+        .into_iter()
+        .map(|kind| {
+            let count = shown
+                .iter()
+                .filter(|p| p.capabilities.contains(&kind))
+                .count();
+            (kind, count)
+        })
+        .filter(|(_, count)| *count > 0)
+        .collect()
+}
+
+/// The kind the type filter keeps, while a plugin the page shows still has it: once
+/// the last one is gone, the filter shows them all again.
+pub fn chosen_kind(plugins: &[Plugin], kind: Option<&PluginType>) -> Option<PluginType> {
+    let kind = kind?;
+    (sorted(plugins).iter())
+        .any(|p| p.capabilities.contains(kind))
+        .then(|| kind.clone())
+}
+
+/// The type filter's label: "All types", or "Metadata (3)".
+pub fn kind_filter_label(plugins: &[Plugin], kind: Option<&PluginType>) -> String {
+    match chosen_kind(plugins, kind) {
+        None => ALL_KINDS.to_owned(),
+        Some(kind) => {
+            let count = (sorted(plugins).iter())
+                .filter(|p| p.capabilities.contains(&kind))
+                .count();
+            format!("{} ({count})", capability_label(&kind))
+        }
+    }
+}
+
+/// The plugins the page shows with the type filter on `kind` ([`chosen_kind`]): those
+/// of [`sorted`] that have it, or all of them.
+pub fn of_kind<'a>(plugins: &'a [Plugin], kind: Option<&PluginType>) -> Vec<&'a Plugin> {
+    let kind = chosen_kind(plugins, kind);
+    let mut list = sorted(plugins);
+    if let Some(kind) = kind {
+        list.retain(|p| p.capabilities.contains(&kind));
+    }
     list
 }
 

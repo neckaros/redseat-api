@@ -127,6 +127,49 @@ fn installed_plugins_first() {
 }
 
 #[test]
+fn filtered_by_type() {
+    let kinds_of = |name: &str, capabilities: Vec<PluginType>| Plugin {
+        id: name.to_owned(),
+        name: name.to_owned(),
+        installed: true,
+        capabilities,
+        ..Default::default()
+    };
+    let plugins = [
+        kinds_of("TorBox", vec![PluginType::Lookup, PluginType::Request]),
+        kinds_of("TMDB", vec![PluginType::LookupMetadata]),
+        kinds_of("Jackett", vec![PluginType::Lookup]),
+    ];
+    assert_eq!(
+        kinds(&plugins),
+        [
+            (PluginType::LookupMetadata, 1),
+            (PluginType::Lookup, 2),
+            (PluginType::Request, 1),
+        ]
+    );
+    let names = |kind: Option<&PluginType>| -> Vec<String> {
+        of_kind(&plugins, kind)
+            .iter()
+            .map(|p| p.name.clone())
+            .collect()
+    };
+    assert_eq!(names(None), ["Jackett", "TMDB", "TorBox"]);
+    assert_eq!(names(Some(&PluginType::Lookup)), ["Jackett", "TorBox"]);
+    assert_eq!(
+        kind_filter_label(&plugins, Some(&PluginType::Lookup)),
+        "Search (2)"
+    );
+    // A kind no plugin has any more: the filter shows them all.
+    assert_eq!(chosen_kind(&plugins, Some(&PluginType::Provider)), None);
+    assert_eq!(names(Some(&PluginType::Provider)), names(None));
+    assert_eq!(
+        kind_filter_label(&plugins, Some(&PluginType::Provider)),
+        ALL_KINDS
+    );
+}
+
+#[test]
 fn repositories_on_github() {
     assert_eq!(
         repo_error("https://github.com/neckaros/plugin-torbox"),
