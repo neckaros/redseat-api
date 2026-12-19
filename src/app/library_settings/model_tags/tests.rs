@@ -7,14 +7,14 @@ fn tag(json: serde_json::Value) -> ModelTag {
 fn generated() -> ModelTag {
     tag(serde_json::json!({
         "id": "wd-v3:444", "name": "long hair", "state": "generated",
-        "tag": {"id": "t1", "name": "long hair", "path": "/ai/wd-v3/"}, "medias": 1200
+        "tag": {"id": "t1", "name": "long hair", "path": "/ai/wd-v3/"}, "medias": 1200, "merges": true
     }))
 }
 
 fn validated() -> ModelTag {
     tag(serde_json::json!({
         "id": "wd-v3:5", "name": "sky", "state": "validated",
-        "tag": {"id": "t2", "name": "Sky", "path": "/ai/wd-v3/"}, "medias": 1
+        "tag": {"id": "t2", "name": "Sky", "path": "/ai/wd-v3/"}, "medias": 1, "merges": true
     }))
 }
 
@@ -145,6 +145,30 @@ fn rows_say_their_state_and_offer_one_way_on() {
     };
     assert_eq!(holder_path(&root), "Hair");
     assert!(!RowAction::Validate.picks() && RowAction::Attach.picks());
+
+    // A tag of the model's that moving the id would not merge (it holds other ids, or
+    // has child tags): only the id moves.
+    let labels = |tag: &ModelTag| -> Vec<&str> {
+        (ModelTagRow { tag }.actions().into_iter())
+            .map(RowAction::label)
+            .collect()
+    };
+    let mut generated = generated();
+    generated.merges = false;
+    assert_eq!(labels(&generated), ["Validate", "Move to…"]);
+    let mut validated = validated();
+    validated.merges = false;
+    assert_eq!(labels(&validated), ["Move to…"]);
+    let moved = RowAction::Move
+        .confirm(&ModelTagRow { tag: &validated }, "Clouds")
+        .unwrap();
+    assert!(
+        moved
+            .description
+            .starts_with("The medias already tagged “Sky” stay as they are."),
+        "{}",
+        moved.description
+    );
 }
 
 #[test]
@@ -186,8 +210,24 @@ fn confirmations_tell_where_the_medias_go() {
     );
 }
 
+#[test]
+fn a_picker_s_title_names_the_tag_first() {
+    let (generated, merged, absent) = (generated(), merged(), absent());
+    let title = |action: RowAction, tag: &ModelTag| action.pick_title(&ModelTagRow { tag });
+    assert_eq!(
+        title(RowAction::Merge, &generated),
+        "Merge “long hair” into…"
+    );
+    assert_eq!(title(RowAction::Move, &merged), "Move “cat” to…");
+    assert_eq!(title(RowAction::Attach, &absent), "Attach “dog” to…");
+}
+
+/// The server's error, in its envelope.
 fn error(status: u16, message: &str) -> Error {
-    let body = serde_json::json!({ "message": message }).to_string();
+    let body = serde_json::json!({
+        "error": {"value": {"type": "Custom", "message": message}, "reqUuid": "u1"}
+    })
+    .to_string();
     Error::from_status(status, None, body.as_bytes())
 }
 
@@ -211,6 +251,21 @@ fn failures_say_what_the_server_refused() {
     assert_eq!(
         failure("merge the tag", &error(403, "no")),
         "Couldn’t merge the tag: you need to be an admin of this library."
+    );
+    // A name or an acronym first stays as it is.
+    assert_eq!(
+        failure("move the tag", &error(409, "WD v3 has no tag list")),
+        "Couldn’t move the tag: WD v3 has no tag list."
+    );
+    assert_eq!(
+        failure("move the tag", &error(400, "I can't")),
+        "Couldn’t move the tag: I can't."
+    );
+    // Without words of the server's: the usual wording.
+    let typed = br#"{"error":{"value":{"type":"INVALID_PARAMS"},"reqUuid":"u1"}}"#;
+    assert_eq!(
+        failure("move the tag", &Error::from_status(400, None, typed)),
+        "Couldn’t move the tag: the server refused it."
     );
 }
 

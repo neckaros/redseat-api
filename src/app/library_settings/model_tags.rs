@@ -209,13 +209,19 @@ impl ModelTagRow<'_> {
         }
     }
 
-    /// The row's buttons: Validate and Merge into for a tag the model made, Merge into
-    /// for one validated, Move to for an id in one of the user's tags, Attach to for
-    /// an id no tag holds.
+    /// The row's buttons: Validate for a tag the model made; Merge into for one it made
+    /// (validated or not) when moving the id merges that tag, its medias following
+    /// (`ModelTag::merges`), else Move to (only the id moves); Move to for an id in one
+    /// of the user's tags; Attach to for an id no tag holds.
     pub fn actions(&self) -> Vec<RowAction> {
+        let onward = if self.tag.merges {
+            RowAction::Merge
+        } else {
+            RowAction::Move
+        };
         match self.tag.state {
-            ModelTagState::Generated => vec![RowAction::Validate, RowAction::Merge],
-            ModelTagState::Validated => vec![RowAction::Merge],
+            ModelTagState::Generated => vec![RowAction::Validate, onward],
+            ModelTagState::Validated => vec![onward],
             ModelTagState::Merged => vec![RowAction::Move],
             ModelTagState::Absent => vec![RowAction::Attach],
         }
@@ -280,13 +286,15 @@ impl RowAction {
         self != RowAction::Validate
     }
 
-    /// The picker's placeholder.
-    pub fn pick(self) -> &'static str {
+    /// The picker's title: "Merge “long hair” into…", "Move “cat” to…", "Attach
+    /// “dog” to…" (its placeholder: [`crate::app::details::TAG_PICKER_PLACEHOLDER`]).
+    pub fn pick_title(self, row: &ModelTagRow) -> String {
+        let name = row.name();
         match self {
-            RowAction::Validate => "",
-            RowAction::Merge => "Merge into…",
-            RowAction::Move => "Move to…",
-            RowAction::Attach => "Attach to…",
+            RowAction::Validate => format!("Validate “{name}”"),
+            RowAction::Merge => format!("Merge “{name}” into…"),
+            RowAction::Move => format!("Move “{name}” to…"),
+            RowAction::Attach => format!("Attach “{name}” to…"),
         }
     }
 
@@ -359,15 +367,17 @@ pub struct Confirm {
 
 /// Why a change of a model's tags (or of a tag: a validation, a merge) failed, after
 /// "Couldn’t {action}: ". A 400 or a 409 says what the server refused (a target it
-/// won't take, the model's tag list it can't read), in its words.
+/// won't take, the model's tag list it can't read), in its words; without words of the
+/// server's, the usual wording.
 pub fn failure(action: &str, error: &Error) -> String {
     let server = |error: &Error| {
         let message = error.to_string();
-        let mut chars = message.chars();
-        let message: String = match chars.next() {
-            Some(first) => first.to_lowercase().chain(chars).collect(),
-            None => return None,
-        };
+        let message = message.trim();
+        let status = error.status().map(|status| format!("HTTP {status}"));
+        if message.is_empty() || Some(message) == status.as_deref() {
+            return None;
+        }
+        let message = lowercase_first_word(message);
         Some(if message.ends_with('.') {
             message
         } else {
@@ -378,12 +388,35 @@ pub fn failure(action: &str, error: &Error) -> String {
         (crate::ErrorKind::NotFound, _) => {
             Some("the tag or the model no longer exists.".to_owned())
         }
-        (crate::ErrorKind::Transport, Some(400 | 409)) => server(error),
+        (crate::ErrorKind::Transport, Some(400 | 409)) => {
+            Some(server(error).unwrap_or_else(|| "the server refused it.".to_owned()))
+        }
         _ => None,
     };
     match reason {
         Some(reason) => format!("Couldn’t {action}: {reason}"),
         None => super::failure(action, error),
+    }
+}
+
+/// `message` to follow a colon: its first word in lowercase when it is an ordinary
+/// word ("The tag list…" → "the tag list…"); a name or an acronym stays as it is ("WD
+/// v3…", "ONNX…", "I…").
+fn lowercase_first_word(message: &str) -> String {
+    let word = message.split_whitespace().next().unwrap_or_default();
+    let mut letters = word.chars().filter(|c| c.is_alphabetic());
+    let ordinary = match (letters.next(), letters.clone().next()) {
+        (Some(first), Some(_)) => first.is_uppercase() && letters.all(char::is_lowercase),
+        (Some(first), None) => first.is_uppercase() && first != 'I',
+        (None, _) => false,
+    };
+    if !ordinary {
+        return message.to_owned();
+    }
+    let mut chars = message.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
 

@@ -14,7 +14,7 @@
 //! made a person (`ServerCopy::create_person`, online) or added to one
 //! ([`OriginAccount::add_to_person`], through the queue): the server tags its medias.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::library::MediaItem;
 #[cfg(feature = "mirror")]
@@ -863,19 +863,42 @@ pub fn add_choices(
     choices
 }
 
+/// A tag picker's placeholder.
+pub const TAG_PICKER_PLACEHOLDER: &str = "Search or create a tag";
+
+/// The folders of the AI tags among the library's tags: the root `ai` folders and the
+/// folders under them (a model's own folder: one holding other tags). The server takes
+/// none of them as a tag to merge into or to move a model's id to.
+fn ai_folders(names: &Names) -> HashSet<&str> {
+    let tags = &names.tags.list;
+    let ai: HashSet<&str> = (tags.iter())
+        .filter(|t| t.parent.is_none() && t.name.trim().eq_ignore_ascii_case("ai"))
+        .map(|t| t.id.as_str())
+        .collect();
+    let parents: HashSet<&str> = (tags.iter()).filter_map(|t| t.parent.as_deref()).collect();
+    let folders = (tags.iter())
+        .filter(|t| {
+            t.parent.as_deref().is_some_and(|p| ai.contains(p)) && parents.contains(t.id.as_str())
+        })
+        .map(|t| t.id.as_str());
+    ai.iter().copied().chain(folders).collect()
+}
+
 /// What a tag picker offers for `typed` (the tag a tag is merged into, or a model's
 /// id moved to): the tags the words typed find, as [`add_choices`] finds them (generated
 /// ones too), the best first, `limit` at most, leaving out the tags `skip` names (the
-/// tag merged, the one holding the id already). Nothing typed: nothing. Offer to create
-/// one when [`can_create`] says so for [`RelationKind::Tag`].
+/// tag merged, the one holding the id already) and the folders of the AI tags (the
+/// root `ai`, a model's folder under it). Nothing typed: nothing. Offer to create one
+/// when [`can_create_tag`] says so.
 pub fn tag_choices(typed: &str, names: &Names, skip: &[&str], limit: usize) -> Vec<AddChoice> {
     if typed.trim().is_empty() || limit == 0 {
         return Vec::new();
     }
+    let folders = ai_folders(names);
     ranked(
         RelationKind::Tag,
         (names.tags.list.iter())
-            .filter(|t| !skip.contains(&t.id.as_str()))
+            .filter(|t| !skip.contains(&t.id.as_str()) && !folders.contains(t.id.as_str()))
             .map(|t| {
                 let candidate = Candidate {
                     path: Some(&t.path),
@@ -887,6 +910,18 @@ pub fn tag_choices(typed: &str, names: &Names, skip: &[&str], limit: usize) -> V
         limit,
         |_| false,
     )
+}
+
+/// Whether a tag picker offers to create a tag named `typed`: a tag created is made at
+/// the root, so unless a root tag other than those `skip` names has that name (without
+/// case or accents, spaces around left out). A tag of that name in a folder (a model's
+/// AI tag) does not stop it.
+pub fn can_create_tag(typed: &str, names: &Names, skip: &[&str]) -> bool {
+    let typed = fold(typed.trim());
+    !typed.is_empty()
+        && !(names.tags.list.iter()).any(|t| {
+            t.parent.is_none() && !skip.contains(&t.id.as_str()) && fold(t.name.trim()) == typed
+        })
 }
 
 /// An item of a tag chip's menu (a right click on it).
@@ -940,8 +975,11 @@ pub struct TagMerge;
 impl TagMerge {
     pub const CONFIRM: &str = "Merge";
     pub const ACTION: &str = "merge the tag";
-    /// The picker's placeholder.
-    pub const PICK: &str = "Merge into…";
+
+    /// The picker's title: "Merge “long hair” into…".
+    pub fn pick_title(tag: &str) -> String {
+        format!("Merge “{tag}” into…")
+    }
 
     pub fn title(tag: &str, into: &str) -> String {
         format!("Merge “{tag}” into “{into}”?")

@@ -261,6 +261,40 @@ fn a_tag_picker_offers_tags_only() {
 }
 
 #[test]
+fn a_tag_picker_leaves_out_the_ai_folders_and_creates_at_the_root() {
+    let child = |id: &str, name: &str, parent: &str| -> Tag {
+        let mut tag = tag(id, name, "/", true);
+        tag.parent = Some(parent.into());
+        tag
+    };
+    let tags = vec![
+        tag("ai", "ai", "/", false),
+        child("wd", "wd-v3", "ai"),
+        child("dog", "dog", "wd"),
+        child("dogs", "Dogs of ai", "ai"),
+        tag("pets", "Pets", "/", false),
+    ];
+    let names = Names::new(vec![], tags, vec![], vec![], vec![]);
+    let found = |typed: &str| -> Vec<String> {
+        (tag_choices(typed, &names, &["dog"], 5).into_iter())
+            .map(|c| c.id)
+            .collect()
+    };
+    // Not the root `ai` nor a model's folder under it; a tag of `ai` is.
+    assert!(found("ai").iter().all(|id| id != "ai"));
+    assert!(found("wd").is_empty());
+    assert_eq!(found("dogs"), ["dogs"]);
+    // A tag created is made at the root: a model's tag of that name does not stop it,
+    // nor the tag merged; a root tag of that name does.
+    assert!(can_create_tag("Dog", &names, &["dog"]));
+    assert!(can_create_tag("dog", &names, &[]));
+    assert!(!can_create_tag(" pets ", &names, &[]));
+    assert!(can_create_tag("pets", &names, &["pets"]));
+    assert!(!can_create_tag("  ", &names, &[]));
+    assert_eq!(TagMerge::pick_title("long hair"), "Merge “long hair” into…");
+}
+
+#[test]
 fn a_tag_chips_menu_is_for_library_admins() {
     let details = MediaDetails::new(&photo(), &names());
     let admin = Access {
