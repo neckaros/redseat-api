@@ -27,7 +27,7 @@ use crate::types::book::Book;
 use crate::types::element_type::ElementType;
 use crate::types::episode::Episode;
 use crate::types::library::{LibraryType, ServerLibraryForRead};
-use crate::types::media::{MediaFileQuery, MediaQuery, RsSort, SqlOrder};
+use crate::types::media::{MediaFileQuery, MediaGeoCell, MediaQuery, RsSort, SqlOrder};
 use crate::types::movie::Movie;
 use crate::types::person::{Person, PersonForAdd};
 use crate::types::serie::Serie;
@@ -1221,6 +1221,20 @@ impl ServerCopy {
             .medias_at(library, query, offset, limit)
             .await?;
         Ok(self.reveal(library, medias))
+    }
+
+    /// The medias of a library matching `query` that have a position, grouped into
+    /// map cells of `cell` degrees, from the copy (offline too): each cell's average
+    /// position, number of medias and most recent media, the most crowded first. See
+    /// [`Mirror::media_geo`]; `query.gps_square` limits them to the area shown, and the
+    /// same area in [`Self::medias`] gives its medias.
+    pub async fn media_geo(
+        &self,
+        library: &str,
+        query: &MediaQuery,
+        cell: f64,
+    ) -> Result<Vec<MediaGeoCell>> {
+        self.shared.mirror.media_geo(library, query, cell).await
     }
 
     /// What a media is linked to (people, tags, series and episode, movies, books),

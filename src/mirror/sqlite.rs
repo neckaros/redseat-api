@@ -16,8 +16,8 @@ use serde::Serialize;
 
 use super::actions::{ActionStatus, QueuedAction};
 use super::store::{
-    BookFile, Changes, EpisodeSpan, FileLinks, ItemIds, MirrorStore, SyncKind, SyncState,
-    ThumbRecord, TitleRating, Written,
+    BookFile, Changes, EpisodeSpan, FileLinks, ItemIds, MEDIA_GEO_MAX_CELLS, MirrorStore, SyncKind,
+    SyncState, ThumbRecord, TitleRating, Written,
 };
 use super::titles::{
     EpisodeQuery, EpisodeRow, NextUp, NextUpRule, Ranked, TagCount, TitleCondition, TitleKey,
@@ -28,7 +28,7 @@ use crate::error::{Error, Result};
 use crate::library::MediaItem;
 use crate::types::ItemWithRelations;
 use crate::types::library::{LibraryType, ServerLibraryForRead};
-use crate::types::media::{MediaQuery, RsSort, SqlOrder};
+use crate::types::media::{MediaGeoCell, MediaQuery, RsSort, SqlOrder};
 
 mod titles;
 
@@ -244,12 +244,22 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE channels (library TEXT NOT NULL, id TEXT NOT NULL, name TEXT,
         modified INTEGER NOT NULL, gen INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (library, id));
     ",
+    // 8: where a media was taken, read from its JSON, for the area filter
+    // (`MediaQuery::gps_square`) and the map cells (`media_geo`).
+    "
+    ALTER TABLE medias ADD COLUMN lat REAL GENERATED ALWAYS AS (json_extract(data, '$.lat')) VIRTUAL;
+    ALTER TABLE medias ADD COLUMN long REAL GENERATED ALWAYS AS (json_extract(data, '$.long')) VIRTUAL;
+    CREATE INDEX medias_position ON medias(library, lat, long);
+    ",
 ];
 
-/// Takes migrations 6 and 7 back, for tests that make a copy of an older version from
+/// Takes migrations 6 to 8 back, for tests that make a copy of an older version from
 /// a new one (then `user_version` set back).
 #[cfg(test)]
-pub(crate) const UNDO_MIGRATIONS_6_7: &str = "
+pub(crate) const UNDO_MIGRATIONS_6_TO_8: &str = "
+    DROP INDEX medias_position;
+    ALTER TABLE medias DROP COLUMN long;
+    ALTER TABLE medias DROP COLUMN lat;
     DROP TABLE channels;
     DROP TRIGGER movies_columns_insert;
     DROP TRIGGER movies_columns_update;
@@ -1050,6 +1060,17 @@ fn media_where(library: &str, query: &MediaQuery, with_page_key: bool) -> (Strin
         let pattern = format!("%{search}%");
         values.extend([text(&pattern), text(&pattern)]);
     }
+    // `[west, south, east, north]`; a west past east crosses the 180th meridian.
+    if let [west, south, east, north] = query.gps_square[..] {
+        clauses.push("m.lat BETWEEN ? AND ?".to_owned());
+        values.extend([SqlValue::Real(south), SqlValue::Real(north)]);
+        clauses.push(if west <= east {
+            "m.long BETWEEN ? AND ?".to_owned()
+        } else {
+            "(m.long >= ? OR m.long <= ?)".to_owned()
+        });
+        values.extend([SqlValue::Real(west), SqlValue::Real(east)]);
+    }
     if let Some(key) = &query.uploadkey {
         clauses.push("json_extract(m.data, '$.uploadkey') = ?".to_owned());
         values.push(text(key));
@@ -1119,6 +1140,33 @@ fn read_medias(
     let mut statement = conn.prepare_cached(&sql)?;
     let rows = statement.query_map(params_from_iter(values), |row| row.get::<_, String>(0))?;
     rows.map(|data| from_json(&data?)).collect()
+}
+
+/// [`MirrorStore::media_geo`] on a connection.
+fn read_media_geo(
+    conn: &Connection,
+    library: &str,
+    query: &MediaQuery,
+    cell: f64,
+) -> rusqlite::Result<Vec<MediaGeoCell>> {
+    let (filter, mut values) = media_where(library, query, false);
+    values.extend([SqlValue::Real(cell), SqlValue::Real(cell)]);
+    let sql = format!(
+        "SELECT AVG(m.lat), AVG(m.long), COUNT(*), m.id, MAX(COALESCE(m.created, m.added, 0)) \
+         FROM medias m {filter} AND m.lat IS NOT NULL AND m.long IS NOT NULL \
+         GROUP BY CAST((m.lat + 90.0) / ? AS INTEGER), CAST((m.long + 180.0) / ? AS INTEGER) \
+         ORDER BY COUNT(*) DESC LIMIT {MEDIA_GEO_MAX_CELLS}"
+    );
+    let mut statement = conn.prepare_cached(&sql)?;
+    let rows = statement.query_map(params_from_iter(values), |row| {
+        Ok(MediaGeoCell {
+            lat: row.get(0)?,
+            long: row.get(1)?,
+            count: row.get::<_, i64>(2)?.max(0) as u64,
+            media: row.get(3)?,
+        })
+    })?;
+    rows.collect()
 }
 
 /// An action's status as stored: one being sent is pending again after a restart.
@@ -1302,6 +1350,17 @@ impl MirrorStore for SqliteStore {
             Ok(count.max(0) as u64)
         })
         .await
+    }
+
+    async fn media_geo(
+        &self,
+        library: &str,
+        query: MediaQuery,
+        cell: f64,
+    ) -> Result<Vec<MediaGeoCell>> {
+        let library = library.to_owned();
+        self.read(move |conn| read_media_geo(conn, &library, &query, cell))
+            .await
     }
 
     async fn media_position(
@@ -2277,5 +2336,72 @@ mod tests {
         );
         println!("\nAfter (schema {SCHEMA_VERSION})");
         time(&conn).iter().for_each(|line| println!("{line}"));
+    }
+
+    /// Medias with a position, for the map cells and the area filter.
+    fn insert_positions(conn: &Connection) {
+        for (id, kind, position, created) in [
+            ("paris-1", "photo", Some((48.85, 2.35)), 1_000),
+            ("paris-2", "photo", Some((48.86, 2.34)), 2_000),
+            ("new-york", "video", Some((40.7, -74.0)), 3_000),
+            ("fiji", "photo", Some((-17.7, 178.0)), 4_000),
+            ("samoa", "photo", Some((-14.3, -170.7)), 5_000),
+            ("nowhere", "photo", None, 6_000),
+        ] {
+            let mut data = json!({"id": id, "name": id, "type": kind, "mimetype": "image/jpeg", "created": created});
+            if let Some((lat, long)) = position {
+                data["lat"] = json!(lat);
+                data["long"] = json!(long);
+            }
+            conn.execute(
+                "INSERT INTO medias (library, id, type, name, created, added, modified, gen, data) \
+                 VALUES (?1, ?2, ?3, ?2, ?4, 0, 0, 1, ?5)",
+                params![LIB, id, kind, created, data.to_string()],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn map_cells_group_the_medias_with_a_position() {
+        let conn = database(SCHEMA_VERSION);
+        insert_positions(&conn);
+        let cells = read_media_geo(&conn, LIB, &MediaQuery::default(), 1.0).unwrap();
+        assert_eq!(cells.len(), 4, "{cells:?}");
+        // The most crowded first, its cover the most recent media.
+        assert_eq!((cells[0].count, cells[0].media.as_str()), (2, "paris-2"));
+        assert!((cells[0].lat - 48.855).abs() < 1e-9);
+        assert!((cells[0].long - 2.345).abs() < 1e-9);
+        assert_eq!(cells.iter().map(|c| c.count).sum::<u64>(), 5);
+
+        let videos = MediaQuery {
+            types: vec![crate::types::media::FileType::Video],
+            ..Default::default()
+        };
+        let cells = read_media_geo(&conn, LIB, &videos, 1.0).unwrap();
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0].media, "new-york");
+    }
+
+    #[test]
+    fn an_area_may_cross_the_180th_meridian() {
+        let conn = database(SCHEMA_VERSION);
+        insert_positions(&conn);
+        let area = |gps_square: Vec<f64>| MediaQuery {
+            gps_square,
+            ..Default::default()
+        };
+        // West 170, east -160: across the Pacific.
+        let pacific = area(vec![170.0, -30.0, -160.0, 0.0]);
+        let mut found = ids(&read_medias(&conn, LIB, &pacific, 0).unwrap());
+        found.sort();
+        assert_eq!(found, ["fiji", "samoa"]);
+        let cells = read_media_geo(&conn, LIB, &pacific, 10.0).unwrap();
+        assert_eq!(cells.iter().map(|c| c.count).sum::<u64>(), 2);
+        // The same longitudes the other way round: everything else in those latitudes.
+        let rest = area(vec![-160.0, 30.0, 170.0, 60.0]);
+        let mut found = ids(&read_medias(&conn, LIB, &rest, 0).unwrap());
+        found.sort();
+        assert_eq!(found, ["new-york", "paris-1", "paris-2"]);
     }
 }

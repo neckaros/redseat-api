@@ -64,12 +64,12 @@ pub use runtime::TokioRuntime;
 pub use runtime::{BoxFuture, Runtime};
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 #[cfg(test)]
-pub(crate) use sqlite::UNDO_MIGRATIONS_6_7;
+pub(crate) use sqlite::UNDO_MIGRATIONS_6_TO_8;
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 pub use sqlite::{SCHEMA_VERSION, SqliteStore};
 pub use store::{
-    BookFile, Changes, EpisodeSpan, FileLinks, ItemIds, MirrorStore, Removal, SyncKind, SyncState,
-    ThumbRecord, TitleRating, Written,
+    BookFile, Changes, EpisodeSpan, FileLinks, ItemIds, MEDIA_GEO_MAX_CELLS, MirrorStore, Removal,
+    SyncKind, SyncState, ThumbRecord, TitleRating, Written,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use thumbs::ThumbDir;
@@ -95,7 +95,7 @@ use crate::types::episode::Episode;
 use crate::types::external_images::ImageType;
 use crate::types::image::{ImageRequestOptions, ImageSize};
 use crate::types::library::{LibraryStatusMessage, LibraryType, ServerLibraryForRead};
-use crate::types::media::{ConvertMessage, Media, MediaQuery, UploadProgressMessage};
+use crate::types::media::{ConvertMessage, Media, MediaGeoCell, MediaQuery, UploadProgressMessage};
 use crate::types::movie::Movie;
 use crate::types::person::Person;
 use crate::types::person_follow::{PersonFollowsMessage, PersonQueueMessage};
@@ -108,6 +108,9 @@ use thumbs::Thumbs;
 
 /// Default size limit of the thumbnail cache: 1 GiB.
 pub const DEFAULT_THUMBS_LIMIT: u64 = 1024 * 1024 * 1024;
+
+/// Smallest map cell of [`Mirror::media_geo`], in degrees (about 11 m), as the server.
+pub const MEDIA_GEO_MIN_CELL: f64 = 0.0001;
 
 /// How to open a [`Mirror`].
 #[derive(Debug, Clone)]
@@ -882,6 +885,27 @@ impl Mirror {
             ..query.clone()
         };
         self.inner.store.count_medias(library, query).await
+    }
+
+    /// The medias matching `query` that have a position, grouped into map cells of
+    /// `cell` degrees: see [`MirrorStore::media_geo`]. `cell` is kept between 0.0001
+    /// and 180 degrees, as the server; `query.gps_square` limits the cells to an area.
+    pub async fn media_geo(
+        &self,
+        library: &str,
+        query: &MediaQuery,
+        cell: f64,
+    ) -> Result<Vec<MediaGeoCell>> {
+        if !cell.is_finite() || cell <= 0.0 {
+            return Err(Error::transport(format!("invalid map cell size {cell}")));
+        }
+        let query = MediaQuery {
+            page_key: None,
+            limit: None,
+            ..query.clone()
+        };
+        let cell = cell.clamp(MEDIA_GEO_MIN_CELL, 180.0);
+        self.inner.store.media_geo(library, query, cell).await
     }
 
     /// Where media `id` is among the medias matching `query`, in its order (the position
