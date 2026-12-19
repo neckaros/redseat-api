@@ -1751,6 +1751,7 @@ async fn follow(
                 | MirrorEvent::Upload(_)
                 | MirrorEvent::LibraryStatus(_)
                 | MirrorEvent::EmbeddingProgress(_)
+                | MirrorEvent::TaggingProgress(_)
                 | MirrorEvent::PersonFollows(_)
                 | MirrorEvent::PersonQueue(_)
                 | MirrorEvent::Backup(_)

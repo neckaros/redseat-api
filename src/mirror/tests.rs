@@ -5146,7 +5146,7 @@ async fn an_encrypted_librarys_changes_wait_for_its_passphrase() {
 }
 
 #[tokio::test]
-async fn hands_on_library_status_and_embedding_progress() {
+async fn hands_on_library_status_embedding_and_tagging_progress() {
     let setup = setup(vec![sample_library("lib")], |_| {}).await;
     let mirror = &setup.mirror;
     mirror.connect(server_api(setup.fake.clone()));
@@ -5170,17 +5170,25 @@ async fn hands_on_library_status_and_embedding_progress() {
         json!({"library": "lib", "follows": [{"action": "updated", "added": ["m1"],
             "follow": {"id": "f1", "person": "p1", "plugin": "ig", "created": 1}}]}),
     );
-    let (mut status, mut progress, mut follows) = (None, None, None);
-    while status.is_none() || progress.is_none() || follows.is_none() {
+    setup.fake.send_event(
+        "tagging_progress",
+        "taggingProgress",
+        json!({"library": "lib", "model": "tagger:wd-v3", "state": "running",
+            "processed": 4, "tagged": 3, "total": 9}),
+    );
+    let (mut status, mut progress, mut follows, mut tagging) = (None, None, None, None);
+    while status.is_none() || progress.is_none() || follows.is_none() || tagging.is_none() {
         match events.recv().await.unwrap() {
             MirrorEvent::LibraryStatus(message) => status = Some(message),
             MirrorEvent::EmbeddingProgress(message) => progress = Some(message),
             MirrorEvent::PersonFollows(message) => follows = Some(message),
+            MirrorEvent::TaggingProgress(message) => tagging = Some(message),
             _ => {}
         }
     }
     assert_eq!(status.unwrap().message, "encryption-running");
     assert_eq!(progress.unwrap().processed, 1);
+    assert_eq!(tagging.unwrap().tagged, 3);
     assert_eq!(follows.unwrap().follows[0].added, ["m1"]);
 }
 
