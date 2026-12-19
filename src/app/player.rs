@@ -133,7 +133,7 @@ pub struct Playback {
     copy: ServerCopy,
     library: String,
     target: Playable,
-    /// Media id → what its file covers ([`PlayFile::covers`]).
+    /// Media id → what its file covers ([`PlayFile::covers`]).
     covers: HashMap<String, Vec<Playable>>,
     /// The files marked watched (or being marked), until a report before the end (of
     /// any file: they all save `target`'s position).

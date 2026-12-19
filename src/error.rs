@@ -101,7 +101,7 @@ pub enum Error {
     Storage { message: String },
     /// A read the server refused with 409 and a `MediaReadiness`: what the media or
     /// the source waits for ([`Error::readiness`]).
-    #[error("This media isn’t ready to play.")]
+    #[error("This media isn’t ready to play.")]
     NotReady(Box<MediaReadiness>),
 }
 

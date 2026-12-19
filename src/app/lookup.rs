@@ -739,7 +739,7 @@ fn title_ids(ids: RsIds) -> HashSet<String> {
     ids.as_all_external_ids().into_iter().collect()
 }
 
-/// A book's ids in its sources ("isbn13:…"), not its place in a series.
+/// A book's ids in its sources ("isbn13:…"), not its place in a series.
 fn external_ids(book: &Book) -> HashSet<String> {
     let ids: RsIds = book.clone().into();
     (ids.as_all_external_ids().into_iter())

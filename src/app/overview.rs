@@ -210,7 +210,7 @@ impl Removal {
         match self {
             Removal::Delete => {
                 "It is unregistered from Redseat and removed for every user it is shared \
-                 with. Media stored on the server is kept. This can’t be undone."
+                 with. Media stored on the server is kept. This can’t be undone."
             }
             Removal::Leave => {
                 "It is removed from your servers. You need a new invitation to come back."
