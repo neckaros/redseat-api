@@ -1083,12 +1083,20 @@ pub fn remove_action(media: &str, chip: &Chip) -> Action {
     }
 }
 
-/// The queue action adding tags copied from another media (with their confidence).
+/// The queue action adding tags copied from another media: a person's choices, as
+/// the server keeps them (no model, no confidence).
 #[cfg(feature = "mirror")]
 pub fn paste_tags_action(media: &str, tags: &[MediaItemReference]) -> Action {
+    let tags = (tags.iter())
+        .map(|tag| MediaItemReference {
+            id: tag.id.clone(),
+            conf: None,
+            model: None,
+        })
+        .collect();
     Action::MediaAddTags {
         media: media.to_owned(),
-        tags: tags.to_vec(),
+        tags,
     }
 }
 

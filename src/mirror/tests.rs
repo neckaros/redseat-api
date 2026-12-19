@@ -4010,6 +4010,45 @@ fn reference(id: &str) -> crate::types::media::MediaItemReference {
     }
 }
 
+/// Validating a model's score makes the tag a person's at once (offline too); the
+/// action discarded, the model's score is back.
+#[test]
+fn a_validated_score_becomes_a_person_s_until_discarded() {
+    use crate::types::media::MediaItemReference;
+
+    let scored = MediaItemReference {
+        id: "cat".into(),
+        conf: Some(85),
+        model: Some("wd-v3".into()),
+    };
+    let mut media: MediaItem = serde_json::from_value(json!({
+        "id": "m1", "name": "photo", "type": "photo", "mimetype": "image/png",
+        "relations": {"tags": [scored, {"id": "dog"}]},
+    }))
+    .unwrap();
+    let validate = Action::MediaAddTags {
+        media: "m1".into(),
+        tags: vec![reference("cat"), reference("sky")],
+    };
+    let undo = validate.apply_media(&mut media).unwrap();
+    let tags = media.relations.as_ref().unwrap().tags.clone().unwrap();
+    assert_eq!(tags, [reference("cat"), reference("dog"), reference("sky")]);
+    // Kept as the queue keeps it.
+    let undo = super::actions::Undo::from_json(&undo.to_json().unwrap()).unwrap();
+    undo.undo_media(&mut media);
+    let tags = media.relations.as_ref().unwrap().tags.clone().unwrap();
+    assert_eq!(tags, [scored, reference("dog")]);
+    // A person's tag already there stays as it is.
+    let again = Action::MediaAddTags {
+        media: "m1".into(),
+        tags: vec![reference("dog")],
+    };
+    let undo = again.apply_media(&mut media).unwrap();
+    undo.undo_media(&mut media);
+    let tags = media.relations.as_ref().unwrap().tags.clone().unwrap();
+    assert_eq!(tags[1], reference("dog"));
+}
+
 fn tag_ids(media: &MediaItem) -> Vec<String> {
     let tags = media.relations.as_ref().and_then(|r| r.tags.clone());
     tags.unwrap_or_default().into_iter().map(|t| t.id).collect()

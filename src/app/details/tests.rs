@@ -661,8 +661,16 @@ fn chips_add_and_remove_through_the_queue() {
             movie: details.movie.as_ref().unwrap().id.clone()
         }
     );
-    let pasted = paste_tags_action("m", &[reference("t1", Some(80))]);
-    assert_eq!(pasted.describe(), "Add 1 tag to media");
+    let pasted = paste_tags_action("m", &[reference("t1", Some(80)), scored("t2", 90)]);
+    assert_eq!(pasted.describe(), "Add 2 tags to media");
+    // Pasted, a tag is a person's choice, as the server keeps it.
+    assert_eq!(
+        pasted,
+        Action::MediaAddTags {
+            media: "m".into(),
+            tags: vec![reference("t1", None), reference("t2", None)],
+        }
+    );
 }
 
 #[test]
