@@ -830,6 +830,7 @@ pub fn add_choices(
             .map(|t| {
                 let candidate = Candidate {
                     path: Some(&t.path),
+                    generated: t.generated,
                     ..Candidate::new(&t.name, t.alt.as_ref())
                 };
                 (t.id.as_str(), candidate)
@@ -902,6 +903,7 @@ pub fn tag_choices(typed: &str, names: &Names, skip: &[&str], limit: usize) -> V
             .map(|t| {
                 let candidate = Candidate {
                     path: Some(&t.path),
+                    generated: t.generated,
                     ..Candidate::new(&t.name, t.alt.as_ref())
                 };
                 (t.id.as_str(), candidate)
@@ -1130,6 +1132,7 @@ pub fn book_add_choices(
             .map(|t| {
                 let candidate = Candidate {
                     path: Some(&t.path),
+                    generated: t.generated,
                     ..Candidate::new(&t.name, t.alt.as_ref())
                 };
                 (t.id.as_str(), candidate)

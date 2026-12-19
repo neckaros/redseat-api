@@ -234,6 +234,35 @@ fn a_score_without_a_model_is_a_persons() {
 }
 
 #[test]
+fn generated_tags_come_after_the_others() {
+    let names = Names::new(
+        vec![],
+        vec![
+            tag("g1", "test", "/ai/", true),
+            tag("g2", "testarossa", "/ai/", true),
+            tag("u1", "tester", "/", false),
+            tag("u2", "contest", "/", false),
+        ],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let picked = |limit: usize| -> Vec<String> {
+        (tag_choices("tes", &names, &[], limit).into_iter())
+            .map(|c| c.name)
+            .collect()
+    };
+    // A person's tags first, even a worse match, then the generated ones.
+    assert_eq!(picked(5), ["contest", "tester", "test", "testarossa"]);
+    // The generated ones only where there is room left.
+    assert_eq!(picked(2), ["contest", "tester"]);
+    let added: Vec<String> = (add_choices("tes", &names, &photo(), true, 5).into_iter())
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(added, ["contest", "tester", "test", "testarossa"]);
+}
+
+#[test]
 fn a_tag_picker_offers_tags_only() {
     let names = names();
     let found = |typed: &str, skip: &[&str]| -> Vec<String> {
@@ -241,8 +270,8 @@ fn a_tag_picker_offers_tags_only() {
             .map(|c| c.name)
             .collect()
     };
-    // Generated ones too, never people, series, movies or books.
-    assert_eq!(found("al", &[]), ["alpine", "cat"]);
+    // Generated ones too (after the others), never people, series, movies or books.
+    assert_eq!(found("al", &[]), ["cat", "alpine"]);
     assert_eq!(found("al", &["t5"]), ["cat"], "the tag itself left out");
     assert_eq!(found("anim", &[]), ["cat"]);
     assert!(found(" ", &[]).is_empty());
@@ -544,9 +573,16 @@ fn the_add_field_marks_what_the_media_has() {
         );
     }
     assert!(choices("cat dog", &bare, false).is_empty());
+    // Generated tags shown too, after the others.
+    let tags: Vec<_> = (choices("al", &bare, true).into_iter())
+        .filter(|(kind, _)| *kind == RelationKind::Tag)
+        .collect();
     assert_eq!(
-        choices("al", &bare, true)[2],
-        found(RelationKind::Tag, "alpine")
+        tags,
+        [
+            found(RelationKind::Tag, "cat"),
+            found(RelationKind::Tag, "alpine")
+        ]
     );
     assert!(choices(" ", &bare, true).is_empty());
     assert_eq!(
@@ -566,7 +602,7 @@ fn the_add_field_marks_what_the_media_has() {
     assert!(offered.contains(&(RelationKind::Person, "Alice".into(), true)));
     assert!(offered.contains(&(RelationKind::Movie, "Alien".into(), true)));
     assert!(
-        offered.contains(&(RelationKind::Tag, "alpine".into(), false)),
+        present("alp", true).contains(&(RelationKind::Tag, "alpine".into(), false)),
         "90 %"
     );
     assert!(present("beach", false).contains(&(RelationKind::Tag, "beach".into(), true)));
