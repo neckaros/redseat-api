@@ -203,8 +203,22 @@ fn a_row_says_how_to_solve_it() {
         row.solve,
         Solve::Credential {
             plugin: "p1".into(),
-            credential: Some("c1".into())
+            credential: Some("c1".into()),
+            site: false,
         }
+    );
+    assert_eq!(row.solve.label(), "Open Plugins");
+    // A gallery-dl site's: its Sites page.
+    let mut on_sites = plugins.clone();
+    on_sites[0].path = format!("{}some-site", crate::app::sites::PLUGIN_PREFIX);
+    let solve = BlockerRow::new(&blocker, &on_sites, &PluginSite::default()).solve;
+    assert!(matches!(solve, Solve::Credential { site: true, .. }));
+    assert_eq!(solve.label(), "Open Sites");
+    let verify = Solve::Verify(SiteCheck::new("a.example", "https://a.example/check"));
+    assert_eq!(verify.label(), "Verify…");
+    assert_eq!(
+        signed_in_on_site("Some plugin"),
+        "Signed in to Some plugin. Its waiting work runs again."
     );
     // Domains only for check sessions (`None`): still its credential.
     let checks_only = PluginSite {

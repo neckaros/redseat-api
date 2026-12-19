@@ -1420,6 +1420,27 @@ impl Sources {
         Ok(shown)
     }
 
+    /// Verify's end on result `key`: stores the session the browser gave
+    /// ([`SiteCheck::session`](crate::app::blockers::SiteCheck::session)), then puts
+    /// the result back to Play and Add to Library ([`Self::reset`]): the app plays it
+    /// again when the target plays ([`SourceTarget::plays`]). A failure leaves the
+    /// result as it is; its text is
+    /// [`session_failure`](crate::app::blockers::session_failure).
+    pub async fn store_session(
+        &self,
+        key: &str,
+        session: &crate::types::blocker::SiteSession,
+    ) -> std::result::Result<(), String> {
+        let api = (self.shared.copy.api()).ok_or_else(|| {
+            crate::app::blockers::session_failure("save the check", &not_connected())
+        })?;
+        api.set_site_session(session)
+            .await
+            .map_err(|error| crate::app::blockers::session_failure("save the check", &error))?;
+        self.reset(key);
+        Ok(())
+    }
+
     /// Puts a result back to Play and Add to Library (after a failure, to leave the
     /// file choice, or the user's choice: Cancel, Open in Browser).
     pub fn reset(&self, key: &str) {

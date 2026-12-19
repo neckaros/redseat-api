@@ -1321,6 +1321,83 @@ mod best {
 
     /// A source a service must fetch first is neither played nor added without the
     /// user: the choice shows, Prepare runs the add flow and its progress follows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn verify_stores_the_check_s_session_then_the_result_plays_again() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::app::blockers::{NO_SESSIONS, SiteCheck};
+        use crate::app::readiness::ChoiceAction;
+        use crate::app::sites::BrowserCookie;
+        use rs_plugin_common_interfaces::request::{RsRequireUser, RsUserAction};
+
+        let keeps_sessions = Arc::new(AtomicBool::new(false));
+        let keeps = Arc::clone(&keeps_sessions);
+        let setup = Setup::new(move |request, mut sent| {
+            let path = request.path.as_str();
+            if path.ends_with("/plugins/requests/process") {
+                sent.status = RsRequestStatus::RequireUser;
+                sent.require_user = Some(RsRequireUser {
+                    action: RsUserAction::Verify,
+                    url: "https://www.a.example/check".into(),
+                });
+                return Some(Ok(serde_json::to_value(sent).unwrap()));
+            }
+            if path == "/sessions" {
+                // An older server has no sessions: 404.
+                if !keeps.load(Ordering::SeqCst) {
+                    return Some(Err(Error::from_status(404, Some("/sessions"), b"{}")));
+                }
+                let Some(Body::Json(body)) = &request.body else {
+                    return None;
+                };
+                return Some(Ok(body.clone()));
+            }
+            None
+        })
+        .await;
+        setup.finds(vec![request("A.2160p.mkv")]);
+        let sources = setup.sources(film());
+        searched(&sources).await;
+        let key = sources.view().ranked()[0].key.clone();
+        assert_eq!(sources.play(&key, None).await.unwrap(), SourcePlay::NotYet);
+        let SourceAction::Choice(choice) = sources.view().result(&key).unwrap().action.clone()
+        else {
+            panic!("a choice");
+        };
+        let ChoiceAction::Verify { url, .. } = &choice.options[0].action else {
+            panic!("verify: {choice:?}");
+        };
+        let cookie = BrowserCookie {
+            name: "check".into(),
+            value: "v".into(),
+            domain: ".a.example".into(),
+            path: "/".into(),
+            secure: true,
+            expires: None,
+        };
+        let session = (SiteCheck::of_url(url).unwrap())
+            .session(&[cookie], "Mozilla/5.0 Test")
+            .unwrap();
+
+        // Not kept: the result still waits, the text says why.
+        assert_eq!(
+            sources.store_session(&key, &session).await,
+            Err(format!("Couldn’t save the check: {NO_SESSIONS}"))
+        );
+        assert!(matches!(
+            sources.view().result(&key).unwrap().action,
+            SourceAction::Choice(_)
+        ));
+        // Kept: back to Play, which the app does again.
+        keeps_sessions.store(true, Ordering::SeqCst);
+        assert_eq!(sources.store_session(&key, &session).await, Ok(()));
+        assert_eq!(
+            sources.view().result(&key).unwrap().action,
+            SourceAction::Idle
+        );
+        assert!(film().plays());
+    }
+
     #[tokio::test]
     async fn a_source_a_service_must_fetch_shows_the_choice_and_prepare_follows_it() {
         use crate::app::readiness::ChoiceAction;
