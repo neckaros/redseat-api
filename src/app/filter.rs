@@ -250,6 +250,8 @@ pub struct Suggestible {
     pub alt: Vec<String>,
     /// A tag's folders: "/cloth".
     pub path: Option<String>,
+    /// A tag a model made, untouched by a person: shown after the others.
+    pub generated: bool,
 }
 
 impl From<NamedRelation> for Suggestible {
@@ -258,6 +260,7 @@ impl From<NamedRelation> for Suggestible {
             named,
             alt: Vec::new(),
             path: None,
+            generated: false,
         }
     }
 }
@@ -291,6 +294,7 @@ pub fn suggestions(
                     name: &choice.named.name,
                     alt: &choice.alt,
                     path: choice.path.as_deref(),
+                    generated: choice.generated,
                 };
                 let rank = words_rank(&words, &candidate)?;
                 Some(Found::new(&candidate, rank, choice.named.clone()))
@@ -323,11 +327,13 @@ impl LibraryRelations {
             },
             alt: alt.cloned().unwrap_or_default(),
             path: None,
+            generated: false,
         };
         let choices: Vec<Suggestible> = (people.iter())
             .map(|p| choice(Relation::Person(p.id.clone()), &p.name, p.alt.as_ref()))
             .chain(tags.iter().map(|t| Suggestible {
                 path: Some(t.path.clone()),
+                generated: t.generated,
                 ..choice(Relation::Tag(t.id.clone()), &t.name, t.alt.as_ref())
             }))
             .chain(
@@ -409,11 +415,13 @@ impl LibraryRelations {
     }
 }
 
-/// An item searched: its name, its other names and, for a tag, its path.
+/// An item searched: its name, its other names and, for a tag, its path and whether a
+/// model made it, untouched by a person (shown after the others, [`best`]).
 pub(crate) struct Candidate<'a> {
     pub(crate) name: &'a str,
     pub(crate) alt: &'a [String],
     pub(crate) path: Option<&'a str>,
+    pub(crate) generated: bool,
 }
 
 impl<'a> Candidate<'a> {
@@ -422,6 +430,7 @@ impl<'a> Candidate<'a> {
             name,
             alt: alt.map_or(&[], Vec::as_slice),
             path: None,
+            generated: false,
         }
     }
 }
@@ -448,8 +457,9 @@ pub(crate) fn words_rank(words: &[&str], candidate: &Candidate) -> Option<u8> {
     Some(worst)
 }
 
-/// An item found ([`best`]): how well, its name, a tag's full path.
+/// An item found ([`best`]): a generated tag, how well, its name, a tag's full path.
 pub(crate) struct Found<T> {
+    generated: bool,
     rank: u8,
     name: String,
     full_path: Option<String>,
@@ -459,6 +469,7 @@ pub(crate) struct Found<T> {
 impl<T> Found<T> {
     pub(crate) fn new(candidate: &Candidate, rank: u8, item: T) -> Self {
         Found {
+            generated: candidate.generated,
             rank,
             name: fold(candidate.name),
             // The web app's order of tags: their folders, then their name.
@@ -474,14 +485,16 @@ impl<T> Found<T> {
     }
 }
 
-/// The `limit` best of the items of one kind found: the best match first, then by
-/// name. Tags are then shown by their full path, so the tags of a folder stay
-/// together (the web app's order); the others stay best first.
+/// The `limit` best of the items of one kind found: the tags a person made or kept
+/// first, the generated ones (a model's, untouched) after them; within each, the best
+/// match first, then by name. Tags are then shown by their full path within each, so
+/// the tags of a folder stay together (the web app's order); the others stay best
+/// first.
 pub(crate) fn best<T>(mut found: Vec<Found<T>>, limit: usize) -> Vec<T> {
-    found.sort_by(|a, b| (a.rank, &a.name).cmp(&(b.rank, &b.name)));
+    found.sort_by(|a, b| (a.generated, a.rank, &a.name).cmp(&(b.generated, b.rank, &b.name)));
     found.truncate(limit);
     // Only tags have one: the others keep their order.
-    found.sort_by(|a, b| a.full_path.cmp(&b.full_path));
+    found.sort_by(|a, b| (a.generated, &a.full_path).cmp(&(b.generated, &b.full_path)));
     found.into_iter().map(|found| found.item).collect()
 }
 
@@ -1072,6 +1085,28 @@ mod tests {
             ]
         );
         assert!(suggestions("", &choices, &[], 5).is_empty());
+    }
+
+    #[test]
+    fn generated_tags_are_suggested_after_the_others() {
+        let tag = |id: &str, name: &str, path: &str, generated: bool| Suggestible {
+            path: Some(path.into()),
+            generated,
+            ..named(Relation::Tag(id.into()), name).into()
+        };
+        let choices = [
+            tag("g1", "test", "/ai/", true),
+            tag("u1", "contest", "/", false),
+            tag("g2", "testarossa", "/ai/", true),
+        ];
+        let names = |found: Vec<NamedRelation>| -> Vec<String> {
+            found.into_iter().map(|n| n.name).collect()
+        };
+        assert_eq!(
+            names(suggestions("tes", &choices, &[], 5)),
+            ["contest", "test", "testarossa"]
+        );
+        assert_eq!(names(suggestions("tes", &choices, &[], 1)), ["contest"]);
     }
 
     #[test]
