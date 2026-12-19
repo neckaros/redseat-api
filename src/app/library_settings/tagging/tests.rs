@@ -97,7 +97,9 @@ fn a_model_says_its_counts_dates_and_version() {
         ModelActions {
             tag_older: true,
             retag_outdated: true,
-            retag_all: true
+            retag_all: true,
+            // Not a server admin: its plugins were not read.
+            take_off: false,
         }
     );
 
@@ -155,7 +157,22 @@ fn a_pass_shows_while_it_runs_and_its_end_reads_the_counts_again() {
     passes.apply(pass("tagger:wd-v3", TaggingPassState::Interrupted));
     let wd = view(&status, &passes).models()[0];
     assert_eq!(wd.badge(), ("Waiting", Tone::Muted));
-    assert!(wd.detail().unwrap().contains("repeated failures"));
+    assert_eq!(
+        wd.detail().unwrap(),
+        "The last pass stopped after repeated failures. A later pass carries on."
+    );
+
+    // Interrupted with nothing pending: no later pass takes the medias it gave up on.
+    let mut done = two_models();
+    done.models[0].counts.pending = 0;
+    let wd = view(&done, &passes).models()[0];
+    assert_eq!(wd.badge(), ("Up to date", Tone::Success));
+    assert_eq!(
+        wd.detail().unwrap(),
+        "The last pass stopped after repeated failures. Retry failed tags the medias it gave up on."
+    );
+    done.models[0].counts.failed = 0;
+    assert_eq!(view(&done, &passes).models()[0].detail(), None);
 }
 
 #[test]
@@ -222,9 +239,26 @@ fn the_library_lists_the_models_it_can_assign() {
     assert_eq!(others[1].assign_button(), "Install and assign…");
     assert!(others[1].needs_install() && !others[1].removes_tags());
     assert_eq!(others[1].badge().0, "Built-in, not installed");
+    // A built-in's description says it downloads already.
+    assert_eq!(Assign::description(others[1].plugin), "Tags photos.");
+    let bare = plugin(serde_json::json!({
+        "id": "tagger:x", "name": "X", "description": " ", "path": "tagger:x",
+        "capabilities": ["imageClassification"], "settings": {}, "libraries": [],
+        "installed": false, "version": 1
+    }));
     assert_eq!(
-        Assign::description(others[1].plugin),
-        "Tags photos. The model is downloaded the first time a media needs it."
+        Assign::description(&bare),
+        "The model is downloaded the first time a media needs it."
+    );
+    let custom = plugin(serde_json::json!({
+        "id": "c", "name": "C", "description": "", "path": "c.onnx",
+        "capabilities": ["imageClassification"], "settings": {}, "libraries": [],
+        "installed": false, "version": 1
+    }));
+    assert_eq!(Assign::description(&custom), "");
+    assert_eq!(
+        OtherModel { plugin: &custom }.badge(),
+        ("Not installed", Tone::Muted)
     );
 
     // Without the plugins (not a server admin): nothing to assign.
@@ -251,6 +285,13 @@ fn a_library_without_models_says_who_assigns_one() {
         Some("No model tags this library yet. Assign one below.")
     );
     assert_eq!(view.actions(), TaggingActions::default());
+    // A server admin with no model to assign.
+    let none: Vec<Plugin> = Vec::new();
+    let nothing = TaggingView {
+        plugins: Some(&none),
+        ..view
+    };
+    assert_eq!(nothing.empty(), Some("No model tags this library yet."));
     let view = TaggingView {
         plugins: None,
         ..view
@@ -307,4 +348,165 @@ fn the_wording_names_the_model_and_the_library() {
     assert!(process_notice(&busy).is_some());
     assert!(applies(&LibraryType::Photos) && !applies(&LibraryType::Iptv));
     assert!(unavailable(true).is_some() && unavailable(false).is_none());
+}
+
+/// A model assigned under one row of its path is assigned under every row of it.
+#[test]
+fn a_model_is_assigned_by_its_path() {
+    let model = |id: &str, path: &str, installed: bool, libraries: &[&str]| {
+        plugin(serde_json::json!({
+            "id": id, "name": id, "description": "", "path": path,
+            "capabilities": ["imageClassification"], "settings": {},
+            "libraries": libraries, "installed": installed, "version": 1
+        }))
+    };
+    let passes = TaggingPasses::default();
+    let ids = |status: &MediaTaggingStatus, plugins: &[Plugin]| -> Vec<String> {
+        let view = TaggingView {
+            library: "l",
+            status: Some(status),
+            passes: &passes,
+            plugins: Some(plugins),
+        };
+        (view.other_models().iter())
+            .map(|model| model.plugin.id.clone())
+            .collect()
+    };
+
+    // Two rows of one file installed by hand: the status names the first.
+    let status = two_models();
+    let plugins = vec![
+        model("p2", "wd-v1-4-tags.onnx", true, &["l"]),
+        model("p2 again", "wd-v1-4-tags.onnx", true, &[]),
+        model("p5", "other.onnx", true, &[]),
+    ];
+    assert_eq!(ids(&status, &plugins), ["p5"]);
+    // Read before the status lists it: the other row's libraries tell.
+    let empty = status_of(&[]);
+    assert_eq!(ids(&empty, &plugins), ["p5"]);
+
+    // A built-in listed not installed (id = path) beside its row, installed under a
+    // generated id and assigned.
+    let status = status_of(&[("p9", "tagger:ram-plus")]);
+    let plugins = vec![
+        model("tagger:ram-plus", "tagger:ram-plus", false, &[]),
+        model("p9", "tagger:ram-plus", true, &["l"]),
+        model("tagger:wd-v3", "tagger:wd-v3", false, &[]),
+    ];
+    assert_eq!(ids(&status, &plugins), ["tagger:wd-v3"]);
+    // The status alone says so too (the plugin list read before the assignment).
+    let stale = vec![
+        model("tagger:ram-plus", "tagger:ram-plus", false, &[]),
+        model("tagger:wd-v3", "tagger:wd-v3", false, &[]),
+    ];
+    assert_eq!(ids(&status, &stale), ["tagger:wd-v3"]);
+}
+
+fn status_of(models: &[(&str, &str)]) -> MediaTaggingStatus {
+    let models: Vec<_> = (models.iter())
+        .map(|(id, path)| {
+            serde_json::json!({
+                "plugin": id, "path": path, "name": id, "version": "v",
+                "model": "available", "total": 10, "done": 10, "pending": 0,
+                "failed": 0, "skipped": 0
+            })
+        })
+        .collect();
+    status(serde_json::json!({"running": false, "models": models}))
+}
+
+#[test]
+fn tag_all_again_shows_only_beside_medias_not_outdated() {
+    let passes = TaggingPasses::default();
+    let mut status = two_models();
+    let actions = |status: &MediaTaggingStatus| {
+        let view = TaggingView {
+            library: "l",
+            status: Some(status),
+            passes: &passes,
+            plugins: None,
+        };
+        view.models()[0].actions()
+    };
+    // 9,000 tagged, 120 outdated: both buttons.
+    assert!(actions(&status).retag_outdated && actions(&status).retag_all);
+    // Every media tagged is outdated: "Tag N medias again" does it all.
+    status.models[0].counts.outdated = 9000;
+    assert!(actions(&status).retag_outdated && !actions(&status).retag_all);
+    // Nothing tagged: neither.
+    status.models[0].counts.done = 0;
+    status.models[0].counts.outdated = 0;
+    assert!(!actions(&status).retag_outdated && !actions(&status).retag_all);
+}
+
+#[test]
+fn only_a_server_admin_takes_a_model_off() {
+    let status = two_models();
+    let passes = TaggingPasses::default();
+    let plugins = plugins();
+    let view = TaggingView {
+        library: "l",
+        status: Some(&status),
+        passes: &passes,
+        plugins: Some(&plugins),
+    };
+    assert!(view.models().iter().all(|model| model.actions().take_off));
+    let view = TaggingView {
+        plugins: None,
+        ..view
+    };
+    assert!(view.models().iter().all(|model| !model.actions().take_off));
+
+    // A change of a plugin: a 403 means a server admin, a 404 the plugin.
+    let forbidden = Error::from_status(403, Some("/plugins/p1"), b"");
+    assert_eq!(
+        take_off_failure(&forbidden),
+        "Couldn’t take the model off: only the server's admins manage plugins."
+    );
+    assert_eq!(
+        Assign::failure(&forbidden),
+        "Couldn’t assign the model: only the server's admins manage plugins."
+    );
+    let gone = Error::from_status(404, Some("/plugins/p1"), b"");
+    assert_eq!(
+        Assign::failure(&gone),
+        "Couldn’t assign the model: this plugin no longer exists."
+    );
+}
+
+#[test]
+fn one_media_is_said_in_the_singular() {
+    let passes = TaggingPasses::default();
+    let mut status = two_models();
+    let model = |status: &MediaTaggingStatus| -> (Option<String>, Option<String>, String) {
+        let view = TaggingView {
+            library: "l",
+            status: Some(status),
+            passes: &passes,
+            plugins: None,
+        };
+        let model = view.models()[0];
+        (model.older(0), model.outdated(), model.retag_label())
+    };
+    status.models[0].counts.skipped = 0;
+    status.models[0].counts.outdated = 1;
+    let (older, outdated, label) = model(&status);
+    assert_eq!(
+        older.unwrap(),
+        "Only medias added since Dec 11, 2026 are tagged."
+    );
+    assert_eq!(
+        outdated.unwrap(),
+        "1 media was tagged by an older version of the model."
+    );
+    assert_eq!(label, "Tag 1 media again");
+    status.models[0].counts.skipped = 1;
+    assert_eq!(
+        model(&status).0.unwrap(),
+        "Only medias added since Dec 11, 2026 are tagged: 1 older one is not."
+    );
+    assert_eq!(
+        RetagAll::description(1),
+        "The model tags the media it tagged again, in the background. On a large library this can take hours."
+    );
 }

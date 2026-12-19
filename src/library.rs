@@ -2276,9 +2276,12 @@ pub mod calls {
         Call::json(request)
     }
 
-    /// [`super::LibraryApi::remove_model_tags`].
+    /// [`super::LibraryApi::remove_model_tags`]: the server cleans the whole library
+    /// before it answers, which can take minutes.
     pub fn remove_model_tags(library: &str, plugin: &str) -> Call<MediaTaggingStatus> {
-        Call::json(Request::delete(tagging_model(library, plugin, "tags")))
+        let mut request = Request::delete(tagging_model(library, plugin, "tags"));
+        request.timeout = Some(MEDIA_TIMEOUT);
+        Call::json(request)
     }
 
     /// [`super::LibraryApi::video_convert_plugins`].
@@ -5252,6 +5255,9 @@ mod tests {
             "/libraries/lib%201/medias/tagging/models/p%201/tags",
             &[],
         );
+        // The removal cleans the whole library before it answers.
+        assert_eq!(requests[6].timeout, Some(MEDIA_TIMEOUT));
+        assert_eq!(requests[5].timeout, None);
     }
 
     #[tokio::test]

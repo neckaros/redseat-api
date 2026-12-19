@@ -8,8 +8,14 @@
 //! [`RemoveTags`], [`Assign`]).
 //!
 //! A library's admin starts passes, tags older medias, tags medias again and removes
-//! a model's tags; assigning a model and taking it off change its plugin, which only
-//! the server's admins do.
+//! a model's tags: their failures are worded by [`super::failure`]. Assigning a
+//! model and taking it off change its plugin (`PATCH /plugins/:id`), which only the
+//! server's admins do: their failures are worded by [`crate::app::plugins::failure`]
+//! ([`Assign::failure`], [`take_off_failure`]), where a 403 means a server admin and a
+//! 404 the plugin.
+//!
+//! The server keys a model by its plugin path, not its row: a library has a model
+//! once per path, and two rows of one path are the same model.
 
 use std::time::Duration;
 
@@ -135,6 +141,7 @@ impl<'a> TaggingView<'a> {
                 status: model,
                 pass: passes.of(&model.path),
                 running: self.status.is_some_and(|status| status.running),
+                server_admin: self.plugins.is_some(),
             })
             .collect()
     }
@@ -145,10 +152,10 @@ impl<'a> TaggingView<'a> {
         if !status.models.is_empty() {
             return None;
         }
-        Some(if self.plugins.is_some() {
-            "No model tags this library yet. Assign one below."
-        } else {
-            "No model tags this library yet. A server admin can assign one."
+        Some(match self.plugins {
+            None => "No model tags this library yet. A server admin can assign one.",
+            Some(_) if self.other_models().is_empty() => "No model tags this library yet.",
+            Some(_) => "No model tags this library yet. Assign one below.",
         })
     }
 
@@ -165,14 +172,21 @@ impl<'a> TaggingView<'a> {
 
     /// The image classification models of the server not assigned to the library:
     /// installed ones first, each by name. Empty when the plugins were not read.
+    ///
+    /// A plugin is assigned when the library's status lists its row or its path, or
+    /// when any plugin of its path has the library: the server keys a model by its
+    /// path (a built-in listed not installed, id = path, beside its installed row; two
+    /// rows of one file installed by hand).
     pub fn other_models(&self) -> Vec<OtherModel<'a>> {
+        let plugins = self.plugins.unwrap_or_default();
+        let assigned_models = || (self.status.iter()).flat_map(|status| status.models.iter());
         let assigned = |plugin: &Plugin| {
-            plugin.libraries.iter().any(|id| id == self.library)
-                || (self.status.iter())
-                    .flat_map(|status| status.models.iter())
-                    .any(|model| model.plugin == plugin.id)
+            assigned_models().any(|model| model.plugin == plugin.id || model.path == plugin.path)
+                || (plugins.iter())
+                    .filter(|other| other.path == plugin.path)
+                    .any(|other| other.libraries.iter().any(|id| id == self.library))
         };
-        let mut models: Vec<_> = (self.plugins.unwrap_or_default().iter())
+        let mut models: Vec<_> = (plugins.iter())
             .filter(|plugin| is_model(plugin) && !assigned(plugin))
             .map(|plugin| OtherModel { plugin })
             .collect();
@@ -196,6 +210,9 @@ pub struct ModelView<'a> {
     pub pass: Option<&'a TaggingProgressMessage>,
     /// A pass runs on the server, for any library.
     pub running: bool,
+    /// The user is one of the server's admins (its plugins were read), who alone
+    /// take a model off.
+    pub server_admin: bool,
 }
 
 /// A model's buttons that apply.
@@ -205,8 +222,11 @@ pub struct ModelActions {
     pub tag_older: bool,
     /// "Tag N medias again": medias an older version of the model tagged.
     pub retag_outdated: bool,
-    /// "Tag all again…": the model tagged medias.
+    /// "Tag all again…": the model tagged medias, not all of them outdated
+    /// (otherwise "Tag N medias again" does the same).
     pub retag_all: bool,
+    /// "Take off": the user is one of the server's admins.
+    pub take_off: bool,
 }
 
 impl ModelView<'_> {
@@ -306,9 +326,15 @@ impl ModelView<'_> {
                     "The last pass could not run. The reason is in the server log.".to_owned(),
                 );
             }
-            Some(TaggingPassState::Interrupted) => {
+            Some(TaggingPassState::Interrupted) if self.status.counts.pending > 0 => {
                 return Some(
                     "The last pass stopped after repeated failures. A later pass carries on."
+                        .to_owned(),
+                );
+            }
+            Some(TaggingPassState::Interrupted) if self.status.counts.failed > 0 => {
+                return Some(
+                    "The last pass stopped after repeated failures. Retry failed tags the medias it gave up on."
                         .to_owned(),
                 );
             }
@@ -330,7 +356,7 @@ impl ModelView<'_> {
     pub fn older(&self, utc_offset: i32) -> Option<String> {
         let start = self.status.start?;
         let skipped = self.status.counts.skipped;
-        let day = text::day(start + i64::from(utc_offset) * 1000);
+        let day = text::day(start.saturating_add(i64::from(utc_offset) * 1000));
         let since = format!("Only medias added since {day} are tagged");
         Some(match skipped {
             0 => format!("{since}."),
@@ -365,7 +391,8 @@ impl ModelView<'_> {
         ModelActions {
             tag_older: self.status.start.is_some(),
             retag_outdated: counts.outdated > 0,
-            retag_all: counts.done > 0,
+            retag_all: counts.done > counts.outdated,
+            take_off: self.server_admin,
         }
     }
 }
@@ -394,6 +421,15 @@ pub fn taken_off(model: &str, library: &str) -> String {
 /// Taking a model off the library: a change of its plugin.
 pub fn take_off(library: &str) -> PluginForUpdate {
     crate::app::plugins::remove_library(library)
+}
+
+/// For [`take_off_failure`].
+pub const TAKE_OFF_ACTION: &str = "take the model off";
+
+/// Why the model could not be taken off: a change of its plugin, so a 403 means
+/// only the server's admins can, and a 404 that the plugin is gone.
+pub fn take_off_failure(error: &Error) -> String {
+    crate::app::plugins::failure(TAKE_OFF_ACTION, error)
 }
 
 /// For [`super::failure`]: "tag the older medias".
@@ -493,7 +529,8 @@ impl OtherModel<'_> {
         match (is_builtin(&self.plugin.path), self.plugin.installed) {
             (true, false) => ("Built-in, not installed", Tone::Muted),
             (true, true) => ("Built-in", Tone::Muted),
-            (false, _) => ("Installed by hand", Tone::Muted),
+            (false, true) => ("Installed by hand", Tone::Muted),
+            (false, false) => ("Not installed", Tone::Muted),
         }
     }
 
@@ -521,16 +558,15 @@ impl Assign {
         format!("Tag “{library}” with “{model}”?")
     }
 
-    /// What the model does once assigned; a built-in says it downloads.
+    /// What the model does once assigned. A built-in's description already says
+    /// it downloads ("Built in: downloads N MB on first use."); one without a
+    /// description says it here.
     pub fn description(plugin: &Plugin) -> String {
-        let mut description = plugin.description.trim().to_owned();
-        if is_builtin(&plugin.path) {
-            if !description.is_empty() {
-                description.push(' ');
-            }
-            description.push_str("The model is downloaded the first time a media needs it.");
+        let description = plugin.description.trim();
+        if description.is_empty() && is_builtin(&plugin.path) {
+            return "The model is downloaded the first time a media needs it.".to_owned();
         }
-        description
+        description.to_owned()
     }
 
     /// Under the "Only new medias" checkbox.
@@ -552,5 +588,11 @@ impl Assign {
 
     pub fn done(model: &str, library: &str) -> String {
         format!("“{model}” now tags “{library}”.")
+    }
+
+    /// Why the model could not be installed or assigned: a change of the server's
+    /// plugins, so a 403 means only its admins can, and a 404 that the plugin is gone.
+    pub fn failure(error: &Error) -> String {
+        crate::app::plugins::failure(Self::ACTION, error)
     }
 }
