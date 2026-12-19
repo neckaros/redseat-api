@@ -227,17 +227,18 @@ impl Error {
     }
 }
 
+/// The message of an error's JSON body: a top-level field, or the Redseat server's
+/// envelope (`{"error":{"value":{"type":"Custom","message":"..."},"reqUuid":"..."}}`).
 fn body_message(body: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    ["message", "code", "error", "error_description"]
-        .iter()
-        .find_map(|field| {
-            value
-                .get(field)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
+    let text = |value: &serde_json::Value| {
+        (value.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    (["message", "code", "error", "error_description"].iter())
+        .find_map(|field| value.get(field).and_then(text))
+        .or_else(|| text(&value["error"]["value"]["message"]))
 }
 
 #[cfg(test)]
@@ -275,5 +276,14 @@ mod tests {
             Error::from_status(400, None, b"<html>").to_string(),
             "HTTP 400"
         );
+        // The Redseat server's envelope.
+        let body = br#"{"error":{"value":{"type":"Custom","message":"ai is the models' folder"},"reqUuid":"u1"}}"#;
+        assert_eq!(
+            Error::from_status(400, None, body).to_string(),
+            "ai is the models' folder"
+        );
+        // A typed error without a message: none.
+        let body = br#"{"error":{"value":{"type":"NOT_FOUND"},"reqUuid":"u1"}}"#;
+        assert_eq!(Error::from_status(409, None, body).to_string(), "HTTP 409");
     }
 }

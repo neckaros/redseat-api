@@ -669,6 +669,7 @@ fn found_page(mut book: ItemWithRelations<Book>) -> BookPage {
                 .map(|tag| MediaItemReference {
                     id: tag.id.clone(),
                     conf: None,
+                    model: None,
                 })
                 .collect(),
         );

@@ -53,6 +53,7 @@ fn reference(id: &str) -> MediaItemReference {
     MediaItemReference {
         id: id.into(),
         conf: None,
+        model: None,
     }
 }
 

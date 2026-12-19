@@ -65,6 +65,7 @@ fn tagged<T>(item: T, tags: &[&str]) -> ItemWithRelations<T> {
                     .map(|id| MediaItemReference {
                         id: (*id).into(),
                         conf: None,
+                        model: None,
                     })
                     .collect(),
             ),

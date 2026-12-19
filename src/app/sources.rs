@@ -2765,6 +2765,7 @@ fn pack_for(download: &RsGroupDownload, target: &SourceTarget) -> RsGroupDownloa
                 people.push(MediaItemReference {
                     id: person.clone(),
                     conf: Some(100),
+                    model: None,
                 });
             }
         }

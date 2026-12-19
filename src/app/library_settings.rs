@@ -6,7 +6,8 @@
 //! ([`EmbeddingsView`]), the password protection ([`EncryptionView`],
 //! [`PasswordChange`]), the stats ([`stat_rows`]), the server's `library-status`
 //! messages ([`status_text`]) and deleting a library ([`LibraryRemoval`]). Its AI
-//! tags (the image classification models and the tagging pass) are in [`tagging`].
+//! tags (the image classification models and the tagging pass) are in [`tagging`],
+//! managing a model's tags in [`model_tags`].
 
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ use crate::types::library::{
 };
 use crate::types::library_stats::LibraryStats;
 
+pub mod model_tags;
 pub mod tagging;
 
 #[cfg(test)]

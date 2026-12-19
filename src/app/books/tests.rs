@@ -33,6 +33,7 @@ fn by(book: Book, authors: &[&str], tags: &[&str]) -> ItemWithRelations<Book> {
                 .map(|id| MediaItemReference {
                     id: (*id).into(),
                     conf: None,
+                    model: None,
                 })
                 .collect(),
         )
@@ -216,6 +217,7 @@ fn a_tile_names_the_authors_not_the_characters() {
     relations.people = Some(vec![MediaItemReference {
         id: "harry".into(),
         conf: None,
+        model: None,
     }]);
     let mut dated = book("b", 2);
     dated.year = Some(2012);

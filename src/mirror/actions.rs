@@ -1128,13 +1128,13 @@ impl Action {
     fn change_references(&self, relations: &mut Relations, undo: &mut RelationsUndo) {
         match self {
             Action::MediaAddTags { tags, .. } | Action::BookAddTags { tags, .. } => {
-                undo.remove_tags = add_references(&mut relations.tags, tags);
+                (undo.remove_tags, undo.restore_tags) = add_references(&mut relations.tags, tags);
             }
             Action::MediaRemoveTags { tags, .. } | Action::BookRemoveTags { tags, .. } => {
                 undo.add_tags = remove_references(&mut relations.tags, tags);
             }
             Action::MediaAddPeople { people, .. } | Action::BookAddPeople { people, .. } => {
-                undo.remove_people = add_references(&mut relations.people, people);
+                (undo.remove_people, _) = add_references(&mut relations.people, people);
             }
             Action::MediaRemovePeople { people, .. } | Action::BookRemovePeople { people, .. } => {
                 undo.add_people = remove_references(&mut relations.people, people);
@@ -1264,23 +1264,44 @@ fn episode_matches(wanted: &FileEpisode, stored: &FileEpisode) -> bool {
         && (wanted.episode.is_none() || wanted.episode == stored.episode)
 }
 
-/// Adds the references not there yet; returns the ids added.
+/// Adds the references not there yet, and makes a person's the one a model scored (a
+/// model's score validated: the reference added has no model); returns the ids
+/// added and the model's references replaced.
 fn add_references(
     list: &mut Option<Vec<MediaItemReference>>,
     added: &[MediaItemReference],
-) -> Vec<String> {
+) -> (Vec<String>, Vec<MediaItemReference>) {
     if added.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let list = list.get_or_insert_with(Vec::new);
-    let mut ids = Vec::new();
+    let (mut ids, mut replaced) = (Vec::new(), Vec::new());
     for reference in added {
-        if !list.iter().any(|r| r.id == reference.id) {
-            list.push(reference.clone());
-            ids.push(reference.id.clone());
+        match list.iter_mut().find(|r| r.id == reference.id) {
+            None => {
+                list.push(reference.clone());
+                ids.push(reference.id.clone());
+            }
+            Some(stored) if stored.model.is_some() && reference.model.is_none() => {
+                replaced.push(std::mem::replace(stored, reference.clone()));
+            }
+            Some(_) => {}
         }
     }
-    ids
+    (ids, replaced)
+}
+
+/// Puts back the references `replaced` (by [`add_references`]) in place of those with
+/// their ids.
+fn restore_references(list: &mut Option<Vec<MediaItemReference>>, replaced: &[MediaItemReference]) {
+    let Some(list) = list else {
+        return;
+    };
+    for reference in replaced {
+        if let Some(stored) = list.iter_mut().find(|r| r.id == reference.id) {
+            *stored = reference.clone();
+        }
+    }
 }
 
 /// Removes the references with these ids; returns those removed.
@@ -1340,6 +1361,9 @@ pub(super) enum Undo {
 pub(super) struct RelationsUndo {
     add_tags: Vec<MediaItemReference>,
     remove_tags: Vec<String>,
+    /// A model's scores the tags added replaced (validated): put back as they were.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    restore_tags: Vec<MediaItemReference>,
     add_people: Vec<MediaItemReference>,
     remove_people: Vec<String>,
     add_series: Vec<FileEpisode>,
@@ -1368,6 +1392,7 @@ impl RelationsUndo {
     fn undo_references(&self, relations: &mut Relations) {
         add_references(&mut relations.tags, &self.add_tags);
         remove_references(&mut relations.tags, &self.remove_tags);
+        restore_references(&mut relations.tags, &self.restore_tags);
         add_references(&mut relations.people, &self.add_people);
         remove_references(&mut relations.people, &self.remove_people);
         if !self.add_credits.is_empty() {
@@ -1570,6 +1595,7 @@ mod tests {
                         .map(|t| MediaItemReference {
                             id: (*t).into(),
                             conf: None,
+                            model: None,
                         })
                         .collect(),
                 ),
@@ -1603,6 +1629,7 @@ mod tests {
         MediaItemReference {
             id: id.into(),
             conf: None,
+            model: None,
         }
     }
 

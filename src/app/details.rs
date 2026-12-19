@@ -14,7 +14,7 @@
 //! made a person (`ServerCopy::create_person`, online) or added to one
 //! ([`OriginAccount::add_to_person`], through the queue): the server tags its medias.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::library::MediaItem;
 #[cfg(feature = "mirror")]
@@ -29,7 +29,7 @@ use crate::types::media::{FileEpisode, MediaItemReference};
 use crate::types::movie::Movie;
 use crate::types::person::{Person, PersonForAdd};
 use crate::types::serie::Serie;
-use crate::types::tag::Tag;
+use crate::types::tag::{Tag, TagForUpdate};
 use rs_plugin_common_interfaces::url::{RsLink, RsLinkType};
 
 use super::filter::{Candidate, Found, best, fold, words_rank};
@@ -252,11 +252,15 @@ impl Chip {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TagChip {
     pub chip: Chip,
-    /// How sure the server's model is, in percent; `None` when the user set it.
+    /// The score shown, in percent; `None` when the user set it.
     pub confidence: Option<u16>,
-    /// Below 100 %: the user may validate it (add it again, without a confidence).
+    /// The tagging model whose score it is (`wd-v3`, the server's
+    /// `MediaItemReference::model`); `None` for a person's choice.
+    pub model: Option<String>,
+    /// A model's score, 100 % included: the user may validate it (add it again,
+    /// without a confidence), which makes it theirs.
     pub to_validate: bool,
-    /// A tag the server's model made.
+    /// A tag the server's model made, untouched by a person (the tag's `generated`).
     pub generated: bool,
 }
 
@@ -559,10 +563,11 @@ impl MediaDetails {
                         names,
                         RelationKind::Tag,
                         &reference.id,
-                        tag_label(reference.conf, path),
+                        tag_label(reference.conf, reference.model.as_deref(), path),
                     ),
                     confidence: reference.conf,
-                    to_validate: reference.conf.is_some_and(|c| c < 100),
+                    model: reference.model.clone(),
+                    to_validate: reference.model.is_some(),
                     generated: tag.is_some_and(|t| t.generated),
                 }
             })
@@ -615,11 +620,13 @@ fn episode_label(season: Option<u32>, episode: Option<u32>, to: Option<u32>) -> 
     }
 }
 
-/// A tag's confidence then path: "85% · /animals" (the web app's `tagDescription`). The
-/// root path ("/") says nothing and is left out.
-fn tag_label(confidence: Option<u16>, path: Option<&str>) -> Option<String> {
+/// A tag's confidence, the model whose score it is, then path: "85% · wd-v3 ·
+/// /animals" (the web app's `tagDescription`, with the model). The root path ("/")
+/// says nothing and is left out.
+fn tag_label(confidence: Option<u16>, model: Option<&str>, path: Option<&str>) -> Option<String> {
     let parts: Vec<String> = [
         confidence.map(|c| format!("{c}%")),
+        model.filter(|m| !m.is_empty()).map(str::to_owned),
         path.filter(|p| !p.is_empty() && *p != "/")
             .map(str::to_owned),
     ]
@@ -769,7 +776,7 @@ fn ranked<'a>(
 /// sk" finds the tag "skirt" in "/cloth"), `per_kind` of each, in that kind order
 /// ([`best`]: the best first, tags then by their full path). What
 /// the media has is marked [`AddChoice::present`], generated or not, except its tags
-/// below 100 % (adding one validates it).
+/// a model scored, 100 % included (adding one validates it).
 /// Generated tags only with `generated` (the generated tags shown) or set. Nothing typed:
 /// nothing.
 pub fn add_choices(
@@ -793,7 +800,7 @@ pub fn add_choices(
         .and_then(|r| r.tags.as_ref())
         .into_iter()
         .flatten())
-    .filter(|t| t.conf.is_none_or(|c| c >= 100))
+    .filter(|t| t.model.is_none())
     .map(|t| t.id.as_str())
     .collect();
     let series: Vec<&str> = (relations
@@ -856,6 +863,144 @@ pub fn add_choices(
     choices
 }
 
+/// A tag picker's placeholder.
+pub const TAG_PICKER_PLACEHOLDER: &str = "Search or create a tag";
+
+/// The folders of the AI tags among the library's tags: the root `ai` folders and the
+/// folders under them (a model's own folder: one holding other tags). The server takes
+/// none of them as a tag to merge into or to move a model's id to.
+fn ai_folders(names: &Names) -> HashSet<&str> {
+    let tags = &names.tags.list;
+    let ai: HashSet<&str> = (tags.iter())
+        .filter(|t| t.parent.is_none() && t.name.trim().eq_ignore_ascii_case("ai"))
+        .map(|t| t.id.as_str())
+        .collect();
+    let parents: HashSet<&str> = (tags.iter()).filter_map(|t| t.parent.as_deref()).collect();
+    let folders = (tags.iter())
+        .filter(|t| {
+            t.parent.as_deref().is_some_and(|p| ai.contains(p)) && parents.contains(t.id.as_str())
+        })
+        .map(|t| t.id.as_str());
+    ai.iter().copied().chain(folders).collect()
+}
+
+/// What a tag picker offers for `typed` (the tag a tag is merged into, or a model's
+/// id moved to): the tags the words typed find, as [`add_choices`] finds them (generated
+/// ones too), the best first, `limit` at most, leaving out the tags `skip` names (the
+/// tag merged, the one holding the id already) and the folders of the AI tags (the
+/// root `ai`, a model's folder under it). Nothing typed: nothing. Offer to create one
+/// when [`can_create_tag`] says so.
+pub fn tag_choices(typed: &str, names: &Names, skip: &[&str], limit: usize) -> Vec<AddChoice> {
+    if typed.trim().is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let folders = ai_folders(names);
+    ranked(
+        RelationKind::Tag,
+        (names.tags.list.iter())
+            .filter(|t| !skip.contains(&t.id.as_str()) && !folders.contains(t.id.as_str()))
+            .map(|t| {
+                let candidate = Candidate {
+                    path: Some(&t.path),
+                    ..Candidate::new(&t.name, t.alt.as_ref())
+                };
+                (t.id.as_str(), candidate)
+            }),
+        typed,
+        limit,
+        |_| false,
+    )
+}
+
+/// Whether a tag picker offers to create a tag named `typed`: a tag created is made at
+/// the root, so unless a root tag other than those `skip` names has that name (without
+/// case or accents, spaces around left out). A tag of that name in a folder (a model's
+/// AI tag) does not stop it.
+pub fn can_create_tag(typed: &str, names: &Names, skip: &[&str]) -> bool {
+    let typed = fold(typed.trim());
+    !typed.is_empty()
+        && !(names.tags.list.iter()).any(|t| {
+            t.parent.is_none() && !skip.contains(&t.id.as_str()) && fold(t.name.trim()) == typed
+        })
+}
+
+/// An item of a tag chip's menu (a right click on it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagMenuItem {
+    /// The tag becomes the user's: no longer generated ([`validate_tag`]).
+    Validate,
+    /// The tag is merged into another one ([`TagMerge`]).
+    Merge,
+}
+
+impl TagMenuItem {
+    pub fn label(self) -> &'static str {
+        match self {
+            TagMenuItem::Validate => "Validate tag",
+            TagMenuItem::Merge => "Merge into a tag…",
+        }
+    }
+}
+
+/// What a tag chip's menu offers: changes of the tag itself, which the server's tag
+/// routes allow a library admin only ([`Access::admin`]); nothing for others.
+/// "Validate tag" only for a generated tag: the tag becomes the user's, while the
+/// chip's check validates the media's score.
+pub fn tag_menu(chip: &TagChip, access: Access) -> Vec<TagMenuItem> {
+    if !access.admin {
+        return Vec::new();
+    }
+    let validate = chip.generated.then_some(TagMenuItem::Validate);
+    validate.into_iter().chain([TagMenuItem::Merge]).collect()
+}
+
+/// The change "Validate tag" makes ([`crate::LibraryApi::update_tag`]): the tag is no
+/// longer generated, a person's now (removing a model's tags keeps it).
+pub fn validate_tag() -> TagForUpdate {
+    TagForUpdate {
+        generated: Some(false),
+        ..Default::default()
+    }
+}
+
+/// For [`TagMerge::failure`]'s helper after "Validate tag":
+/// `model_tags::failure(VALIDATE_TAG_ACTION, error)`.
+pub const VALIDATE_TAG_ACTION: &str = "validate the tag";
+
+/// Merging a tag into another ([`crate::LibraryApi::merge_tag`]): asks first, it
+/// deletes the tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TagMerge;
+
+impl TagMerge {
+    pub const CONFIRM: &str = "Merge";
+    pub const ACTION: &str = "merge the tag";
+
+    /// The picker's title: "Merge “long hair” into…".
+    pub fn pick_title(tag: &str) -> String {
+        format!("Merge “{tag}” into…")
+    }
+
+    pub fn title(tag: &str, into: &str) -> String {
+        format!("Merge “{tag}” into “{into}”?")
+    }
+
+    pub fn description(tag: &str, into: &str) -> String {
+        format!(
+            "Its medias, other names and ids go to “{into}”, then “{tag}” is deleted. This can’t be undone."
+        )
+    }
+
+    pub fn done(tag: &str, into: &str) -> String {
+        format!("“{tag}” was merged into “{into}”.")
+    }
+
+    /// Why it could not be merged: only a library admin merges tags.
+    pub fn failure(error: &crate::Error) -> String {
+        super::library_settings::model_tags::failure(Self::ACTION, error)
+    }
+}
+
 /// Whether `typed` names nothing of `kind` exactly (without case or accents, spaces
 /// around left out): the "Add" field offers to create it.
 pub fn can_create(typed: &str, names: &Names, kind: RelationKind) -> bool {
@@ -872,6 +1017,7 @@ pub fn add_action(media: &str, kind: RelationKind, id: &str) -> Action {
     let reference = || MediaItemReference {
         id: id.to_owned(),
         conf: None,
+        model: None,
     };
     match kind {
         RelationKind::Person => Action::MediaAddPeople {
@@ -937,12 +1083,20 @@ pub fn remove_action(media: &str, chip: &Chip) -> Action {
     }
 }
 
-/// The queue action adding tags copied from another media (with their confidence).
+/// The queue action adding tags copied from another media: a person's choices, as
+/// the server keeps them (no model, no confidence).
 #[cfg(feature = "mirror")]
 pub fn paste_tags_action(media: &str, tags: &[MediaItemReference]) -> Action {
+    let tags = (tags.iter())
+        .map(|tag| MediaItemReference {
+            id: tag.id.clone(),
+            conf: None,
+            model: None,
+        })
+        .collect();
     Action::MediaAddTags {
         media: media.to_owned(),
-        tags: tags.to_vec(),
+        tags,
     }
 }
 
@@ -1003,6 +1157,7 @@ pub fn book_add_action(book: &str, kind: RelationKind, id: &str) -> Option<Actio
     let reference = || MediaItemReference {
         id: id.to_owned(),
         conf: None,
+        model: None,
     };
     match kind {
         RelationKind::Person => Some(Action::BookAddPeople {
