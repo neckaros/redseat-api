@@ -451,7 +451,7 @@ mod conversions {
         let job = &conversions.list()[0];
         assert!(job.plugin);
         assert_eq!(job.status, ConversionStatus::Converting);
-        assert_eq!(job.status_text(), "25%");
+        assert_eq!(job.status_text(), "Converting · 25%");
 
         // One started here is listed at once under its own name.
         let media = Media {
@@ -480,6 +480,20 @@ mod conversions {
                 "request": null
             }})
         };
+        // Each step says its name.
+        fake.send_event(
+            "convert_progress",
+            "convertProgress",
+            progress(0.12, "downloading", false, None),
+        );
+        until("downloading", async || {
+            conversions.list()[1].progress == 0.12
+        })
+        .await;
+        let mine = conversions.list()[1].clone();
+        assert_eq!(mine.status, ConversionStatus::Downloading);
+        assert_eq!(mine.status_text(), "Downloading · 12% · 3:20 left");
+
         fake.send_event(
             "convert_progress",
             "convertProgress",
@@ -489,7 +503,7 @@ mod conversions {
         let mine = conversions.list()[1].clone();
         assert_eq!(mine.filename, "Holiday.mp4");
         assert_eq!(mine.media.as_deref(), Some("m2"));
-        assert_eq!(mine.status_text(), "50% · 3:20 left");
+        assert_eq!(mine.status_text(), "Converting · 50% · 3:20 left");
         assert!(mine.request.is_some());
         assert_eq!(conversions.progress(), Some((0.25 + 0.5) / 2.0));
 
