@@ -12,7 +12,7 @@ use rs_plugin_common_interfaces::request::RsRequest;
 
 use super::{
     Playable_, Preview, SourcePreview, SourceTarget, album_previews, lock, not_connected,
-    resolve_url, source_preview,
+    resolve_url, source_preview, unknown, unknown_previews,
 };
 use crate::app::ServerCopy;
 use crate::error::{Error, Result};
@@ -62,7 +62,9 @@ impl Previews {
 
     /// What `requests`, found as `key` for `target` elsewhere than a search (a queued
     /// post), let the viewer show, in order: a picture or a video each, or an album's
-    /// pictures and videos, asked from the server when its source did not list them.
+    /// pictures and videos, asked from the server when its source did not list them; a
+    /// link that says nothing of what it is (a file host's page) is read by the server
+    /// first ([`super::previewable`]).
     pub(crate) async fn of_requests(
         &self,
         key: &str,
@@ -73,6 +75,8 @@ impl Previews {
         for request in requests {
             if request.kind == Some(RsFileType::Album) {
                 previews.extend(album_previews(&self.api()?, key, request.clone()).await?);
+            } else if unknown(request) {
+                previews.extend(unknown_previews(&self.api()?, key, request).await?);
             } else {
                 previews.extend(source_preview(key, request));
             }

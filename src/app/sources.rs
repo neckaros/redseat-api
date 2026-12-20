@@ -543,6 +543,48 @@ fn source_preview(key: &str, request: &RsRequest) -> Option<Preview> {
     Some((preview, request.clone()))
 }
 
+/// Whether the viewer may show something of a request found elsewhere than a search (a
+/// queued post): a picture or a video, an album (its files asked for then), or a link
+/// that says nothing of what it is (no type, MIME type or extension: a file host's
+/// page), which the server reads when it is opened ([`unknown_previews`]).
+pub fn previewable(request: &RsRequest) -> bool {
+    request.kind == Some(RsFileType::Album) || preview_kind(request).is_some() || unknown(request)
+}
+
+/// A request that says nothing of what it is: no type (or `Other`), no MIME type, no
+/// name with an extension.
+fn unknown(request: &RsRequest) -> bool {
+    matches!(request.kind, None | Some(RsFileType::Other))
+        && request.mime.is_none()
+        && (request.filename_or_extract_from_url())
+            .is_none_or(|name| name.rsplit_once('.').is_none())
+}
+
+/// The previews of a request that says nothing of what it is ([`unknown`]): the server
+/// reads it once. Files (a folder) are previewed as an album's; one file by the type,
+/// MIME type or name the server found, still loaded through the link as it was.
+async fn unknown_previews(
+    api: &LibraryApi,
+    key: &str,
+    request: &RsRequest,
+) -> Result<Vec<Preview>> {
+    let read = api.process_request(request).await?;
+    if read.files.as_ref().is_some_and(|files| !files.is_empty()) {
+        let album = RsRequest {
+            files: read.files,
+            ..request.clone()
+        };
+        return album_previews(api, key, album).await;
+    }
+    let known = RsRequest {
+        kind: read.kind,
+        mime: read.mime,
+        filename: read.filename,
+        ..request.clone()
+    };
+    Ok(source_preview(key, &known).into_iter().collect())
+}
+
 /// Whether a source is a picture or a video: its type, else its MIME type, else its
 /// name's extension.
 pub fn preview_kind(request: &RsRequest) -> Option<PreviewKind> {
