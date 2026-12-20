@@ -517,6 +517,78 @@ fn reads_episodes_from_file_names() {
 }
 
 #[test]
+fn a_season_lists_its_episodes_in_order_and_picks_none() {
+    let files = vec![
+        file("Show.S04E02.mkv", 10),
+        file("Show.S03E09.mkv", 50),
+        file("Show.S04E01.mkv", 5),
+        file("Show.S04E03.srt", 1),
+        file("sample.mkv", 1),
+    ];
+    let season = SourceTarget::Season {
+        serie: "s".into(),
+        season: 4,
+    };
+    assert!(!season.plays());
+    assert_eq!(best_file(&files, &season), None);
+    let sorted: Vec<(String, bool, Option<u32>)> = (sort_files(&files, &season).into_iter())
+        .map(|f| (f.name, f.matches, f.episode))
+        .collect();
+    assert_eq!(
+        sorted,
+        [
+            ("Show.S04E01.mkv".to_owned(), true, Some(1)),
+            ("Show.S04E02.mkv".to_owned(), true, Some(2)),
+            // Another season's, a sample, a subtitle: not episodes of this one.
+            ("Show.S03E09.mkv".to_owned(), false, None),
+            ("sample.mkv".to_owned(), false, None),
+            ("Show.S04E03.srt".to_owned(), false, None),
+        ]
+    );
+}
+
+#[test]
+fn a_season_s_file_finds_its_episode() {
+    use super::request_episode;
+
+    let declared = RsRequest {
+        season: Some(4),
+        episode: Some(7),
+        ..request("Show.Complete.mkv")
+    };
+    assert_eq!(request_episode(&declared, 4), Some(7));
+    assert_eq!(request_episode(&declared, 5), None);
+    assert_eq!(request_episode(&request("Show.S04E08.mkv"), 4), Some(8));
+    assert_eq!(request_episode(&request("Show.S04.Pack.mkv"), 4), None);
+    // The file chosen wins over what the pack declares.
+    let chosen = RsRequest {
+        selected_file: Some("Show.S04E02.mkv".into()),
+        ..declared.clone()
+    };
+    assert_eq!(request_episode(&chosen, 4), Some(2));
+
+    let season = SourceTarget::Season {
+        serie: "show".into(),
+        season: 4,
+    };
+    let linked = pack_for(
+        &RsGroupDownload {
+            group: true,
+            requests: vec![request("Show.S04E01.mkv"), request("Show.S04.Extras.mkv")],
+            ..Default::default()
+        },
+        &season,
+    );
+    let episodes: Vec<(Option<u32>, Option<u32>)> = (linked.requests.iter())
+        .map(|r| (r.season, r.episode))
+        .collect();
+    assert_eq!(episodes, [(Some(4), Some(1)), (Some(4), None)]);
+    assert!(
+        (linked.requests.iter()).all(|r| r.albums.as_deref() == Some(&["show".to_owned()][..]))
+    );
+}
+
+#[test]
 fn links_a_pack_to_its_episode() {
     let pack = RsGroupDownload {
         group: true,
@@ -1877,6 +1949,129 @@ mod best {
         let result = sources.view().result(&ranked[1]).cloned().unwrap();
         assert_eq!(result.upload.unwrap().status, UploadStatus::ChooseFile);
         assert_eq!(result.media, None);
+    }
+
+    fn season() -> SourceTarget {
+        SourceTarget::Season {
+            serie: "show".into(),
+            season: 4,
+        }
+    }
+
+    /// A season's sources: a torrent lists its episodes once processed, a file chosen
+    /// streams; each episode's file is downloaded to it.
+    async fn season_setup() -> Setup {
+        Setup::new(|request, mut sent| {
+            let path = request.path.as_str();
+            if path.ends_with("/plugins/requests/process") {
+                let torrent = (sent.filename.as_deref()).is_some_and(|f| f.ends_with(".torrent"));
+                if torrent && sent.selected_file.is_none() {
+                    sent.status = RsRequestStatus::NeedFileSelection;
+                    sent.files = Some(vec![
+                        file("Show.S04E02.mkv", 900),
+                        file("Show.S04E01.mkv", 800),
+                        file("sample.mkv", 10),
+                        file("Show.S04E03.mkv", 700),
+                    ]);
+                    return Some(Ok(serde_json::to_value(sent).unwrap()));
+                }
+                return streams(sent);
+            }
+            if path.starts_with("/libraries/photos/series/show/seasons/4/episodes/") {
+                return Some(Ok(downloading("added")));
+            }
+            None
+        })
+        .await
+    }
+
+    /// The episodes downloaded, with the file chosen for each, in order.
+    fn saved_episodes(setup: &Setup) -> Vec<(String, String)> {
+        (setup.fake.requests().iter())
+            .filter_map(|r| {
+                let rest = r
+                    .path
+                    .strip_prefix("/libraries/photos/series/show/seasons/4/")?;
+                let Some(Body::Json(body)) = &r.body else {
+                    panic!("a JSON body");
+                };
+                let chosen = body["selectedFile"].as_str().unwrap_or_default();
+                Some((rest.to_owned(), chosen.to_owned()))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_season_s_episodes_chosen_are_added_each_to_its_own() {
+        let setup = season_setup().await;
+        setup.finds(vec![request("Show.S04.1080p.torrent")]);
+        let sources = setup.sources(season());
+        searched(&sources).await;
+        let key = sources.view().groups[0].results[0].key.clone();
+        let action = || sources.view().result(&key).unwrap().action.clone();
+
+        // Add lists the episodes it holds, in order, never picking one.
+        sources.add(&key, None);
+        until("listed", async || {
+            matches!(action(), SourceAction::ChooseFile(_))
+        })
+        .await;
+        let SourceAction::ChooseFile(files) = action() else {
+            unreachable!()
+        };
+        let listed: Vec<(&str, Option<u32>)> = (files.iter())
+            .map(|f| (f.name.as_str(), f.episode))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("Show.S04E01.mkv", Some(1)),
+                ("Show.S04E02.mkv", Some(2)),
+                ("Show.S04E03.mkv", Some(3)),
+                ("sample.mkv", None),
+            ]
+        );
+        assert!(saved_episodes(&setup).is_empty());
+
+        // Each one chosen goes to its episode, in order; a file without one is left out.
+        let chosen = ["Show.S04E03.mkv", "sample.mkv", "Show.S04E01.mkv"].map(str::to_owned);
+        sources.add_episodes(&key, &chosen);
+        until("added", async || action() == SourceAction::Added).await;
+        assert_eq!(
+            saved_episodes(&setup),
+            [
+                ("episodes/1/search".to_owned(), "Show.S04E01.mkv".to_owned()),
+                ("episodes/3/search".to_owned(), "Show.S04E03.mkv".to_owned()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn add_best_of_a_season_adds_every_episode_of_the_best_pack() {
+        let setup = season_setup().await;
+        // The best quality is one episode alone: not the season, passed over.
+        setup.finds(vec![
+            request("Show.S04E05.2160p.mkv"),
+            request("Show.S04.1080p.torrent"),
+        ]);
+        let sources = setup.sources(season());
+        sources.add_best();
+        until("added", async || {
+            matches!(sources.view().best_run, BestRun::Added { .. })
+        })
+        .await;
+        let BestRun::Added { message, .. } = sources.view().best_run else {
+            unreachable!()
+        };
+        assert!(message.starts_with("Adding 3 episodes in "), "{message}");
+        assert_eq!(
+            saved_episodes(&setup),
+            [
+                ("episodes/1/search".to_owned(), "Show.S04E01.mkv".to_owned()),
+                ("episodes/2/search".to_owned(), "Show.S04E02.mkv".to_owned()),
+                ("episodes/3/search".to_owned(), "Show.S04E03.mkv".to_owned()),
+            ]
+        );
     }
 
     /// The server's answer to a download in the background: the media it makes.

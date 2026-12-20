@@ -223,6 +223,14 @@ impl SourcesHandle {
         }
     }
 
+    /// A season's search: adds files of a result, each to its episode
+    /// ([`Sources::add_episodes`]).
+    pub fn add_episodes(&self, key: String, files: Vec<String>) {
+        if let Some(sources) = self.sources() {
+            sources.add_episodes(&key, &files);
+        }
+    }
+
     /// Prepare, the user's choice on a result a service must fetch first
     /// ([`Sources::prepare`]): in the background; its progress follows in the view.
     pub fn prepare(&self, key: String) {
