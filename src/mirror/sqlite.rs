@@ -351,6 +351,24 @@ fn table(kind: SyncKind) -> Option<&'static str> {
     })
 }
 
+/// Whether the copy at `path` is of an older version: opening it brings it to
+/// [`SCHEMA_VERSION`] first, which can take a while on a large copy (a migration may
+/// read every media). For the app to say so before it opens the copy; false when there
+/// is no copy yet (a new one is created at once) or it cannot be read (opening it
+/// tells why). Reads one number, without changing the file.
+pub fn needs_update(path: &Path) -> bool {
+    use rusqlite::OpenFlags;
+    if !path.is_file() {
+        return false;
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = Connection::open_with_flags(path, flags) else {
+        return false;
+    };
+    let version = conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0));
+    version.is_ok_and(|version| version > 0 && (version as usize) < SCHEMA_VERSION)
+}
+
 /// Brings a database to [`SCHEMA_VERSION`].
 fn migrate(conn: &mut Connection) -> Result<()> {
     let version: i64 = conn
@@ -2255,6 +2273,32 @@ mod tests {
                 .iter()
                 .all(|s| !s.contains("TEMP B-TREE"))
         );
+    }
+
+    #[test]
+    fn a_copy_of_an_older_version_needs_an_update_before_it_opens() {
+        let dir = crate::mirror::tests::TempDir::new();
+        let path = dir.0.join("mirror.db");
+        // No copy yet: created at once.
+        assert!(!needs_update(&path));
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            let tx = conn.transaction().unwrap();
+            for sql in &MIGRATIONS[..SCHEMA_VERSION - 1] {
+                tx.execute_batch(sql).unwrap();
+            }
+            tx.pragma_update(None, "user_version", (SCHEMA_VERSION - 1) as i64)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        assert!(needs_update(&path));
+        // Opened: brought up to date, nothing more to do.
+        drop(SqliteStore::open(&path).unwrap());
+        assert!(!needs_update(&path));
+        // Not a database: opening it tells why.
+        let junk = dir.0.join("junk.db");
+        std::fs::write(&junk, b"not a database at all").unwrap();
+        assert!(!needs_update(&junk));
     }
 
     /// Pages of 360 in a library of 70,000 medias (~1 KB of JSON each), before and after
