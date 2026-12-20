@@ -3005,7 +3005,10 @@ async fn add_season_files(
                     Err(error) => error.to_string(),
                 }
             }
-            Ok(AddStep::Wait(request)) => {
+            Ok(AddStep::Wait(mut request)) => {
+                // Prepare links it to the season: its episode kept, even one only the
+                // server's listing knew.
+                link_to(&mut request, &target);
                 outcome.wait = Some(SeasonWait {
                     episode: *number,
                     request,

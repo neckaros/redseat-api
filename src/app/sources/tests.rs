@@ -2114,6 +2114,24 @@ mod best {
     }
 
     #[tokio::test]
+    async fn a_season_s_episode_waiting_for_preparation_keeps_its_episode() {
+        use super::super::{add_season_files, link_to};
+
+        // Episode 1 only as the server's listing knows it: its name says nothing.
+        let setup = season_setup_waiting(Some("Pilot.mkv")).await;
+        let api = setup.copy.mirror().library_api("photos").unwrap();
+        let pack = request("Show.S04.1080p.torrent");
+        let files = [("Pilot.mkv".to_owned(), 1)];
+        let outcome = add_season_files(&api, &pack, "show", 4, &files, |_| true).await;
+        let mut waiting = outcome.wait.expect("waiting").request;
+        assert_eq!((waiting.season, waiting.episode), (Some(4), Some(1)));
+        // What Prepare sends, linked to the season: still episode 1.
+        link_to(&mut waiting, &season());
+        assert_eq!((waiting.season, waiting.episode), (Some(4), Some(1)));
+        assert_eq!(waiting.albums, Some(vec!["show".to_owned()]));
+    }
+
+    #[tokio::test]
     async fn a_season_s_episodes_stop_once_their_run_is_cancelled() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
