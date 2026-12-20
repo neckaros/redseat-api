@@ -1583,6 +1583,24 @@ impl LibraryApi {
         self.search_stream(path, query).await
     }
 
+    /// Searches the library's sources for files of a whole season (packs of its
+    /// episodes, mostly), like [`Self::search_movie_medias_stream`]; `name` replaces the
+    /// name of the series. A file of one is added to its episode with
+    /// [`Self::add_searched_episode_media`].
+    pub async fn search_season_medias_stream(
+        &self,
+        serie_id: &str,
+        season: u32,
+        name: Option<&str>,
+        sources: &[String],
+        page_key: Option<&str>,
+    ) -> Result<SearchStream<SseLookupSearchEvent>> {
+        let query = search_params(&[("name", name), ("pageKey", page_key)], sources);
+        let rest = format!("/seasons/{season}/searchstream");
+        let path = self.item_path("series", serie_id, &rest);
+        self.search_stream(path, query).await
+    }
+
     /// Searches the library's sources for files of a book, like
     /// [`Self::search_movie_medias_stream`]. Add one with [`Self::download_medias`].
     pub async fn search_book_medias_stream(
