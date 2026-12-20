@@ -717,9 +717,14 @@ async fn picks_a_file_the_server_lists_only_once_processed() {
         status: RsRequestStatus::Unprocessed,
         ..request("Film.torrent")
     };
-    let action = add_request(&api, request, &SourceTarget::Movie("film".into()))
-        .await
-        .unwrap();
+    let action = add_request(
+        &api,
+        request,
+        &SourceTarget::Movie("film".into()),
+        super::Several::Ask,
+    )
+    .await
+    .unwrap();
     assert_eq!(action, Added::Done(SourceAction::Added));
     let processed = (fake.requests().iter())
         .filter(|r| r.path.ends_with("/process"))
@@ -823,7 +828,10 @@ async fn a_source_a_service_must_fetch_waits_for_the_choice_then_prepare_names_i
     let added = |name: &'static str, target: SourceTarget| {
         let api = api.clone();
         async move {
-            match add_request(&api, request(name), &target).await.unwrap() {
+            match add_request(&api, request(name), &target, super::Several::Ask)
+                .await
+                .unwrap()
+            {
                 Added::Wait(waiting) => *waiting,
                 other => panic!("{other:?}"),
             }
@@ -2876,12 +2884,13 @@ async fn a_link_that_says_nothing_is_read_by_the_server_then_previewed() {
 }
 
 #[tokio::test]
-async fn a_persons_post_of_several_files_adds_them_all_tagged() {
+async fn a_persons_post_of_several_files_asks_adds_them_all_or_the_chosen_tagged() {
     use std::sync::{Arc, Mutex};
 
     use rs_plugin_common_interfaces::request::RsRequestStatus;
 
-    use super::add_request;
+    use super::{Several, add_chosen, add_request};
+    use crate::app::sources::SourceFile;
     use crate::client::{ClientOptions, RedseatClient};
     use crate::cloud::ServerToken;
     use crate::library::LibraryApi;
@@ -2901,6 +2910,11 @@ async fn a_persons_post_of_several_files_adds_them_all_tagged() {
                 // The post's link resolves to its files, then to the one chosen.
                 "/libraries/lib/plugins/requests/process" => {
                     match &sent.selected_file {
+                        // A post of one file.
+                        None if sent.url.ends_with("/B1/") => {
+                            sent.status = RsRequestStatus::NeedFileSelection;
+                            sent.files = Some(vec![file("b_1.jpg", 0)]);
+                        }
                         None => {
                             sent.status = RsRequestStatus::NeedFileSelection;
                             sent.files = Some(vec![file("a_1.jpg", 0), file("a_2.mp4", 0)]);
@@ -2943,10 +2957,29 @@ async fn a_persons_post_of_several_files_adds_them_all_tagged() {
         ..Default::default()
     };
     let target = SourceTarget::Person("p1".into());
-    let outcome = add_request(&api, post, &target).await.unwrap();
+    let taken = || std::mem::take(&mut *added.lock().unwrap());
+
+    // Asked: its files listed, nothing added.
+    let outcome = add_request(&api, post.clone(), &target, Several::Ask)
+        .await
+        .unwrap();
+    let super::Added::Done(SourceAction::ChooseFile(files)) = outcome else {
+        panic!("its files to choose: {outcome:?}");
+    };
+    let names: Vec<&str> = files
+        .iter()
+        .map(|file: &SourceFile| file.name.as_str())
+        .collect();
+    assert_eq!(names, ["a_1.jpg", "a_2.mp4"]);
+    assert!(taken().is_empty());
+
+    // All, without asking.
+    let outcome = add_request(&api, post.clone(), &target, Several::All)
+        .await
+        .unwrap();
     assert!(matches!(outcome, super::Added::Done(SourceAction::Added)));
     assert_eq!(
-        *added.lock().unwrap(),
+        taken(),
         [
             (
                 "https://cdn.example.com/a_1.jpg".to_owned(),
@@ -2956,6 +2989,31 @@ async fn a_persons_post_of_several_files_adds_them_all_tagged() {
         ],
         "each its own download: the first followed by the result, the other's id the server's"
     );
+
+    // The one chosen.
+    let outcome = add_chosen(&api, post, &["a_2.mp4".to_owned()], &target)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, super::Added::Done(SourceAction::Added)));
+    assert_eq!(
+        taken(),
+        [(
+            "https://cdn.example.com/a_2.mp4".to_owned(),
+            Some("u1".to_owned())
+        )]
+    );
+
+    // A post of one file: added without asking.
+    let single = RsRequest {
+        url: "https://social.example/p/B1/".into(),
+        people: Some(vec!["p1".into()]),
+        ..Default::default()
+    };
+    let outcome = add_request(&api, single, &target, Several::Ask)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, super::Added::Done(SourceAction::Added)));
+    assert_eq!(taken().len(), 1);
 }
 
 #[test]

@@ -223,6 +223,21 @@ impl SourcesHandle {
         }
     }
 
+    /// Adds every file of a person's post without asking ([`Sources::add_all`]).
+    pub fn add_all(&self, key: String) {
+        if let Some(sources) = self.sources() {
+            sources.add_all(&key);
+        }
+    }
+
+    /// Adds the chosen files of a result, each its own download
+    /// ([`Sources::add_files`]).
+    pub fn add_files(&self, key: String, files: Vec<String>) {
+        if let Some(sources) = self.sources() {
+            sources.add_files(&key, &files);
+        }
+    }
+
     /// A season's search: adds files of a result, each to its episode
     /// ([`Sources::add_episodes`]).
     pub fn add_episodes(&self, key: String, files: Vec<String>) {
