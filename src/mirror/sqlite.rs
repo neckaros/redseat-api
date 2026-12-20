@@ -1060,8 +1060,11 @@ fn media_where(library: &str, query: &MediaQuery, with_page_key: bool) -> (Strin
         let pattern = format!("%{search}%");
         values.extend([text(&pattern), text(&pattern)]);
     }
-    // `[west, south, east, north]`; a west past east crosses the 180th meridian.
-    if let [west, south, east, north] = query.gps_square[..] {
+    // `[west, south, east, north]`; a west past east crosses the 180th meridian. An area
+    // with a value that is not a finite number holds nothing (the server refuses it).
+    if query.gps_square.iter().any(|value| !value.is_finite()) {
+        clauses.push("0".to_owned());
+    } else if let [west, south, east, north] = query.gps_square[..] {
         clauses.push("m.lat BETWEEN ? AND ?".to_owned());
         values.extend([SqlValue::Real(south), SqlValue::Real(north)]);
         clauses.push(if west <= east {
@@ -1150,12 +1153,25 @@ fn read_media_geo(
     cell: f64,
 ) -> rusqlite::Result<Vec<MediaGeoCell>> {
     let (filter, mut values) = media_where(library, query, false);
-    values.extend([SqlValue::Real(cell), SqlValue::Real(cell)]);
+    // The last cell of each axis also holds latitude 90 and longitude 180, and a
+    // position outside the world goes to the cell at its edge, as on the server.
+    let last_lat = ((180.0 / cell).ceil() as i64 - 1).max(0);
+    let last_long = ((360.0 / cell).ceil() as i64 - 1).max(0);
+    values.extend([
+        SqlValue::Real(cell),
+        SqlValue::Integer(last_lat),
+        SqlValue::Real(cell),
+        SqlValue::Integer(last_long),
+    ]);
+    // A media with neither date comes after every dated one.
     let sql = format!(
-        "SELECT AVG(m.lat), AVG(m.long), COUNT(*), m.id, MAX(COALESCE(m.created, m.added, 0)) \
+        "SELECT AVG(m.lat), AVG(m.long), COUNT(*), m.id, \
+         MAX(COALESCE(m.created, m.added, {min})) \
          FROM medias m {filter} AND m.lat IS NOT NULL AND m.long IS NOT NULL \
-         GROUP BY CAST((m.lat + 90.0) / ? AS INTEGER), CAST((m.long + 180.0) / ? AS INTEGER) \
-         ORDER BY COUNT(*) DESC LIMIT {MEDIA_GEO_MAX_CELLS}"
+         GROUP BY MIN(MAX(CAST((m.lat + 90.0) / ? AS INTEGER), 0), ?), \
+         MIN(MAX(CAST((m.long + 180.0) / ? AS INTEGER), 0), ?) \
+         ORDER BY COUNT(*) DESC LIMIT {MEDIA_GEO_MAX_CELLS}",
+        min = i64::MIN,
     );
     let mut statement = conn.prepare_cached(&sql)?;
     let rows = statement.query_map(params_from_iter(values), |row| {
@@ -2403,5 +2419,33 @@ mod tests {
         let mut found = ids(&read_medias(&conn, LIB, &rest, 0).unwrap());
         found.sort();
         assert_eq!(found, ["new-york", "paris-1", "paris-2"]);
+        // A value that is not a finite number: nothing, not half the world.
+        let broken = area(vec![f64::NAN, -90.0, 10.0, 90.0]);
+        assert!(read_medias(&conn, LIB, &broken, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_edges_of_the_world_go_to_its_last_cells() {
+        let conn = database(SCHEMA_VERSION);
+        for (id, lat, long) in [
+            ("north-east", 90.0, 180.0),
+            ("near-north-east", 89.5, 179.5),
+            ("south-west", -90.0, -180.0),
+            ("past-south-west", -90.5, -180.5),
+        ] {
+            let data = json!({"id": id, "name": id, "type": "photo", "mimetype": "image/jpeg", "lat": lat, "long": long});
+            conn.execute(
+                "INSERT INTO medias (library, id, type, name, added, modified, gen, data) \
+                 VALUES (?1, ?2, 'photo', ?2, 0, 0, 1, ?3)",
+                params![LIB, id, data.to_string()],
+            )
+            .unwrap();
+        }
+        let cells = read_media_geo(&conn, LIB, &MediaQuery::default(), 1.0).unwrap();
+        let counts: Vec<u64> = cells.iter().map(|c| c.count).collect();
+        assert_eq!(counts, [2, 2], "{cells:?}");
+        // The largest cell, 180 degrees: the western and the eastern halves.
+        let cells = read_media_geo(&conn, LIB, &MediaQuery::default(), 180.0).unwrap();
+        assert_eq!(cells.len(), 2, "{cells:?}");
     }
 }
