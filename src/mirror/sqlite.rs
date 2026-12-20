@@ -244,12 +244,19 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE channels (library TEXT NOT NULL, id TEXT NOT NULL, name TEXT,
         modified INTEGER NOT NULL, gen INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (library, id));
     ",
-    // 8: where a media was taken, read from its JSON, for the area filter
-    // (`MediaQuery::gps_square`) and the map cells (`media_geo`).
+    // 8: where a media was taken, for the area filter (`MediaQuery::gps_square`) and
+    // the map cells (`media_geo`): columns copied from `data` here, then written with
+    // the media (`write_media`). Its index holds only the medias with a position, with
+    // what the map cells read, so they never read the table.
     "
-    ALTER TABLE medias ADD COLUMN lat REAL GENERATED ALWAYS AS (json_extract(data, '$.lat')) VIRTUAL;
-    ALTER TABLE medias ADD COLUMN long REAL GENERATED ALWAYS AS (json_extract(data, '$.long')) VIRTUAL;
-    CREATE INDEX medias_position ON medias(library, lat, long);
+    ALTER TABLE medias ADD COLUMN lat REAL;
+    ALTER TABLE medias ADD COLUMN long REAL;
+    UPDATE medias SET
+        lat = CASE WHEN json_type(data, '$.lat') IN ('integer', 'real') THEN json_extract(data, '$.lat') END,
+        long = CASE WHEN json_type(data, '$.long') IN ('integer', 'real') THEN json_extract(data, '$.long') END
+        WHERE json_type(data, '$.lat') IS NOT NULL OR json_type(data, '$.long') IS NOT NULL;
+    CREATE INDEX medias_position ON medias(library, lat, long, created, added, id)
+        WHERE lat IS NOT NULL AND long IS NOT NULL;
     ",
 ];
 
@@ -638,6 +645,8 @@ fn write_media(
                         .map_or(SqlValue::Null, |r| SqlValue::Real(r.into())),
                 ),
                 ("size", u64_value(item.size)),
+                ("lat", item.lat.map_or(SqlValue::Null, SqlValue::Real)),
+                ("long", item.long.map_or(SqlValue::Null, SqlValue::Real)),
             ],
         },
     )?;
@@ -1067,10 +1076,11 @@ fn media_where(library: &str, query: &MediaQuery, with_page_key: bool) -> (Strin
     } else if let [west, south, east, north] = query.gps_square[..] {
         clauses.push("m.lat BETWEEN ? AND ?".to_owned());
         values.extend([SqlValue::Real(south), SqlValue::Real(north)]);
+        // `m.long IS NOT NULL` lets SQLite read the index of the medias with a position.
         clauses.push(if west <= east {
             "m.long BETWEEN ? AND ?".to_owned()
         } else {
-            "(m.long >= ? OR m.long <= ?)".to_owned()
+            "m.long IS NOT NULL AND (m.long >= ? OR m.long <= ?)".to_owned()
         });
         values.extend([SqlValue::Real(west), SqlValue::Real(east)]);
     }
@@ -1374,6 +1384,7 @@ impl MirrorStore for SqliteStore {
         query: MediaQuery,
         cell: f64,
     ) -> Result<Vec<MediaGeoCell>> {
+        let cell = crate::library::media_geo_cell(cell)?;
         let library = library.to_owned();
         self.read(move |conn| read_media_geo(conn, &library, &query, cell))
             .await
@@ -2354,7 +2365,8 @@ mod tests {
         time(&conn).iter().for_each(|line| println!("{line}"));
     }
 
-    /// Medias with a position, for the map cells and the area filter.
+    /// Medias with a position, for the map cells and the area filter: in their JSON,
+    /// and in the position columns once the copy has them (schema 8).
     fn insert_positions(conn: &Connection) {
         for (id, kind, position, created) in [
             ("paris-1", "photo", Some((48.85, 2.35)), 1_000),
@@ -2373,6 +2385,25 @@ mod tests {
                 "INSERT INTO medias (library, id, type, name, created, added, modified, gen, data) \
                  VALUES (?1, ?2, ?3, ?2, ?4, 0, 0, 1, ?5)",
                 params![LIB, id, kind, created, data.to_string()],
+            )
+            .unwrap();
+            set_position(conn, id, position);
+        }
+    }
+
+    /// What `write_media` writes in the position columns, from schema 8.
+    fn set_position(conn: &Connection, id: &str, position: Option<(f64, f64)>) {
+        let has_columns: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('medias') WHERE name = 'lat'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if has_columns {
+            conn.execute(
+                "UPDATE medias SET lat = ?1, long = ?2 WHERE id = ?3",
+                params![position.map(|p| p.0), position.map(|p| p.1), id],
             )
             .unwrap();
         }
@@ -2440,6 +2471,7 @@ mod tests {
                 params![LIB, id, data.to_string()],
             )
             .unwrap();
+            set_position(&conn, id, Some((lat, long)));
         }
         let cells = read_media_geo(&conn, LIB, &MediaQuery::default(), 1.0).unwrap();
         let counts: Vec<u64> = cells.iter().map(|c| c.count).collect();
@@ -2447,5 +2479,70 @@ mod tests {
         // The largest cell, 180 degrees: the western and the eastern halves.
         let cells = read_media_geo(&conn, LIB, &MediaQuery::default(), 180.0).unwrap();
         assert_eq!(cells.len(), 2, "{cells:?}");
+    }
+
+    #[test]
+    fn map_cells_and_areas_read_the_index_alone() {
+        let conn = database(SCHEMA_VERSION);
+        insert_positions(&conn);
+        let explain = |sql: String, values: Vec<SqlValue>| -> Vec<String> {
+            let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            statement
+                .query_map(params_from_iter(values), |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        for gps_square in [
+            vec![],
+            vec![-10.0, 40.0, 10.0, 60.0],
+            vec![170.0, -30.0, -160.0, 0.0],
+        ] {
+            let query = MediaQuery {
+                gps_square: gps_square.clone(),
+                ..Default::default()
+            };
+            let (filter, values) = media_where(LIB, &query, false);
+            let plan = explain(
+                format!(
+                    "SELECT AVG(m.lat), AVG(m.long), COUNT(*), m.id, MAX(COALESCE(m.created, m.added, 0)) \
+                     FROM medias m {filter} AND m.lat IS NOT NULL AND m.long IS NOT NULL \
+                     GROUP BY CAST(m.lat AS INTEGER), CAST(m.long AS INTEGER)"
+                ),
+                values.clone(),
+            );
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("COVERING INDEX medias_position")),
+                "map cells {gps_square:?}: {plan:?}"
+            );
+            if !gps_square.is_empty() {
+                let plan = explain(format!("SELECT COUNT(*) FROM medias m {filter}"), values);
+                assert!(
+                    plan.iter()
+                        .any(|step| step.contains("COVERING INDEX medias_position")),
+                    "count {gps_square:?}: {plan:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_of_the_previous_version_gets_its_positions() {
+        let mut conn = database(7);
+        insert_positions(&conn);
+        // Not a number: no position.
+        let data = json!({"id": "broken", "name": "broken", "type": "photo", "mimetype": "image/jpeg", "lat": "abc", "long": {}});
+        conn.execute(
+            "INSERT INTO medias (library, id, type, name, added, modified, gen, data) \
+             VALUES (?1, 'broken', 'photo', 'broken', 0, 0, 1, ?2)",
+            params![LIB, data.to_string()],
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        let cells = read_media_geo(&conn, LIB, &MediaQuery::default(), 1.0).unwrap();
+        assert_eq!(cells.len(), 4, "{cells:?}");
+        assert_eq!((cells[0].count, cells[0].media.as_str()), (2, "paris-2"));
+        assert_eq!(cells.iter().map(|c| c.count).sum::<u64>(), 5);
     }
 }

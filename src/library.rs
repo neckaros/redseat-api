@@ -80,6 +80,18 @@ pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 /// A media of a list, with its relations (tags, people, series...).
 pub type MediaItem = ItemWithRelations<Media>;
 
+/// Smallest map cell, in degrees (about 11 m), as the server.
+pub const MEDIA_GEO_MIN_CELL: f64 = 0.0001;
+
+/// A map cell size as the server takes it: refused unless a finite number above 0,
+/// then kept between [`MEDIA_GEO_MIN_CELL`] and 180 degrees.
+pub fn media_geo_cell(cell: f64) -> Result<f64> {
+    if !cell.is_finite() || cell <= 0.0 {
+        return Err(Error::transport(format!("invalid map cell size {cell}")));
+    }
+    Ok(cell.clamp(MEDIA_GEO_MIN_CELL, 180.0))
+}
+
 /// One page of medias.
 #[derive(Debug, Clone)]
 pub struct MediaPage {
@@ -1862,8 +1874,8 @@ pub mod calls {
 
     use super::{
         DOWNLOAD_TIMEOUT, MEDIA_TIMEOUT, MediaItem, MediaPage, ProcessedRequest, episode_path,
-        image_params, item_path, library_path, media_file_params, media_path, multipart_file,
-        next_page_key, path_segment, query_params, with_json,
+        image_params, item_path, library_path, media_file_params, media_geo_cell, media_path,
+        multipart_file, next_page_key, path_segment, query_params, with_json,
     };
     use crate::call::Call;
     use crate::error::{Error, Result};
@@ -2469,6 +2481,13 @@ pub mod calls {
         query: &MediaQuery,
         cell: f64,
     ) -> Result<Call<Vec<MediaGeoCell>>> {
+        let cell = media_geo_cell(cell)?;
+        if query.gps_square.iter().any(|value| !value.is_finite()) {
+            return Err(Error::transport(format!(
+                "invalid map area {:?}",
+                query.gps_square
+            )));
+        }
         let request = media_filter(library, "/medias/geo", query)?.query("cell", cell.to_string());
         Ok(Call::json(request))
     }
@@ -3089,6 +3108,24 @@ mod tests {
     fn filter_of(request: &Request) -> serde_json::Value {
         let filter = request.query.iter().find(|(k, _)| k == "filter").unwrap();
         serde_json::from_str(&filter.1).unwrap()
+    }
+
+    #[test]
+    fn a_map_cell_size_is_a_finite_number_above_0() {
+        for cell in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(super::media_geo_cell(cell).is_err(), "{cell}");
+        }
+        assert_eq!(
+            super::media_geo_cell(0.00001).unwrap(),
+            super::MEDIA_GEO_MIN_CELL
+        );
+        assert_eq!(super::media_geo_cell(360.0).unwrap(), 180.0);
+        assert_eq!(super::media_geo_cell(2.5).unwrap(), 2.5);
+        let area = MediaQuery {
+            gps_square: vec![f64::NAN, 0.0, 1.0, 1.0],
+            ..Default::default()
+        };
+        assert!(super::calls::get_medias_geo("lib", &area, 1.0).is_err());
     }
 
     #[tokio::test]

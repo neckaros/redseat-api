@@ -109,8 +109,7 @@ use thumbs::Thumbs;
 /// Default size limit of the thumbnail cache: 1 GiB.
 pub const DEFAULT_THUMBS_LIMIT: u64 = 1024 * 1024 * 1024;
 
-/// Smallest map cell of [`Mirror::media_geo`], in degrees (about 11 m), as the server.
-pub const MEDIA_GEO_MIN_CELL: f64 = 0.0001;
+pub use crate::library::MEDIA_GEO_MIN_CELL;
 
 /// How to open a [`Mirror`].
 #[derive(Debug, Clone)]
@@ -896,15 +895,12 @@ impl Mirror {
         query: &MediaQuery,
         cell: f64,
     ) -> Result<Vec<MediaGeoCell>> {
-        if !cell.is_finite() || cell <= 0.0 {
-            return Err(Error::transport(format!("invalid map cell size {cell}")));
-        }
+        let cell = crate::library::media_geo_cell(cell)?;
         let query = MediaQuery {
             page_key: None,
             limit: None,
             ..query.clone()
         };
-        let cell = cell.clamp(MEDIA_GEO_MIN_CELL, 180.0);
         self.inner.store.media_geo(library, query, cell).await
     }
 
