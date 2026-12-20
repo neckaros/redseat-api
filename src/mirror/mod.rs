@@ -66,7 +66,7 @@ pub use runtime::{BoxFuture, Runtime};
 #[cfg(test)]
 pub(crate) use sqlite::UNDO_MIGRATIONS_6_TO_8;
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
-pub use sqlite::{SCHEMA_VERSION, SqliteStore};
+pub use sqlite::{SCHEMA_VERSION, SqliteStore, needs_update};
 pub use store::{
     BookFile, Changes, EpisodeSpan, FileLinks, ItemIds, MEDIA_GEO_MAX_CELLS, MirrorStore, Removal,
     SyncKind, SyncState, ThumbRecord, TitleRating, Written,
