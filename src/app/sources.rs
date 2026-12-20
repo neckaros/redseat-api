@@ -863,6 +863,11 @@ struct Found {
     /// Meanwhile, the last event of each preparation not known yet, by processing id: a
     /// fast one may tell its progress, or its end, before the answer.
     early: HashMap<String, (ElementAction, RsRequestProcessing)>,
+    /// The season's episodes being added, by key: the run's number. Gone once the
+    /// result is put back or asked something else: the run stops and sets nothing.
+    episode_runs: HashMap<String, u64>,
+    /// The last run's number.
+    last_episode_run: u64,
 }
 
 /// At most this many early preparation events are kept.
@@ -918,6 +923,27 @@ impl Shared {
         let mut state = lock(&self.state);
         state.found.uploads.insert(id.clone(), key.to_owned());
         id
+    }
+
+    /// Starts adding a season's episodes of result `key`, replacing a run under way:
+    /// its number.
+    fn start_episodes(&self, key: &str) -> u64 {
+        let mut state = lock(&self.state);
+        let found = &mut state.found;
+        found.last_episode_run += 1;
+        let run = found.last_episode_run;
+        found.episode_runs.insert(key.to_owned(), run);
+        run
+    }
+
+    /// Run `run` still adds the episodes of result `key`.
+    fn episodes_current(&self, key: &str, run: u64) -> bool {
+        lock(&self.state).found.episode_runs.get(key) == Some(&run)
+    }
+
+    /// Result `key` is put back or asked something else: its episodes stop.
+    fn stop_episodes(&self, key: &str) {
+        lock(&self.state).found.episode_runs.remove(key);
     }
 
     /// Changes result `key`, then tells.
@@ -1339,6 +1365,7 @@ impl Sources {
 
     /// [`Self::play`], with the file's name and type: `None` when not played yet.
     pub async fn play_stream(&self, key: &str, file: Option<&str>) -> Result<Option<SourceStream>> {
+        self.shared.stop_episodes(key);
         let Some(mut request) = self.shared.request(key) else {
             return Ok(None);
         };
@@ -1380,6 +1407,7 @@ impl Sources {
     /// media it becomes [`SourceResult::media`]), or prepares it first. A pack is added
     /// whole. The result's action follows it, its download's end included.
     pub fn add(&self, key: &str, file: Option<&str>) {
+        self.shared.stop_episodes(key);
         let found = {
             let state = lock(&self.shared.state);
             let pack = state.view.result(key).map(|result| result.pack);
@@ -1458,27 +1486,36 @@ impl Sources {
                 })
                 .collect::<Vec<_>>()
         };
-        let mut chosen = chosen;
+        // Each file once, episode by episode.
+        let mut seen = std::collections::HashSet::new();
+        let mut chosen: Vec<(String, u32)> = (chosen.into_iter())
+            .filter(|(name, _)| seen.insert(name.clone()))
+            .collect();
         chosen.sort_by_key(|(_, episode)| *episode);
         let Some(request) = self.shared.request(key).filter(|_| !chosen.is_empty()) else {
             return;
         };
         let total = chosen.len();
+        let run = self.shared.start_episodes(key);
         self.set_action(key, SourceAction::Working(adding_episode(0, total)));
         let weak = Arc::downgrade(&self.shared);
         let api = self.api();
         let key = key.to_owned();
         let future = async move {
-            // Goes on while the search is kept.
+            let shown = std::sync::atomic::AtomicUsize::new(0);
+            // Goes on while the search is kept and the result not asked anything else.
             let progress = |index: usize| {
                 let Some(shared) = weak.upgrade() else {
                     return false;
                 };
-                shared.update(&key, |result| {
-                    if matches!(result.action, SourceAction::Working(_)) {
+                if !shared.episodes_current(&key, run) {
+                    return false;
+                }
+                if shown.swap(index, std::sync::atomic::Ordering::Relaxed) != index {
+                    shared.update(&key, |result| {
                         result.action = SourceAction::Working(adding_episode(index, total));
-                    }
-                });
+                    });
+                }
                 true
             };
             let outcome = match api {
@@ -1494,6 +1531,11 @@ impl Sources {
             let Some(shared) = weak.upgrade() else {
                 return;
             };
+            // Put back or asked something else meanwhile: that stays.
+            if outcome.stopped || !shared.episodes_current(&key, run) {
+                return;
+            }
+            shared.stop_episodes(&key);
             if let Some(waiting) = outcome.wait {
                 shared.wait(&key, waiting.request);
                 return;
@@ -1504,11 +1546,7 @@ impl Sources {
                     SourceAction::Failed(season_failure(outcome.added, total, episode, &error))
                 }
             };
-            shared.update(&key, |result| {
-                if matches!(result.action, SourceAction::Working(_)) {
-                    result.action = action.clone();
-                }
-            });
+            shared.update(&key, |result| result.action = action.clone());
         };
         let task = spawn(self.shared.copy.runtime().as_ref(), Box::pin(future));
         lock(&self.shared.state).tasks.push(task);
@@ -1588,6 +1626,7 @@ impl Sources {
     /// Puts a result back to Play and Add to Library (after a failure, to leave the
     /// file choice, or the user's choice: Cancel, Open in Browser).
     pub fn reset(&self, key: &str) {
+        self.shared.stop_episodes(key);
         lock(&self.shared.state).found.waiting.remove(key);
         self.set_action(key, SourceAction::Idle);
     }
@@ -1598,6 +1637,7 @@ impl Sources {
     /// progress is [`SourceResult::preparing`], then [`SourceResult::upload`]. Does
     /// nothing for a result that does not wait.
     pub fn prepare(&self, key: &str) {
+        self.shared.stop_episodes(key);
         let Some(mut request) = lock(&self.shared.state).found.waiting.remove(key) else {
             return;
         };
@@ -1952,7 +1992,7 @@ async fn add_best(shared: Weak<Shared>, signal: Arc<Notify>, run: u64, target: S
             // Cancelled or replaced: no other episode is asked for.
             let current = |_| is_current(&shared, run);
             let outcome = add_season_files(&api, request, serie, *season, &episodes, current).await;
-            if outcome.stopped {
+            if outcome.stopped || !is_current(&shared, run) {
                 return;
             }
             if outcome.added > 0 {
@@ -2582,12 +2622,26 @@ pub fn sort_files(files: &[RsRequestFiles], target: &SourceTarget) -> Vec<Source
         true => is_book_file(file),
         false => person || is_video_file(file),
     };
+    // A season's episode: a video of the season, the largest of its episode (not a
+    // sample of it).
+    let in_season = |file: &RsRequestFiles| {
+        (season.zip(file_episode(file)))
+            .filter(|(season, (found, _))| season == found && wanted(file))
+            .map(|(_, (_, episode))| episode)
+    };
+    let mut largest: HashMap<u32, (u64, usize)> = HashMap::new();
+    for (ix, file) in files.iter().enumerate() {
+        if let Some(episode) = in_season(file) {
+            let kept = largest.entry(episode).or_insert((file.size, ix));
+            if file.size > kept.0 {
+                *kept = (file.size, ix);
+            }
+        }
+    }
     let mut files: Vec<(usize, &RsRequestFiles, bool, Option<u32>)> = (files.iter().enumerate())
         .map(|(ix, file)| {
-            // A season's episode: a video of the season.
-            let of_season = (season.zip(file_episode(file)))
-                .filter(|(season, (found, _))| season == found && wanted(file))
-                .map(|(_, (_, episode))| episode);
+            let of_season = in_season(file)
+                .filter(|episode| largest.get(episode).is_some_and(|(_, kept)| *kept == ix));
             let matches = (episode.is_some() && file_episode(file) == episode && wanted(file))
                 || (book && wanted(file))
                 || of_season.is_some();
@@ -3031,6 +3085,9 @@ fn request_episode(request: &RsRequest, season: u32) -> Option<u32> {
     let in_season = |file: &RsRequestFiles| {
         file_episode(file).and_then(|(found, episode)| (found == season).then_some(episode))
     };
+    let declared = request
+        .episode
+        .filter(|_| request.season.is_none_or(|declared| declared == season));
     if let Some(chosen) = &request.selected_file {
         let listed = (request.files.iter().flatten()).find(|file| &file.name == chosen);
         let file = listed.cloned().unwrap_or_else(|| RsRequestFiles {
@@ -3040,15 +3097,56 @@ fn request_episode(request: &RsRequest, season: u32) -> Option<u32> {
         if file_episode(&file).is_some() {
             return in_season(&file);
         }
+        // A file that names no episode (a sample, "Pilot.mkv"): only what is declared.
+        return declared;
     }
-    if let Some(episode) = request.episode
-        && request.season.is_none_or(|declared| declared == season)
+    if declared.is_some() {
+        return declared;
+    }
+    // A source of several files is no one episode, nor a name of several (S04E01-E10).
+    if request
+        .files
+        .as_ref()
+        .is_some_and(|files| !files.is_empty())
     {
-        return Some(episode);
+        return None;
+    }
+    let name = (request.filename.clone())
+        .filter(|name| !name.is_empty())
+        .or_else(|| request.title.clone())?;
+    if names_episodes(&name) {
+        return None;
     }
     in_season(&RsRequestFiles {
-        name: display_name(request),
+        name,
         ..Default::default()
+    })
+}
+
+/// A name of several episodes: `E01-E10`, `E01E02`.
+fn names_episodes(name: &str) -> bool {
+    let bytes = name.to_lowercase().into_bytes();
+    let digits_from = |from: usize| {
+        bytes[from..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count()
+    };
+    (0..bytes.len()).any(|at| {
+        if bytes[at] != b'e' || at == 0 || !bytes[at - 1].is_ascii_alphanumeric() {
+            return false;
+        }
+        let digits = digits_from(at + 1);
+        if digits == 0 {
+            return false;
+        }
+        let after = at + 1 + digits;
+        let next = match bytes.get(after) {
+            Some(b'-') => after + 1,
+            Some(b'e') => after,
+            _ => return false,
+        };
+        bytes.get(next) == Some(&b'e') && digits_from(next + 1) > 0
     })
 }
 
@@ -3098,7 +3196,8 @@ fn link_to(request: &mut RsRequest, target: &SourceTarget) {
         }
         // The episode its file is, when known.
         SourceTarget::Season { serie, season } => {
-            request.episode = request_episode(request, *season);
+            let linked = request.episode.filter(|_| request.season == Some(*season));
+            request.episode = request_episode(request, *season).or(linked);
             request.season = Some(*season);
             let albums = request.albums.get_or_insert_with(Vec::new);
             albums.retain(|album| album != serie);

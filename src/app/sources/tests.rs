@@ -524,6 +524,7 @@ fn a_season_lists_its_episodes_in_order_and_picks_none() {
         file("Show.S04E01.mkv", 5),
         file("Show.S04E03.srt", 1),
         file("sample.mkv", 1),
+        file("Show.S04E01.sample.mkv", 2),
     ];
     let season = SourceTarget::Season {
         serie: "s".into(),
@@ -541,6 +542,8 @@ fn a_season_lists_its_episodes_in_order_and_picks_none() {
             ("Show.S04E02.mkv".to_owned(), true, Some(2)),
             // Another season's, a sample, a subtitle: not episodes of this one.
             ("Show.S03E09.mkv".to_owned(), false, None),
+            // Episode 1's sample: one file per episode, the largest.
+            ("Show.S04E01.sample.mkv".to_owned(), false, None),
             ("sample.mkv".to_owned(), false, None),
             ("Show.S04E03.srt".to_owned(), false, None),
         ]
@@ -566,11 +569,43 @@ fn a_season_s_file_finds_its_episode() {
         ..declared.clone()
     };
     assert_eq!(request_episode(&chosen, 4), Some(2));
+    // A file chosen that names no episode: only what is declared, never the pack's name.
+    let pack = RsRequest {
+        filename: None,
+        selected_file: Some("sample.mkv".into()),
+        files: Some(vec![file("Show.S04E01.mkv", 9), file("sample.mkv", 1)]),
+        ..request("x")
+    };
+    assert_eq!(request_episode(&pack, 4), None);
+    // A pack, or a name of several episodes, is no one episode.
+    let listed = RsRequest {
+        selected_file: None,
+        ..pack.clone()
+    };
+    assert_eq!(request_episode(&listed, 4), None);
+    assert_eq!(
+        request_episode(&request("Show.S04E01-E10.1080p.torrent"), 4),
+        None
+    );
+    assert_eq!(request_episode(&request("Show.S04E01E02.mkv"), 4), None);
+    assert_eq!(
+        request_episode(&request("Show.S04E01-720p.mkv"), 4),
+        Some(1)
+    );
 
     let season = SourceTarget::Season {
         serie: "show".into(),
         season: 4,
     };
+    // Linked to its episode before (a waiting file): Prepare keeps it.
+    let mut waiting = RsRequest {
+        season: Some(4),
+        episode: Some(2),
+        selected_file: Some("Show.S03E02.mkv".into()),
+        ..request("pack")
+    };
+    super::link_to(&mut waiting, &season);
+    assert_eq!((waiting.season, waiting.episode), (Some(4), Some(2)));
     let linked = pack_for(
         &RsGroupDownload {
             group: true,
@@ -2129,6 +2164,28 @@ mod best {
         link_to(&mut waiting, &season());
         assert_eq!((waiting.season, waiting.episode), (Some(4), Some(1)));
         assert_eq!(waiting.albums, Some(vec!["show".to_owned()]));
+    }
+
+    #[tokio::test]
+    async fn a_season_s_episodes_put_back_stop_and_set_nothing() {
+        let setup = season_setup().await;
+        setup.finds(vec![request("Show.S04.1080p.torrent")]);
+        let sources = setup.sources(season());
+        searched(&sources).await;
+        let key = sources.view().groups[0].results[0].key.clone();
+        let action = || sources.view().result(&key).unwrap().action.clone();
+        sources.add(&key, None);
+        until("listed", async || {
+            matches!(action(), SourceAction::ChooseFile(_))
+        })
+        .await;
+        let chosen = ["Show.S04E01.mkv", "Show.S04E02.mkv"].map(str::to_owned);
+        sources.add_episodes(&key, &chosen);
+        // Cancel before it starts: no episode asked for, the result stays put back.
+        sources.reset(&key);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(action(), SourceAction::Idle);
+        assert!(saved_episodes(&setup).is_empty());
     }
 
     #[tokio::test]
