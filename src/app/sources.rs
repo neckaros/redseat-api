@@ -562,7 +562,8 @@ fn unknown(request: &RsRequest) -> bool {
 
 /// The previews of a request that says nothing of what it is ([`unknown`]): the server
 /// reads it once. Files (a folder) are previewed as an album's; one file by the type,
-/// MIME type or name the server found, still loaded through the link as it was.
+/// MIME type or name the server found (its name, else the name in the URL it resolved
+/// to), still loaded through the link as it was.
 async fn unknown_previews(
     api: &LibraryApi,
     key: &str,
@@ -577,9 +578,9 @@ async fn unknown_previews(
         return album_previews(api, key, album).await;
     }
     let known = RsRequest {
+        filename: read.filename_or_extract_from_url(),
         kind: read.kind,
         mime: read.mime,
-        filename: read.filename,
         ..request.clone()
     };
     Ok(source_preview(key, &known).into_iter().collect())

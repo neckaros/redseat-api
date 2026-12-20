@@ -2792,8 +2792,15 @@ async fn a_link_that_says_nothing_is_read_by_the_server_then_previewed() {
             assert_eq!(request.path, "/libraries/lib/plugins/requests/process");
             *asked.lock().unwrap() += 1;
             let sent: RsRequest = serde_json::from_value(body.clone()).unwrap();
-            // A file's page reads as its file, a folder's as its files.
-            let read = if sent.url.ends_with("/d/file") {
+            // A file's page reads as its file, a folder's as its files; a page can
+            // also read as its file's URL alone.
+            let read = if sent.url.ends_with("/d/bare") {
+                RsRequest {
+                    url: "https://cdn.example/v2/clip.mp4?sig=1".into(),
+                    status: RsRequestStatus::FinalPublic,
+                    ..sent
+                }
+            } else if sent.url.ends_with("/d/file") {
                 RsRequest {
                     url: "https://cdn.example/v2/abc.mp4".into(),
                     status: RsRequestStatus::FinalPublic,
@@ -2850,7 +2857,22 @@ async fn a_link_that_says_nothing_is_read_by_the_server_then_previewed() {
         [("a.mp4", Some("a.mp4"))],
         "a folder's videos and pictures, as an album's"
     );
-    assert_eq!(*asked.lock().unwrap(), 2, "each read once");
+
+    let bare = RsRequest::from_url("https://host.example/d/bare");
+    let previews = unknown_previews(&api, "k", &bare).await.unwrap();
+    let shown: Vec<(PreviewKind, &str, &str)> = (previews.iter())
+        .map(|(preview, loads)| (preview.kind, preview.name.as_str(), loads.url.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [(
+            PreviewKind::Video,
+            "clip.mp4",
+            "https://host.example/d/bare"
+        )],
+        "the name in the URL it resolved to says what it is"
+    );
+    assert_eq!(*asked.lock().unwrap(), 3, "each read once");
 }
 
 #[tokio::test]

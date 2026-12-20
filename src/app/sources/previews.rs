@@ -64,7 +64,8 @@ impl Previews {
     /// post), let the viewer show, in order: a picture or a video each, or an album's
     /// pictures and videos, asked from the server when its source did not list them; a
     /// link that says nothing of what it is (a file host's page) is read by the server
-    /// first ([`super::previewable`]).
+    /// first ([`super::previewable`]); one it cannot read is passed over, its error
+    /// returned only when nothing else can be shown.
     pub(crate) async fn of_requests(
         &self,
         key: &str,
@@ -72,14 +73,27 @@ impl Previews {
         target: &SourceTarget,
     ) -> Result<Vec<SourcePreview>> {
         let mut previews = Vec::new();
+        let mut unread = None;
         for request in requests {
             if request.kind == Some(RsFileType::Album) {
                 previews.extend(album_previews(&self.api()?, key, request.clone()).await?);
             } else if unknown(request) {
-                previews.extend(unknown_previews(&self.api()?, key, request).await?);
+                let found = match self.api() {
+                    Ok(api) => unknown_previews(&api, key, request).await,
+                    Err(error) => Err(error),
+                };
+                match found {
+                    Ok(found) => previews.extend(found),
+                    Err(error) => unread = unread.or(Some(error)),
+                }
             } else {
                 previews.extend(source_preview(key, request));
             }
+        }
+        if previews.is_empty()
+            && let Some(error) = unread
+        {
+            return Err(error);
         }
         let shown = previews
             .iter()
