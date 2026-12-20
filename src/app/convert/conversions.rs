@@ -84,21 +84,14 @@ pub struct Conversion {
 }
 
 impl Conversion {
-    /// Where it stands, in a few words: "Waiting…", "Downloading the source…",
-    /// "42% · 3:20 left", "Done", "Failed: …", "Canceled".
+    /// Where it stands, in a few words: "Waiting…", its step with how far it is and
+    /// the time left when known ("Downloading · 12%", "Converting · 42% · 3:20 left"),
+    /// "Done", "Failed: …", "Canceled".
     pub fn status_text(&self) -> String {
         match self.status {
             ConversionStatus::Queued => "Waiting…".to_owned(),
-            ConversionStatus::Downloading => "Downloading the source…".to_owned(),
-            ConversionStatus::Converting => {
-                let percent = format!("{}%", (self.progress * 100.0).floor() as u64);
-                match self.remaining {
-                    Some(left) if left > 0 => {
-                        format!("{percent} · {} left", text::duration(left))
-                    }
-                    _ => percent,
-                }
-            }
+            ConversionStatus::Downloading => self.step_text("Downloading"),
+            ConversionStatus::Converting => self.step_text("Converting"),
             ConversionStatus::Done => "Done".to_owned(),
             ConversionStatus::Failed => match &self.error {
                 Some(error) => format!("Failed: {error}"),
@@ -106,6 +99,19 @@ impl Conversion {
             },
             ConversionStatus::Canceled => "Canceled".to_owned(),
         }
+    }
+
+    /// "Converting", then its percent once it moved, then the time left when known.
+    fn step_text(&self, step: &str) -> String {
+        let mut line = step.to_owned();
+        let percent = (self.progress * 100.0).floor() as u64;
+        if percent > 0 {
+            line.push_str(&format!(" · {percent}%"));
+        }
+        if let Some(left) = self.remaining.filter(|left| *left > 0) {
+            line.push_str(&format!(" · {} left", text::duration(left)));
+        }
+        line
     }
 }
 
