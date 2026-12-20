@@ -1,0 +1,4 @@
+# Windows only: LLVM's linker (shipped with the toolchain) links the test binaries
+# faster than MSVC's link.exe. Other targets keep their own linker.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"

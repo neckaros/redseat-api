@@ -1448,8 +1448,30 @@ impl Sources {
     /// Adds a result to the library: the server downloads it in the background (the
     /// file joins the title once there; its progress is [`SourceResult::upload`], the
     /// media it becomes [`SourceResult::media`]), or prepares it first. A pack is added
-    /// whole. The result's action follows it, its download's end included.
+    /// whole. The result's action follows it, its download's end included. A person's
+    /// post that holds several files asks which: its action lists them
+    /// ([`SourceAction::ChooseFile`]), [`Self::add_files`] adds the ones chosen;
+    /// [`Self::add_all`] adds every one without asking.
     pub fn add(&self, key: &str, file: Option<&str>) {
+        self.start_add(key, AddHow::Ask(file.map(str::to_owned)));
+    }
+
+    /// [`Self::add`], every file of a person's post that holds several without asking,
+    /// each its own download.
+    pub fn add_all(&self, key: &str) {
+        self.start_add(key, AddHow::All);
+    }
+
+    /// Adds `files` of result `key`, the names its [`SourceAction::ChooseFile`] lists,
+    /// in their order, each its own download (the first followed as the result's).
+    /// Nothing happens without a file.
+    pub fn add_files(&self, key: &str, files: &[String]) {
+        if !files.is_empty() {
+            self.start_add(key, AddHow::Files(files.to_vec()));
+        }
+    }
+
+    fn start_add(&self, key: &str, how: AddHow) {
         self.shared.stop_episodes(key);
         let found = {
             let state = lock(&self.shared.state);
@@ -1462,8 +1484,8 @@ impl Sources {
         let Some(mut request) = download.requests.first().cloned() else {
             return;
         };
-        if let Some(file) = file {
-            request.selected_file = Some(file.to_owned());
+        if let AddHow::Ask(Some(file)) = &how {
+            request.selected_file = Some(file.clone());
         }
         if !pack {
             request.upload_id = Some(self.shared.upload_id(key));
@@ -1480,7 +1502,11 @@ impl Sources {
                     api.download_medias_in_background(&group).await?;
                     return Ok(Added::Done(SourceAction::Added));
                 }
-                add_request(&api, request, &target).await
+                match how {
+                    AddHow::Ask(_) => add_request(&api, request, &target, Several::Ask).await,
+                    AddHow::All => add_request(&api, request, &target, Several::All).await,
+                    AddHow::Files(names) => add_chosen(&api, request, &names, &target).await,
+                }
             }
             .await;
             let action = match outcome {
@@ -2847,6 +2873,16 @@ fn stream(url: String, request: &RsRequest) -> SourceStream {
     }
 }
 
+/// What [`Sources::add`], [`Sources::add_all`] and [`Sources::add_files`] add.
+enum AddHow {
+    /// The result, its file chosen when given; a person's post of several files asks.
+    Ask(Option<String>),
+    /// Every file of a person's post, without asking.
+    All,
+    /// These files of the result.
+    Files(Vec<String>),
+}
+
 /// What adding a source came to.
 #[derive(Debug, PartialEq)]
 enum Added {
@@ -2856,34 +2892,62 @@ enum Added {
     Wait(Box<RsRequest>),
 }
 
+/// What adding a person's post that holds several files does ([`add_request`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Several {
+    /// The user chooses: its files are listed ([`SourceAction::ChooseFile`]).
+    Ask,
+    /// Every one, in its order.
+    All,
+}
+
 /// Processes a source when needed, then has the server download it into the library,
-/// or says it waits for the user's choice.
-async fn add_request(api: &LibraryApi, request: RsRequest, target: &SourceTarget) -> Result<Added> {
+/// or says it waits for the user's choice. A person's post of one file adds it; of
+/// several, as `several` says.
+async fn add_request(
+    api: &LibraryApi,
+    request: RsRequest,
+    target: &SourceTarget,
+    several: Several,
+) -> Result<Added> {
     Ok(match resolve_add(api, request.clone(), target).await? {
         AddStep::Wait(request) => Added::Wait(Box::new(request)),
         AddStep::Save(request) => {
             save(api, &request, target).await?;
             Added::Done(SourceAction::Added)
         }
-        // A person's post of several files: every one, in its order, each its own
-        // download: the first keeps the request's upload id (the one the result
-        // follows), the others get theirs from the server.
-        AddStep::ChooseFile(files) if matches!(target, SourceTarget::Person(_)) => {
-            for (index, file) in files.into_iter().enumerate() {
-                let mut one = request.clone();
-                one.selected_file = Some(file.name);
-                if index > 0 {
-                    one.upload_id = None;
-                }
-                match Box::pin(add_request(api, one, target)).await? {
-                    Added::Done(SourceAction::Added) => {}
-                    other => return Ok(other),
-                }
-            }
-            Added::Done(SourceAction::Added)
+        AddStep::ChooseFile(files)
+            if matches!(target, SourceTarget::Person(_))
+                && (several == Several::All || files.len() == 1) =>
+        {
+            let names: Vec<String> = files.into_iter().map(|file| file.name).collect();
+            add_chosen(api, request, &names, target).await?
         }
         AddStep::ChooseFile(files) => Added::Done(SourceAction::ChooseFile(files)),
     })
+}
+
+/// Adds `names`, files of `request`, in their order, each its own download: the first
+/// keeps the request's upload id (the one the result follows), the others get theirs
+/// from the server. Stops at a file that is not added at once (a choice, a wait).
+async fn add_chosen(
+    api: &LibraryApi,
+    request: RsRequest,
+    names: &[String],
+    target: &SourceTarget,
+) -> Result<Added> {
+    for (index, name) in names.iter().enumerate() {
+        let mut one = request.clone();
+        one.selected_file = Some(name.clone());
+        if index > 0 {
+            one.upload_id = None;
+        }
+        match Box::pin(add_request(api, one, target, Several::Ask)).await? {
+            Added::Done(SourceAction::Added) => {}
+            other => return Ok(other),
+        }
+    }
+    Ok(Added::Done(SourceAction::Added))
 }
 
 /// What adding a source takes.
