@@ -744,19 +744,31 @@ impl BestRun {
         }
     }
 
-    /// Add Best of a season: `count` episodes of `result` handed to the server,
-    /// `failed` others that could not be.
-    fn added_episodes(result: &SourceResult, count: usize, failed: usize) -> BestRun {
+    /// Add Best of a season: what [`add_season_files`] did with `result`: the
+    /// episodes handed to the server, those that could not be, and the one it stopped
+    /// at, waiting for a choice (shown on the result), with the episodes left after it.
+    fn added_episodes(result: &SourceResult, outcome: &SeasonAdded) -> BestRun {
         let label = if result.quality.is_empty() {
             &result.name
         } else {
             &result.quality
         };
-        let mut message = format!("Adding {} in {label} to your library.", episodes(count));
-        match failed {
+        let added = episodes(outcome.added);
+        let mut message = format!("Adding {added} in {label} to your library.");
+        match outcome.failed {
             0 => {}
             1 => message.push_str(" 1 other could not be added."),
             n => message.push_str(&format!(" {n} others could not be added.")),
+        }
+        if let Some(waiting) = &outcome.wait {
+            let episode = waiting.episode;
+            message.push_str(&format!(
+                " Episode {episode} needs a choice, shown on its source"
+            ));
+            match waiting.left {
+                0 => message.push('.'),
+                left => message.push_str(&format!(": {} after it not added yet.", episodes(left))),
+            }
         }
         BestRun::Added {
             key: result.key.clone(),
@@ -1457,14 +1469,17 @@ impl Sources {
         let api = self.api();
         let key = key.to_owned();
         let future = async move {
+            // Goes on while the search is kept.
             let progress = |index: usize| {
-                if let Some(shared) = weak.upgrade() {
-                    shared.update(&key, |result| {
-                        if matches!(result.action, SourceAction::Working(_)) {
-                            result.action = SourceAction::Working(adding_episode(index, total));
-                        }
-                    });
-                }
+                let Some(shared) = weak.upgrade() else {
+                    return false;
+                };
+                shared.update(&key, |result| {
+                    if matches!(result.action, SourceAction::Working(_)) {
+                        result.action = SourceAction::Working(adding_episode(index, total));
+                    }
+                });
+                true
             };
             let outcome = match api {
                 Ok(api) => {
@@ -1479,8 +1494,8 @@ impl Sources {
             let Some(shared) = weak.upgrade() else {
                 return;
             };
-            if let Some(request) = outcome.wait {
-                shared.wait(&key, request);
+            if let Some(waiting) = outcome.wait {
+                shared.wait(&key, waiting.request);
                 return;
             }
             let action = match outcome.error {
@@ -1934,10 +1949,18 @@ async fn add_best(shared: Weak<Shared>, signal: Arc<Notify>, run: u64, target: S
             if !set_best(&shared, run, BestRun::saving(result, index, total)) {
                 return;
             }
-            let outcome = add_season_files(&api, request, serie, *season, &episodes, |_| {}).await;
+            // Cancelled or replaced: no other episode is asked for.
+            let current = |_| is_current(&shared, run);
+            let outcome = add_season_files(&api, request, serie, *season, &episodes, current).await;
+            if outcome.stopped {
+                return;
+            }
             if outcome.added > 0 {
-                let added = BestRun::added_episodes(result, outcome.added, outcome.failed);
-                set_best(&shared, run, added);
+                // An episode waiting for a choice shows it on its source.
+                if let (Some(waiting), Some(shared)) = (&outcome.wait, shared.upgrade()) {
+                    shared.wait(&result.key, waiting.request.clone());
+                }
+                set_best(&shared, run, BestRun::added_episodes(result, &outcome));
                 return;
             }
             if let Some((_, error)) = outcome.error {
@@ -2897,8 +2920,20 @@ struct SeasonAdded {
     failed: usize,
     /// The first failure: its episode, and why.
     error: Option<(Option<u32>, String)>,
-    /// The file it stopped at, waiting for the user's choice: what Prepare sends.
-    wait: Option<RsRequest>,
+    /// The file it stopped at, waiting for the user's choice.
+    wait: Option<SeasonWait>,
+    /// It stopped before the end: the run was cancelled, or the search dropped.
+    stopped: bool,
+}
+
+/// A season's file waiting for the user's choice.
+#[derive(Debug)]
+struct SeasonWait {
+    episode: u32,
+    /// What Prepare sends.
+    request: RsRequest,
+    /// The files after it, not added.
+    left: usize,
 }
 
 /// Its progress: "Adding episode 3 of 10…", `index` from 0.
@@ -2931,19 +2966,22 @@ fn season_episodes(files: &[SourceFile]) -> Vec<(String, u32)> {
 
 /// Adds `files` of `request`, a season's source, each to its episode of `season`, one
 /// after the other: the file chosen, processed when needed, then downloaded by the
-/// server. `progress` hears each file's place before it is added. Stops at a file that
-/// waits for the user's choice.
+/// server. `go_on` hears each file's place before it is processed, and again before it
+/// is saved: `false` stops there. Stops at a file that waits for the user's choice.
 async fn add_season_files(
     api: &LibraryApi,
     request: &RsRequest,
     serie: &str,
     season: u32,
     files: &[(String, u32)],
-    progress: impl Fn(usize),
+    go_on: impl Fn(usize) -> bool,
 ) -> SeasonAdded {
     let mut outcome = SeasonAdded::default();
     for (index, (name, number)) in files.iter().enumerate() {
-        progress(index);
+        if !go_on(index) {
+            outcome.stopped = true;
+            break;
+        }
         let mut one = request.clone();
         one.selected_file = Some(name.clone());
         // Several downloads: none followed as the result's.
@@ -2953,16 +2991,29 @@ async fn add_season_files(
             season,
             number: *number,
         };
-        let error = match add_request(api, one, &target).await {
-            Ok(Added::Done(SourceAction::Added)) => {
-                outcome.added += 1;
-                continue;
+        let error = match resolve_add(api, one, &target).await {
+            Ok(AddStep::Save(request)) => {
+                if !go_on(index) {
+                    outcome.stopped = true;
+                    break;
+                }
+                match save(api, &request, &target).await {
+                    Ok(()) => {
+                        outcome.added += 1;
+                        continue;
+                    }
+                    Err(error) => error.to_string(),
+                }
             }
-            Ok(Added::Wait(request)) => {
-                outcome.wait = Some(*request);
+            Ok(AddStep::Wait(request)) => {
+                outcome.wait = Some(SeasonWait {
+                    episode: *number,
+                    request,
+                    left: files.len() - index - 1,
+                });
                 break;
             }
-            Ok(Added::Done(_)) => "The server could not use this file.".to_owned(),
+            Ok(AddStep::ChooseFile(_)) => "The server could not use this file.".to_owned(),
             Err(error) => error.to_string(),
         };
         outcome.failed += 1;

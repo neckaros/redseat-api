@@ -1961,9 +1961,19 @@ mod best {
     /// A season's sources: a torrent lists its episodes once processed, a file chosen
     /// streams; each episode's file is downloaded to it.
     async fn season_setup() -> Setup {
-        Setup::new(|request, mut sent| {
+        season_setup_waiting(None).await
+    }
+
+    /// [`season_setup`], file `waiting` needing a service to fetch it first.
+    async fn season_setup_waiting(waiting: Option<&'static str>) -> Setup {
+        Setup::new(move |request, mut sent| {
             let path = request.path.as_str();
             if path.ends_with("/plugins/requests/process") {
+                if waiting.is_some() && sent.selected_file.as_deref() == waiting {
+                    sent.status = RsRequestStatus::RequireAdd;
+                    sent.plugin_name = Some("TorBox".into());
+                    return Some(Ok(serde_json::to_value(sent).unwrap()));
+                }
                 let torrent = (sent.filename.as_deref()).is_some_and(|f| f.ends_with(".torrent"));
                 if torrent && sent.selected_file.is_none() {
                     sent.status = RsRequestStatus::NeedFileSelection;
@@ -2071,6 +2081,57 @@ mod best {
                 ("episodes/2/search".to_owned(), "Show.S04E02.mkv".to_owned()),
                 ("episodes/3/search".to_owned(), "Show.S04E03.mkv".to_owned()),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn add_best_of_a_season_shows_an_episode_waiting_for_a_choice() {
+        let setup = season_setup_waiting(Some("Show.S04E02.mkv")).await;
+        setup.finds(vec![request("Show.S04.1080p.torrent")]);
+        let sources = setup.sources(season());
+        sources.add_best();
+        until("added", async || {
+            matches!(sources.view().best_run, BestRun::Added { .. })
+        })
+        .await;
+        // Episode 1 added; episode 2 waits, its choice on the source; 3 not asked for.
+        let BestRun::Added { message, key, .. } = sources.view().best_run else {
+            unreachable!()
+        };
+        assert_eq!(
+            message,
+            "Adding 1 episode in 1080p to your library. Episode 2 needs a choice, shown on \
+             its source: 1 episode after it not added yet."
+        );
+        assert!(matches!(
+            sources.view().result(&key).unwrap().action,
+            SourceAction::Choice(_)
+        ));
+        assert_eq!(
+            saved_episodes(&setup),
+            [("episodes/1/search".to_owned(), "Show.S04E01.mkv".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_season_s_episodes_stop_once_their_run_is_cancelled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::super::add_season_files;
+
+        let setup = season_setup().await;
+        let api = setup.copy.mirror().library_api("photos").unwrap();
+        let pack = request("Show.S04.1080p.torrent");
+        let files = [1, 2, 3].map(|n| (format!("Show.S04E0{n}.mkv"), n));
+        // Cancelled once episode 1 is saved: asked again before episode 2.
+        let asked = AtomicUsize::new(0);
+        let go_on = |_| asked.fetch_add(1, Ordering::SeqCst) < 2;
+        let outcome = add_season_files(&api, &pack, "show", 4, &files, go_on).await;
+        assert!(outcome.stopped);
+        assert_eq!(outcome.added, 1);
+        assert_eq!(
+            saved_episodes(&setup),
+            [("episodes/1/search".to_owned(), "Show.S04E01.mkv".to_owned())]
         );
     }
 
