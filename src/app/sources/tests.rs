@@ -2915,7 +2915,10 @@ async fn a_persons_post_of_several_files_adds_them_all_tagged() {
                 "/libraries/lib/people/p1/search" => {
                     assert_eq!(sent.status, RsRequestStatus::FinalPublic);
                     assert_eq!(sent.people, Some(vec!["p1".to_owned()]));
-                    added.lock().unwrap().push(sent.url.clone());
+                    added
+                        .lock()
+                        .unwrap()
+                        .push((sent.url.clone(), sent.upload_id.clone()));
                     FakeTransport::json(serde_json::to_value(Media::default()).unwrap())
                 }
                 path => panic!("unexpected {path}"),
@@ -2936,6 +2939,7 @@ async fn a_persons_post_of_several_files_adds_them_all_tagged() {
         url: "https://social.example/p/A1/".into(),
         permanent: true,
         people: Some(vec!["p1".into()]),
+        upload_id: Some("u1".into()),
         ..Default::default()
     };
     let target = SourceTarget::Person("p1".into());
@@ -2944,9 +2948,13 @@ async fn a_persons_post_of_several_files_adds_them_all_tagged() {
     assert_eq!(
         *added.lock().unwrap(),
         [
-            "https://cdn.example.com/a_1.jpg",
-            "https://cdn.example.com/a_2.mp4"
-        ]
+            (
+                "https://cdn.example.com/a_1.jpg".to_owned(),
+                Some("u1".to_owned())
+            ),
+            ("https://cdn.example.com/a_2.mp4".to_owned(), None)
+        ],
+        "each its own download: the first followed by the result, the other's id the server's"
     );
 }
 

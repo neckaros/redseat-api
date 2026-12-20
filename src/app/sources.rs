@@ -2865,11 +2865,16 @@ async fn add_request(api: &LibraryApi, request: RsRequest, target: &SourceTarget
             save(api, &request, target).await?;
             Added::Done(SourceAction::Added)
         }
-        // A person's post of several files: every one, in its order.
+        // A person's post of several files: every one, in its order, each its own
+        // download: the first keeps the request's upload id (the one the result
+        // follows), the others get theirs from the server.
         AddStep::ChooseFile(files) if matches!(target, SourceTarget::Person(_)) => {
-            for file in files {
+            for (index, file) in files.into_iter().enumerate() {
                 let mut one = request.clone();
                 one.selected_file = Some(file.name);
+                if index > 0 {
+                    one.upload_id = None;
+                }
                 match Box::pin(add_request(api, one, target)).await? {
                     Added::Done(SourceAction::Added) => {}
                     other => return Ok(other),
