@@ -29,7 +29,8 @@ use crate::types::library::{
 };
 use crate::types::library_stats::LibraryStats;
 use crate::types::media::{
-    DetectedFaceResult, FaceEmbedding, Media, MediaFileQuery, MediaForUpdate, MediaQuery, RsSort,
+    DetectedFaceResult, FaceEmbedding, Media, MediaFileQuery, MediaForUpdate, MediaGeoCell,
+    MediaQuery, RsSort,
 };
 use crate::types::media_progress::RsMediaProgress;
 use crate::types::media_rating::RsMediaRating;
@@ -78,6 +79,18 @@ pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// A media of a list, with its relations (tags, people, series...).
 pub type MediaItem = ItemWithRelations<Media>;
+
+/// Smallest map cell, in degrees (about 11 m), as the server.
+pub const MEDIA_GEO_MIN_CELL: f64 = 0.0001;
+
+/// A map cell size as the server takes it: refused unless a finite number above 0,
+/// then kept between [`MEDIA_GEO_MIN_CELL`] and 180 degrees.
+pub fn media_geo_cell(cell: f64) -> Result<f64> {
+    if !cell.is_finite() || cell <= 0.0 {
+        return Err(Error::transport(format!("invalid map cell size {cell}")));
+    }
+    Ok(cell.clamp(MEDIA_GEO_MIN_CELL, 180.0))
+}
 
 /// One page of medias.
 #[derive(Debug, Clone)]
@@ -914,6 +927,18 @@ impl LibraryApi {
     pub async fn count_medias(&self, query: &MediaQuery) -> Result<u64> {
         self.client
             .run(calls::count_medias(self.id(), query)?)
+            .await
+    }
+
+    /// The medias matching `query` that have a position, grouped into the cells of a
+    /// map grid of `cell` degrees (`GET .../medias/geo`): each cell's average position,
+    /// number of medias and most recent media, the most crowded first. Cells are
+    /// aligned on a world grid, so the same `cell` gives the same cells while a map
+    /// pans; `query.gps_square` (`[west, south, east, north]`) limits them to the area
+    /// shown. The query's order, `limit` and `page_key` are not used.
+    pub async fn get_medias_geo(&self, query: &MediaQuery, cell: f64) -> Result<Vec<MediaGeoCell>> {
+        self.client
+            .run(calls::get_medias_geo(self.id(), query, cell)?)
             .await
     }
 
@@ -1849,8 +1874,8 @@ pub mod calls {
 
     use super::{
         DOWNLOAD_TIMEOUT, MEDIA_TIMEOUT, MediaItem, MediaPage, ProcessedRequest, episode_path,
-        image_params, item_path, library_path, media_file_params, media_path, multipart_file,
-        next_page_key, path_segment, query_params, with_json,
+        image_params, item_path, library_path, media_file_params, media_geo_cell, media_path,
+        multipart_file, next_page_key, path_segment, query_params, with_json,
     };
     use crate::call::Call;
     use crate::error::{Error, Result};
@@ -1872,7 +1897,7 @@ pub mod calls {
     use crate::types::library_stats::LibraryStats;
     use crate::types::media::{
         DetectedFaceResult, FaceAssign, FaceEmbedding, FaceUnassign, Media, MediaFileQuery,
-        MediaForUpdate, MediaQuery,
+        MediaForUpdate, MediaGeoCell, MediaQuery,
     };
     use crate::types::media_progress::RsMediaProgress;
     use crate::types::media_rating::RsMediaRating;
@@ -2448,6 +2473,23 @@ pub mod calls {
         }
         let request = media_filter(library, "/medias/count", query)?;
         Ok(Call::json(request).map(|count: Count| Ok(count.count)))
+    }
+
+    /// [`super::LibraryApi::get_medias_geo`].
+    pub fn get_medias_geo(
+        library: &str,
+        query: &MediaQuery,
+        cell: f64,
+    ) -> Result<Call<Vec<MediaGeoCell>>> {
+        let cell = media_geo_cell(cell)?;
+        if query.gps_square.iter().any(|value| !value.is_finite()) {
+            return Err(Error::transport(format!(
+                "invalid map area {:?}",
+                query.gps_square
+            )));
+        }
+        let request = media_filter(library, "/medias/geo", query)?.query("cell", cell.to_string());
+        Ok(Call::json(request))
     }
 
     /// [`super::LibraryApi::get_tags`].
@@ -3066,6 +3108,56 @@ mod tests {
     fn filter_of(request: &Request) -> serde_json::Value {
         let filter = request.query.iter().find(|(k, _)| k == "filter").unwrap();
         serde_json::from_str(&filter.1).unwrap()
+    }
+
+    #[test]
+    fn a_map_cell_size_is_a_finite_number_above_0() {
+        for cell in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(super::media_geo_cell(cell).is_err(), "{cell}");
+        }
+        assert_eq!(
+            super::media_geo_cell(0.00001).unwrap(),
+            super::MEDIA_GEO_MIN_CELL
+        );
+        assert_eq!(super::media_geo_cell(360.0).unwrap(), 180.0);
+        assert_eq!(super::media_geo_cell(2.5).unwrap(), 2.5);
+        let area = MediaQuery {
+            gps_square: vec![f64::NAN, 0.0, 1.0, 1.0],
+            ..Default::default()
+        };
+        assert!(super::calls::get_medias_geo("lib", &area, 1.0).is_err());
+    }
+
+    #[tokio::test]
+    async fn reads_the_map_cells_of_an_area() {
+        let fake = FakeTransport::new(|request| {
+            assert_eq!(request.path, "/libraries/lib%201/medias/geo");
+            Ok(FakeTransport::json(serde_json::json!([
+                {"lat": 48.85, "long": 2.35, "count": 12, "media": "m1"}
+            ])))
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        let query = MediaQuery {
+            gps_square: vec![170.0, -30.0, -160.0, 0.0],
+            ..Default::default()
+        };
+        let cells = api.get_medias_geo(&query, 0.5).await.unwrap();
+        assert_eq!(
+            cells,
+            [MediaGeoCell {
+                lat: 48.85,
+                long: 2.35,
+                count: 12,
+                media: "m1".into()
+            }]
+        );
+        let requests = fake.requests();
+        assert_eq!(
+            filter_of(&requests[0])["gpsSquare"],
+            serde_json::json!([170.0, -30.0, -160.0, 0.0])
+        );
+        let cell = requests[0].query.iter().find(|(k, _)| k == "cell").unwrap();
+        assert_eq!(cell.1, "0.5");
     }
 
     #[tokio::test]

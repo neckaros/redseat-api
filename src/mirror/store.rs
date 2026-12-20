@@ -18,12 +18,15 @@ use crate::types::channel::Channel;
 use crate::types::element_type::ElementType;
 use crate::types::episode::Episode;
 use crate::types::library::ServerLibraryForRead;
-use crate::types::media::MediaQuery;
+use crate::types::media::{MediaGeoCell, MediaQuery};
 use crate::types::media_rating::RsMediaRating;
 use crate::types::movie::Movie;
 use crate::types::person::Person;
 use crate::types::serie::Serie;
 use crate::types::tag::Tag;
+
+/// Most cells [`MirrorStore::media_geo`] returns, the most crowded first, as the server.
+pub const MEDIA_GEO_MAX_CELLS: usize = 10_000;
 
 /// A kind of item the mirror keeps for each library and syncs on its own, plus the
 /// deletions list.
@@ -375,6 +378,17 @@ pub trait MirrorStore: crate::transport::MaybeSend {
     ) -> Result<Vec<MediaItem>>;
     /// The number of medias matching `query` (without its page key and limit).
     async fn count_medias(&self, library: &str, query: MediaQuery) -> Result<u64>;
+    /// The medias matching `query` (without its page key and limit) that have a
+    /// position, grouped into the cells of a world grid of `cell` degrees from latitude
+    /// -90 and longitude -180, as the server's `GET .../medias/geo`: each cell's average
+    /// position, number of medias and most recent media (by `created`, else `added`),
+    /// the most crowded first, at most [`MEDIA_GEO_MAX_CELLS`].
+    async fn media_geo(
+        &self,
+        library: &str,
+        query: MediaQuery,
+        cell: f64,
+    ) -> Result<Vec<MediaGeoCell>>;
     /// Where media `id` is among the medias matching `query` (without its page key and
     /// limit), in its order: `None` when it does not match.
     async fn media_position(
