@@ -2625,7 +2625,7 @@ pub fn sort_files(files: &[RsRequestFiles], target: &SourceTarget) -> Vec<Source
     // A season's episode: a video of the season, the largest of its episode (not a
     // sample of it).
     let in_season = |file: &RsRequestFiles| {
-        (season.zip(file_episode(file)))
+        (season.zip(single_episode(file)))
             .filter(|(season, (found, _))| season == found && wanted(file))
             .map(|(_, (_, episode))| episode)
     };
@@ -3083,7 +3083,7 @@ async fn add_season_files(
 /// it, else from its name), else the one it declares, else from its name.
 fn request_episode(request: &RsRequest, season: u32) -> Option<u32> {
     let in_season = |file: &RsRequestFiles| {
-        file_episode(file).and_then(|(found, episode)| (found == season).then_some(episode))
+        single_episode(file).and_then(|(found, episode)| (found == season).then_some(episode))
     };
     let declared = request
         .episode
@@ -3114,13 +3114,22 @@ fn request_episode(request: &RsRequest, season: u32) -> Option<u32> {
     let name = (request.filename.clone())
         .filter(|name| !name.is_empty())
         .or_else(|| request.title.clone())?;
-    if names_episodes(&name) {
-        return None;
-    }
     in_season(&RsRequestFiles {
         name,
         ..Default::default()
     })
+}
+
+/// The one episode a file is: the server's, else its name's, unless the name is of
+/// several episodes (`S04E01E02`, `S04E01-E10`).
+fn single_episode(file: &RsRequestFiles) -> Option<(u32, u32)> {
+    if let (Some(season), Some(episode)) = (file.season, file.episode) {
+        return Some((season, episode));
+    }
+    if names_episodes(&file.name) {
+        return None;
+    }
+    file_episode(file)
 }
 
 /// A name of several episodes: `E01-E10`, `E01E02`.

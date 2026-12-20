@@ -525,6 +525,7 @@ fn a_season_lists_its_episodes_in_order_and_picks_none() {
         file("Show.S04E03.srt", 1),
         file("sample.mkv", 1),
         file("Show.S04E01.sample.mkv", 2),
+        file("Show.S04E04E05.mkv", 20),
     ];
     let season = SourceTarget::Season {
         serie: "s".into(),
@@ -542,6 +543,8 @@ fn a_season_lists_its_episodes_in_order_and_picks_none() {
             ("Show.S04E02.mkv".to_owned(), true, Some(2)),
             // Another season's, a sample, a subtitle: not episodes of this one.
             ("Show.S03E09.mkv".to_owned(), false, None),
+            // Two episodes in one file: not one of them.
+            ("Show.S04E04E05.mkv".to_owned(), false, None),
             // Episode 1's sample: one file per episode, the largest.
             ("Show.S04E01.sample.mkv".to_owned(), false, None),
             ("sample.mkv".to_owned(), false, None),
@@ -588,6 +591,11 @@ fn a_season_s_file_finds_its_episode() {
         None
     );
     assert_eq!(request_episode(&request("Show.S04E01E02.mkv"), 4), None);
+    let combined = RsRequest {
+        selected_file: Some("Show.S04E01-E10.mkv".into()),
+        ..request("pack")
+    };
+    assert_eq!(request_episode(&combined, 4), None);
     assert_eq!(
         request_episode(&request("Show.S04E01-720p.mkv"), 4),
         Some(1)
