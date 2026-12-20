@@ -2735,6 +2735,146 @@ async fn an_album_s_pictures_and_videos_are_previewed_each() {
     assert_eq!(*asked.lock().unwrap(), 1);
 }
 
+#[test]
+fn a_link_that_says_nothing_of_what_it_is_can_be_previewed() {
+    use rs_plugin_common_interfaces::RsFileType;
+
+    use super::previewable;
+
+    let link = RsRequest::from_url("https://host.example/d/AN4DWP4");
+    assert!(
+        previewable(&link),
+        "a file host's page: the server reads it"
+    );
+    assert!(previewable(&request("clip.mp4")));
+    let album = RsRequest {
+        kind: Some(RsFileType::Album),
+        ..link.clone()
+    };
+    assert!(previewable(&album));
+    assert!(
+        !previewable(&request("book.epub")),
+        "its name says what it is"
+    );
+    let typed = RsRequest {
+        kind: Some(RsFileType::Archive),
+        ..link.clone()
+    };
+    assert!(!previewable(&typed), "its type says what it is");
+    let by_mime = RsRequest {
+        mime: Some("application/pdf".into()),
+        ..link
+    };
+    assert!(!previewable(&by_mime), "its MIME type says what it is");
+}
+
+#[tokio::test]
+async fn a_link_that_says_nothing_is_read_by_the_server_then_previewed() {
+    use std::sync::{Arc, Mutex};
+
+    use rs_plugin_common_interfaces::RsFileType;
+    use rs_plugin_common_interfaces::request::RsRequestStatus;
+
+    use super::unknown_previews;
+    use crate::client::{ClientOptions, RedseatClient};
+    use crate::cloud::ServerToken;
+    use crate::library::LibraryApi;
+    use crate::test_support::FakeTransport;
+    use crate::transport::Body;
+
+    let asked = Arc::new(Mutex::new(0));
+    let fake = FakeTransport::new({
+        let asked = Arc::clone(&asked);
+        move |request| {
+            let Some(Body::Json(body)) = &request.body else {
+                panic!("a JSON body");
+            };
+            assert_eq!(request.path, "/libraries/lib/plugins/requests/process");
+            *asked.lock().unwrap() += 1;
+            let sent: RsRequest = serde_json::from_value(body.clone()).unwrap();
+            // A file's page reads as its file, a folder's as its files; a page can
+            // also read as its file's URL alone.
+            let read = if sent.url.ends_with("/d/bare") {
+                RsRequest {
+                    url: "https://cdn.example/v2/clip.mp4?sig=1".into(),
+                    status: RsRequestStatus::FinalPublic,
+                    ..sent
+                }
+            } else if sent.url.ends_with("/d/file") {
+                RsRequest {
+                    url: "https://cdn.example/v2/abc.mp4".into(),
+                    status: RsRequestStatus::FinalPublic,
+                    kind: Some(RsFileType::Video),
+                    mime: Some("video/mp4".into()),
+                    filename: Some("Clip 1080p.mp4".into()),
+                    ..sent
+                }
+            } else {
+                RsRequest {
+                    status: RsRequestStatus::NeedFileSelection,
+                    mime: Some("text/html".into()),
+                    files: Some(vec![file("a.mp4", 0), file("notes.txt", 0)]),
+                    ..sent
+                }
+            };
+            Ok(FakeTransport::json(serde_json::to_value(&read).unwrap()))
+        }
+    });
+    let client = RedseatClient::new(ClientOptions::new(Arc::clone(&fake) as _));
+    client.set_token(ServerToken {
+        token: "t".into(),
+        expires: i64::MAX,
+    });
+    let library = serde_json::from_value(serde_json::json!({
+        "id": "lib", "name": "Photos", "source": "PathProvider", "type": "photos"
+    }))
+    .unwrap();
+    let api = LibraryApi::new(client, library);
+
+    let page = RsRequest {
+        referer: Some("https://forum.example/".into()),
+        ..RsRequest::from_url("https://host.example/d/file")
+    };
+    let previews = unknown_previews(&api, "k", &page).await.unwrap();
+    assert_eq!(previews.len(), 1);
+    let (preview, loads) = &previews[0];
+    assert_eq!(
+        (preview.kind, preview.name.as_str()),
+        (PreviewKind::Video, "Clip 1080p.mp4"),
+        "what the server read says what it is"
+    );
+    assert_eq!(loads.url, page.url, "loaded through the link as it was");
+    assert_eq!(loads.status, page.status);
+    assert_eq!(loads.referer, page.referer);
+
+    let folder = RsRequest::from_url("https://host.example/d/folder");
+    let previews = unknown_previews(&api, "k", &folder).await.unwrap();
+    let shown: Vec<(&str, Option<&str>)> = (previews.iter())
+        .map(|(preview, loads)| (preview.name.as_str(), loads.selected_file.as_deref()))
+        .collect();
+    assert_eq!(
+        shown,
+        [("a.mp4", Some("a.mp4"))],
+        "a folder's videos and pictures, as an album's"
+    );
+
+    let bare = RsRequest::from_url("https://host.example/d/bare");
+    let previews = unknown_previews(&api, "k", &bare).await.unwrap();
+    let shown: Vec<(PreviewKind, &str, &str)> = (previews.iter())
+        .map(|(preview, loads)| (preview.kind, preview.name.as_str(), loads.url.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [(
+            PreviewKind::Video,
+            "clip.mp4",
+            "https://host.example/d/bare"
+        )],
+        "the name in the URL it resolved to says what it is"
+    );
+    assert_eq!(*asked.lock().unwrap(), 3, "each read once");
+}
+
 #[tokio::test]
 async fn a_persons_post_of_several_files_adds_them_all_tagged() {
     use std::sync::{Arc, Mutex};

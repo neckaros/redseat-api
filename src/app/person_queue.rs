@@ -555,6 +555,8 @@ mod live {
 
     #[tokio::test]
     async fn an_item_previews_its_photos_and_videos_as_a_found_post() {
+        use rs_plugin_common_interfaces::request::RsRequest;
+
         use crate::app::sources::PreviewKind;
         use crate::types::person_follow::{PersonQueued, PersonQueuedContent};
 
@@ -569,6 +571,9 @@ mod live {
                 {"url": "https://site.example/p/1/", "kind": "photo"},
                 {"url": "https://site.example/p/2/", "mime": "video/mp4"},
                 {"url": "https://site.example/p/3/", "mime": "application/pdf"},
+                // A link that says nothing of what it is: the server can't read it
+                // here (not connected), the others are still shown.
+                {"url": "https://host.example/d/AB12"},
             ]}
         }))
         .unwrap();
@@ -587,6 +592,15 @@ mod live {
         // They load through the queue's previews: the server, not connected here.
         let error = queue.previews().image(&previews[0]).await.unwrap_err();
         assert!(!error.to_string().contains("gone"), "{error}");
+
+        // Nothing but a link the server can't read: why.
+        let unread = PersonQueued {
+            content: PersonQueuedContent::Requests {
+                requests: vec![RsRequest::from_url("https://host.example/d/AB12")],
+            },
+            ..item.clone()
+        };
+        assert!(queue.item_previews(&unread).await.is_err());
 
         let title = PersonQueued {
             content: PersonQueuedContent::Metadata {
