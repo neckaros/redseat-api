@@ -735,15 +735,20 @@ fn read_photo(path: &Path) -> ReadHere {
     }
 }
 
-/// The size an image shows at, and a JPEG of it scaled down to [`THUMB_SIDE`]. The
-/// size comes from its header, else from the decoded image (scaled down already when
-/// huge).
+/// The size an image shows at (turned by its orientation), and a JPEG of it scaled
+/// down to [`THUMB_SIDE`]. Decoded whole: the size sent is the file's own, the server
+/// cannot read it (every decoder holds the whole image before scaling it anyway).
 #[cfg(feature = "photos")]
 fn thumbnail(bytes: &[u8]) -> Option<((u32, u32), Vec<u8>)> {
-    use crate::app::photos::{DecodeOptions, decode, encode_jpeg, image_size};
+    use crate::app::photos::{DecodeOptions, PixelLayout, decode, encode_jpeg};
 
-    let photo = decode(bytes, &DecodeOptions::default()).ok()?;
-    let size = image_size(bytes).unwrap_or((photo.width, photo.height));
+    let whole = DecodeOptions {
+        layout: PixelLayout::Rgba,
+        max_side: u32::MAX,
+        max_pixels: u64::MAX,
+    };
+    let photo = decode(bytes, &whole).ok()?;
+    let size = (photo.width, photo.height);
     let small = photo.scale_down(THUMB_SIDE, u64::from(THUMB_SIDE) * u64::from(THUMB_SIDE));
     Some((size, encode_jpeg(&small, THUMB_QUALITY).ok()?))
 }

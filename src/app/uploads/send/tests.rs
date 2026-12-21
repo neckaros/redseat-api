@@ -49,6 +49,22 @@ fn types_and_kinds_come_from_the_extension() {
     assert_eq!(kind_of("application/octet-stream"), FileType::Other);
 }
 
+/// A photo past the decoder's bounds, in a format whose size its header reader does
+/// not know: sent at its own size, not the scaled one.
+#[cfg(feature = "photos")]
+#[test]
+fn a_huge_photo_keeps_its_own_size() {
+    let image = image::RgbImage::from_pixel(9000, 10, image::Rgb([10, 200, 30]));
+    let mut tiff = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut tiff, image::ImageFormat::Tiff).unwrap();
+    let tiff = tiff.into_inner();
+    assert_eq!(crate::app::photos::image_size(&tiff), None);
+    let (size, jpeg) = super::thumbnail(&tiff).unwrap();
+    assert_eq!(size, (9000, 10));
+    let thumb = image::load_from_memory(&jpeg).unwrap();
+    assert_eq!(thumb.width(), super::THUMB_SIDE);
+}
+
 #[test]
 fn a_link_is_named_by_its_last_part() {
     assert_eq!(
