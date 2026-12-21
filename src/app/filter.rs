@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use time::{Date, Month};
 
-use crate::types::media::{FileType, MediaQuery, RsSort, SqlOrder};
+use crate::types::media::{FileType, Media, MediaQuery, RsSort, SqlOrder};
 use crate::types::person::Person;
 use crate::types::serie::Serie;
 use crate::types::tag::Tag;
@@ -71,6 +71,20 @@ impl SortKey {
             SortKey::Name => ("Z to A", "A to Z"),
             SortKey::Rating => ("Highest First", "Lowest First"),
             SortKey::Size => ("Largest First", "Smallest First"),
+        }
+    }
+
+    /// Whether a media changed from `old` to `new` keeps its place in this order: the
+    /// values the order reads are the same (the rating's tie-break, `added`, too; the
+    /// id, the last tie-break, never changes). A grid can then put it in its cell
+    /// without reading its medias again.
+    pub fn keeps_place(self, old: &Media, new: &Media) -> bool {
+        match self {
+            SortKey::Taken => old.created == new.created,
+            SortKey::Added => old.added == new.added,
+            SortKey::Name => old.name == new.name,
+            SortKey::Rating => old.rating == new.rating && old.added == new.added,
+            SortKey::Size => old.size == new.size,
         }
     }
 
@@ -791,6 +805,84 @@ mod tests {
         suggestions, utc_day_start,
     };
     use crate::types::media::{FileType, RsSort, SqlOrder};
+
+    /// A change the order does not read keeps a media's place; one it reads moves it.
+    #[test]
+    fn a_media_keeps_its_place_when_its_order_s_values_stay() {
+        use crate::types::media::Media;
+        let old = Media {
+            id: "m".into(),
+            name: "beach.jpg".into(),
+            created: Some(1),
+            added: Some(2),
+            rating: Some(3.0),
+            size: Some(4),
+            ..Default::default()
+        };
+        // Watched further, described, tagged: no order reads it.
+        let watched = Media {
+            progress: Some(90_000),
+            description: Some("Sunny".into()),
+            ..old.clone()
+        };
+        for key in SortKey::ALL {
+            assert!(key.keeps_place(&old, &watched), "{key:?}");
+        }
+        let moved = [
+            (
+                SortKey::Taken,
+                Media {
+                    created: Some(9),
+                    ..old.clone()
+                },
+            ),
+            (
+                SortKey::Added,
+                Media {
+                    added: Some(9),
+                    ..old.clone()
+                },
+            ),
+            (
+                SortKey::Name,
+                Media {
+                    name: "Beach.jpg".into(),
+                    ..old.clone()
+                },
+            ),
+            (
+                SortKey::Rating,
+                Media {
+                    rating: Some(4.0),
+                    ..old.clone()
+                },
+            ),
+            // The rating's tie-break.
+            (
+                SortKey::Rating,
+                Media {
+                    added: Some(9),
+                    ..old.clone()
+                },
+            ),
+            (
+                SortKey::Size,
+                Media {
+                    size: Some(9),
+                    ..old.clone()
+                },
+            ),
+        ];
+        for (key, new) in moved {
+            assert!(!key.keeps_place(&old, &new), "{key:?}");
+        }
+        // Another order does not care.
+        let taken_later = Media {
+            created: Some(9),
+            ..old.clone()
+        };
+        assert!(SortKey::Added.keeps_place(&old, &taken_later));
+    }
 
     fn named(relation: Relation, name: &str) -> NamedRelation {
         NamedRelation {

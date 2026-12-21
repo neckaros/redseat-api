@@ -1202,6 +1202,20 @@ impl ServerCopy {
         self.shared.mirror.media_position(library, query, id).await
     }
 
+    /// Those of `ids` among a library's medias matching `query`, from the copy, in no
+    /// particular order: whether medias that changed still belong in a grid.
+    pub async fn matching(
+        &self,
+        library: &str,
+        query: &MediaQuery,
+        ids: Vec<String>,
+    ) -> Result<Vec<String>> {
+        self.shared
+            .mirror
+            .medias_matching(library, query, ids)
+            .await
+    }
+
     /// One media of a library, from the copy: a cell an updated id names.
     pub async fn media(&self, library: &str, id: &str) -> Result<Option<MediaItem>> {
         let media = self.shared.mirror.media(library, id).await?;

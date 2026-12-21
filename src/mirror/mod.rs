@@ -920,6 +920,22 @@ impl Mirror {
         self.inner.store.media_position(library, query, id).await
     }
 
+    /// Those of `ids` among the medias matching `query`, in no particular order: for a
+    /// grid to tell whether medias that changed still belong in it.
+    pub async fn medias_matching(
+        &self,
+        library: &str,
+        query: &MediaQuery,
+        ids: Vec<String>,
+    ) -> Result<Vec<String>> {
+        let query = MediaQuery {
+            page_key: None,
+            limit: None,
+            ..query.clone()
+        };
+        self.inner.store.medias_matching(library, query, ids).await
+    }
+
     /// Whether a library's medias were synced in full once: until then, its first sync
     /// is still copying it.
     pub async fn synced_once(&self, library: &str) -> Result<bool> {

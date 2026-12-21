@@ -1511,6 +1511,37 @@ impl MirrorStore for SqliteStore {
         .await
     }
 
+    async fn medias_matching(
+        &self,
+        library: &str,
+        query: MediaQuery,
+        ids: Vec<String>,
+    ) -> Result<Vec<String>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let library = library.to_owned();
+        self.read(move |conn| {
+            let (filter, values) = media_where(&library, &query, false);
+            let mut found = Vec::new();
+            // Well under SQLite's limit on bound values.
+            for chunk in ids.chunks(500) {
+                let marks = vec!["?"; chunk.len()].join(",");
+                let sql = format!("SELECT m.id FROM medias m {filter} AND m.id IN ({marks})");
+                let values = (values.iter().cloned())
+                    .chain(chunk.iter().map(|id| SqlValue::Text(id.clone())));
+                let mut statement = conn.prepare(&sql)?;
+                let rows =
+                    statement.query_map(params_from_iter(values), |row| row.get::<_, String>(0))?;
+                for id in rows {
+                    found.push(id?);
+                }
+            }
+            Ok(found)
+        })
+        .await
+    }
+
     async fn media(&self, library: &str, id: &str) -> Result<Option<MediaItem>> {
         let (library, id) = (library.to_owned(), id.to_owned());
         self.read(move |conn| {
@@ -2333,6 +2364,58 @@ mod tests {
         assert_eq!(found(Some("beach"), None), ["a", "c"]);
         assert_eq!(found(None, Some(60)), ["b"]);
         assert_eq!(found(Some("beach"), Some(10)), ["c"]);
+    }
+
+    /// The ids matching a query among some: those a filter keeps, none without ids.
+    #[test]
+    fn the_medias_matching_a_query_among_some() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            store
+                .run(&store.writer, |conn| {
+                    for (id, name, duration) in [
+                        ("a", "beach.jpg", 10),
+                        ("b", "Beach day.mp4", 90),
+                        ("c", "city.mp4", 90),
+                    ] {
+                        let data = json!({"id": id, "name": name, "type": "video",
+                            "mimetype": "video/mp4", "duration": duration});
+                        conn.execute(
+                            "INSERT INTO medias (library, id, type, name, added, modified, \
+                             duration, gen, data) VALUES (?1, ?2, 'video', ?3, 0, 0, ?4, 1, ?5)",
+                            params![LIB, id, name, duration, data.to_string()],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let matching = |text: Option<&str>, min_duration: Option<u64>, ids: &[&str]| {
+                let query = MediaQuery {
+                    text: text.map(str::to_owned),
+                    min_duration,
+                    ..Default::default()
+                };
+                let ids = ids.iter().map(|id| id.to_string()).collect();
+                let store = store.clone();
+                async move {
+                    let mut found = store.medias_matching(LIB, query, ids).await.unwrap();
+                    found.sort();
+                    found
+                }
+            };
+            assert_eq!(
+                matching(Some("beach"), None, &["a", "b", "c"]).await,
+                ["a", "b"]
+            );
+            assert_eq!(
+                matching(Some("beach"), Some(60), &["a", "b", "c"]).await,
+                ["b"]
+            );
+            assert_eq!(matching(None, None, &["c", "gone"]).await, ["c"]);
+            assert!(matching(Some("beach"), None, &[]).await.is_empty());
+        });
     }
 
     /// The search and the duration filter read the ids from their own index, never the
