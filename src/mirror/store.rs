@@ -397,6 +397,27 @@ pub trait MirrorStore: crate::transport::MaybeSend {
         query: MediaQuery,
         id: &str,
     ) -> Result<Option<u64>>;
+    /// Those of `ids` that match `query` (without its page key and limit), in no
+    /// particular order. `ids` has no duplicates ([`Mirror::medias_matching`] drops
+    /// them). By default, each one's position.
+    async fn medias_matching(
+        &self,
+        library: &str,
+        query: MediaQuery,
+        ids: Vec<String>,
+    ) -> Result<Vec<String>> {
+        let mut found = Vec::new();
+        for id in ids {
+            if self
+                .media_position(library, query.clone(), &id)
+                .await?
+                .is_some()
+            {
+                found.push(id);
+            }
+        }
+        Ok(found)
+    }
     async fn media(&self, library: &str, id: &str) -> Result<Option<MediaItem>>;
     /// The items of a kind other than medias, as JSON of their shared type. Episodes
     /// only of `serie` when given.

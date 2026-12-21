@@ -64,7 +64,7 @@ pub use runtime::TokioRuntime;
 pub use runtime::{BoxFuture, Runtime};
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 #[cfg(test)]
-pub(crate) use sqlite::UNDO_MIGRATIONS_6_TO_8;
+pub(crate) use sqlite::UNDO_MIGRATIONS_6_TO_9;
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 pub use sqlite::{SCHEMA_VERSION, SqliteStore, needs_update};
 pub use store::{
@@ -918,6 +918,24 @@ impl Mirror {
             ..query.clone()
         };
         self.inner.store.media_position(library, query, id).await
+    }
+
+    /// Those of `ids` among the medias matching `query`, each once, in no particular
+    /// order: for a grid to tell whether medias that changed still belong in it.
+    pub async fn medias_matching(
+        &self,
+        library: &str,
+        query: &MediaQuery,
+        mut ids: Vec<String>,
+    ) -> Result<Vec<String>> {
+        ids.sort_unstable();
+        ids.dedup();
+        let query = MediaQuery {
+            page_key: None,
+            limit: None,
+            ..query.clone()
+        };
+        self.inner.store.medias_matching(library, query, ids).await
     }
 
     /// Whether a library's medias were synced in full once: until then, its first sync

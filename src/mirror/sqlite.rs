@@ -8,7 +8,8 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
@@ -258,12 +259,39 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX medias_position ON medias(library, lat, long, created, added, id)
         WHERE lat IS NOT NULL AND long IS NOT NULL;
     ",
+    // 9: what the text search and the duration filter read, as columns copied from
+    // `data` here, then written with the media (`write_media`): they read no JSON (a
+    // library's `data` is hundreds of MB). Each has an index holding the media's id, so
+    // the filter reads the index alone (`media_where`). The tag and people filters'
+    // indexes hold the media too: a large tag reads no row of `media_tags`.
+    "
+    ALTER TABLE medias ADD COLUMN description TEXT;
+    ALTER TABLE medias ADD COLUMN duration INTEGER;
+    UPDATE medias SET
+        description = CASE WHEN json_type(data, '$.description') = 'text' THEN json_extract(data, '$.description') END,
+        duration = CASE WHEN json_type(data, '$.duration') IN ('integer', 'real') THEN json_extract(data, '$.duration') END
+        WHERE json_type(data, '$.description') IS NOT NULL OR json_type(data, '$.duration') IS NOT NULL;
+    CREATE INDEX medias_text ON medias(library, name, description, id);
+    CREATE INDEX medias_duration ON medias(library, duration, id) WHERE duration IS NOT NULL;
+    DROP INDEX media_tags_tag;
+    CREATE INDEX media_tags_tag ON media_tags(library, tag, media, conf);
+    DROP INDEX media_people_person;
+    CREATE INDEX media_people_person ON media_people(library, person, media, conf);
+    ",
 ];
 
-/// Takes migrations 6 to 8 back, for tests that make a copy of an older version from
+/// Takes migrations 6 to 9 back, for tests that make a copy of an older version from
 /// a new one (then `user_version` set back).
 #[cfg(test)]
-pub(crate) const UNDO_MIGRATIONS_6_TO_8: &str = "
+pub(crate) const UNDO_MIGRATIONS_6_TO_9: &str = "
+    DROP INDEX medias_text;
+    DROP INDEX medias_duration;
+    DROP INDEX media_tags_tag;
+    CREATE INDEX media_tags_tag ON media_tags(library, tag);
+    DROP INDEX media_people_person;
+    CREATE INDEX media_people_person ON media_people(library, person);
+    ALTER TABLE medias DROP COLUMN duration;
+    ALTER TABLE medias DROP COLUMN description;
     DROP INDEX medias_position;
     ALTER TABLE medias DROP COLUMN long;
     ALTER TABLE medias DROP COLUMN lat;
@@ -404,16 +432,25 @@ fn configure(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// How many connections read the copy: a slow read (a count over a large library) does
+/// not hold up the others.
+const READERS: usize = 3;
+
+/// A connection of the store, `None` once closed.
+type Conn = Mutex<Option<Connection>>;
+
 /// [`MirrorStore`] on a SQLite file. Writes go through one connection and reads
-/// through another, so reads are not held up by a sync (WAL mode). Their blocking work
-/// runs on the tokio runtime the store was opened in, so it can be awaited from any
-/// executor. [`MirrorStore::close`] closes both connections (`None` then), under their
-/// locks: a call under way ends first, every later one fails, and the files can be
-/// deleted. Clones share it, closed or not.
+/// through [`READERS`] others, so reads are held up neither by a sync nor by one
+/// another (WAL mode). Their blocking work runs on the tokio runtime the store was
+/// opened in, so it can be awaited from any executor. [`MirrorStore::close`] closes
+/// every connection (`None` then), each under its lock: a call under way ends first,
+/// every later one fails, and the files can be deleted. Clones share it, closed or not.
 #[derive(Clone)]
 pub struct SqliteStore {
-    writer: Arc<Mutex<Option<Connection>>>,
-    reader: Arc<Mutex<Option<Connection>>>,
+    writer: Arc<[Conn]>,
+    readers: Arc<[Conn]>,
+    /// The reader a read waits for when every reader is busy, in turn.
+    next_reader: Arc<AtomicUsize>,
     runtime: Option<tokio::runtime::Handle>,
 }
 
@@ -428,6 +465,19 @@ impl std::fmt::Debug for SqliteStore {
     }
 }
 
+/// The first of `conns` free, locked; when none is, the next in turn, once free.
+fn lock_any<'a>(conns: &'a [Conn], next: &AtomicUsize) -> MutexGuard<'a, Option<Connection>> {
+    for conn in conns {
+        match conn.try_lock() {
+            Ok(guard) => return guard,
+            Err(TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {}
+        }
+    }
+    let index = next.fetch_add(1, Ordering::Relaxed) % conns.len();
+    conns[index].lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl SqliteStore {
     /// Opens (or creates) the database at `path`, with its folder, and migrates it.
     pub fn open(path: &Path) -> Result<Self> {
@@ -437,51 +487,59 @@ impl SqliteStore {
         let mut writer = Connection::open(path).map_err(storage)?;
         configure(&writer).map_err(storage)?;
         migrate(&mut writer)?;
-        let reader = Connection::open(path).map_err(storage)?;
-        reader
-            .busy_timeout(std::time::Duration::from_secs(10))
-            .map_err(storage)?;
+        let readers = (0..READERS)
+            .map(|_| {
+                let reader = Connection::open(path).map_err(storage)?;
+                reader
+                    .busy_timeout(std::time::Duration::from_secs(10))
+                    .map_err(storage)?;
+                Ok(Mutex::new(Some(reader)))
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(SqliteStore {
-            writer: Arc::new(Mutex::new(Some(writer))),
-            reader: Arc::new(Mutex::new(Some(reader))),
+            writer: Arc::new([Mutex::new(Some(writer))]),
+            readers: readers.into(),
+            next_reader: Arc::default(),
             runtime: tokio::runtime::Handle::try_current().ok(),
         })
     }
 
-    /// A database in memory, for tests.
+    /// A database in memory, for tests: one connection for the writes and the reads
+    /// (another connection would open another database).
     pub fn open_in_memory() -> Result<Self> {
         let mut conn = Connection::open_in_memory().map_err(storage)?;
         migrate(&mut conn)?;
-        let conn = Arc::new(Mutex::new(Some(conn)));
+        let conn: Arc<[Conn]> = Arc::new([Mutex::new(Some(conn))]);
         Ok(SqliteStore {
             writer: conn.clone(),
-            reader: conn,
+            readers: conn,
+            next_reader: Arc::default(),
             runtime: tokio::runtime::Handle::try_current().ok(),
         })
     }
 
-    /// Runs `f` on `conn` on the blocking threads of the store's runtime, under its
-    /// lock: closing waits for it.
+    /// Runs `f` on one of `conns` ([`lock_any`]) on the blocking threads of the store's
+    /// runtime, under its lock: closing waits for it.
     async fn run<T: Send + 'static>(
         &self,
-        conn: &Arc<Mutex<Option<Connection>>>,
+        conns: &Arc<[Conn]>,
         f: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T> {
-        let conn = conn.clone();
+        let (conns, next) = (conns.clone(), self.next_reader.clone());
         super::runtime::blocking(self.runtime.as_ref(), move || {
-            let mut conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut conn = lock_any(&conns, &next);
             f(conn.as_mut().ok_or_else(closed)?).map_err(storage)
         })
         .await
         .map_err(storage)?
     }
 
-    /// Closes both connections, each under its lock: the call under way on it ends
+    /// Closes every connection, each under its lock: the call under way on it ends
     /// first.
     async fn close_connections(&self) {
-        let (writer, reader) = (self.writer.clone(), self.reader.clone());
+        let (writer, readers) = (self.writer.clone(), self.readers.clone());
         let _ = super::runtime::blocking(self.runtime.as_ref(), move || {
-            for conn in [writer, reader] {
+            for conn in writer.iter().chain(readers.iter()) {
                 // Dropped under the lock: a close called meanwhile from a clone waits
                 // until SQLite has closed it (a WAL checkpoint touches the files).
                 let mut open = conn.lock().unwrap_or_else(PoisonError::into_inner);
@@ -508,7 +566,7 @@ impl SqliteStore {
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T> {
-        self.run(&self.reader, move |conn| f(conn)).await
+        self.run(&self.readers, move |conn| f(conn)).await
     }
 }
 
@@ -665,6 +723,11 @@ fn write_media(
                 ("size", u64_value(item.size)),
                 ("lat", item.lat.map_or(SqlValue::Null, SqlValue::Real)),
                 ("long", item.long.map_or(SqlValue::Null, SqlValue::Real)),
+                (
+                    "description",
+                    (item.description.clone()).map_or(SqlValue::Null, SqlValue::Text),
+                ),
+                ("duration", u64_value(item.duration.map(|d| d as u64))),
             ],
         },
     )?;
@@ -1064,16 +1127,7 @@ fn media_where(library: &str, query: &MediaQuery, with_page_key: bool) -> (Strin
         "<=",
         query.max_size.and_then(|v| i64::try_from(v).ok()),
     );
-    compare(
-        "json_extract(m.data, '$.duration')",
-        ">",
-        query.min_duration.and_then(|v| i64::try_from(v).ok()),
-    );
-    compare(
-        "json_extract(m.data, '$.duration')",
-        "<",
-        query.max_duration.and_then(|v| i64::try_from(v).ok()),
-    );
+
     if let Some(rating) = query.min_rating {
         clauses.push("m.rating >= ?".to_owned());
         values.push(SqlValue::Real(rating.into()));
@@ -1082,10 +1136,35 @@ fn media_where(library: &str, query: &MediaQuery, with_page_key: bool) -> (Strin
         clauses.push("m.rating <= ?".to_owned());
         values.push(SqlValue::Real(rating.into()));
     }
+    // Text and duration: the ids from their own index (migration 9), which holds the
+    // id. Testing the rows themselves would read each row of the library in the
+    // order's index, and its JSON on the way to the columns stored after it.
     if let Some(search) = &query.text {
-        clauses.push("(m.name LIKE ? OR json_extract(m.data, '$.description') LIKE ?)".to_owned());
+        clauses.push(
+            "m.id IN (SELECT t.id FROM medias t WHERE t.library = ? \
+             AND (t.name LIKE ? OR t.description LIKE ?))"
+                .to_owned(),
+        );
         let pattern = format!("%{search}%");
-        values.extend([text(&pattern), text(&pattern)]);
+        values.extend([text(library), text(&pattern), text(&pattern)]);
+    }
+    let min_duration = query.min_duration.and_then(|v| i64::try_from(v).ok());
+    let max_duration = query.max_duration.and_then(|v| i64::try_from(v).ok());
+    if min_duration.is_some() || max_duration.is_some() {
+        let mut clause =
+            "m.id IN (SELECT d.id FROM medias d WHERE d.library = ? AND d.duration IS NOT NULL"
+                .to_owned();
+        values.push(text(library));
+        if let Some(min) = min_duration {
+            clause.push_str(" AND d.duration > ?");
+            values.push(SqlValue::Integer(min));
+        }
+        if let Some(max) = max_duration {
+            clause.push_str(" AND d.duration < ?");
+            values.push(SqlValue::Integer(max));
+        }
+        clause.push(')');
+        clauses.push(clause);
     }
     // `[west, south, east, north]`; a west past east crosses the 180th meridian. An area
     // with a value that is not a finite number holds nothing (the server refuses it).
@@ -1428,6 +1507,37 @@ impl MirrorStore for SqliteStore {
                 .query_row(params_from_iter(values), |row| row.get(0))
                 .optional()?;
             Ok(position.map(|p| p.max(0) as u64))
+        })
+        .await
+    }
+
+    async fn medias_matching(
+        &self,
+        library: &str,
+        query: MediaQuery,
+        ids: Vec<String>,
+    ) -> Result<Vec<String>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let library = library.to_owned();
+        self.read(move |conn| {
+            let (filter, values) = media_where(&library, &query, false);
+            let mut found = Vec::new();
+            // Well under SQLite's limit on bound values.
+            for chunk in ids.chunks(500) {
+                let marks = vec!["?"; chunk.len()].join(",");
+                let sql = format!("SELECT m.id FROM medias m {filter} AND m.id IN ({marks})");
+                let values = (values.iter().cloned())
+                    .chain(chunk.iter().map(|id| SqlValue::Text(id.clone())));
+                let mut statement = conn.prepare(&sql)?;
+                let rows =
+                    statement.query_map(params_from_iter(values), |row| row.get::<_, String>(0))?;
+                for id in rows {
+                    found.push(id?);
+                }
+            }
+            Ok(found)
         })
         .await
     }
@@ -2149,8 +2259,8 @@ mod tests {
                 "created": created, "size": size, "duration": duration, "rating": rating});
             conn.execute(
                 "INSERT INTO medias (library, id, type, name, created, added, modified, rating, \
-                 size, gen, data) VALUES (?1, ?2, 'video', ?2, ?3, 0, 0, ?4, ?5, 1, ?6)",
-                params![LIB, id, created, rating, size, data.to_string()],
+                 size, duration, gen, data) VALUES (?1, ?2, 'video', ?2, ?3, 0, 0, ?4, ?5, ?6, 1, ?7)",
+                params![LIB, id, created, rating, size, duration, data.to_string()],
             )
             .unwrap();
         };
@@ -2199,6 +2309,242 @@ mod tests {
             found,
             ["longest", "size-last", "taken-first", "taken-last", "top"]
         );
+    }
+
+    /// Migration 9 copies the description and the duration of the medias an older copy
+    /// holds out of their JSON, and the search and the duration filter read them there.
+    #[test]
+    fn the_search_and_the_duration_read_the_columns_migration_9_fills() {
+        let mut conn = database(8);
+        let medias = [
+            ("a", "beach.jpg", json!("Sunny day"), json!(null)),
+            ("b", "clip.mp4", json!(null), json!(90)),
+            ("c", "talk.mp4", json!("At the Beach"), json!(30)),
+            ("d", "odd.mp4", json!(7), json!("long")),
+        ];
+        for (id, name, description, duration) in medias {
+            let data = json!({"id": id, "name": name, "type": "video", "mimetype": "video/mp4",
+                "description": description, "duration": duration});
+            conn.execute(
+                "INSERT INTO medias (library, id, type, name, added, modified, gen, data) \
+                 VALUES (?1, ?2, 'video', ?3, 0, 0, 1, ?4)",
+                params![LIB, id, name, data.to_string()],
+            )
+            .unwrap();
+        }
+        migrate(&mut conn).unwrap();
+        let columns: Vec<(String, Option<String>, Option<i64>)> = conn
+            .prepare("SELECT id, description, duration FROM medias ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            columns,
+            [
+                ("a".to_owned(), Some("Sunny day".to_owned()), None),
+                ("b".to_owned(), None, Some(90)),
+                ("c".to_owned(), Some("At the Beach".to_owned()), Some(30)),
+                // Neither a text nor a number in the JSON: neither column.
+                ("d".to_owned(), None, None),
+            ]
+        );
+        let found = |text: Option<&str>, min_duration: Option<u64>| {
+            let query = MediaQuery {
+                text: text.map(str::to_owned),
+                min_duration,
+                ..Default::default()
+            };
+            let mut found = ids(&read_medias(&conn, LIB, &query, 0).unwrap());
+            found.sort();
+            found
+        };
+        // The name or the description, whatever their case.
+        assert_eq!(found(Some("beach"), None), ["a", "c"]);
+        assert_eq!(found(None, Some(60)), ["b"]);
+        assert_eq!(found(Some("beach"), Some(10)), ["c"]);
+    }
+
+    /// The ids matching a query among some: those a filter keeps, none without ids.
+    #[test]
+    fn the_medias_matching_a_query_among_some() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            store
+                .run(&store.writer, |conn| {
+                    for (id, name, duration) in [
+                        ("a", "beach.jpg", 10),
+                        ("b", "Beach day.mp4", 90),
+                        ("c", "city.mp4", 90),
+                    ] {
+                        let data = json!({"id": id, "name": name, "type": "video",
+                            "mimetype": "video/mp4", "duration": duration});
+                        conn.execute(
+                            "INSERT INTO medias (library, id, type, name, added, modified, \
+                             duration, gen, data) VALUES (?1, ?2, 'video', ?3, 0, 0, ?4, 1, ?5)",
+                            params![LIB, id, name, duration, data.to_string()],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let matching = |text: Option<&str>, min_duration: Option<u64>, ids: &[&str]| {
+                let query = MediaQuery {
+                    text: text.map(str::to_owned),
+                    min_duration,
+                    ..Default::default()
+                };
+                let ids = ids.iter().map(|id| id.to_string()).collect();
+                let store = store.clone();
+                async move {
+                    let mut found = store.medias_matching(LIB, query, ids).await.unwrap();
+                    found.sort();
+                    found
+                }
+            };
+            assert_eq!(
+                matching(Some("beach"), None, &["a", "b", "c"]).await,
+                ["a", "b"]
+            );
+            assert_eq!(
+                matching(Some("beach"), Some(60), &["a", "b", "c"]).await,
+                ["b"]
+            );
+            assert_eq!(matching(None, None, &["c", "gone"]).await, ["c"]);
+            assert!(matching(Some("beach"), None, &[]).await.is_empty());
+            // More ids than one statement takes: read by chunks.
+            let gone: Vec<String> = (0..600).map(|n| format!("gone-{n}")).collect();
+            let mut many: Vec<&str> = vec!["a"];
+            many.extend(gone.iter().map(String::as_str));
+            many.push("b");
+            assert_eq!(matching(Some("beach"), None, &many).await, ["a", "b"]);
+        });
+    }
+
+    /// The search and the duration filter read the ids from their own index, never the
+    /// rows of the library (their JSON is on the way to the columns).
+    #[test]
+    fn the_search_and_the_duration_read_their_index() {
+        let conn = database(SCHEMA_VERSION);
+        let search = MediaQuery {
+            text: Some("beach".to_owned()),
+            ..query(&RsSort::Added, &SqlOrder::DESC, &[])
+        };
+        let plan_text = plan(&conn, &search, 0);
+        assert!(
+            plan_text
+                .iter()
+                .any(|step| step.contains("COVERING INDEX medias_text")),
+            "{plan_text:?}"
+        );
+        let long = MediaQuery {
+            min_duration: Some(60),
+            ..query(&RsSort::Added, &SqlOrder::DESC, &[])
+        };
+        let short = MediaQuery {
+            max_duration: Some(60),
+            ..query(&RsSort::Added, &SqlOrder::DESC, &[])
+        };
+        for duration in [long, short] {
+            let plan_duration = plan(&conn, &duration, 0);
+            assert!(
+                plan_duration
+                    .iter()
+                    .any(|step| step.contains("COVERING INDEX medias_duration")),
+                "{plan_duration:?}"
+            );
+        }
+    }
+
+    /// What a sync writes fills the description and the duration, and a newer version
+    /// replaces or clears them: the search and the duration filter follow.
+    #[test]
+    fn the_search_and_the_duration_follow_what_is_written() {
+        let mut conn = database(SCHEMA_VERSION);
+        let write = |conn: &mut Connection, generation: i64, medias: Vec<serde_json::Value>| {
+            let changes = Changes {
+                medias: (medias.into_iter())
+                    .map(|media| serde_json::from_value(media).unwrap())
+                    .collect(),
+                ..Default::default()
+            };
+            let tx = conn.transaction().unwrap();
+            apply_changes(&tx, LIB, generation, changes).unwrap();
+            tx.commit().unwrap();
+        };
+        let media = |id: &str, modified: i64, description: serde_json::Value, duration| {
+            json!({"id": id, "name": format!("{id}.mp4"), "type": "video",
+                "mimetype": "video/mp4", "added": 0, "modified": modified,
+                "description": description, "duration": duration})
+        };
+        let found = |conn: &Connection,
+                     text: Option<&str>,
+                     min_duration: Option<u64>,
+                     max_duration: Option<u64>| {
+            let query = MediaQuery {
+                text: text.map(str::to_owned),
+                min_duration,
+                max_duration,
+                ..Default::default()
+            };
+            let mut found = ids(&read_medias(conn, LIB, &query, 0).unwrap());
+            found.sort();
+            found
+        };
+        write(
+            &mut conn,
+            1,
+            vec![
+                media("a", 1, json!("Sunny beach"), json!(90)),
+                media("b", 1, json!(null), json!(30)),
+            ],
+        );
+        assert_eq!(found(&conn, Some("BEACH"), None, None), ["a"]);
+        assert_eq!(found(&conn, None, Some(60), None), ["a"]);
+        assert_eq!(found(&conn, None, None, Some(60)), ["b"]);
+
+        // The description moves to the other one; the first loses its duration, and a
+        // media without one is under no bound.
+        write(
+            &mut conn,
+            2,
+            vec![
+                media("a", 2, json!(null), json!(null)),
+                media("b", 2, json!("Beach walk"), json!(30)),
+            ],
+        );
+        assert_eq!(found(&conn, Some("beach"), None, None), ["b"]);
+        assert_eq!(found(&conn, None, None, Some(60)), ["b"]);
+        assert!(found(&conn, None, Some(60), None).is_empty());
+    }
+
+    /// A read takes a free connection: it never waits behind a slow read while another
+    /// connection is free.
+    #[test]
+    fn a_read_takes_a_free_connection() {
+        let conns: Vec<Conn> = (0..READERS)
+            .map(|_| Mutex::new(Some(Connection::open_in_memory().unwrap())))
+            .collect();
+        let next = AtomicUsize::new(0);
+        let held: Vec<_> = (0..READERS).map(|_| lock_any(&conns, &next)).collect();
+        // Each its own connection.
+        for (index, guard) in held.iter().enumerate() {
+            let connection = guard.as_ref().unwrap();
+            for other in &held[index + 1..] {
+                assert!(!std::ptr::eq(connection, other.as_ref().unwrap()));
+            }
+        }
+        drop(held);
+        // One busy: the next read takes another.
+        let busy = conns[0].lock().unwrap();
+        let free = lock_any(&conns, &next);
+        assert!(!std::ptr::eq(
+            busy.as_ref().unwrap(),
+            free.as_ref().unwrap()
+        ));
     }
 
     #[test]
