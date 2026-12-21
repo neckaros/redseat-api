@@ -208,35 +208,42 @@ pub fn media_duration(media: &Media) -> Option<f64> {
 
 // --- One-click conversions
 
-/// The grid's one-click conversions: HEVC in MP4 at a CRF for the video's size.
+/// The grid's one-click conversions: HEVC in MP4 at a target quality (VMAF) the
+/// server keeps with the smallest file, never changing the picture (a frame rate
+/// or size change would make the server refuse the target).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Quality {
-    High,
-    Medium,
-    Low,
-    /// Small files, for phones.
-    VeryLow,
+    /// No visible difference, even in the hardest scenes (VMAF 95).
+    Same,
+    /// A slight difference only side by side, on a large screen (VMAF 90).
+    Good,
+    /// Softer on a TV, fine on a phone or a laptop (VMAF 85).
+    Phone,
 }
 
 impl Quality {
-    pub const ALL: [Quality; 4] = [
-        Quality::High,
-        Quality::Medium,
-        Quality::Low,
-        Quality::VeryLow,
-    ];
+    pub const ALL: [Quality; 3] = [Quality::Same, Quality::Good, Quality::Phone];
 
     pub fn label(self) -> &'static str {
         match self {
-            Quality::High => "High Quality",
-            Quality::Medium => "Medium Quality",
-            Quality::Low => "Low Quality",
-            Quality::VeryLow => "Very Low (Mobile)",
+            Quality::Same => "Same Quality",
+            Quality::Good => "Good Quality",
+            Quality::Phone => "Phone Quality",
         }
     }
 
-    /// The CRF for a video of `media`'s size (the web app's table): larger videos
-    /// take a higher one.
+    /// The target quality the server keeps: the VMAF score against the source.
+    pub fn vmaf(self) -> f32 {
+        match self {
+            Quality::Same => 95.0,
+            Quality::Good => 90.0,
+            Quality::Phone => 85.0,
+        }
+    }
+
+    /// The CRF for a video of `media`'s size (the web app's table, larger videos
+    /// taking a higher one), sent beside the target: what a server that cannot
+    /// measure the target (an older one, one without libvmaf) converts with.
     pub fn crf(self, media: &Media) -> u16 {
         let side = media.width.unwrap_or(0).max(media.height.unwrap_or(0));
         // 4K, 2K, Full HD and smaller.
@@ -246,21 +253,19 @@ impl Quality {
             _ => 2,
         };
         let table: [u16; 3] = match self {
-            Quality::High => [26, 25, 24],
-            Quality::Medium => [30, 27, 26],
-            Quality::Low => [34, 29, 28],
-            Quality::VeryLow => [36, 34, 32],
+            Quality::Same => [26, 25, 24],
+            Quality::Good => [30, 27, 26],
+            Quality::Phone => [36, 34, 32],
         };
         table[size]
     }
 
-    /// The request converting `media`: medium and low ones above 30 fps go down to 30.
+    /// The request converting `media`: its target, and its CRF for a server that
+    /// cannot measure the target.
     pub fn request(self, media: &Media) -> VideoConvertRequest {
-        let fast = media.fps.is_some_and(|fps| fps > 30.0);
-        let framerate = (matches!(self, Quality::Medium | Quality::Low) && fast).then_some(30);
         VideoConvertRequest {
-            framerate,
-            ..crf_request(self.crf(media))
+            crf: Some(self.crf(media)),
+            ..vmaf_request(self.vmaf())
         }
     }
 }

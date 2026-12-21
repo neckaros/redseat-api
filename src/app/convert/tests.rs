@@ -310,26 +310,26 @@ fn video(width: usize, height: usize, fps: f64) -> Media {
 }
 
 #[test]
-fn one_click_qualities_follow_the_web_table() {
-    assert_eq!(Quality::VeryLow.crf(&video(3840, 2160, 30.0)), 36);
-    assert_eq!(Quality::VeryLow.crf(&video(1440, 2560, 30.0)), 34);
-    assert_eq!(Quality::VeryLow.crf(&video(1920, 1080, 30.0)), 32);
-    assert_eq!(Quality::High.crf(&video(1280, 720, 30.0)), 24);
+fn one_click_qualities_keep_a_target_with_the_web_tables_crf_beside_it() {
+    assert_eq!(
+        Quality::ALL.map(Quality::vmaf),
+        [95.0, 90.0, 85.0],
+        "same, good, phone"
+    );
+    assert_eq!(Quality::Phone.crf(&video(3840, 2160, 30.0)), 36);
+    assert_eq!(Quality::Phone.crf(&video(1440, 2560, 30.0)), 34);
+    assert_eq!(Quality::Phone.crf(&video(1920, 1080, 30.0)), 32);
+    assert_eq!(Quality::Same.crf(&video(1280, 720, 30.0)), 24);
 
-    let request = Quality::Medium.request(&video(1920, 1080, 60.0));
+    let request = Quality::Good.request(&video(1920, 1080, 60.0));
     assert_eq!(request.codec, Some(RsVideoCodec::H265));
     assert_eq!(request.format, RsVideoFormat::Mp4);
+    assert_eq!(request.vmaf, Some(90.0));
+    // The CRF of a server that cannot measure the target.
     assert_eq!(request.crf, Some(26));
-    assert_eq!(request.framerate, Some(30));
-    // High and very low keep the frame rate.
-    assert_eq!(
-        Quality::High.request(&video(1920, 1080, 60.0)).framerate,
-        None
-    );
-    assert_eq!(
-        Quality::VeryLow.request(&video(1920, 1080, 60.0)).framerate,
-        None
-    );
+    // The picture is never changed: the server refuses a target beside it.
+    assert_eq!(request.framerate, None);
+    assert_eq!(request.width, None);
     assert_eq!(crf_request(20).crf, Some(20));
 }
 
@@ -654,7 +654,7 @@ mod conversions {
             height: Some(1080),
             ..Default::default()
         };
-        let request = Quality::VeryLow.request(&media);
+        let request = Quality::Phone.request(&media);
         let id = request.id.clone();
         conversions
             .convert("lib", &media, request, None)
@@ -686,6 +686,20 @@ mod conversions {
         let mine = conversions.list()[1].clone();
         assert_eq!(mine.status, ConversionStatus::Downloading);
         assert_eq!(mine.status_text(), "Downloading · 12% · 3:20 left");
+
+        // The quality measured before converting (a VMAF target).
+        fake.send_event(
+            "convert_progress",
+            "convertProgress",
+            json!({"library": "lib", "progress": {
+                "id": id, "filename": "x.mp4", "done": false, "percent": 0.3,
+                "status": "processing", "measuring": true
+            }}),
+        );
+        until("measuring", async || conversions.list()[1].progress == 0.3).await;
+        let mine = conversions.list()[1].clone();
+        assert_eq!(mine.status, ConversionStatus::Measuring);
+        assert_eq!(mine.status_text(), "Measuring quality · 30%");
 
         fake.send_event(
             "convert_progress",
