@@ -8,7 +8,8 @@
 //!   them ([`ConvertForm::errors`], the web app's wording), the request they make
 //!   ([`ConvertForm::request`]) and the frame the output keeps
 //!   ([`ConvertForm::frame`]), for a preview.
-//! - [`Quality`] and [`crf_request`]: the grid's one-click conversions.
+//! - [`Quality`] and [`crf_request`]: the grid's one-click conversions; [`vmaf_request`]
+//!   the automatic one, at a target quality ([`QualityMode`]).
 //! - [`ConvertPreset`]: settings saved under a name, in the web app's JSON.
 //! - [`Conversions`] (feature `mirror`): the server's conversions as its events tell
 //!   them, started from here or elsewhere, with their progress.
@@ -36,6 +37,11 @@ pub const MAX_SIDE: u32 = 16384;
 pub const MAX_FRAMERATE: u32 = 240;
 /// The highest CRF (lower is better quality).
 pub const MAX_CRF: u32 = 63;
+/// The target quality of an automatic conversion, unless the user picks another: the
+/// VMAF score (0 to 100) the converted video keeps against its source. 93 shows no
+/// difference for almost everyone, with files noticeably smaller than 95, which keeps
+/// even the hardest scene the same.
+pub const DEFAULT_VMAF: f32 = 93.0;
 /// The largest text overlay font size, in output pixels.
 pub const MAX_FONT_SIZE: u32 = 512;
 /// The aspect ratios the editor offers, besides the original.
@@ -270,6 +276,66 @@ pub fn crf_request(crf: u16) -> VideoConvertRequest {
     }
 }
 
+/// A one-click automatic conversion: HEVC in MP4, the server picking the highest CRF
+/// that keeps `target` ([`DEFAULT_VMAF`] unless the user gave another).
+pub fn vmaf_request(target: f32) -> VideoConvertRequest {
+    VideoConvertRequest {
+        id: new_id(),
+        format: RsVideoFormat::Mp4,
+        codec: Some(RsVideoCodec::H265),
+        vmaf: Some(target),
+        ..Default::default()
+    }
+}
+
+/// A target quality as typed: a number above 0, up to 100. `None` when it is not one.
+pub fn parse_vmaf(text: &str) -> Option<f32> {
+    let value: f32 = text.trim().parse().ok()?;
+    (value.is_finite() && value > 0.0 && value <= 100.0).then_some(value)
+}
+
+/// A target quality as the editor shows it: `93`, `95.5`.
+pub fn format_vmaf(target: f32) -> String {
+    if target.fract() == 0.0 {
+        format!("{target:.0}")
+    } else {
+        target.to_string()
+    }
+}
+
+/// How a re-encode picks its quality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QualityMode {
+    /// The CRF the user gives, the same for the whole video.
+    #[default]
+    Fixed,
+    /// The server measures samples of the video and picks the highest CRF that keeps a
+    /// target quality: the smallest file with no visible difference. Only for a plain
+    /// re-encode by the server's converter ([`ConvertForm::automatic_unavailable`]).
+    Automatic,
+}
+
+impl QualityMode {
+    pub const ALL: [QualityMode; 2] = [QualityMode::Automatic, QualityMode::Fixed];
+
+    /// "Automatic", "Fixed quality".
+    pub fn label(self) -> &'static str {
+        match self {
+            QualityMode::Automatic => "Automatic",
+            QualityMode::Fixed => "Fixed quality",
+        }
+    }
+
+    /// What it does, in a few words.
+    pub fn description(self) -> &'static str {
+        match self {
+            QualityMode::Automatic => "Smallest file with no visible difference",
+            QualityMode::Fixed => "The same CRF for the whole video",
+        }
+    }
+}
+
 /// The settings of a conversion saved under a name, as the web app keeps them
 /// (`convert_presets_<library>`): the app stores them, per library.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -484,7 +550,12 @@ pub struct ConvertForm {
     pub format: RsVideoFormat,
     /// `None` copies the source's.
     pub codec: Option<RsVideoCodec>,
+    /// A CRF the user gives, or a target quality the server keeps.
+    pub quality_mode: QualityMode,
+    /// The CRF, in [`QualityMode::Fixed`].
     pub crf: String,
+    /// The target quality ([`parse_vmaf`]), in [`QualityMode::Automatic`].
+    pub vmaf: String,
     pub framerate: String,
     pub no_audio: bool,
     /// The video convert plugin that runs it, `None` for the server's converter.
@@ -506,7 +577,9 @@ impl Default for ConvertForm {
             texts: Vec::new(),
             format: RsVideoFormat::Mp4,
             codec: None,
+            quality_mode: QualityMode::Fixed,
             crf: String::new(),
+            vmaf: format_vmaf(DEFAULT_VMAF),
             framerate: String::new(),
             no_audio: false,
             plugin: None,
@@ -553,7 +626,12 @@ impl ConvertForm {
                 .collect(),
             format,
             codec,
+            quality_mode: match request.vmaf {
+                Some(_) => QualityMode::Automatic,
+                None => QualityMode::Fixed,
+            },
             crf: number(request.crf),
+            vmaf: format_vmaf(request.vmaf.unwrap_or(DEFAULT_VMAF)),
             framerate: number(request.framerate),
             no_audio: request.no_audio,
             plugin: preset.plugin.clone(),
@@ -576,6 +654,45 @@ impl ConvertForm {
         let end = duration.unwrap_or(start + 5.0).max(start);
         self.texts.push(TextForm::new(start, end));
         self.overlays_need_codec();
+    }
+
+    /// Picks how the quality is chosen. Automatic needs a codec: HEVC when it copied
+    /// the source's.
+    pub fn set_quality_mode(&mut self, mode: QualityMode) {
+        self.quality_mode = mode;
+        if mode == QualityMode::Automatic && self.codec.is_none() {
+            self.codec = Some(RsVideoCodec::H265);
+        }
+    }
+
+    /// Why [`QualityMode::Automatic`] cannot be used with the other fields, `None` when
+    /// it can: the server measures only a plain re-encode (no trim, framing, frame rate,
+    /// watermark or texts) and a plugin's converter does not measure at all. The UI
+    /// disables the choice with this reason.
+    pub fn automatic_unavailable(&self) -> Option<&'static str> {
+        let set = |text: &str| !text.trim().is_empty();
+        if self.plugin.is_some() {
+            Some("Automatic quality needs the server's converter.")
+        } else if set(&self.start) || set(&self.end) {
+            Some("Automatic quality can't be used with a trim.")
+        } else if self.has_framing() {
+            Some("Automatic quality can't be used with a resize, crop or aspect ratio.")
+        } else if set(&self.framerate) {
+            Some("Automatic quality can't be used with a frame rate change.")
+        } else if self.watermark.is_some() || !self.texts.is_empty() {
+            Some("Automatic quality can't be used with a watermark or texts.")
+        } else {
+            None
+        }
+    }
+
+    /// Whether [`QualityMode::Automatic`] can be used with the other fields.
+    pub fn automatic_available(&self) -> bool {
+        self.automatic_unavailable().is_none()
+    }
+
+    fn automatic(&self) -> bool {
+        self.quality_mode == QualityMode::Automatic
     }
 
     fn overlays_need_codec(&mut self) {
@@ -756,7 +873,15 @@ impl ConvertForm {
                 ));
             }
         }
-        if whole(&self.crf, 0..=MAX_CRF).is_err() {
+        if self.automatic() {
+            errors.extend(self.automatic_unavailable().map(str::to_owned));
+            if self.codec.is_none() {
+                errors.push("Automatic quality needs a codec: H.264, HEVC or AV1.".to_owned());
+            }
+            if parse_vmaf(&self.vmaf).is_none() {
+                errors.push("Target quality must be a number above 0, up to 100.".to_owned());
+            }
+        } else if whole(&self.crf, 0..=MAX_CRF).is_err() {
             errors.push(format!(
                 "CRF must be a whole number between 0 and {MAX_CRF}."
             ));
@@ -809,7 +934,12 @@ impl ConvertForm {
             id: new_id(),
             format: self.format.clone(),
             codec: self.codec.clone(),
-            crf: self.codec.as_ref().and_then(|_| small(&self.crf, MAX_CRF)),
+            crf: (self.codec.as_ref())
+                .filter(|_| !self.automatic())
+                .and_then(|_| small(&self.crf, MAX_CRF)),
+            vmaf: (self.codec.as_ref())
+                .filter(|_| self.automatic())
+                .and_then(|_| parse_vmaf(&self.vmaf)),
             no_audio: self.no_audio,
             width: text(&self.width),
             height: text(&self.height),

@@ -6,8 +6,9 @@ use rs_plugin_common_interfaces::video::{
 };
 
 use super::{
-    ConvertForm, ConvertPreset, Quality, TextForm, crf_request, format_time, new_id, parse_color,
-    parse_ratio, parse_time,
+    ConvertForm, ConvertPreset, DEFAULT_VMAF, Quality, QualityMode, TextForm, crf_request,
+    format_time, format_vmaf, new_id, parse_color, parse_ratio, parse_time, parse_vmaf,
+    vmaf_request,
 };
 use crate::types::media::Media;
 
@@ -390,6 +391,198 @@ fn a_preset_of_unknown_settings_falls_back() {
     let form = ConvertForm::from_preset(&preset, None);
     assert_eq!(form.format, RsVideoFormat::Mp4);
     assert_eq!(form.codec, None);
+}
+
+#[test]
+fn reads_and_writes_target_qualities() {
+    assert_eq!(parse_vmaf(" 93 "), Some(93.0));
+    assert_eq!(parse_vmaf("95.5"), Some(95.5));
+    assert_eq!(parse_vmaf("100"), Some(100.0));
+    assert_eq!(parse_vmaf("0"), None);
+    assert_eq!(parse_vmaf("-5"), None);
+    assert_eq!(parse_vmaf("100.1"), None);
+    assert_eq!(parse_vmaf("NaN"), None);
+    assert_eq!(parse_vmaf(""), None);
+    assert_eq!(format_vmaf(DEFAULT_VMAF), "93");
+    assert_eq!(format_vmaf(95.5), "95.5");
+}
+
+#[test]
+fn a_one_click_automatic_conversion_keeps_a_target() {
+    let request = vmaf_request(DEFAULT_VMAF);
+    assert_eq!(request.codec, Some(RsVideoCodec::H265));
+    assert_eq!(request.format, RsVideoFormat::Mp4);
+    assert_eq!(request.vmaf, Some(93.0));
+    assert_eq!(request.crf, None);
+    assert_eq!(crf_request(20).vmaf, None);
+}
+
+#[test]
+fn the_form_keeps_a_fixed_quality_unless_told() {
+    let form = ConvertForm::default();
+    assert_eq!(form.quality_mode, QualityMode::Fixed);
+    assert_eq!(form.vmaf, "93");
+    assert!(form.automatic_available());
+    assert_eq!(QualityMode::default(), QualityMode::Fixed);
+    assert_eq!(QualityMode::Automatic.label(), "Automatic");
+    assert_eq!(QualityMode::Fixed.label(), "Fixed quality");
+}
+
+#[test]
+fn automatic_quality_sends_a_target_and_no_crf() {
+    let mut form = ConvertForm {
+        crf: "28".into(),
+        no_audio: true,
+        format: RsVideoFormat::Mkv,
+        ..Default::default()
+    };
+    // It needs a codec: HEVC when it copied the source's.
+    form.set_quality_mode(QualityMode::Automatic);
+    assert_eq!(form.codec, Some(RsVideoCodec::H265));
+    assert!(form.errors(Some(30.0)).is_empty());
+    let request = form.request(Some(30.0));
+    assert_eq!(request.vmaf, Some(93.0));
+    assert_eq!(request.crf, None);
+    assert_eq!(request.format, RsVideoFormat::Mkv);
+    assert!(request.no_audio);
+
+    // A codec chosen stays.
+    form.codec = Some(RsVideoCodec::AV1);
+    form.set_quality_mode(QualityMode::Automatic);
+    assert_eq!(form.codec, Some(RsVideoCodec::AV1));
+
+    // The hidden CRF is not checked; the target is.
+    form.crf = "99".into();
+    form.vmaf = "101".into();
+    assert_eq!(
+        form.errors(Some(30.0)),
+        ["Target quality must be a number above 0, up to 100."]
+    );
+    form.vmaf = "95.5".into();
+    assert!(form.errors(Some(30.0)).is_empty());
+    assert_eq!(form.request(Some(30.0)).vmaf, Some(95.5));
+
+    // Copying the source's codec measures nothing.
+    form.codec = None;
+    assert_eq!(
+        form.errors(Some(30.0)),
+        ["Automatic quality needs a codec: H.264, HEVC or AV1."]
+    );
+    assert_eq!(form.request(Some(30.0)).vmaf, None);
+
+    // Back to a fixed quality: the CRF and no target; the target typed is not checked.
+    form.codec = Some(RsVideoCodec::H264);
+    form.crf = "30".into();
+    form.vmaf = "x".into();
+    form.set_quality_mode(QualityMode::Fixed);
+    assert!(form.errors(Some(30.0)).is_empty());
+    let request = form.request(Some(30.0));
+    assert_eq!(request.crf, Some(30));
+    assert_eq!(request.vmaf, None);
+}
+
+#[test]
+fn automatic_quality_is_only_for_a_plain_re_encode_by_the_server() {
+    let plain = ConvertForm {
+        quality_mode: QualityMode::Automatic,
+        codec: Some(RsVideoCodec::H265),
+        ..Default::default()
+    };
+    let refused = |form: ConvertForm, reason: &str| {
+        assert!(!form.automatic_available());
+        assert_eq!(form.automatic_unavailable(), Some(reason));
+        assert_eq!(form.errors(Some(30.0)), [reason]);
+    };
+    refused(
+        ConvertForm {
+            plugin: Some("cloud".into()),
+            ..plain.clone()
+        },
+        "Automatic quality needs the server's converter.",
+    );
+    refused(
+        ConvertForm {
+            end: "0:10".into(),
+            ..plain.clone()
+        },
+        "Automatic quality can't be used with a trim.",
+    );
+    for framing in [
+        ConvertForm {
+            width: "1280".into(),
+            ..plain.clone()
+        },
+        ConvertForm {
+            crop_height: "600".into(),
+            crop_width: "600".into(),
+            ..plain.clone()
+        },
+        ConvertForm {
+            ratio: "1/1".into(),
+            ..plain.clone()
+        },
+    ] {
+        refused(
+            framing,
+            "Automatic quality can't be used with a resize, crop or aspect ratio.",
+        );
+    }
+    refused(
+        ConvertForm {
+            framerate: "30".into(),
+            ..plain.clone()
+        },
+        "Automatic quality can't be used with a frame rate change.",
+    );
+    let mut watermarked = plain.clone();
+    watermarked.set_watermark(Some("logo"));
+    refused(
+        watermarked,
+        "Automatic quality can't be used with a watermark or texts.",
+    );
+    let mut texted = plain.clone();
+    texted.add_text(Some(30.0));
+    refused(
+        texted,
+        "Automatic quality can't be used with a watermark or texts.",
+    );
+    // A fixed quality has none of these limits.
+    let fixed = ConvertForm {
+        quality_mode: QualityMode::Fixed,
+        plugin: Some("cloud".into()),
+        width: "1280".into(),
+        ..plain
+    };
+    assert!(fixed.errors(Some(30.0)).is_empty());
+}
+
+#[test]
+fn presets_keep_the_quality_mode() {
+    let form = ConvertForm {
+        quality_mode: QualityMode::Automatic,
+        codec: Some(RsVideoCodec::H265),
+        vmaf: "95".into(),
+        ..Default::default()
+    };
+    let saved = form.preset("Archive", None);
+    let json = serde_json::to_value(&saved).unwrap();
+    assert_eq!(json["preset"]["vmaf"], 95.0);
+    assert!(json["preset"].get("crf").is_none_or(|crf| crf.is_null()));
+    let again = ConvertForm::from_preset(&saved, None);
+    assert_eq!(again.quality_mode, QualityMode::Automatic);
+    assert_eq!(again.vmaf, "95");
+    assert_eq!(saved.request().vmaf, Some(95.0));
+
+    // A preset saved before targets existed is a fixed quality, with the default target
+    // ready if the user switches.
+    let old: ConvertPreset = serde_json::from_value(serde_json::json!({
+        "name": "Old", "preset": {"id": "a", "format": "mp4", "codec": "H265", "crf": 26}
+    }))
+    .unwrap();
+    let form = ConvertForm::from_preset(&old, None);
+    assert_eq!(form.quality_mode, QualityMode::Fixed);
+    assert_eq!(form.crf, "26");
+    assert_eq!(form.vmaf, "93");
 }
 
 #[cfg(feature = "sqlite")]
