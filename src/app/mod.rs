@@ -85,6 +85,8 @@ pub mod details;
 #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
 pub mod downloads;
 pub mod filter;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod hash;
 pub mod library_settings;
 #[cfg(feature = "mirror")]
 pub mod live;

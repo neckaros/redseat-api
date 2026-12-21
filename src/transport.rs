@@ -68,6 +68,26 @@ pub enum Body {
     },
 }
 
+/// A body sent as it is read, never whole in memory: a file upload. A request with one
+/// is sent once ([`Transport::send_stream`]): it cannot be sent again after a refused
+/// token.
+pub struct StreamBody {
+    pub content_type: String,
+    /// The bytes it holds in all, sent as `Content-Length`.
+    pub length: u64,
+    /// Its bytes, piece by piece. An error stops the request with it.
+    pub chunks: BoxStream<Result<Vec<u8>>>,
+}
+
+impl std::fmt::Debug for StreamBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamBody")
+            .field("content_type", &self.content_type)
+            .field("length", &self.length)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A request. `path` is relative to the transport's base URL (`/libraries`), or absolute.
 /// Its `Debug` hides the `Authorization` header.
 #[derive(Clone, PartialEq)]
@@ -226,6 +246,18 @@ pub trait Transport: MaybeSend {
     async fn subscribe(&self, request: EventRequest) -> Result<RawEventStream> {
         Err(Error::Transport {
             message: "this transport does not support server events".to_owned(),
+            status: None,
+            path: Some(request.path),
+        })
+    }
+
+    /// Sends `request` with `body`, read as it goes (a file upload); `request.body` is
+    /// ignored. Without `request.timeout`, it has none: a large file takes long. The
+    /// default refuses: the transport cannot stream a body.
+    async fn send_stream(&self, request: Request, body: StreamBody) -> Result<Response> {
+        let _ = body;
+        Err(Error::Transport {
+            message: "this transport cannot send a file".to_owned(),
             status: None,
             path: Some(request.path),
         })

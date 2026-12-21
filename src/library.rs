@@ -14,7 +14,7 @@ use crate::client::{AuthorizedUrl, RedseatClient};
 use crate::crypto::{Iv, Key};
 use crate::encrypted::EncryptedMediaReader;
 use crate::error::{Error, Result};
-use crate::transport::{Body, BoxStream, EventRequest, Request};
+use crate::transport::{Body, BoxStream, EventRequest, MaybeSend, Request, StreamBody};
 use crate::types::ItemWithRelations;
 use crate::types::book::{Book, BookForUpdate, BookQuery};
 use crate::types::channel::{Channel, ChannelQuery};
@@ -246,6 +246,71 @@ fn multipart_file(data: &[u8]) -> Body {
     }
 }
 
+/// A file sent to a library ([`LibraryApi::upload_media`]): its bytes as they are read.
+pub struct UploadFile {
+    /// The name sent: the file's, encrypted in an encrypted library.
+    pub filename: String,
+    /// Its type: the file's, also in an encrypted library. Empty when unknown: the
+    /// server guesses it from the name.
+    pub mime: String,
+    /// The bytes `chunks` gives in all.
+    pub length: u64,
+    pub chunks: BoxStream<Result<Vec<u8>>>,
+}
+
+impl std::fmt::Debug for UploadFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UploadFile")
+            .field("filename", &self.filename)
+            .field("mime", &self.mime)
+            .field("length", &self.length)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A random multipart boundary: a file's bytes are not searched for it.
+fn upload_boundary() -> Result<String> {
+    let random: String = (redseat_crypto::random_iv()?.iter())
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(format!("redseat-upload-{random}"))
+}
+
+/// What goes before and after a file's `length` bytes in the body of
+/// [`LibraryApi::upload_media`]: an `info` part with `info` (JSON), then the `file` part.
+/// The server reads `info` only when it comes first, and the file's size from the
+/// part's `Content-Length` (its progress events) when given. The name is escaped as
+/// browsers do.
+/// Without `mime`, the part has no type: the server guesses it from the name.
+fn upload_frame(
+    boundary: &str,
+    info: &str,
+    filename: &str,
+    mime: &str,
+    length: Option<u64>,
+) -> (Vec<u8>, Vec<u8>) {
+    let filename = filename
+        .replace('"', "%22")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A");
+    let mime = if mime.is_empty() {
+        String::new()
+    } else {
+        format!("Content-Type: {mime}\r\n")
+    };
+    let length = length.map_or_else(String::new, |length| {
+        format!("Content-Length: {length}\r\n")
+    });
+    let head = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"info\"\r\n\
+         Content-Type: application/json\r\n\r\n{info}\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\
+         {mime}{length}\r\n"
+    );
+    let tail = format!("\r\n--{boundary}--\r\n");
+    (head.into_bytes(), tail.into_bytes())
+}
+
 pub(crate) fn decode_iv(iv: &str) -> Result<Iv> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(iv)
@@ -395,6 +460,13 @@ impl LibraryApi {
     #[cfg(any(test, feature = "mirror"))]
     pub(crate) fn set_key(&self, key: Key) {
         *self.lock_key() = Some(key);
+    }
+
+    /// The key of the passphrase, once set: files sent to the library are encrypted
+    /// with it ([`crate::app::uploads::Uploads::send_files`]).
+    #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
+    pub(crate) fn key(&self) -> Option<Key> {
+        *self.lock_key()
     }
 
     fn lock_key(&self) -> std::sync::MutexGuard<'_, Option<Key>> {
@@ -921,6 +993,58 @@ impl LibraryApi {
         self.client
             .run(calls::download_medias_in_background(self.id(), download)?)
             .await
+    }
+
+    /// The media of the library whose file has this hash (`md5`: the SHA-256 of the
+    /// file as added, hex, lower case: `app::hash::file_hash`), if one has:
+    /// a file found there need not be sent again.
+    pub async fn media_exists(&self, hash: &str) -> Result<Option<Media>> {
+        self.client.run(calls::media_exists(self.id(), hash)).await
+    }
+
+    /// Adds a file to the library (`POST .../medias`). `info` describes it: its name,
+    /// kind, dates, what it goes with (`movie`, `add_series`, `add_tags`...), and `upload_id`
+    /// to follow it in the server's `upload_progress` events. In an encrypted library it
+    /// says all the server cannot read: `size`, `width`, `height`, `duration` (whole
+    /// seconds), `iv`, `thumbsize`, `md5`; the file is then sent already encrypted.
+    /// `file` is sent as it is read; `progress` is told its bytes sent and their total.
+    /// The server answers the media added, or the one with the same hash already there.
+    /// Needs a transport that streams ([`crate::Transport::send_stream`]); a refused
+    /// token is not retried.
+    pub async fn upload_media(
+        &self,
+        info: &MediaForUpdate,
+        file: UploadFile,
+        progress: impl Fn(u64, u64) + MaybeSend + 'static,
+    ) -> Result<Media> {
+        let path = self.path("/medias");
+        let info = serde_json::to_string(info)
+            .map_err(|e| Error::transport(format!("invalid media infos: {e}")))?;
+        let boundary = upload_boundary()?;
+        // In an encrypted library the server would keep the part's length as the media's
+        // size, which there is its encrypted data's alone: left out, as browsers do.
+        let part_length = (!self.is_encrypted()).then_some(file.length);
+        let (head, tail) = upload_frame(&boundary, &info, &file.filename, &file.mime, part_length);
+        let length = head.len() as u64 + file.length + tail.len() as u64;
+        let total = file.length;
+        let mut sent = 0u64;
+        let chunks = (file.chunks).map(move |chunk| {
+            if let Ok(chunk) = &chunk {
+                sent += chunk.len() as u64;
+                progress(sent.min(total), total);
+            }
+            chunk
+        });
+        let chunks = futures_util::stream::iter([Ok(head)])
+            .chain(chunks)
+            .chain(futures_util::stream::iter([Ok(tail)]));
+        let body = StreamBody {
+            content_type: format!("multipart/form-data; boundary={boundary}"),
+            length,
+            chunks: Box::pin(chunks),
+        };
+        let response = self.client.send_stream(Request::post(path), body).await?;
+        response.json()
     }
 
     /// The number of medias matching `query` (its `limit` and `page_key` are ignored).
@@ -2064,6 +2188,17 @@ pub mod calls {
     pub fn get_thumb_raw(library: &str, media_id: &str) -> Call<Vec<u8>> {
         let path = format!("{}/image", media_path(library, media_id));
         Call::bytes(Request::get(path).query("size", "thumb"))
+    }
+
+    /// [`super::LibraryApi::media_exists`]: `{"exist": bool, "media": Media?}`.
+    pub fn media_exists(library: &str, hash: &str) -> Call<Option<Media>> {
+        #[derive(serde::Deserialize)]
+        struct Exist {
+            #[serde(default)]
+            media: Option<Media>,
+        }
+        let request = Request::get(library_path(library, "/medias/exist")).query("hash", hash);
+        Call::json(request).map(|answer: Exist| Ok(answer.media))
     }
 
     /// The file of a media as the server sends it: [`super::LibraryApi::get_media`]
@@ -3872,6 +4007,43 @@ mod tests {
             files.push(field.bytes().await.unwrap().to_vec());
         }
         files
+    }
+
+    #[tokio::test]
+    async fn a_file_sent_is_framed_as_the_server_reads_it() {
+        let data = b"\r\n--redseat-upload--\r\n data".to_vec();
+        let (head, tail) = upload_frame(
+            "redseat-upload-x",
+            r#"{"name":"a"}"#,
+            "a \"b\"\r\n.jpg",
+            "",
+            Some(data.len() as u64),
+        );
+        let mut body = head;
+        body.extend(&data);
+        body.extend(tail);
+        let boundary =
+            multer::parse_boundary("multipart/form-data; boundary=redseat-upload-x").unwrap();
+        let stream = futures_util::stream::iter([Ok::<_, std::convert::Infallible>(body)]);
+        let mut multipart = multer::Multipart::new(stream, boundary);
+        let info = multipart.next_field().await.unwrap().unwrap();
+        assert_eq!(info.name(), Some("info"));
+        assert_eq!(info.text().await.unwrap(), r#"{"name":"a"}"#);
+        let file = multipart.next_field().await.unwrap().unwrap();
+        assert_eq!(file.name(), Some("file"));
+        // Escaped as browsers do: the name cannot end the header.
+        assert_eq!(file.file_name(), Some("a %22b%22%0D%0A.jpg"));
+        assert_eq!(file.content_type(), None, "no type: the server guesses it");
+        let length = file
+            .headers()
+            .get("content-length")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(length, data.len().to_string());
+        assert_eq!(file.bytes().await.unwrap().to_vec(), data);
+        assert!(multipart.next_field().await.unwrap().is_none());
     }
 
     #[tokio::test]

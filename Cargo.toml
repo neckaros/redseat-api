@@ -1,6 +1,6 @@
 [package]
 name = "redseat-api"
-version = "0.80.0"
+version = "0.81.0"
 edition = "2024"
 rust-version = "1.98"
 description = "Rust client for Redseat media servers"
@@ -27,10 +27,11 @@ mirror = ["dep:tokio"]
 # Our storage for the mirror: SQLite (bundled), `Mirror::open` and `ServerCopy::open`.
 # Leave it out to store the copy elsewhere (the host's SQLite, IndexedDB...). Native only.
 sqlite = ["mirror", "dep:rusqlite"]
-# What every Redseat app shows: `details`, `text`, `tracks` and `TokenStore`, with no other
-# dependency. With `mirror`, also a server through its local copy (`ServerCopy`: the
-# connection, libraries, a library's count and sync, changes by kind).
-app = []
+# What every Redseat app shows: `details`, `text`, `tracks` and `TokenStore`, and on native
+# targets the hash of a file as the server keeps it (`hash`, sha2). With `mirror`, also a
+# server through its local copy (`ServerCopy`: the connection, libraries, a library's count
+# and sync, changes by kind) and the files a device sends (`uploads`).
+app = ["dep:sha2"]
 # Photos (native only, nothing on wasm): a decoder shared by the apps (bytes to RGBA or
 # BGRA pixels: EXIF orientation, Display P3 turned to sRGB, scaled down, JPEG encoding)
 # and, with `mirror`, `FullPhotos`, the full-size photo cache on disk.
