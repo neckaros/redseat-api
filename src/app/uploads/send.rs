@@ -47,6 +47,7 @@ pub const AT_ONCE: usize = 2;
 pub const THUMB_SIDE: u32 = 300;
 
 /// The JPEG quality of that thumbnail.
+#[cfg(feature = "photos")]
 const THUMB_QUALITY: u8 = 80;
 
 /// The bytes read at a time: hashed, then sent.
