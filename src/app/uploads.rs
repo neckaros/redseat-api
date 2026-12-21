@@ -4,6 +4,15 @@
 //! `upload_progress` events, which the copy hands over ([`MirrorEvent::Upload`]); the
 //! server keeps no list of them, so those started while the app did not listen are
 //! not known.
+//!
+//! This device's own adds go in the same list (native only, [`send`]): files sent
+//! ([`Uploads::send_files`]), dropped on a grid or a title's page, and links the server
+//! downloads ([`Uploads::add_link`]). A file is read here first: skipped when the
+//! library has it (its hash), and in an encrypted library everything the server cannot
+//! read (size, duration, thumbnail) is read here and the file encrypted as it is sent.
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod send;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -23,6 +32,11 @@ pub const ENDED_KEPT: usize = 50;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum UploadStatus {
+    /// Sent from this device, after the files before it.
+    Waiting,
+    /// Read on this device before it is sent: its hash, and in an encrypted library
+    /// its infos and thumbnail.
+    Preparing,
     /// The server downloads the file, from a link or a source.
     Downloading,
     /// The file is written to the library: sent by a device, or downloaded.
@@ -34,9 +48,10 @@ pub enum UploadStatus {
     Duplicate(String),
     /// Why it failed.
     Failed(String),
-    /// Nothing downloaded: its source holds several files and none was chosen. The
-    /// add's own screen asks: a source result's
-    /// [`crate::app::sources::SourceAction::ChooseFile`].
+    /// Nothing downloaded: its source holds several files and none was chosen
+    /// ([`Upload::files`]). A link added here is chosen with
+    /// [`Uploads::choose_file`]; a source's add asks on its own screen
+    /// ([`crate::app::sources::SourceAction::ChooseFile`]).
     ChooseFile,
 }
 
@@ -88,6 +103,11 @@ pub struct Upload {
     pub status_text: String,
     /// From 0 to 1, when the size is known ([`Self::progress`]).
     pub progress: Option<f64>,
+    /// Added from this device ([`Uploads::send_files`], [`Uploads::add_link`]): it can
+    /// be canceled while it waits, is read or sent ([`Uploads::cancel`]).
+    pub sent_here: bool,
+    /// Once [`UploadStatus::ChooseFile`]: the names of the files to choose from.
+    pub files: Vec<String>,
 }
 
 impl Upload {
@@ -98,6 +118,12 @@ impl Upload {
         let filename = (progress.filename.filter(|name| !name.is_empty()))
             .or(known)
             .unwrap_or_else(|| "File".to_owned());
+        let files = match &progress.kind {
+            RsProgressType::NeedFileSelection(request) => (request.files.iter().flatten())
+                .map(|file| file.name.clone())
+                .collect(),
+            _ => Vec::new(),
+        };
         let status = UploadStatus::from_server(progress.kind);
         let mut upload = Upload {
             id: progress.id,
@@ -110,7 +136,16 @@ impl Upload {
             total: progress.total,
             status_text: String::new(),
             progress: None,
+            sent_here: false,
+            files,
         };
+        upload.update();
+        upload
+    }
+
+    /// [`Self::progress`] and [`Self::status_text`], from the other fields.
+    pub(crate) fn update(&mut self) {
+        let upload = self;
         upload.progress = match (upload.current, upload.total) {
             (Some(current), Some(total)) if total > 0 => {
                 Some((current as f64 / total as f64).clamp(0.0, 1.0))
@@ -118,7 +153,6 @@ impl Upload {
             _ => None,
         };
         upload.status_text = upload.line();
-        upload
     }
 
     /// From 0 to 1, when the size is known.
@@ -128,7 +162,7 @@ impl Upload {
 
     /// Where it stands, in a few words: "Downloading · 12 MB of 40 MB · 0:30 left",
     /// "Uploading · 3.2 MB", "Analyzing…", "Added", "Already in the library",
-    /// "Failed: …".
+    /// "Failed: …", and for this device's own "Waiting", "Preparing…".
     pub fn status_text(&self) -> String {
         self.status_text.clone()
     }
@@ -152,6 +186,8 @@ impl Upload {
             parts.join(" · ")
         };
         match &self.status {
+            UploadStatus::Waiting => "Waiting".to_owned(),
+            UploadStatus::Preparing => "Preparing…".to_owned(),
             UploadStatus::Downloading => going("Downloading"),
             UploadStatus::Uploading => going("Uploading"),
             UploadStatus::Analyzing => "Analyzing…".to_owned(),
@@ -177,6 +213,8 @@ struct Shared {
     listener: Arc<dyn Fn() + Send + Sync>,
     list: Mutex<Vec<Upload>>,
     follow: Mutex<Option<Task>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    sending: send::Sending,
 }
 
 impl Drop for Shared {
@@ -184,6 +222,8 @@ impl Drop for Shared {
         if let Some(task) = lock(&self.follow).take() {
             task.abort();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sending.abort_all();
     }
 }
 
@@ -197,6 +237,8 @@ impl Uploads {
                 listener: Arc::new(listener),
                 list: Mutex::default(),
                 follow: Mutex::default(),
+                #[cfg(not(target_arch = "wasm32"))]
+                sending: send::Sending::default(),
             }),
         };
         uploads.follow();
@@ -246,6 +288,8 @@ impl Uploads {
                 };
                 match event {
                     Ok(MirrorEvent::Upload(message)) => {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        shared.sending.heard(&message);
                         put(&mut lock(&shared.list), *message);
                         shared.tell();
                     }
@@ -269,14 +313,28 @@ pub fn progress(list: &[Upload]) -> Option<f64> {
 }
 
 /// Lists an event's upload, or moves on the one known; past [`ENDED_KEPT`] ended
-/// ones, forgets the oldest.
+/// ones, forgets the oldest. One added from this device keeps its flag, and once ended
+/// (its send answered) stays so: a late event of the server's own write does not take
+/// it back.
 fn put(list: &mut Vec<Upload>, message: UploadProgressMessage) {
     let known = list.iter().position(|u| u.id == message.progress.id);
-    let upload = Upload::from_message(message, known.map(|at| list[at].filename.clone()));
+    let mut upload = Upload::from_message(message, known.map(|at| list[at].filename.clone()));
     match known {
-        Some(at) => list[at] = upload,
+        Some(at) => {
+            let before = &list[at];
+            if before.sent_here && before.status.ended() && !upload.status.ended() {
+                return;
+            }
+            upload.sent_here = before.sent_here;
+            list[at] = upload;
+        }
         None => list.push(upload),
     }
+    forget_ended(list);
+}
+
+/// Past [`ENDED_KEPT`] ended uploads, forgets the oldest.
+fn forget_ended(list: &mut Vec<Upload>) {
     let ended = list.iter().filter(|u| u.status.ended()).count();
     let mut forget = ended.saturating_sub(ENDED_KEPT);
     list.retain(|u| {

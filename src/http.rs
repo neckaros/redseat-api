@@ -12,6 +12,8 @@ use crate::cloud::CloudServer;
 use crate::direct::{ProbeOptions, probe_candidates_with, server_candidates};
 use crate::error::{Error, Result};
 use crate::sse::decode_event_stream;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::transport::StreamBody;
 use crate::transport::{Body, EventRequest, Method, RawEventStream, Request, Response, Transport};
 
 /// Default request timeout (TS: 30 s).
@@ -230,6 +232,35 @@ async fn error_of(response: reqwest::Response, path: &str) -> Error {
     Error::from_status(status, Some(path), &body)
 }
 
+/// Sends `builder` and reads its answer: a 2xx response, else the error of its status.
+async fn read_response(builder: reqwest::RequestBuilder, path: &str) -> Result<Response> {
+    let response = builder
+        .send()
+        .await
+        .map_err(|e| map_reqwest_error(e, path))?;
+    if !response.status().is_success() {
+        return Err(error_of(response, path).await);
+    }
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+        })
+        .collect();
+    let body = response
+        .bytes()
+        .await
+        .map_err(|e| map_reqwest_error(e, path))?
+        .to_vec();
+    Ok(Response {
+        status,
+        headers,
+        body,
+    })
+}
+
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 impl Transport for HttpTransport {
@@ -261,31 +292,29 @@ impl Transport for HttpTransport {
             }
         };
 
-        let response = builder
-            .send()
-            .await
-            .map_err(|e| map_reqwest_error(e, &path))?;
-        if !response.status().is_success() {
-            return Err(error_of(response, &path).await);
+        read_response(builder, &path).await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn send_stream(&self, request: Request, body: StreamBody) -> Result<Response> {
+        self.check_open(&request.path)?;
+        let path = request.path.clone();
+        let url = self.url(&request.path, &request.query)?;
+        let mut builder = self.client.request(reqwest_method(request.method), url);
+        if let Some(timeout) = request.timeout {
+            builder = builder.timeout(timeout);
         }
-        let status = response.status().as_u16();
-        let headers = response
-            .headers()
-            .iter()
-            .filter_map(|(name, value)| {
-                Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
-            })
-            .collect();
-        let body = response
-            .bytes()
-            .await
-            .map_err(|e| map_reqwest_error(e, &path))?
-            .to_vec();
-        Ok(Response {
-            status,
-            headers,
-            body,
-        })
+        for (name, value) in &request.headers {
+            builder = builder.header(name, value);
+        }
+        let chunks = body
+            .chunks
+            .map(|chunk| chunk.map_err(std::io::Error::other));
+        let builder = builder
+            .header("Content-Type", body.content_type)
+            .header("Content-Length", body.length.to_string())
+            .body(reqwest::Body::wrap_stream(chunks));
+        read_response(builder, &path).await
     }
 
     async fn subscribe(&self, request: EventRequest) -> Result<RawEventStream> {
@@ -341,6 +370,33 @@ mod tests {
         };
         assert!(message.starts_with("error sending request"), "{message}");
         assert!(message.contains(": "), "no cause in {message}");
+    }
+
+    #[tokio::test]
+    async fn sends_a_streamed_body_with_its_length() {
+        let (address, mut requests) = serve(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+        )
+        .await;
+        let transport = HttpTransport::new(&format!("http://{address}/")).unwrap();
+        let chunks: Vec<Result<Vec<u8>>> = vec![Ok(b"first ".to_vec()), Ok(b"second".to_vec())];
+        let body = StreamBody {
+            content_type: "multipart/form-data; boundary=b".into(),
+            length: 12,
+            chunks: Box::pin(futures_util::stream::iter(chunks)),
+        };
+        let response = transport
+            .send_stream(Request::post("/libraries/x/medias").bearer("tok"), body)
+            .await
+            .unwrap();
+        assert_eq!(response.body, b"{}");
+        let request = requests.recv().await.unwrap();
+        let lower = request.to_lowercase();
+        assert!(request.starts_with("POST /libraries/x/medias HTTP/1.1"));
+        assert!(lower.contains("content-length: 12\r\n"), "{request}");
+        assert!(lower.contains("content-type: multipart/form-data; boundary=b"));
+        assert!(lower.contains("authorization: bearer tok"));
+        assert!(request.ends_with("\r\n\r\nfirst second"), "{request}");
     }
 
     #[tokio::test]

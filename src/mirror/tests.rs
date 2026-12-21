@@ -34,6 +34,16 @@ pub(crate) struct FakeLibrary {
     pub(crate) channels: Vec<Value>,
 }
 
+impl FakeLibrary {
+    /// A library with nothing in it, described by `info`.
+    pub(crate) fn empty(info: Value) -> Self {
+        FakeLibrary {
+            info,
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Default)]
 struct FakeState {
     libraries: Vec<FakeLibrary>,
@@ -748,6 +758,27 @@ impl Transport for FakeServer {
     fn http_base_url(&self) -> Option<String> {
         let base = self.base_url.lock().unwrap().clone();
         Some(base.unwrap_or_else(|| "http://fake.test".into()))
+    }
+
+    /// A streamed body (a file sent) is read whole, then answered as a request with
+    /// it as its bytes.
+    async fn send_stream(
+        &self,
+        mut request: Request,
+        body: crate::transport::StreamBody,
+    ) -> crate::Result<Response> {
+        use futures_util::StreamExt as _;
+        let mut data = Vec::new();
+        let mut chunks = body.chunks;
+        while let Some(chunk) = chunks.next().await {
+            data.extend(chunk?);
+        }
+        assert_eq!(data.len() as u64, body.length, "the length sent");
+        request.body = Some(crate::transport::Body::Bytes {
+            content_type: body.content_type,
+            data,
+        });
+        self.request(request).await
     }
 
     async fn request(&self, request: Request) -> crate::Result<Response> {

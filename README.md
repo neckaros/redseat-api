@@ -59,6 +59,7 @@ Coming from the TypeScript client `@redseat/api`, where a call has no method of 
 | `getAllEpisodes(query)` | `get_episodes`, paged with `limit` and `offset` |
 | `mediaUpdateProgress` | `set_media_progress` |
 | `uploadGroup(download, { spawn })` | `download_medias`, or `download_medias_in_background` with `spawn` |
+| `uploadMedia(file, options)` | `upload_media(&info, UploadFile, progress)`, the file streamed; an app's queue (hash first, encrypted libraries, links): `app::uploads::Uploads::send_files` and `add_link` |
 | `processRequestBlob` | `process_request_bytes` |
 | `getMediaShareUrl`, `getRequestShareUrl` | `media_share_url`, `request_share_url` |
 | `getChannelStreamUrl`, `getChannelHlsUrl`, `getChannelImageUrl` | `channel_stream_url`, `channel_hls_url`, `channel_image_url` (`AuthorizedUrl`: the token is apart from the URL) |

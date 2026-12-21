@@ -12,7 +12,7 @@ use crate::cloud::{CloudClient, ServerToken};
 use crate::error::{Error, Result};
 use crate::events::ServerEvent;
 use crate::transport::{
-    BoxStream, EventRequest, MaybeSend, RawEventStream, Request, Response, Transport,
+    BoxStream, EventRequest, MaybeSend, RawEventStream, Request, Response, StreamBody, Transport,
 };
 
 /// Default margin before expiry at which the server token is refreshed (5 minutes).
@@ -321,6 +321,18 @@ impl RedseatClient {
     /// Closes the transport.
     pub fn close(&self) {
         self.inner.transport.close();
+    }
+
+    /// An authenticated request whose body is read as it goes (a file upload, see
+    /// [`Transport::send_stream`]). The token is renewed before it when it expires soon;
+    /// a refused one is not retried: the body is gone.
+    pub async fn send_stream(&self, request: Request, body: StreamBody) -> Result<Response> {
+        self.ensure_valid_token().await?;
+        let request = match self.current_token() {
+            Some(token) => request.bearer(&token.token),
+            None => request,
+        };
+        self.inner.transport.send_stream(request, body).await
     }
 
     /// An authenticated request. A refused token (401) is refreshed and the request
