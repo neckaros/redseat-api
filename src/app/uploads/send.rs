@@ -490,7 +490,10 @@ impl Uploads {
                 requests: vec![request],
                 ..Default::default()
             };
-            let result = match api(&shared, &library) {
+            let api = api(&shared, &library);
+            // Not kept while the server answers: closing the uploads stops it.
+            drop(shared);
+            let result = match api {
                 // The server refuses it in the background, without an event.
                 Ok(api) if api.is_encrypted() => Err(Error::Forbidden {
                     message: "an encrypted library takes no link: its server cannot write it"
@@ -499,6 +502,9 @@ impl Uploads {
                 }),
                 Ok(api) => api.download_medias_in_background(&download).await,
                 Err(error) => Err(error),
+            };
+            let Some(shared) = weak.upgrade() else {
+                return;
             };
             if result.is_err() {
                 lock(&shared.sending.links).remove(&id);

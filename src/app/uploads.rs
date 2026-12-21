@@ -151,13 +151,18 @@ impl Upload {
             _ => Vec::new(),
         };
         let status = UploadStatus::from_server(progress.kind);
+        // A duplicate names the media already there, whatever the event's media says.
+        let media = match &status {
+            UploadStatus::Duplicate(there) => Some(there.clone()),
+            _ => progress.media,
+        };
         let mut upload = Upload {
             id: progress.id,
             library: message.library,
             filename,
             remaining: message.remaining_secondes.filter(|_| !status.ended()),
             status,
-            media: progress.media,
+            media,
             current: progress.current,
             total: progress.total,
             status_text: String::new(),

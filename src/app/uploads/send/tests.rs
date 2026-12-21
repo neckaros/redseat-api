@@ -842,4 +842,36 @@ mod live {
         assert_eq!(setup.uploads.list()[0].media.as_deref(), Some("there"));
         assert_eq!(setup.uploads.list()[0].filename, "a.jpg");
     }
+
+    #[tokio::test]
+    async fn a_link_found_already_there_names_that_media() {
+        let setup = Setup::new(false, |request| {
+            (request.path == "/libraries/photos/medias/download")
+                .then(|| json!({"downloading": true, "medias": ["m-new"]}))
+        })
+        .await;
+        setup.uploads.add_link(
+            UploadTarget::library("photos"),
+            "https://site.example/post/9",
+        );
+        until("asked", async || {
+            setup
+                .uploads
+                .list()
+                .first()
+                .is_some_and(|u| u.media.is_some())
+        })
+        .await;
+        let id = setup.uploads.list()[0].id.clone();
+        setup.fake.send_event(
+            "upload_progress",
+            "uploadProgress",
+            json!({"library": "photos", "progress": {"id": id, "type": {"duplicate": "there"}}}),
+        );
+        until("duplicate", async || {
+            setup.uploads.list()[0].status == UploadStatus::Duplicate("there".into())
+        })
+        .await;
+        assert_eq!(setup.uploads.list()[0].media.as_deref(), Some("there"));
+    }
 }
