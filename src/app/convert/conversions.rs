@@ -21,6 +21,9 @@ pub enum ConversionStatus {
     Queued,
     /// The converter fetches the source.
     Downloading,
+    /// The server's converter measures the quality to keep (a request's `vmaf`), before
+    /// converting: `progress` is how far the measure is, from 0 again once converting.
+    Measuring,
     Converting,
     Done,
     Failed,
@@ -85,12 +88,14 @@ pub struct Conversion {
 
 impl Conversion {
     /// Where it stands, in a few words: "Waiting…", its step with how far it is and
-    /// the time left when known ("Downloading · 12%", "Converting · 42% · 3:20 left"),
+    /// the time left when known ("Downloading · 12%", "Measuring quality · 30%",
+    /// "Converting · 42% · 3:20 left"),
     /// "Done", "Failed: …", "Canceled".
     pub fn status_text(&self) -> String {
         match self.status {
             ConversionStatus::Queued => "Waiting…".to_owned(),
             ConversionStatus::Downloading => self.step_text("Downloading"),
+            ConversionStatus::Measuring => self.step_text("Measuring quality"),
             ConversionStatus::Converting => self.step_text("Converting"),
             ConversionStatus::Done => "Done".to_owned(),
             ConversionStatus::Failed => match &self.error {
@@ -404,6 +409,8 @@ fn event_conversion(message: ConvertMessage) -> Conversion {
     let status = ConversionStatus::from_server(&progress.status);
     let status = if progress.done && !status.ended() {
         ConversionStatus::Done
+    } else if progress.measuring && status == ConversionStatus::Converting {
+        ConversionStatus::Measuring
     } else {
         status
     };
