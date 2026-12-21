@@ -1202,8 +1202,8 @@ impl ServerCopy {
         self.shared.mirror.media_position(library, query, id).await
     }
 
-    /// Those of `ids` among a library's medias matching `query`, from the copy, in no
-    /// particular order: whether medias that changed still belong in a grid.
+    /// Those of `ids` among a library's medias matching `query`, from the copy, each
+    /// once, in no particular order: whether medias that changed still belong in a grid.
     pub async fn matching(
         &self,
         library: &str,

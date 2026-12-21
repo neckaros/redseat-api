@@ -78,11 +78,16 @@ impl SortKey {
     /// values the order reads are the same (the rating's tie-break, `added`, too; the
     /// id, the last tie-break, never changes). A grid can then put it in its cell
     /// without reading its medias again.
-    pub fn keeps_place(self, old: &Media, new: &Media) -> bool {
+    ///
+    /// Never by name in an encrypted library (`crypt`): the copy orders its stored
+    /// names, encrypted, and the medias come with them decrypted. The same name can be
+    /// stored otherwise (written in clear by a rename, then encrypted by the server with
+    /// a new IV) and move.
+    pub fn keeps_place(self, old: &Media, new: &Media, crypt: bool) -> bool {
         match self {
             SortKey::Taken => old.created == new.created,
             SortKey::Added => old.added == new.added,
-            SortKey::Name => old.name == new.name,
+            SortKey::Name => !crypt && old.name == new.name,
             SortKey::Rating => old.rating == new.rating && old.added == new.added,
             SortKey::Size => old.size == new.size,
         }
@@ -826,7 +831,13 @@ mod tests {
             ..old.clone()
         };
         for key in SortKey::ALL {
-            assert!(key.keeps_place(&old, &watched), "{key:?}");
+            assert!(key.keeps_place(&old, &watched, false), "{key:?}");
+        }
+        // An encrypted library's names are ordered as stored: the same name decrypted
+        // may be stored otherwise.
+        for key in SortKey::ALL {
+            let kept = key.keeps_place(&old, &watched, true);
+            assert_eq!(kept, key != SortKey::Name, "{key:?}");
         }
         let moved = [
             (
@@ -874,14 +885,14 @@ mod tests {
             ),
         ];
         for (key, new) in moved {
-            assert!(!key.keeps_place(&old, &new), "{key:?}");
+            assert!(!key.keeps_place(&old, &new, false), "{key:?}");
         }
         // Another order does not care.
         let taken_later = Media {
             created: Some(9),
             ..old.clone()
         };
-        assert!(SortKey::Added.keeps_place(&old, &taken_later));
+        assert!(SortKey::Added.keeps_place(&old, &taken_later, false));
     }
 
     fn named(relation: Relation, name: &str) -> NamedRelation {

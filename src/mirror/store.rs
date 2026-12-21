@@ -398,7 +398,8 @@ pub trait MirrorStore: crate::transport::MaybeSend {
         id: &str,
     ) -> Result<Option<u64>>;
     /// Those of `ids` that match `query` (without its page key and limit), in no
-    /// particular order. By default, each one's position.
+    /// particular order. `ids` has no duplicates ([`Mirror::medias_matching`] drops
+    /// them). By default, each one's position.
     async fn medias_matching(
         &self,
         library: &str,

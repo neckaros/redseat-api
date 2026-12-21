@@ -920,14 +920,16 @@ impl Mirror {
         self.inner.store.media_position(library, query, id).await
     }
 
-    /// Those of `ids` among the medias matching `query`, in no particular order: for a
-    /// grid to tell whether medias that changed still belong in it.
+    /// Those of `ids` among the medias matching `query`, each once, in no particular
+    /// order: for a grid to tell whether medias that changed still belong in it.
     pub async fn medias_matching(
         &self,
         library: &str,
         query: &MediaQuery,
-        ids: Vec<String>,
+        mut ids: Vec<String>,
     ) -> Result<Vec<String>> {
+        ids.sort_unstable();
+        ids.dedup();
         let query = MediaQuery {
             page_key: None,
             limit: None,

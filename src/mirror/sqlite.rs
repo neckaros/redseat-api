@@ -2415,6 +2415,12 @@ mod tests {
             );
             assert_eq!(matching(None, None, &["c", "gone"]).await, ["c"]);
             assert!(matching(Some("beach"), None, &[]).await.is_empty());
+            // More ids than one statement takes: read by chunks.
+            let gone: Vec<String> = (0..600).map(|n| format!("gone-{n}")).collect();
+            let mut many: Vec<&str> = vec!["a"];
+            many.extend(gone.iter().map(String::as_str));
+            many.push("b");
+            assert_eq!(matching(Some("beach"), None, &many).await, ["a", "b"]);
         });
     }
 
@@ -2438,13 +2444,81 @@ mod tests {
             min_duration: Some(60),
             ..query(&RsSort::Added, &SqlOrder::DESC, &[])
         };
-        let plan_duration = plan(&conn, &long, 0);
-        assert!(
-            plan_duration
-                .iter()
-                .any(|step| step.contains("COVERING INDEX medias_duration")),
-            "{plan_duration:?}"
+        let short = MediaQuery {
+            max_duration: Some(60),
+            ..query(&RsSort::Added, &SqlOrder::DESC, &[])
+        };
+        for duration in [long, short] {
+            let plan_duration = plan(&conn, &duration, 0);
+            assert!(
+                plan_duration
+                    .iter()
+                    .any(|step| step.contains("COVERING INDEX medias_duration")),
+                "{plan_duration:?}"
+            );
+        }
+    }
+
+    /// What a sync writes fills the description and the duration, and a newer version
+    /// replaces or clears them: the search and the duration filter follow.
+    #[test]
+    fn the_search_and_the_duration_follow_what_is_written() {
+        let mut conn = database(SCHEMA_VERSION);
+        let write = |conn: &mut Connection, generation: i64, medias: Vec<serde_json::Value>| {
+            let changes = Changes {
+                medias: (medias.into_iter())
+                    .map(|media| serde_json::from_value(media).unwrap())
+                    .collect(),
+                ..Default::default()
+            };
+            let tx = conn.transaction().unwrap();
+            apply_changes(&tx, LIB, generation, changes).unwrap();
+            tx.commit().unwrap();
+        };
+        let media = |id: &str, modified: i64, description: serde_json::Value, duration| {
+            json!({"id": id, "name": format!("{id}.mp4"), "type": "video",
+                "mimetype": "video/mp4", "added": 0, "modified": modified,
+                "description": description, "duration": duration})
+        };
+        let found = |conn: &Connection,
+                     text: Option<&str>,
+                     min_duration: Option<u64>,
+                     max_duration: Option<u64>| {
+            let query = MediaQuery {
+                text: text.map(str::to_owned),
+                min_duration,
+                max_duration,
+                ..Default::default()
+            };
+            let mut found = ids(&read_medias(conn, LIB, &query, 0).unwrap());
+            found.sort();
+            found
+        };
+        write(
+            &mut conn,
+            1,
+            vec![
+                media("a", 1, json!("Sunny beach"), json!(90)),
+                media("b", 1, json!(null), json!(30)),
+            ],
         );
+        assert_eq!(found(&conn, Some("BEACH"), None, None), ["a"]);
+        assert_eq!(found(&conn, None, Some(60), None), ["a"]);
+        assert_eq!(found(&conn, None, None, Some(60)), ["b"]);
+
+        // The description moves to the other one; the first loses its duration, and a
+        // media without one is under no bound.
+        write(
+            &mut conn,
+            2,
+            vec![
+                media("a", 2, json!(null), json!(null)),
+                media("b", 2, json!("Beach walk"), json!(30)),
+            ],
+        );
+        assert_eq!(found(&conn, Some("beach"), None, None), ["b"]);
+        assert_eq!(found(&conn, None, None, Some(60)), ["b"]);
+        assert!(found(&conn, None, Some(60), None).is_empty());
     }
 
     /// A read takes a free connection: it never waits behind a slow read while another
