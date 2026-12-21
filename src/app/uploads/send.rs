@@ -23,7 +23,6 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::Engine as _;
-use tokio::io::AsyncReadExt as _;
 use tokio::sync::Semaphore;
 
 use super::{Shared, Upload, UploadStatus, Uploads, forget_ended, lock};
@@ -271,6 +270,10 @@ pub(super) struct Sending {
     reader: Mutex<Option<Arc<dyn VideoReader>>>,
     /// When the listener was last told a progress.
     told: Mutex<Option<Instant>>,
+    /// The tokio runtime the uploads were made in, for the files read: the app's own
+    /// [`Runtime`](crate::mirror::runtime::Runtime) may not be tokio. Outside one, they
+    /// are read on the task's thread.
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 impl Default for Sending {
@@ -283,6 +286,7 @@ impl Default for Sending {
             canceled: Mutex::default(),
             reader: Mutex::default(),
             told: Mutex::default(),
+            runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
 }
@@ -364,8 +368,9 @@ impl Uploads {
     /// ([`UploadStatus::Waiting`]), folders once read.
     pub fn send_files(&self, target: UploadTarget, paths: Vec<PathBuf>) {
         let weak = Arc::downgrade(&self.shared);
+        let runtime = self.shared.sending.runtime.clone();
         let future = async move {
-            let Ok(files) = blocking(None, move || files_in(paths)).await else {
+            let Ok(files) = blocking(runtime.as_ref(), move || files_in(paths)).await else {
                 return;
             };
             let Some(shared) = weak.upgrade() else {
@@ -618,14 +623,14 @@ async fn send_file(
     target: &UploadTarget,
     path: &Path,
 ) -> Result<Sent> {
-    let (api, text_key, reader) = {
+    let (api, text_key, reader, runtime) = {
         let shared = shared.upgrade().ok_or_else(gone)?;
         let api = api(&shared, &target.library)?;
         let text_key = shared.copy.mirror().text_key(&target.library);
         let reader = lock(&shared.sending.reader).clone();
-        (api, text_key, reader)
+        (api, text_key, reader, shared.sending.runtime.clone())
     };
-    let metadata = tokio::fs::metadata(path).await.map_err(io_error)?;
+    let metadata = on_disk(runtime.as_ref(), path, |path| std::fs::metadata(path)).await?;
     let length = metadata.len();
     let name = (path.file_name()).map_or_else(
         || "file".to_owned(),
@@ -634,10 +639,7 @@ async fn send_file(
     let mime = mime_of(&name);
     // Unknown, the server guesses it from the name.
     let known = (mime != DEFAULT_MIME).then_some(mime);
-    let hashed = path.to_owned();
-    let hash = (blocking(None, move || file_hash(&hashed)).await)
-        .map_err(|error| io_error(std::io::Error::other(error)))?
-        .map_err(io_error)?;
+    let hash = on_disk(runtime.as_ref(), path, file_hash).await?;
     if let Some(media) = api.media_exists(&hash).await? {
         return Ok(Sent::Duplicate(media.id));
     }
@@ -654,12 +656,12 @@ async fn send_file(
         upload_id: Some(id.to_owned()),
         ..target.infos()
     };
-    let file = tokio::fs::File::open(path).await.map_err(io_error)?;
+    let file = on_disk(runtime.as_ref(), path, |path| std::fs::File::open(path)).await?;
     let file = if api.is_encrypted() {
         let key = api.key().ok_or(Error::PassphraseRequired)?;
         let text_key = text_key.ok_or(Error::PassphraseRequired)?;
         let kind = kind_of(mime);
-        let read = read_here(path.to_owned(), kind.clone(), reader).await;
+        let read = read_here(runtime.clone(), path.to_owned(), kind.clone(), reader).await;
         info.kind = Some(kind);
         info.width = read.width;
         info.height = read.height;
@@ -683,14 +685,14 @@ async fn send_file(
             filename: encrypted_name,
             mime: known.unwrap_or_default().to_owned(),
             length: sent,
-            chunks: encrypted_chunks(file, encryptor),
+            chunks: encrypted_chunks(runtime, file, encryptor),
         }
     } else {
         UploadFile {
             filename: name,
             mime: known.unwrap_or_default().to_owned(),
             length,
-            chunks: plain_chunks(file),
+            chunks: plain_chunks(runtime, file),
         }
     };
     let progress_of = shared.clone();
@@ -716,6 +718,7 @@ struct ReadHere {
 /// Reads a photo's size and thumbnail, or a video's with `reader`, on a blocking
 /// thread. Nothing when it cannot be read: the file is sent all the same.
 async fn read_here(
+    runtime: Option<tokio::runtime::Handle>,
     path: PathBuf,
     kind: FileType,
     reader: Option<Arc<dyn VideoReader>>,
@@ -738,7 +741,7 @@ async fn read_here(
         }
         _ => ReadHere::default(),
     };
-    blocking(None, work).await.unwrap_or_default()
+    blocking(runtime.as_ref(), work).await.unwrap_or_default()
 }
 
 /// A photo's size and thumbnail.
@@ -781,42 +784,73 @@ fn thumbnail(_bytes: &[u8]) -> Option<((u32, u32), Vec<u8>)> {
     None
 }
 
+/// `work` on the file at `path`, on a blocking thread of `runtime`.
+async fn on_disk<T: Send + 'static>(
+    runtime: Option<&tokio::runtime::Handle>,
+    path: &Path,
+    work: impl FnOnce(&Path) -> std::io::Result<T> + Send + 'static,
+) -> Result<T> {
+    let path = path.to_owned();
+    (blocking(runtime, move || work(&path)).await)
+        .map_err(|error| io_error(std::io::Error::other(error)))?
+        .map_err(io_error)
+}
+
+/// The next [`CHUNK`] of `file`, read on a blocking thread of `runtime`: empty at its
+/// end.
+async fn next_chunk(
+    runtime: Option<&tokio::runtime::Handle>,
+    mut file: std::fs::File,
+) -> Result<(std::fs::File, Vec<u8>)> {
+    use std::io::Read as _;
+    let read = blocking(runtime, move || {
+        let mut buffer = vec![0u8; CHUNK];
+        let read = file.read(&mut buffer)?;
+        buffer.truncate(read);
+        Ok::<_, std::io::Error>((file, buffer))
+    });
+    (read.await)
+        .map_err(|error| io_error(std::io::Error::other(error)))?
+        .map_err(io_error)
+}
+
 /// A file's bytes, read as they are sent.
-fn plain_chunks(file: tokio::fs::File) -> BoxStream<Result<Vec<u8>>> {
-    Box::pin(futures_util::stream::unfold(
-        Some(file),
-        |file| async move {
-            let mut file = file?;
-            let mut buffer = vec![0u8; CHUNK];
-            match file.read(&mut buffer).await {
-                Ok(0) => None,
-                Ok(read) => {
-                    buffer.truncate(read);
-                    Some((Ok(buffer), Some(file)))
-                }
-                Err(error) => Some((Err(io_error(error)), None)),
+fn plain_chunks(
+    runtime: Option<tokio::runtime::Handle>,
+    file: std::fs::File,
+) -> BoxStream<Result<Vec<u8>>> {
+    Box::pin(futures_util::stream::unfold(Some(file), move |file| {
+        let runtime = runtime.clone();
+        async move {
+            match next_chunk(runtime.as_ref(), file?).await {
+                Ok((_, buffer)) if buffer.is_empty() => None,
+                Ok((file, buffer)) => Some((Ok(buffer), Some(file))),
+                Err(error) => Some((Err(error), None)),
             }
-        },
-    ))
+        }
+    }))
 }
 
 /// A file's bytes encrypted as they are read: the header and thumbnail, then the data.
 fn encrypted_chunks(
-    file: tokio::fs::File,
+    runtime: Option<tokio::runtime::Handle>,
+    file: std::fs::File,
     encryptor: redseat_crypto::FileEncryptor,
 ) -> BoxStream<Result<Vec<u8>>> {
     let state = Some((file, encryptor));
-    Box::pin(futures_util::stream::unfold(state, |state| async move {
-        let (mut file, mut encryptor) = state?;
-        let mut buffer = vec![0u8; CHUNK];
-        match file.read(&mut buffer).await {
-            Ok(0) => Some((Ok(encryptor.finalize()), None)),
-            Ok(read) => {
-                let mut out = Vec::with_capacity(read + 512);
-                encryptor.update_into(&buffer[..read], &mut out);
-                Some((Ok(out), Some((file, encryptor))))
+    Box::pin(futures_util::stream::unfold(state, move |state| {
+        let runtime = runtime.clone();
+        async move {
+            let (file, mut encryptor) = state?;
+            match next_chunk(runtime.as_ref(), file).await {
+                Ok((_, buffer)) if buffer.is_empty() => Some((Ok(encryptor.finalize()), None)),
+                Ok((file, buffer)) => {
+                    let mut out = Vec::with_capacity(buffer.len() + 512);
+                    encryptor.update_into(&buffer, &mut out);
+                    Some((Ok(out), Some((file, encryptor))))
+                }
+                Err(error) => Some((Err(error), None)),
             }
-            Err(error) => Some((Err(io_error(error)), None)),
         }
     }))
 }

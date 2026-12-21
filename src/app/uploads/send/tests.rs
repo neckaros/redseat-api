@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use super::{duration_seconds, kind_of, link_name, mime_of, skipped};
+use super::{CHUNK, duration_seconds, kind_of, link_name, mime_of, on_disk, plain_chunks, skipped};
 use crate::types::media::FileType;
 
 #[test]
@@ -151,6 +151,30 @@ fn a_link_is_named_by_its_last_part() {
     );
     assert_eq!(link_name("https://site.example/post/123/"), "123");
     assert_eq!(link_name("https://site.example"), "site.example");
+}
+
+#[test]
+fn a_file_is_read_outside_a_tokio_runtime() {
+    use futures_util::{FutureExt as _, StreamExt as _};
+    let dir = std::env::temp_dir().join(super::new_id());
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.bin");
+    let bytes: Vec<u8> = (0..CHUNK + 10).map(|at| at as u8).collect();
+    std::fs::write(&path, &bytes).unwrap();
+    // No runtime: each read is done on the polling thread, so it ends at once.
+    let file = on_disk(None, &path, |path| std::fs::File::open(path))
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    let chunks: Vec<Vec<u8>> = (plain_chunks(None, file).collect::<Vec<_>>())
+        .now_or_never()
+        .unwrap()
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks.concat(), bytes);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(feature = "sqlite")]
