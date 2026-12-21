@@ -66,6 +66,84 @@ fn a_huge_photo_keeps_its_own_size() {
 }
 
 #[test]
+fn a_grid_filter_gives_its_tags_and_people() {
+    use crate::app::filter::{MediaFilter, NamedRelation, Relation};
+
+    let named = |relation| NamedRelation {
+        relation,
+        name: String::new(),
+    };
+    let filter = MediaFilter {
+        relations: vec![
+            named(Relation::Tag("t1".into())),
+            named(Relation::Person("alice".into())),
+            named(Relation::Serie("album".into())),
+        ],
+        ..Default::default()
+    };
+    let target = super::UploadTarget::with_filter("photos", &filter);
+    assert_eq!(target.library, "photos");
+    assert_eq!(target.tags, ["t1"]);
+    assert_eq!(target.people, ["alice"]);
+    assert_eq!(target.episode, None);
+}
+
+#[test]
+fn files_and_links_follow_the_role_and_the_library() {
+    use crate::app::uploads::{AddAccess, add_access};
+    use crate::types::library::{LibraryRole, ServerLibraryForRead};
+
+    let library =
+        |roles: Option<Vec<LibraryRole>>, source: &str, crypt: bool| ServerLibraryForRead {
+            roles,
+            source: Some(source.into()),
+            crypt: Some(crypt),
+            ..Default::default()
+        };
+    let all = AddAccess {
+        files: true,
+        links: true,
+    };
+    assert_eq!(add_access(&library(None, "PathProvider", false)), all);
+    assert_eq!(
+        add_access(&library(
+            Some(vec![LibraryRole::Write]),
+            "PathProvider",
+            false
+        )),
+        all
+    );
+    let none = AddAccess {
+        files: false,
+        links: false,
+    };
+    assert_eq!(
+        add_access(&library(
+            Some(vec![LibraryRole::Read]),
+            "PathProvider",
+            false
+        )),
+        none
+    );
+    let virtual_library = library(None, "virtual", false);
+    assert_eq!(
+        add_access(&virtual_library),
+        AddAccess {
+            files: false,
+            links: true
+        }
+    );
+    let encrypted = library(Some(vec![LibraryRole::Admin]), "PathProvider", true);
+    assert_eq!(
+        add_access(&encrypted),
+        AddAccess {
+            files: true,
+            links: false
+        }
+    );
+}
+
+#[test]
 fn a_link_is_named_by_its_last_part() {
     assert_eq!(
         link_name("https://files.example/a/clip.mp4?x=1"),

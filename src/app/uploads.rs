@@ -21,12 +21,38 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::app::{ServerCopy, text};
 use crate::mirror::MirrorEvent;
 use crate::mirror::runtime::{Task, spawn};
+use crate::types::library::{LibraryRole, ServerLibraryForRead};
 use crate::types::media::UploadProgressMessage;
 use crate::types::progress::RsProgressType;
 
 /// How many ended uploads stay listed: past them, the oldest are forgotten (a device
 /// sending a thousand photos lists the last ones only).
 pub const ENDED_KEPT: usize = 50;
+
+/// What the user may add to a library from this device: whether to offer a drop, an
+/// add button, a link field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct AddAccess {
+    /// Files sent ([`Uploads::send_files`]): with the write role, not in a virtual
+    /// library (it holds links only).
+    pub files: bool,
+    /// Links the server downloads ([`Uploads::add_link`]): with the write role, not in
+    /// an encrypted library (its server cannot write it).
+    pub links: bool,
+}
+
+/// What the user may add to `library`. A library without roles is the server admin's
+/// view, who may do everything.
+pub fn add_access(library: &ServerLibraryForRead) -> AddAccess {
+    let write = (library.roles.as_ref()).is_none_or(|roles| {
+        (roles.iter()).any(|r| matches!(r, LibraryRole::Admin | LibraryRole::Write))
+    });
+    AddAccess {
+        files: write && !library.is_virtual(),
+        links: write && !library.is_crypted(),
+    }
+}
 
 /// Where an upload stands.
 #[derive(Debug, Clone, PartialEq, Eq)]

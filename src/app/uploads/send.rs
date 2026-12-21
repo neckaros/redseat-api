@@ -27,6 +27,7 @@ use tokio::io::AsyncReadExt as _;
 use tokio::sync::Semaphore;
 
 use super::{Shared, Upload, UploadStatus, Uploads, forget_ended, lock};
+use crate::app::filter::{MediaFilter, Relation};
 use crate::app::hash::file_hash;
 use crate::error::{Error, Result};
 use crate::library::{LibraryApi, UploadFile};
@@ -87,6 +88,20 @@ impl UploadTarget {
             library: library.into(),
             ..Default::default()
         }
+    }
+
+    /// Adds to `library`, with the tags and people `filter` requires: what a grid shows
+    /// (its series are not kept: an album's media is not an episode's).
+    pub fn with_filter(library: impl Into<String>, filter: &MediaFilter) -> Self {
+        let mut target = UploadTarget::library(library);
+        for named in &filter.relations {
+            match &named.relation {
+                Relation::Tag(id) => target.tags.push(id.clone()),
+                Relation::Person(id) => target.people.push(id.clone()),
+                Relation::Serie(_) => {}
+            }
+        }
+        target
     }
 
     /// The infos every file sent gets.
