@@ -592,3 +592,34 @@ async fn an_encrypted_library_locked_sends_nothing() {
         UploadStatus::Failed(_)
     ));
 }
+
+#[tokio::test]
+async fn an_answer_names_the_media_an_earlier_event_did_not() {
+    let setup = Setup::new(false, |_| None).await;
+    let path = setup.file("a.jpg", b"jpeg");
+    // The server holds the send's answer: its events come first.
+    let held = setup.fake.gate.lock().await;
+    *setup.fake.gated.lock().unwrap() = Some("photos".into());
+    setup
+        .uploads
+        .send_files(UploadTarget::library("photos"), vec![path]);
+    until("asked", async || {
+        !setup.fake.waited.lock().unwrap().is_empty()
+    })
+    .await;
+    let id = setup.uploads.list()[0].id.clone();
+    // An older server's event: added, no media named.
+    setup.fake.send_event(
+        "upload_progress",
+        "uploadProgress",
+        json!({"library": "photos", "progress": {"id": id, "type": "finished"}}),
+    );
+    until("added", async || {
+        setup.uploads.list()[0].status == UploadStatus::Added
+    })
+    .await;
+    assert_eq!(setup.uploads.list()[0].media, None);
+    drop(held);
+    until("named", async || setup.uploads.list()[0].media.is_some()).await;
+    assert_eq!(setup.uploads.list()[0].media.as_deref(), Some("added"));
+}

@@ -488,12 +488,17 @@ async fn send_one(shared: Weak<Shared>, id: String, target: UploadTarget, path: 
     let mut list = lock(&shared.list);
     if let Some(upload) = list.iter_mut().find(|u| u.id == id) {
         match result {
-            // The server's events may have ended it already: a duplicate it found.
+            // The server's events may have ended it already: a duplicate it found, or
+            // added (an older server's event names no media: the answer does).
             Ok(Sent::Added(media)) if !upload.status.ended() => {
                 upload.status = UploadStatus::Added;
                 upload.media = Some(media);
             }
-            Ok(Sent::Added(_)) => {}
+            Ok(Sent::Added(media)) => {
+                if upload.status == UploadStatus::Added && upload.media.is_none() {
+                    upload.media = Some(media);
+                }
+            }
             Ok(Sent::Duplicate(media)) => {
                 upload.status = UploadStatus::Duplicate(media.clone());
                 upload.media = Some(media);
