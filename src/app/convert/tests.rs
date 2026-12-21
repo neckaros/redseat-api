@@ -2,13 +2,14 @@
 //! the one-click qualities, presets, and the conversions against the fake server.
 
 use rs_plugin_common_interfaces::video::{
-    RsVideoCodec, RsVideoFormat, VideoAlignment, VideoConvertRequest, VideoOverlayPosition,
+    RsVideoCodec, RsVideoFormat, VideoAlignment, VideoConvertRequest, VideoDenoise,
+    VideoOverlayPosition,
 };
 
 use super::{
     ConvertForm, ConvertPreset, DEFAULT_VMAF, Quality, QualityMode, TextForm, crf_request,
-    format_time, format_vmaf, new_id, parse_color, parse_ratio, parse_time, parse_vmaf,
-    vmaf_request,
+    denoise_label, format_time, format_vmaf, gain_text, new_id, parse_color, parse_min_gain,
+    parse_ratio, parse_time, parse_vmaf, vmaf_request,
 };
 use crate::types::media::Media;
 
@@ -585,6 +586,53 @@ fn presets_keep_the_quality_mode() {
     assert_eq!(form.vmaf, "93");
 }
 
+#[test]
+fn a_least_saving_and_denoising_go_in_the_request() {
+    assert_eq!(parse_min_gain(""), Some(None));
+    assert_eq!(parse_min_gain(" 15 "), Some(Some(15.0)));
+    assert_eq!(parse_min_gain("12.5%"), Some(Some(12.5)));
+    assert_eq!(parse_min_gain("101"), None);
+    assert_eq!(parse_min_gain("-1"), None);
+    assert_eq!(parse_min_gain("much"), None);
+    assert_eq!(denoise_label(None), "Off");
+    assert_eq!(denoise_label(Some(VideoDenoise::Medium)), "Medium");
+    assert_eq!(gain_text(63.4), "63% smaller");
+    assert_eq!(gain_text(-2.6), "3% larger");
+    assert_eq!(gain_text(0.2), "same size");
+
+    let mut form = ConvertForm::default();
+    assert_eq!(form.request(None).min_gain, None);
+    form.min_gain = "15".into();
+    // Denoising re-encodes: HEVC when it copied the source's.
+    form.set_denoise(Some(VideoDenoise::Light));
+    assert_eq!(form.codec, Some(RsVideoCodec::H265));
+    // It goes with an automatic quality.
+    form.set_quality_mode(QualityMode::Automatic);
+    assert!(form.automatic_available());
+    assert!(form.errors(Some(30.0)).is_empty());
+    let request = form.request(Some(30.0));
+    assert_eq!(request.min_gain, Some(15.0));
+    assert_eq!(request.denoise, Some(VideoDenoise::Light));
+
+    // Back from a preset.
+    let preset = form.preset("Small", Some(30.0));
+    let again = ConvertForm::from_preset(&preset, Some(30.0));
+    assert_eq!(again.min_gain, "15");
+    assert_eq!(again.denoise, Some(VideoDenoise::Light));
+
+    form.min_gain = "200".into();
+    form.codec = None;
+    assert_eq!(
+        form.errors(Some(30.0)),
+        [
+            "Automatic quality needs a codec: H.264, HEVC or AV1.",
+            "Least saving must be a number from 0 to 100.",
+            "Denoising needs a codec: H.264, HEVC or AV1.",
+        ]
+    );
+    assert_eq!(form.request(Some(30.0)).denoise, None);
+}
+
 #[cfg(feature = "sqlite")]
 mod conversions {
     use std::sync::Arc;
@@ -792,5 +840,35 @@ mod conversions {
         until("why", async || conversions.list()[0].error.is_some()).await;
         let job = &conversions.list()[0];
         assert_eq!(job.status_text(), "Failed: This converter cannot trim");
+    }
+
+    #[test]
+    fn the_end_tells_what_it_saved() {
+        let mut conversion = super::super::Conversion {
+            id: "c".into(),
+            library: "lib".into(),
+            media: None,
+            filename: "x.mp4".into(),
+            status: ConversionStatus::Done,
+            progress: 1.0,
+            remaining: None,
+            converted: Some("new".into()),
+            error: None,
+            gain: Some(63.4),
+            request: None,
+            plugin: false,
+        };
+        assert_eq!(conversion.status_text(), "Done · 63% smaller");
+        assert!(!conversion.kept_source());
+        // Saving less than the request's least saving: only the source kept.
+        conversion.status = ConversionStatus::Canceled;
+        conversion.converted = None;
+        conversion.gain = Some(6.2);
+        assert!(conversion.kept_source());
+        assert_eq!(conversion.status_text(), "Original kept · only 6% smaller");
+        conversion.gain = None;
+        assert_eq!(conversion.status_text(), "Canceled");
+        conversion.status = ConversionStatus::Done;
+        assert_eq!(conversion.status_text(), "Done");
     }
 }
