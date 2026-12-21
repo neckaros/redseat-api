@@ -1,22 +1,9 @@
-//! This device's adds, against the mirror's fake server.
+//! This device's adds: the rules, then against the mirror's fake server (`live`).
 
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::Path;
 
-use serde_json::{Value, json};
-
-use super::{
-    UploadTarget, VideoInfo, VideoReader, duration_seconds, kind_of, link_name, mime_of, skipped,
-};
-use crate::Error;
-use crate::app::ServerCopy;
-use crate::app::uploads::{UploadStatus, Uploads};
-use crate::mirror::MirrorOptions;
-use crate::mirror::tests::{
-    FakeLibrary, FakeServer, TempDir, library_info, media, server_api, until,
-};
-use crate::transport::{Body, Method, Request, Response};
-use crate::types::media::{FileEpisode, FileType};
+use super::{duration_seconds, kind_of, link_name, mime_of, skipped};
+use crate::types::media::FileType;
 
 #[test]
 fn durations_are_whole_seconds() {
@@ -72,554 +59,693 @@ fn a_link_is_named_by_its_last_part() {
     assert_eq!(link_name("https://site.example"), "site.example");
 }
 
-/// The answers of the fake server's routes a test needs, and the files it got.
-type Routes = Arc<dyn Fn(&Request) -> Option<Value> + Send + Sync>;
+#[cfg(feature = "sqlite")]
+mod live {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
 
-struct Setup {
-    _dir: TempDir,
-    fake: Arc<FakeServer>,
-    copy: ServerCopy,
-    uploads: Uploads,
-    files: TempDir,
-}
+    use serde_json::{Value, json};
 
-impl Setup {
-    /// A copy of an empty library `photos` (encrypted when `crypt`), its server
-    /// answering `routes`, then a media for each file sent.
-    async fn new(
-        crypt: bool,
-        routes: impl Fn(&Request) -> Option<Value> + Send + Sync + 'static,
-    ) -> Setup {
-        let dir = TempDir::new();
-        let library = FakeLibrary::empty(library_info("photos", crypt));
-        let fake = FakeServer::new(vec![library]);
-        let routes: Routes = Arc::new(routes);
-        *fake.plugins.lock().unwrap() = Some(Arc::new(move |request: &Request| {
-            let answer = routes(request).or_else(|| match request.path.as_str() {
-                "/libraries/photos/medias" if request.method == Method::Post => {
-                    Some(media("added", 1, json!({})))
-                }
-                "/libraries/photos/medias/exist" => Some(json!({"exist": false})),
-                _ => None,
-            })?;
-            Some(Ok(Response {
-                status: 200,
-                headers: vec![],
-                body: answer.to_string().into_bytes(),
-            }))
-        }));
-        let copy = ServerCopy::open(MirrorOptions::new(dir.0.join("mirror.db")), |_: &_| {})
-            .await
-            .unwrap();
-        let api_fake = Arc::clone(&fake);
-        copy.connect(async move { Ok::<_, Error>(server_api(api_fake)) });
-        until("connected", async || {
-            copy.mirror().library_api("photos").is_some()
-        })
-        .await;
-        until("events", async || fake.has_event_stream()).await;
-        let uploads = Uploads::open(copy.clone(), || {});
-        Setup {
-            _dir: dir,
-            fake,
-            copy,
-            uploads,
-            files: TempDir::new(),
+    use super::super::{UploadTarget, VideoInfo, VideoReader};
+    use crate::Error;
+    use crate::app::ServerCopy;
+    use crate::app::uploads::{UploadStatus, Uploads};
+    use crate::mirror::MirrorOptions;
+    use crate::mirror::tests::{
+        FakeLibrary, FakeServer, TempDir, library_info, media, server_api, until,
+    };
+    use crate::transport::{Body, Method, Request, Response};
+    use crate::types::media::FileEpisode;
+
+    /// The answers of the fake server's routes a test needs, and the files it got.
+    type Routes = Arc<dyn Fn(&Request) -> Option<Value> + Send + Sync>;
+
+    struct Setup {
+        _dir: TempDir,
+        fake: Arc<FakeServer>,
+        copy: ServerCopy,
+        uploads: Uploads,
+        files: TempDir,
+    }
+
+    impl Setup {
+        /// A copy of an empty library `photos` (encrypted when `crypt`), its server
+        /// answering `routes`, then a media for each file sent.
+        async fn new(
+            crypt: bool,
+            routes: impl Fn(&Request) -> Option<Value> + Send + Sync + 'static,
+        ) -> Setup {
+            let dir = TempDir::new();
+            let library = FakeLibrary::empty(library_info("photos", crypt));
+            let fake = FakeServer::new(vec![library]);
+            let routes: Routes = Arc::new(routes);
+            *fake.plugins.lock().unwrap() = Some(Arc::new(move |request: &Request| {
+                let answer = routes(request).or_else(|| match request.path.as_str() {
+                    "/libraries/photos/medias" if request.method == Method::Post => {
+                        Some(media("added", 1, json!({})))
+                    }
+                    "/libraries/photos/medias/exist" => Some(json!({"exist": false})),
+                    _ => None,
+                })?;
+                Some(Ok(Response {
+                    status: 200,
+                    headers: vec![],
+                    body: answer.to_string().into_bytes(),
+                }))
+            }));
+            let copy = ServerCopy::open(MirrorOptions::new(dir.0.join("mirror.db")), |_: &_| {})
+                .await
+                .unwrap();
+            let api_fake = Arc::clone(&fake);
+            copy.connect(async move { Ok::<_, Error>(server_api(api_fake)) });
+            until("connected", async || {
+                copy.mirror().library_api("photos").is_some()
+            })
+            .await;
+            until("events", async || fake.has_event_stream()).await;
+            let uploads = Uploads::open(copy.clone(), || {});
+            Setup {
+                _dir: dir,
+                fake,
+                copy,
+                uploads,
+                files: TempDir::new(),
+            }
+        }
+
+        /// A file of the test's folder.
+        fn file(&self, name: &str, data: &[u8]) -> PathBuf {
+            let path = self.files.0.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, data).unwrap();
+            path
+        }
+
+        fn sent(&self) -> Vec<Request> {
+            (self.fake.requests().into_iter())
+                .filter(|r| r.method == Method::Post && r.path == "/libraries/photos/medias")
+                .collect()
+        }
+
+        async fn ended(&self, count: usize) {
+            until("ended", async || {
+                let list = self.uploads.list();
+                list.len() == count && list.iter().all(|u| u.status.ended())
+            })
+            .await;
         }
     }
 
-    /// A file of the test's folder.
-    fn file(&self, name: &str, data: &[u8]) -> PathBuf {
-        let path = self.files.0.join(name);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, data).unwrap();
-        path
+    /// The parts of a multipart body, read with the parser the server uses: name, headers
+    /// and bytes.
+    async fn parts(body: &Body) -> Vec<(String, Vec<(String, String)>, Vec<u8>)> {
+        let Body::Bytes { content_type, data } = body else {
+            panic!("not a bytes body");
+        };
+        let boundary = multer::parse_boundary(content_type).unwrap();
+        let stream = futures_util::stream::iter([Ok::<_, std::convert::Infallible>(data.clone())]);
+        let mut multipart = multer::Multipart::new(stream, boundary);
+        let mut parts = Vec::new();
+        while let Some(field) = multipart.next_field().await.unwrap() {
+            let name = field.name().unwrap_or_default().to_owned();
+            let mut headers: Vec<(String, String)> = (field.headers().iter())
+                .map(|(name, value)| {
+                    (
+                        name.to_string(),
+                        String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                    )
+                })
+                .collect();
+            if let Some(filename) = field.file_name() {
+                headers.push(("filename".into(), filename.to_owned()));
+            }
+            parts.push((name, headers, field.bytes().await.unwrap().to_vec()));
+        }
+        parts
     }
 
-    fn sent(&self) -> Vec<Request> {
-        (self.fake.requests().into_iter())
-            .filter(|r| r.method == Method::Post && r.path == "/libraries/photos/medias")
-            .collect()
+    fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        (headers.iter())
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
 
-    async fn ended(&self, count: usize) {
-        until("ended", async || {
-            let list = self.uploads.list();
-            list.len() == count && list.iter().all(|u| u.status.ended())
+    /// The SHA-256 of `data`, hex.
+    fn sha256(data: &[u8]) -> String {
+        use sha2::Digest as _;
+        format!("{:x}", sha2::Sha256::digest(data))
+    }
+
+    #[tokio::test]
+    async fn sends_a_file_with_its_infos_first_and_what_it_goes_with() {
+        let setup = Setup::new(false, |_| None).await;
+        // Bytes that hold line breaks and dashes, as a file does.
+        let data = b"\r\n--x--\r\nmovie bytes".repeat(1000);
+        let path = setup.file("Film été.mkv", &data);
+        let target = UploadTarget {
+            movie: Some("film".into()),
+            tags: vec!["t1".into()],
+            ..UploadTarget::library("photos")
+        };
+        setup.uploads.send_files(target, vec![path]);
+        setup.ended(1).await;
+
+        // Asked first whether the library has it.
+        let exist = (setup.fake.requests().into_iter())
+            .find(|r| r.path == "/libraries/photos/medias/exist")
+            .expect("asked");
+        assert_eq!(exist.query, [("hash".to_owned(), sha256(&data))]);
+
+        let sent = setup.sent();
+        assert_eq!(sent.len(), 1);
+        let parts = parts(sent[0].body.as_ref().unwrap()).await;
+        assert_eq!(parts.len(), 2);
+        let (name, _, info) = &parts[0];
+        assert_eq!(name, "info", "the server reads infos only before the file");
+        let info: Value = serde_json::from_slice(info).unwrap();
+        assert_eq!(info["name"], "Film été.mkv");
+        assert_eq!(info["mimetype"], "video/x-matroska");
+        assert_eq!(info["md5"], sha256(&data));
+        assert_eq!(info["size"], data.len());
+        assert_eq!(info["movie"], "film");
+        assert_eq!(info["addTags"], json!([{"id": "t1"}]));
+        assert!(info["created"].as_i64().unwrap() > 0);
+        assert_eq!(
+            info["kind"],
+            Value::Null,
+            "the server reads the kind of a plain file"
+        );
+
+        let (name, headers, bytes) = &parts[1];
+        assert_eq!(name, "file");
+        assert_eq!(bytes, &data);
+        assert_eq!(header(headers, "filename"), Some("Film été.mkv"));
+        assert_eq!(header(headers, "content-type"), Some("video/x-matroska"));
+        // The server's progress reads the file's size from its part.
+        assert_eq!(
+            header(headers, "content-length"),
+            Some(data.len().to_string().as_str())
+        );
+
+        let upload = &setup.uploads.list()[0];
+        assert_eq!(upload.status, UploadStatus::Added);
+        assert_eq!(upload.media.as_deref(), Some("added"));
+        assert_eq!(
+            upload.id, info["uploadId"],
+            "followed in the server's events"
+        );
+        assert!(upload.sent_here);
+        assert_eq!(upload.filename, "Film été.mkv");
+        assert_eq!(upload.total, Some(data.len() as u64));
+    }
+
+    #[tokio::test]
+    async fn a_file_the_library_has_is_not_sent() {
+        let setup = Setup::new(false, |request| {
+            (request.path == "/libraries/photos/medias/exist")
+                .then(|| json!({"exist": true, "media": media("there", 1, json!({}))}))
         })
         .await;
-    }
-}
-
-/// The parts of a multipart body, read with the parser the server uses: name, headers
-/// and bytes.
-async fn parts(body: &Body) -> Vec<(String, Vec<(String, String)>, Vec<u8>)> {
-    let Body::Bytes { content_type, data } = body else {
-        panic!("not a bytes body");
-    };
-    let boundary = multer::parse_boundary(content_type).unwrap();
-    let stream = futures_util::stream::iter([Ok::<_, std::convert::Infallible>(data.clone())]);
-    let mut multipart = multer::Multipart::new(stream, boundary);
-    let mut parts = Vec::new();
-    while let Some(field) = multipart.next_field().await.unwrap() {
-        let name = field.name().unwrap_or_default().to_owned();
-        let mut headers: Vec<(String, String)> = (field.headers().iter())
-            .map(|(name, value)| {
-                (
-                    name.to_string(),
-                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
-                )
-            })
-            .collect();
-        if let Some(filename) = field.file_name() {
-            headers.push(("filename".into(), filename.to_owned()));
-        }
-        parts.push((name, headers, field.bytes().await.unwrap().to_vec()));
-    }
-    parts
-}
-
-fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    (headers.iter())
-        .find(|(n, _)| n.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.as_str())
-}
-
-/// The SHA-256 of `data`, hex.
-fn sha256(data: &[u8]) -> String {
-    use sha2::Digest as _;
-    format!("{:x}", sha2::Sha256::digest(data))
-}
-
-#[tokio::test]
-async fn sends_a_file_with_its_infos_first_and_what_it_goes_with() {
-    let setup = Setup::new(false, |_| None).await;
-    // Bytes that hold line breaks and dashes, as a file does.
-    let data = b"\r\n--x--\r\nmovie bytes".repeat(1000);
-    let path = setup.file("Film été.mkv", &data);
-    let target = UploadTarget {
-        movie: Some("film".into()),
-        tags: vec!["t1".into()],
-        ..UploadTarget::library("photos")
-    };
-    setup.uploads.send_files(target, vec![path]);
-    setup.ended(1).await;
-
-    // Asked first whether the library has it.
-    let exist = (setup.fake.requests().into_iter())
-        .find(|r| r.path == "/libraries/photos/medias/exist")
-        .expect("asked");
-    assert_eq!(exist.query, [("hash".to_owned(), sha256(&data))]);
-
-    let sent = setup.sent();
-    assert_eq!(sent.len(), 1);
-    let parts = parts(sent[0].body.as_ref().unwrap()).await;
-    assert_eq!(parts.len(), 2);
-    let (name, _, info) = &parts[0];
-    assert_eq!(name, "info", "the server reads infos only before the file");
-    let info: Value = serde_json::from_slice(info).unwrap();
-    assert_eq!(info["name"], "Film été.mkv");
-    assert_eq!(info["mimetype"], "video/x-matroska");
-    assert_eq!(info["md5"], sha256(&data));
-    assert_eq!(info["size"], data.len());
-    assert_eq!(info["movie"], "film");
-    assert_eq!(info["addTags"], json!([{"id": "t1"}]));
-    assert!(info["created"].as_i64().unwrap() > 0);
-    assert_eq!(
-        info["kind"],
-        Value::Null,
-        "the server reads the kind of a plain file"
-    );
-
-    let (name, headers, bytes) = &parts[1];
-    assert_eq!(name, "file");
-    assert_eq!(bytes, &data);
-    assert_eq!(header(headers, "filename"), Some("Film été.mkv"));
-    assert_eq!(header(headers, "content-type"), Some("video/x-matroska"));
-    // The server's progress reads the file's size from its part.
-    assert_eq!(
-        header(headers, "content-length"),
-        Some(data.len().to_string().as_str())
-    );
-
-    let upload = &setup.uploads.list()[0];
-    assert_eq!(upload.status, UploadStatus::Added);
-    assert_eq!(upload.media.as_deref(), Some("added"));
-    assert_eq!(
-        upload.id, info["uploadId"],
-        "followed in the server's events"
-    );
-    assert!(upload.sent_here);
-    assert_eq!(upload.filename, "Film été.mkv");
-    assert_eq!(upload.total, Some(data.len() as u64));
-}
-
-#[tokio::test]
-async fn a_file_the_library_has_is_not_sent() {
-    let setup = Setup::new(false, |request| {
-        (request.path == "/libraries/photos/medias/exist")
-            .then(|| json!({"exist": true, "media": media("there", 1, json!({}))}))
-    })
-    .await;
-    let path = setup.file("a.jpg", b"jpeg");
-    setup
-        .uploads
-        .send_files(UploadTarget::library("photos"), vec![path]);
-    setup.ended(1).await;
-    assert!(setup.sent().is_empty());
-    let upload = &setup.uploads.list()[0];
-    assert_eq!(upload.status, UploadStatus::Duplicate("there".into()));
-    assert_eq!(upload.status_text, "Already in the library");
-}
-
-#[tokio::test]
-async fn a_folder_sends_its_files_but_what_cameras_leave_beside_them() {
-    let setup = Setup::new(false, |_| None).await;
-    setup.file("trip/b.jpg", b"b");
-    setup.file("trip/a.jpg", b"a");
-    setup.file("trip/a.jpg.json", b"{}");
-    setup.file("trip/.DS_Store", b"x");
-    setup.file("trip/day 2/c.mov", b"c");
-    let episode = FileEpisode {
-        id: "show".into(),
-        season: Some(1),
-        episode: Some(2),
-        episode_to: None,
-    };
-    let target = UploadTarget {
-        episode: Some(episode),
-        ..UploadTarget::library("photos")
-    };
-    setup
-        .uploads
-        .send_files(target, vec![setup.files.0.join("trip")]);
-    setup.ended(3).await;
-    let names: Vec<String> = (setup.uploads.list().iter())
-        .map(|u| u.filename.clone())
-        .collect();
-    assert_eq!(names, ["a.jpg", "b.jpg", "c.mov"]);
-    let sent = setup.sent();
-    assert_eq!(sent.len(), 3);
-    let info: Value =
-        serde_json::from_slice(&parts(sent[0].body.as_ref().unwrap()).await[0].2).unwrap();
-    assert_eq!(
-        info["addSeries"],
-        json!([{"id": "show", "season": 1, "episode": 2}])
-    );
-}
-
-#[tokio::test]
-async fn a_link_is_downloaded_by_the_server_and_its_file_chosen_here() {
-    let setup = Setup::new(false, |request| {
-        (request.path == "/libraries/photos/medias/download")
-            .then(|| json!({"downloading": true, "medias": ["m-new"]}))
-    })
-    .await;
-    let target = UploadTarget {
-        people: vec!["alice".into()],
-        ..UploadTarget::library("photos")
-    };
-    setup
-        .uploads
-        .add_link(target, " https://site.example/post/9 ");
-    until("asked", async || setup.uploads.list()[0].media.is_some()).await;
-    let downloads = |setup: &Setup| -> Vec<Value> {
-        (setup.fake.requests().into_iter())
-            .filter(|r| r.path == "/libraries/photos/medias/download")
-            .map(|r| {
-                assert_eq!(r.query, [("spawn".to_owned(), "true".to_owned())]);
-                match r.body {
-                    Some(Body::Json(body)) => body,
-                    _ => panic!("a JSON body"),
-                }
-            })
-            .collect()
-    };
-    let sent = downloads(&setup);
-    assert_eq!(sent.len(), 1);
-    let request = &sent[0]["requests"][0];
-    assert_eq!(request["url"], "https://site.example/post/9");
-    assert_eq!(request["people"], json!(["alice"]));
-    let id = request["uploadId"].as_str().unwrap().to_owned();
-    let upload = setup.uploads.list()[0].clone();
-    assert_eq!(upload.id, id);
-    assert_eq!(upload.filename, "9");
-    assert_eq!(upload.status, UploadStatus::Downloading);
-    assert_eq!(upload.media.as_deref(), Some("m-new"));
-
-    // The post holds two files: the server asks which.
-    setup.fake.send_event(
-        "upload_progress",
-        "uploadProgress",
-        json!({"library": "photos", "progress": {"id": id, "type": {"needFileSelection": {
-            "url": "https://cdn.example/post/9", "files": [
-                {"name": "one.mp4", "size": 10}, {"name": "two.mp4", "size": 20}
-            ]
-        }}}}),
-    );
-    until("asked", async || {
-        setup.uploads.list()[0].status == UploadStatus::ChooseFile
-    })
-    .await;
-    assert_eq!(setup.uploads.list()[0].files, ["one.mp4", "two.mp4"]);
-
-    // One chosen: the server's request again, as the same add.
-    setup.uploads.choose_file(&id, Some("two.mp4"));
-    until("chosen", async || downloads(&setup).len() == 2).await;
-    let request = &downloads(&setup)[1]["requests"][0];
-    assert_eq!(request["url"], "https://cdn.example/post/9");
-    assert_eq!(request["selectedFile"], "two.mp4");
-    assert_eq!(request["uploadId"], id.as_str());
-    let upload = setup.uploads.list()[0].clone();
-    assert_eq!(upload.status, UploadStatus::Downloading);
-    assert_eq!(upload.filename, "two.mp4");
-    assert!(upload.files.is_empty());
-}
-
-#[tokio::test]
-async fn all_the_files_of_a_link_are_each_their_own_add() {
-    let setup = Setup::new(false, |request| {
-        (request.path == "/libraries/photos/medias/download")
-            .then(|| json!({"downloading": true, "medias": []}))
-    })
-    .await;
-    setup.uploads.add_link(
-        UploadTarget::library("photos"),
-        "https://site.example/post/9",
-    );
-    until("listed", async || !setup.uploads.list().is_empty()).await;
-    let id = setup.uploads.list()[0].id.clone();
-    until("sent", async || {
+        let path = setup.file("a.jpg", b"jpeg");
         setup
-            .fake
-            .requests()
-            .iter()
-            .any(|r| r.path.ends_with("/medias/download"))
-    })
-    .await;
-    setup.fake.send_event(
-        "upload_progress",
-        "uploadProgress",
-        json!({"library": "photos", "progress": {"id": id, "type": {"needFileSelection": {
-            "url": "https://cdn.example/post/9", "files": [
-                {"name": "one.mp4", "size": 10}, {"name": "two.mp4", "size": 20}
-            ]
-        }}}}),
-    );
-    until("asked", async || {
-        setup.uploads.list()[0].status == UploadStatus::ChooseFile
-    })
-    .await;
-    setup.uploads.choose_file(&id, None);
-    until("both sent", async || {
-        (setup.fake.requests().iter())
-            .filter(|r| r.path.ends_with("/medias/download"))
-            .count()
-            == 3
-    })
-    .await;
-    let list = setup.uploads.list();
-    let names: Vec<&str> = list.iter().map(|u| u.filename.as_str()).collect();
-    assert_eq!(names, ["one.mp4", "two.mp4"]);
-    assert!(list.iter().all(|u| u.id != id && u.sent_here));
-}
+            .uploads
+            .send_files(UploadTarget::library("photos"), vec![path]);
+        setup.ended(1).await;
+        assert!(setup.sent().is_empty());
+        let upload = &setup.uploads.list()[0];
+        assert_eq!(upload.status, UploadStatus::Duplicate("there".into()));
+        assert_eq!(upload.status_text, "Already in the library");
+    }
 
-#[tokio::test]
-async fn a_late_event_does_not_take_back_a_file_sent() {
-    let setup = Setup::new(false, |_| None).await;
-    let path = setup.file("a.jpg", b"jpeg");
-    setup
-        .uploads
-        .send_files(UploadTarget::library("photos"), vec![path]);
-    setup.ended(1).await;
-    let id = setup.uploads.list()[0].id.clone();
-    setup.fake.send_event(
+    #[tokio::test]
+    async fn a_folder_sends_its_files_but_what_cameras_leave_beside_them() {
+        let setup = Setup::new(false, |_| None).await;
+        setup.file("trip/b.jpg", b"b");
+        setup.file("trip/a.jpg", b"a");
+        setup.file("trip/a.jpg.json", b"{}");
+        setup.file("trip/.DS_Store", b"x");
+        setup.file("trip/day 2/c.mov", b"c");
+        let episode = FileEpisode {
+            id: "show".into(),
+            season: Some(1),
+            episode: Some(2),
+            episode_to: None,
+        };
+        let target = UploadTarget {
+            episode: Some(episode),
+            ..UploadTarget::library("photos")
+        };
+        setup
+            .uploads
+            .send_files(target, vec![setup.files.0.join("trip")]);
+        setup.ended(3).await;
+        let names: Vec<String> = (setup.uploads.list().iter())
+            .map(|u| u.filename.clone())
+            .collect();
+        assert_eq!(names, ["a.jpg", "b.jpg", "c.mov"]);
+        let sent = setup.sent();
+        assert_eq!(sent.len(), 3);
+        let info: Value =
+            serde_json::from_slice(&parts(sent[0].body.as_ref().unwrap()).await[0].2).unwrap();
+        assert_eq!(
+            info["addSeries"],
+            json!([{"id": "show", "season": 1, "episode": 2}])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_link_is_downloaded_by_the_server_and_its_file_chosen_here() {
+        let setup = Setup::new(false, |request| {
+            (request.path == "/libraries/photos/medias/download")
+                .then(|| json!({"downloading": true, "medias": ["m-new"]}))
+        })
+        .await;
+        let target = UploadTarget {
+            people: vec!["alice".into()],
+            ..UploadTarget::library("photos")
+        };
+        setup
+            .uploads
+            .add_link(target, " https://site.example/post/9 ");
+        until("asked", async || setup.uploads.list()[0].media.is_some()).await;
+        let downloads = |setup: &Setup| -> Vec<Value> {
+            (setup.fake.requests().into_iter())
+                .filter(|r| r.path == "/libraries/photos/medias/download")
+                .map(|r| {
+                    assert_eq!(r.query, [("spawn".to_owned(), "true".to_owned())]);
+                    match r.body {
+                        Some(Body::Json(body)) => body,
+                        _ => panic!("a JSON body"),
+                    }
+                })
+                .collect()
+        };
+        let sent = downloads(&setup);
+        assert_eq!(sent.len(), 1);
+        let request = &sent[0]["requests"][0];
+        assert_eq!(request["url"], "https://site.example/post/9");
+        assert_eq!(request["people"], json!(["alice"]));
+        let id = request["uploadId"].as_str().unwrap().to_owned();
+        let upload = setup.uploads.list()[0].clone();
+        assert_eq!(upload.id, id);
+        assert_eq!(upload.filename, "9");
+        assert_eq!(upload.status, UploadStatus::Downloading);
+        assert_eq!(upload.media.as_deref(), Some("m-new"));
+
+        // The post holds two files: the server asks which.
+        setup.fake.send_event(
+            "upload_progress",
+            "uploadProgress",
+            json!({"library": "photos", "progress": {"id": id, "type": {"needFileSelection": {
+                "url": "", "files": [
+                    {"name": "one.mp4", "size": 10}, {"name": "two.mp4", "size": 20}
+                ]
+            }}}}),
+        );
+        until("asked", async || {
+            setup.uploads.list()[0].status == UploadStatus::ChooseFile
+        })
+        .await;
+        assert_eq!(setup.uploads.list()[0].files, ["one.mp4", "two.mp4"]);
+
+        // One chosen: the server's request again, as the same add.
+        setup.uploads.choose_file(&id, Some("two.mp4"));
+        until("chosen", async || downloads(&setup).len() == 2).await;
+        let request = &downloads(&setup)[1]["requests"][0];
+        // The link as added, with what it goes with: the event holds neither.
+        assert_eq!(request["url"], "https://site.example/post/9");
+        assert_eq!(request["people"], json!(["alice"]));
+        assert_eq!(request["files"], Value::Null);
+        assert_eq!(request["selectedFile"], "two.mp4");
+        assert_eq!(request["uploadId"], id.as_str());
+        let upload = setup.uploads.list()[0].clone();
+        assert_eq!(upload.status, UploadStatus::Downloading);
+        assert_eq!(upload.filename, "two.mp4");
+        assert!(upload.files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn all_the_files_of_a_link_are_each_their_own_add() {
+        let setup = Setup::new(false, |request| {
+            (request.path == "/libraries/photos/medias/download")
+                .then(|| json!({"downloading": true, "medias": []}))
+        })
+        .await;
+        setup.uploads.add_link(
+            UploadTarget::library("photos"),
+            "https://site.example/post/9",
+        );
+        until("listed", async || !setup.uploads.list().is_empty()).await;
+        let id = setup.uploads.list()[0].id.clone();
+        until("sent", async || {
+            setup
+                .fake
+                .requests()
+                .iter()
+                .any(|r| r.path.ends_with("/medias/download"))
+        })
+        .await;
+        setup.fake.send_event(
+            "upload_progress",
+            "uploadProgress",
+            json!({"library": "photos", "progress": {"id": id, "type": {"needFileSelection": {
+                "url": "", "files": [
+                    {"name": "one.mp4", "size": 10}, {"name": "two.mp4", "size": 20}
+                ]
+            }}}}),
+        );
+        until("asked", async || {
+            setup.uploads.list()[0].status == UploadStatus::ChooseFile
+        })
+        .await;
+        setup.uploads.choose_file(&id, None);
+        until("both sent", async || {
+            (setup.fake.requests().iter())
+                .filter(|r| r.path.ends_with("/medias/download"))
+                .count()
+                == 3
+        })
+        .await;
+        let list = setup.uploads.list();
+        let names: Vec<&str> = list.iter().map(|u| u.filename.as_str()).collect();
+        assert_eq!(names, ["one.mp4", "two.mp4"]);
+        assert!(list.iter().all(|u| u.id != id && u.sent_here));
+    }
+
+    #[tokio::test]
+    async fn a_late_event_does_not_take_back_a_file_sent() {
+        let setup = Setup::new(false, |_| None).await;
+        let path = setup.file("a.jpg", b"jpeg");
+        setup
+            .uploads
+            .send_files(UploadTarget::library("photos"), vec![path]);
+        setup.ended(1).await;
+        let id = setup.uploads.list()[0].id.clone();
+        setup.fake.send_event(
         "upload_progress",
         "uploadProgress",
         json!({"library": "photos", "progress": {"id": id, "type": "transfert", "current": 1, "total": 4}}),
     );
-    // A later event of another upload shows the first was heard.
-    setup.fake.send_event(
-        "upload_progress",
-        "uploadProgress",
-        json!({"library": "photos", "progress": {"id": "other", "type": "download"}}),
-    );
-    until("heard", async || setup.uploads.list().len() == 2).await;
-    assert_eq!(setup.uploads.list()[0].status, UploadStatus::Added);
-}
-
-#[tokio::test]
-async fn a_canceled_file_is_taken_out() {
-    let setup = Setup::new(false, |_| None).await;
-    let path = setup.file("a.jpg", b"jpeg");
-    // The server holds its requests: the file waits for its hash to be checked.
-    let held = setup.fake.gate.lock().await;
-    *setup.fake.gated.lock().unwrap() = Some("photos".into());
-    setup
-        .uploads
-        .send_files(UploadTarget::library("photos"), vec![path]);
-    until("asked", async || {
-        !setup.fake.waited.lock().unwrap().is_empty()
-    })
-    .await;
-    let upload = setup.uploads.list()[0].clone();
-    assert_eq!(upload.status, UploadStatus::Preparing);
-    setup.uploads.cancel(&upload.id);
-    assert!(setup.uploads.list().is_empty());
-    drop(held);
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert!(setup.sent().is_empty());
-    assert!(setup.uploads.list().is_empty());
-}
-
-/// A reader of videos that gives the same video for every file.
-struct FakeReader(VideoInfo, Mutex<Vec<PathBuf>>);
-
-impl VideoReader for FakeReader {
-    fn read(&self, path: &Path) -> Option<VideoInfo> {
-        self.1.lock().unwrap().push(path.to_owned());
-        Some(self.0.clone())
-    }
-}
-
-/// A `width × height` PNG.
-#[cfg(feature = "photos")]
-fn png(width: u32, height: u32) -> Vec<u8> {
-    let image = image::RgbImage::from_pixel(width, height, image::Rgb([200, 30, 30]));
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
-    bytes.into_inner()
-}
-
-#[cfg(feature = "photos")]
-#[tokio::test]
-async fn an_encrypted_library_gets_what_its_server_cannot_read() {
-    use crate::crypto::{decrypt_file_bytes, decrypt_text, derive_key, derive_text_key};
-
-    let setup = Setup::new(true, |_| None).await;
-    setup
-        .copy
-        .mirror()
-        .set_passphrase("photos", "secret")
-        .await
-        .unwrap();
-    let frame = png(1920, 1080);
-    let reader = Arc::new(FakeReader(
-        VideoInfo {
-            duration: Some(6.4),
-            width: Some(1920),
-            height: Some(1080),
-            frame: Some(frame),
-        },
-        Mutex::default(),
-    ));
-    setup.uploads.set_video_reader(reader.clone());
-    let photo = png(1200, 800);
-    let photo_path = setup.file("IMG_1.png", &photo);
-    let video = b"not really a video".repeat(100);
-    let video_path = setup.file("clip.mp4", &video);
-    setup.uploads.send_files(
-        UploadTarget::library("photos"),
-        vec![photo_path, video_path.clone()],
-    );
-    setup.ended(2).await;
-    assert_eq!(*reader.1.lock().unwrap(), [video_path]);
-
-    let key = derive_key("secret");
-    let text_key = derive_text_key("secret");
-    let sent = setup.sent();
-    assert_eq!(sent.len(), 2);
-    let mut infos = Vec::new();
-    for request in &sent {
-        let parts = parts(request.body.as_ref().unwrap()).await;
-        let info: Value = serde_json::from_slice(&parts[0].2).unwrap();
-        let (_, headers, file) = &parts[1];
-        // The names go encrypted, with the text key.
-        let encrypted_name = info["name"].as_str().unwrap();
-        let name = decrypt_text(&text_key, encrypted_name).unwrap();
-        let (data, mime) = match name.as_str() {
-            "IMG_1.png" => (&photo, "image/png"),
-            "clip.mp4" => (&video, "video/mp4"),
-            other => panic!("sent {other}"),
-        };
-        assert_ne!(encrypted_name, name);
-        assert_eq!(header(headers, "filename"), Some(encrypted_name));
-        assert_eq!(info["mimetype"], mime);
-        assert_eq!(header(headers, "content-type"), Some(mime));
-        // The hash of the file as added, to find it again.
-        assert_eq!(info["md5"], sha256(data));
-        assert_eq!(info["size"], file.len());
-        assert!(info["iv"].as_str().is_some());
-
-        let decrypted = decrypt_file_bytes(&key, file).unwrap();
-        assert_eq!(&decrypted.data, data);
-        let thumb = decrypted.thumb.expect("a thumbnail");
-        assert_eq!(
-            info["thumbsize"],
-            crate::crypto::cbc_encrypted_size(thumb.len() as u64)
+        // A later event of another upload shows the first was heard.
+        setup.fake.send_event(
+            "upload_progress",
+            "uploadProgress",
+            json!({"library": "photos", "progress": {"id": "other", "type": "download"}}),
         );
-        let thumb = image::load_from_memory(&thumb).unwrap();
-        assert_eq!(thumb.width().max(thumb.height()), super::THUMB_SIDE);
-        infos.push(info);
+        until("heard", async || setup.uploads.list().len() == 2).await;
+        assert_eq!(setup.uploads.list()[0].status, UploadStatus::Added);
     }
-    infos.sort_by_key(|info| info["kind"].as_str().unwrap().to_owned());
-    assert_eq!(infos[0]["kind"], "photo");
-    assert_eq!(
-        (infos[0]["width"].clone(), infos[0]["height"].clone()),
-        (json!(1200), json!(800))
-    );
-    assert_eq!(infos[0]["duration"], Value::Null);
-    assert_eq!(infos[1]["kind"], "video");
-    assert_eq!(
-        (infos[1]["width"].clone(), infos[1]["height"].clone()),
-        (json!(1920), json!(1080))
-    );
-    // Whole seconds, never milliseconds.
-    assert_eq!(infos[1]["duration"], 6);
-}
 
-#[tokio::test]
-async fn an_encrypted_library_locked_sends_nothing() {
-    let setup = Setup::new(true, |_| None).await;
-    let path = setup.file("a.jpg", b"jpeg");
-    setup
-        .uploads
-        .send_files(UploadTarget::library("photos"), vec![path]);
-    setup.ended(1).await;
-    assert!(setup.sent().is_empty());
-    assert!(matches!(
-        setup.uploads.list()[0].status,
-        UploadStatus::Failed(_)
-    ));
-}
+    #[tokio::test]
+    async fn a_canceled_file_is_taken_out() {
+        let setup = Setup::new(false, |_| None).await;
+        let path = setup.file("a.jpg", b"jpeg");
+        // The server holds its requests: the file waits for its hash to be checked.
+        let held = setup.fake.gate.lock().await;
+        *setup.fake.gated.lock().unwrap() = Some("photos".into());
+        setup
+            .uploads
+            .send_files(UploadTarget::library("photos"), vec![path]);
+        until("asked", async || {
+            !setup.fake.waited.lock().unwrap().is_empty()
+        })
+        .await;
+        let upload = setup.uploads.list()[0].clone();
+        assert_eq!(upload.status, UploadStatus::Preparing);
+        setup.uploads.cancel(&upload.id);
+        assert!(setup.uploads.list().is_empty());
+        drop(held);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(setup.sent().is_empty());
+        assert!(setup.uploads.list().is_empty());
+    }
 
-#[tokio::test]
-async fn an_answer_names_the_media_an_earlier_event_did_not() {
-    let setup = Setup::new(false, |_| None).await;
-    let path = setup.file("a.jpg", b"jpeg");
-    // The server holds the send's answer: its events come first.
-    let held = setup.fake.gate.lock().await;
-    *setup.fake.gated.lock().unwrap() = Some("photos".into());
-    setup
-        .uploads
-        .send_files(UploadTarget::library("photos"), vec![path]);
-    until("asked", async || {
-        !setup.fake.waited.lock().unwrap().is_empty()
-    })
-    .await;
-    let id = setup.uploads.list()[0].id.clone();
-    // An older server's event: added, no media named.
-    setup.fake.send_event(
+    /// A reader of videos that gives the same video for every file.
+    struct FakeReader(VideoInfo, Mutex<Vec<PathBuf>>);
+
+    impl VideoReader for FakeReader {
+        fn read(&self, path: &Path) -> Option<VideoInfo> {
+            self.1.lock().unwrap().push(path.to_owned());
+            Some(self.0.clone())
+        }
+    }
+
+    /// A `width × height` PNG.
+    #[cfg(feature = "photos")]
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let image = image::RgbImage::from_pixel(width, height, image::Rgb([200, 30, 30]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        bytes.into_inner()
+    }
+
+    #[cfg(feature = "photos")]
+    #[tokio::test]
+    async fn an_encrypted_library_gets_what_its_server_cannot_read() {
+        use crate::crypto::{decrypt_file_bytes, decrypt_text, derive_key, derive_text_key};
+
+        let setup = Setup::new(true, |_| None).await;
+        setup
+            .copy
+            .mirror()
+            .set_passphrase("photos", "secret")
+            .await
+            .unwrap();
+        let frame = png(1920, 1080);
+        let reader = Arc::new(FakeReader(
+            VideoInfo {
+                duration: Some(6.4),
+                width: Some(1920),
+                height: Some(1080),
+                frame: Some(frame),
+            },
+            Mutex::default(),
+        ));
+        setup.uploads.set_video_reader(reader.clone());
+        let photo = png(1200, 800);
+        let photo_path = setup.file("IMG_1.png", &photo);
+        let video = b"not really a video".repeat(100);
+        let video_path = setup.file("clip.mp4", &video);
+        setup.uploads.send_files(
+            UploadTarget::library("photos"),
+            vec![photo_path, video_path.clone()],
+        );
+        setup.ended(2).await;
+        assert_eq!(*reader.1.lock().unwrap(), [video_path]);
+
+        let key = derive_key("secret");
+        let text_key = derive_text_key("secret");
+        let sent = setup.sent();
+        assert_eq!(sent.len(), 2);
+        let mut infos = Vec::new();
+        for request in &sent {
+            let parts = parts(request.body.as_ref().unwrap()).await;
+            let info: Value = serde_json::from_slice(&parts[0].2).unwrap();
+            let (_, headers, file) = &parts[1];
+            // The names go encrypted, with the text key.
+            let encrypted_name = info["name"].as_str().unwrap();
+            let name = decrypt_text(&text_key, encrypted_name).unwrap();
+            let (data, mime) = match name.as_str() {
+                "IMG_1.png" => (&photo, "image/png"),
+                "clip.mp4" => (&video, "video/mp4"),
+                other => panic!("sent {other}"),
+            };
+            assert_ne!(encrypted_name, name);
+            assert_eq!(header(headers, "filename"), Some(encrypted_name));
+            // The server's events name it as sent: the list keeps its own name.
+            let id = info["uploadId"].as_str().unwrap();
+            setup.fake.send_event(
+                "upload_progress",
+                "uploadProgress",
+                json!({"library": "photos", "progress": {"id": id, "type": "finished",
+                "filename": encrypted_name}}),
+            );
+            assert_eq!(info["mimetype"], mime);
+            assert_eq!(header(headers, "content-type"), Some(mime));
+            // The hash of the file as added, to find it again.
+            assert_eq!(info["md5"], sha256(data));
+            // Its encrypted data's size, and no length on the part: the server would keep
+            // that one, the header and thumbnail with it.
+            assert_eq!(
+                info["size"],
+                crate::crypto::cbc_encrypted_size(data.len() as u64)
+            );
+            assert_eq!(header(headers, "content-length"), None);
+            assert!(info["iv"].as_str().is_some());
+
+            let decrypted = decrypt_file_bytes(&key, file).unwrap();
+            assert_eq!(&decrypted.data, data);
+            let thumb = decrypted.thumb.expect("a thumbnail");
+            assert_eq!(
+                info["thumbsize"],
+                crate::crypto::cbc_encrypted_size(thumb.len() as u64)
+            );
+            let thumb = image::load_from_memory(&thumb).unwrap();
+            assert_eq!(thumb.width().max(thumb.height()), super::super::THUMB_SIDE);
+            infos.push(info);
+        }
+        infos.sort_by_key(|info| info["kind"].as_str().unwrap().to_owned());
+        // An event of another upload shows the ones before were heard.
+        setup.fake.send_event(
+            "upload_progress",
+            "uploadProgress",
+            json!({"library": "photos", "progress": {"id": "other", "type": "download"}}),
+        );
+        until("heard", async || setup.uploads.list().len() == 3).await;
+        let mut names: Vec<String> = (setup.uploads.list().iter().take(2))
+            .map(|u| u.filename.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["IMG_1.png", "clip.mp4"]);
+        assert!(
+            setup
+                .uploads
+                .list()
+                .iter()
+                .take(2)
+                .all(|u| u.media.as_deref() == Some("added"))
+        );
+        assert_eq!(infos[0]["kind"], "photo");
+        assert_eq!(
+            (infos[0]["width"].clone(), infos[0]["height"].clone()),
+            (json!(1200), json!(800))
+        );
+        assert_eq!(infos[0]["duration"], Value::Null);
+        assert_eq!(infos[1]["kind"], "video");
+        assert_eq!(
+            (infos[1]["width"].clone(), infos[1]["height"].clone()),
+            (json!(1920), json!(1080))
+        );
+        // Whole seconds, never milliseconds.
+        assert_eq!(infos[1]["duration"], 6);
+    }
+
+    #[tokio::test]
+    async fn an_encrypted_library_locked_sends_nothing() {
+        let setup = Setup::new(true, |_| None).await;
+        let path = setup.file("a.jpg", b"jpeg");
+        setup
+            .uploads
+            .send_files(UploadTarget::library("photos"), vec![path]);
+        setup.ended(1).await;
+        assert!(setup.sent().is_empty());
+        assert!(matches!(
+            setup.uploads.list()[0].status,
+            UploadStatus::Failed(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_answer_names_the_media_an_earlier_event_did_not() {
+        let setup = Setup::new(false, |_| None).await;
+        let path = setup.file("a.jpg", b"jpeg");
+        // The server holds the send's answer: its events come first.
+        let held = setup.fake.gate.lock().await;
+        *setup.fake.gated.lock().unwrap() = Some("photos".into());
+        setup
+            .uploads
+            .send_files(UploadTarget::library("photos"), vec![path]);
+        until("asked", async || {
+            !setup.fake.waited.lock().unwrap().is_empty()
+        })
+        .await;
+        let id = setup.uploads.list()[0].id.clone();
+        // An older server's event: added, no media named.
+        setup.fake.send_event(
+            "upload_progress",
+            "uploadProgress",
+            json!({"library": "photos", "progress": {"id": id, "type": "finished"}}),
+        );
+        until("added", async || {
+            setup.uploads.list()[0].status == UploadStatus::Added
+        })
+        .await;
+        assert_eq!(setup.uploads.list()[0].media, None);
+        drop(held);
+        until("named", async || setup.uploads.list()[0].media.is_some()).await;
+        assert_eq!(setup.uploads.list()[0].media.as_deref(), Some("added"));
+    }
+
+    #[tokio::test]
+    async fn an_encrypted_library_takes_no_link() {
+        let setup = Setup::new(true, |_| None).await;
+        setup.uploads.add_link(
+            UploadTarget::library("photos"),
+            "https://site.example/a.mp4",
+        );
+        until("failed", async || {
+            matches!(setup.uploads.list()[0].status, UploadStatus::Failed(_))
+        })
+        .await;
+        let asked = (setup.fake.requests().iter()).any(|r| r.path.ends_with("/medias/download"));
+        assert!(!asked, "the server would refuse it without a word");
+    }
+
+    #[tokio::test]
+    async fn a_late_event_does_not_list_a_canceled_file_again() {
+        let setup = Setup::new(false, |_| None).await;
+        let path = setup.file("a.jpg", b"jpeg");
+        let held = setup.fake.gate.lock().await;
+        *setup.fake.gated.lock().unwrap() = Some("photos".into());
+        setup
+            .uploads
+            .send_files(UploadTarget::library("photos"), vec![path]);
+        until("asked", async || {
+            !setup.fake.waited.lock().unwrap().is_empty()
+        })
+        .await;
+        let id = setup.uploads.list()[0].id.clone();
+        setup.uploads.cancel(&id);
+        // The server's write was on its way.
+        setup.fake.send_event(
         "upload_progress",
         "uploadProgress",
-        json!({"library": "photos", "progress": {"id": id, "type": "finished"}}),
+        json!({"library": "photos", "progress": {"id": id, "type": "transfert", "current": 1, "total": 4}}),
     );
-    until("added", async || {
-        setup.uploads.list()[0].status == UploadStatus::Added
-    })
-    .await;
-    assert_eq!(setup.uploads.list()[0].media, None);
-    drop(held);
-    until("named", async || setup.uploads.list()[0].media.is_some()).await;
-    assert_eq!(setup.uploads.list()[0].media.as_deref(), Some("added"));
+        setup.fake.send_event(
+            "upload_progress",
+            "uploadProgress",
+            json!({"library": "photos", "progress": {"id": "other", "type": "download"}}),
+        );
+        until("heard", async || !setup.uploads.list().is_empty()).await;
+        let ids: Vec<String> = setup.uploads.list().iter().map(|u| u.id.clone()).collect();
+        assert_eq!(ids, ["other"]);
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_late_finished_event_keeps_the_media_and_a_duplicate_moves_it() {
+        let setup = Setup::new(false, |_| None).await;
+        let path = setup.file("a.jpg", b"jpeg");
+        setup
+            .uploads
+            .send_files(UploadTarget::library("photos"), vec![path]);
+        setup.ended(1).await;
+        let id = setup.uploads.list()[0].id.clone();
+        // Ended after the answer, naming no media.
+        setup.fake.send_event(
+            "upload_progress",
+            "uploadProgress",
+            json!({"library": "photos", "progress": {"id": id, "type": "finished"}}),
+        );
+        setup.fake.send_event(
+            "upload_progress",
+            "uploadProgress",
+            json!({"library": "photos", "progress": {"id": "other", "type": "download"}}),
+        );
+        until("heard", async || setup.uploads.list().len() == 2).await;
+        assert_eq!(setup.uploads.list()[0].media.as_deref(), Some("added"));
+        // The server found it was there already.
+        setup.fake.send_event(
+            "upload_progress",
+            "uploadProgress",
+            json!({"library": "photos", "progress": {"id": id, "type": {"duplicate": "there"}}}),
+        );
+        until("duplicate", async || {
+            setup.uploads.list()[0].status == UploadStatus::Duplicate("there".into())
+        })
+        .await;
+        assert_eq!(setup.uploads.list()[0].media.as_deref(), Some("there"));
+        assert_eq!(setup.uploads.list()[0].filename, "a.jpg");
+    }
 }

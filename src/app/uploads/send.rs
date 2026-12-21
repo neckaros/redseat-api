@@ -16,8 +16,9 @@
 //! library's key and a new IV; its name with the library's text key. Durations are
 //! whole seconds ([`duration_seconds`]): the server's unit for every media.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -53,6 +54,9 @@ const CHUNK: usize = 1024 * 1024;
 
 /// The listener is told a file's progress at most this often.
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+
+/// How many canceled adds are remembered, their late events ignored.
+const CANCELED_KEPT: usize = 64;
 
 /// Extensions of the files systems and cameras leave beside photos, never sent (the
 /// web app's list).
@@ -239,11 +243,15 @@ pub fn duration_seconds(seconds: f64) -> Option<u64> {
 pub(super) struct Sending {
     /// Lets [`AT_ONCE`] files be read and sent at once.
     gate: Arc<Semaphore>,
-    /// The task of each add under way, by id.
-    tasks: Mutex<HashMap<String, Task>>,
-    /// The link added as each id: its library and request, the server's once it asked
-    /// for a file to choose (with the files).
+    /// The task of each add under way, by id, with its run: a task ending takes out
+    /// its own run only, not one started after it for the same add.
+    tasks: Mutex<HashMap<String, (u64, Task)>>,
+    runs: AtomicU64,
+    /// The link added as each id until the server ends it: its library and request,
+    /// with the files to choose from once the server asked.
     links: Mutex<HashMap<String, (String, RsRequest)>>,
+    /// Adds canceled lately: the events still on their way are ignored.
+    canceled: Mutex<VecDeque<String>>,
     reader: Mutex<Option<Arc<dyn VideoReader>>>,
     /// When the listener was last told a progress.
     told: Mutex<Option<Instant>>,
@@ -254,7 +262,9 @@ impl Default for Sending {
         Sending {
             gate: Arc::new(Semaphore::new(AT_ONCE)),
             tasks: Mutex::default(),
+            runs: AtomicU64::new(0),
             links: Mutex::default(),
+            canceled: Mutex::default(),
             reader: Mutex::default(),
             told: Mutex::default(),
         }
@@ -263,17 +273,59 @@ impl Default for Sending {
 
 impl Sending {
     pub(super) fn abort_all(&self) {
-        for (_, task) in lock(&self.tasks).drain() {
+        for (_, (_, task)) in lock(&self.tasks).drain() {
             task.abort();
         }
     }
 
-    /// Keeps the request of an event asking for a file to choose, for a link added here.
-    pub(super) fn heard(&self, message: &UploadProgressMessage) {
-        if let RsProgressType::NeedFileSelection(request) = &message.progress.kind
-            && let Some((_, kept)) = lock(&self.links).get_mut(&message.progress.id)
-        {
-            *kept = (**request).clone();
+    /// Reads an event before it is listed: `None` for an add canceled here (a late
+    /// event would list it again, never to end), else whether it is a link added here.
+    /// A link asking for a file to choose keeps the files (the server's event holds
+    /// nothing else: the link is sent again as it was, with one chosen); a link ended
+    /// is forgotten.
+    pub(super) fn heard(&self, message: &UploadProgressMessage) -> Option<bool> {
+        let id = &message.progress.id;
+        if lock(&self.canceled).contains(id) {
+            return None;
+        }
+        let mut links = lock(&self.links);
+        let link = links.contains_key(id);
+        match &message.progress.kind {
+            RsProgressType::NeedFileSelection(request) => {
+                if let Some((_, kept)) = links.get_mut(id) {
+                    kept.files = request.files.clone();
+                }
+            }
+            RsProgressType::Finished | RsProgressType::Duplicate(_) | RsProgressType::Failed(_) => {
+                links.remove(id);
+            }
+            _ => {}
+        }
+        Some(link)
+    }
+
+    /// Forgets the links no longer listed.
+    pub(super) fn forget_links(&self, list: &[Upload]) {
+        lock(&self.links).retain(|id, _| list.iter().any(|u| &u.id == id));
+    }
+
+    /// Stops the task of `id`, if it runs.
+    fn stop(&self, id: &str) {
+        if let Some((_, task)) = lock(&self.tasks).remove(id) {
+            task.abort();
+        }
+    }
+
+    /// A new run, for [`Self::start`] and [`Self::ended`].
+    fn run(&self) -> u64 {
+        self.runs.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Takes out the task of `id` once `run` ended, unless another replaced it.
+    fn ended(&self, id: &str, run: u64) {
+        let mut tasks = lock(&self.tasks);
+        if tasks.get(id).is_some_and(|(kept, _)| *kept == run) {
+            tasks.remove(id);
         }
     }
 }
@@ -311,8 +363,10 @@ impl Uploads {
                 upload.total = Some(length);
                 upload.update();
                 lock(&shared.list).push(upload);
-                let task = send_one(Arc::downgrade(&shared), id.clone(), target.clone(), path);
-                shared.sending.start(&shared, id, task);
+                let run = shared.sending.run();
+                let weak = Arc::downgrade(&shared);
+                let task = send_one(weak, id.clone(), run, target.clone(), path);
+                shared.sending.start(&shared, id, run, task);
             }
             shared.tell();
         };
@@ -322,7 +376,8 @@ impl Uploads {
     /// Has the server download `url` into `target`'s library, with its plugins (a
     /// site's post, a file host...) or as a plain file. Listed at once; when the link
     /// holds several files the server asks which ([`UploadStatus::ChooseFile`],
-    /// [`Uploads::choose_file`]).
+    /// [`Uploads::choose_file`]). An encrypted library takes no link (its server cannot
+    /// write it): it fails at once.
     pub fn add_link(&self, target: UploadTarget, url: &str) {
         let url = url.trim();
         if url.is_empty() {
@@ -347,11 +402,13 @@ impl Uploads {
         let Some((library, request)) = lock(&self.shared.sending.links).remove(id) else {
             return;
         };
+        self.shared.sending.stop(id);
         match file {
             Some(file) => {
                 let request = RsRequest {
                     selected_file: Some(file.to_owned()),
                     upload_id: Some(id.to_owned()),
+                    files: None,
                     ..request
                 };
                 let mut list = lock(&self.shared.list);
@@ -359,6 +416,8 @@ impl Uploads {
                     upload.status = UploadStatus::Downloading;
                     upload.filename = file.to_owned();
                     upload.files.clear();
+                    // The server gives the media of the file chosen anew.
+                    upload.media = None;
                     upload.update();
                 }
                 drop(list);
@@ -387,10 +446,15 @@ impl Uploads {
     /// or sent (the server drops what it got). A link the server downloads goes on
     /// there.
     pub fn cancel(&self, id: &str) {
-        if let Some(task) = lock(&self.shared.sending.tasks).remove(id) {
-            task.abort();
+        let sending = &self.shared.sending;
+        sending.stop(id);
+        lock(&sending.links).remove(id);
+        let mut canceled = lock(&sending.canceled);
+        canceled.push_back(id.to_owned());
+        if canceled.len() > CANCELED_KEPT {
+            canceled.pop_front();
         }
-        lock(&self.shared.sending.links).remove(id);
+        drop(canceled);
         lock(&self.shared.list).retain(|u| u.id != id);
         self.shared.tell();
     }
@@ -400,6 +464,7 @@ impl Uploads {
         lock(&self.shared.sending.links).insert(id.clone(), (library.clone(), request.clone()));
         let weak = Arc::downgrade(&self.shared);
         let task_id = id.clone();
+        let run = self.shared.sending.run();
         let future = async move {
             let Some(shared) = weak.upgrade() else {
                 return;
@@ -410,9 +475,18 @@ impl Uploads {
                 ..Default::default()
             };
             let result = match api(&shared, &library) {
+                // The server refuses it in the background, without an event.
+                Ok(api) if api.is_encrypted() => Err(Error::Forbidden {
+                    message: "an encrypted library takes no link: its server cannot write it"
+                        .to_owned(),
+                    path: None,
+                }),
                 Ok(api) => api.download_medias_in_background(&download).await,
                 Err(error) => Err(error),
             };
+            if result.is_err() {
+                lock(&shared.sending.links).remove(&id);
+            }
             let mut list = lock(&shared.list);
             if let Some(upload) = list.iter_mut().find(|u| u.id == id) {
                 match result {
@@ -428,26 +502,27 @@ impl Uploads {
                 }
             }
             drop(list);
-            lock(&shared.sending.tasks).remove(&id);
+            shared.sending.ended(&id, run);
             shared.tell();
         };
         let task = Box::pin(future);
-        self.shared.sending.start(&self.shared, task_id, task);
+        self.shared.sending.start(&self.shared, task_id, run, task);
     }
 }
 
 impl Sending {
-    /// Runs an add's task, kept by `id` to cancel it.
+    /// Runs an add's task as `run`, kept by `id` to cancel it.
     fn start(
         &self,
         shared: &Shared,
         id: String,
+        run: u64,
         future: impl Future<Output = ()> + Send + 'static,
     ) {
         // Held while it starts: the task takes itself out when it ends, after this.
         let mut tasks = lock(&self.tasks);
         let task = spawn(shared.copy.runtime().as_ref(), Box::pin(future));
-        tasks.insert(id, task);
+        tasks.insert(id, (run, task));
     }
 }
 
@@ -472,7 +547,7 @@ fn local(id: &str, library: &str, filename: String, status: UploadStatus) -> Upl
 }
 
 /// Reads, then sends one file, once its turn comes.
-async fn send_one(shared: Weak<Shared>, id: String, target: UploadTarget, path: PathBuf) {
+async fn send_one(shared: Weak<Shared>, id: String, run: u64, target: UploadTarget, path: PathBuf) {
     let gate = match shared.upgrade() {
         Some(shared) => Arc::clone(&shared.sending.gate),
         None => return,
@@ -510,7 +585,7 @@ async fn send_one(shared: Weak<Shared>, id: String, target: UploadTarget, path: 
     }
     forget_ended(&mut list);
     drop(list);
-    lock(&shared.sending.tasks).remove(&id);
+    shared.sending.ended(&id, run);
     shared.tell();
 }
 
@@ -573,7 +648,11 @@ async fn send_file(
         info.iv = Some(base64::engine::general_purpose::STANDARD.encode(iv));
         info.thumbsize = (!thumb.is_empty())
             .then(|| redseat_crypto::cbc_encrypted_size(thumb.len() as u64) as usize);
-        info.size = Some(sent);
+        // A media's size there is its encrypted data's, after the header and thumbnail.
+        info.size = Some(match length {
+            0 => 0,
+            length => redseat_crypto::cbc_encrypted_size(length),
+        });
         let encrypted_name = redseat_crypto::encrypt_text(&text_key, &name)?;
         info.name = Some(encrypted_name.clone());
         let thumb = (!thumb.is_empty()).then_some((thumb.as_slice(), "image/jpeg"));

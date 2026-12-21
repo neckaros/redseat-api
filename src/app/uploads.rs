@@ -266,13 +266,21 @@ impl Uploads {
     /// Takes an upload out of the list. The server goes on with one under way: it
     /// comes back with its next event.
     pub fn remove(&self, id: &str) {
-        lock(&self.shared.list).retain(|u| u.id != id);
+        let mut list = lock(&self.shared.list);
+        list.retain(|u| u.id != id);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.shared.sending.forget_links(&list);
+        drop(list);
         self.shared.tell();
     }
 
     /// Takes every ended upload out of the list (the web app's "clear").
     pub fn clear_ended(&self) {
-        lock(&self.shared.list).retain(|u| !u.status.ended());
+        let mut list = lock(&self.shared.list);
+        list.retain(|u| !u.status.ended());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.shared.sending.forget_links(&list);
+        drop(list);
         self.shared.tell();
     }
 
@@ -289,9 +297,13 @@ impl Uploads {
                 match event {
                     Ok(MirrorEvent::Upload(message)) => {
                         #[cfg(not(target_arch = "wasm32"))]
-                        shared.sending.heard(&message);
-                        put(&mut lock(&shared.list), *message);
-                        shared.tell();
+                        let link = shared.sending.heard(&message);
+                        #[cfg(target_arch = "wasm32")]
+                        let link = Some(false);
+                        if let Some(link) = link {
+                            put(&mut lock(&shared.list), *message, link);
+                            shared.tell();
+                        }
                     }
                     Ok(_) | Err(RecvError::Lagged(_)) => {}
                     Err(RecvError::Closed) => return,
@@ -313,20 +325,36 @@ pub fn progress(list: &[Upload]) -> Option<f64> {
 }
 
 /// Lists an event's upload, or moves on the one known; past [`ENDED_KEPT`] ended
-/// ones, forgets the oldest. One added from this device keeps its flag, and once ended
-/// (its send answered) stays so: a late event of the server's own write does not take
-/// it back.
-fn put(list: &mut Vec<Upload>, message: UploadProgressMessage) {
+/// ones, forgets the oldest. The media known stays when the event names none (an older
+/// server's).
+///
+/// One added from this device keeps its flag. Once ended it stays as it is, but for a
+/// duplicate the server found after its send was answered: a late event of the
+/// server's own write does not take it back. A file sent (not a `link`) keeps its own
+/// name: the server's is the one sent, encrypted in an encrypted library.
+fn put(list: &mut Vec<Upload>, message: UploadProgressMessage, link: bool) {
     let known = list.iter().position(|u| u.id == message.progress.id);
     let mut upload = Upload::from_message(message, known.map(|at| list[at].filename.clone()));
     match known {
         Some(at) => {
-            let before = &list[at];
-            if before.sent_here && before.status.ended() && !upload.status.ended() {
+            let before = &mut list[at];
+            if before.sent_here && before.status.ended() {
+                if before.status == UploadStatus::Added
+                    && let UploadStatus::Duplicate(there) = &upload.status
+                {
+                    before.media = Some(there.clone());
+                    before.status = upload.status;
+                    before.update();
+                }
                 return;
             }
+            if before.sent_here && !link {
+                upload.filename = before.filename.clone();
+            }
             upload.sent_here = before.sent_here;
-            list[at] = upload;
+            upload.media = upload.media.or_else(|| before.media.clone());
+            upload.update();
+            *before = upload;
         }
         None => list.push(upload),
     }
@@ -389,7 +417,7 @@ mod tests {
             8 * 1024 * 1024,
         );
         first.progress.filename = Some("movie.mkv".into());
-        put(&mut list, first);
+        put(&mut list, first, false);
         assert_eq!(list[0].filename, "movie.mkv");
         assert_eq!(list[0].progress(), Some(0.25));
         assert_eq!(
@@ -404,20 +432,25 @@ mod tests {
         );
 
         // A later event without a name keeps the one known.
-        put(&mut list, message("a", RsProgressType::Analysing, 8, 8));
+        put(
+            &mut list,
+            message("a", RsProgressType::Analysing, 8, 8),
+            false,
+        );
         assert_eq!(list[0].filename, "movie.mkv");
         assert_eq!(list[0].status_text(), "Analyzing…");
 
         put(
             &mut list,
             message("a", RsProgressType::Duplicate("m1".into()), 8, 8),
+            false,
         );
         assert_eq!(list[0].status, UploadStatus::Duplicate("m1".into()));
         assert_eq!(list[0].remaining, None);
         assert_eq!(list[0].status_text(), "Already in the library");
 
         let failed = RsProgressType::Failed("Not found".into());
-        put(&mut list, message("b", failed, 1, 1));
+        put(&mut list, message("b", failed, 1, 1), false);
         assert_eq!(list[1].filename, "File");
         assert_eq!(list[1].status_text(), "Failed: Not found");
         assert_eq!(list[1].status_text, "Failed: Not found");
@@ -427,11 +460,16 @@ mod tests {
     #[test]
     fn keeps_the_last_ended_ones() {
         let mut list = Vec::new();
-        put(&mut list, message("going", RsProgressType::Transfert, 1, 4));
+        put(
+            &mut list,
+            message("going", RsProgressType::Transfert, 1, 4),
+            false,
+        );
         for n in 0..ENDED_KEPT + 3 {
             put(
                 &mut list,
                 message(&n.to_string(), RsProgressType::Finished, 1, 1),
+                false,
             );
         }
         assert_eq!(list.len(), ENDED_KEPT + 1);

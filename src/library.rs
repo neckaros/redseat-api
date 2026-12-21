@@ -279,14 +279,15 @@ fn upload_boundary() -> Result<String> {
 /// What goes before and after a file's `length` bytes in the body of
 /// [`LibraryApi::upload_media`]: an `info` part with `info` (JSON), then the `file` part.
 /// The server reads `info` only when it comes first, and the file's size from the
-/// part's `Content-Length` (its progress events). The name is escaped as browsers do.
+/// part's `Content-Length` (its progress events) when given. The name is escaped as
+/// browsers do.
 /// Without `mime`, the part has no type: the server guesses it from the name.
 fn upload_frame(
     boundary: &str,
     info: &str,
     filename: &str,
     mime: &str,
-    length: u64,
+    length: Option<u64>,
 ) -> (Vec<u8>, Vec<u8>) {
     let filename = filename
         .replace('"', "%22")
@@ -297,11 +298,14 @@ fn upload_frame(
     } else {
         format!("Content-Type: {mime}\r\n")
     };
+    let length = length.map_or_else(String::new, |length| {
+        format!("Content-Length: {length}\r\n")
+    });
     let head = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"info\"\r\n\
          Content-Type: application/json\r\n\r\n{info}\r\n\
          --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\
-         {mime}Content-Length: {length}\r\n\r\n"
+         {mime}{length}\r\n"
     );
     let tail = format!("\r\n--{boundary}--\r\n");
     (head.into_bytes(), tail.into_bytes())
@@ -1017,7 +1021,10 @@ impl LibraryApi {
         let info = serde_json::to_string(info)
             .map_err(|e| Error::transport(format!("invalid media infos: {e}")))?;
         let boundary = upload_boundary()?;
-        let (head, tail) = upload_frame(&boundary, &info, &file.filename, &file.mime, file.length);
+        // In an encrypted library the server would keep the part's length as the media's
+        // size, which there is its encrypted data's alone: left out, as browsers do.
+        let part_length = (!self.is_encrypted()).then_some(file.length);
+        let (head, tail) = upload_frame(&boundary, &info, &file.filename, &file.mime, part_length);
         let length = head.len() as u64 + file.length + tail.len() as u64;
         let total = file.length;
         let mut sent = 0u64;
@@ -4010,7 +4017,7 @@ mod tests {
             r#"{"name":"a"}"#,
             "a \"b\"\r\n.jpg",
             "",
-            data.len() as u64,
+            Some(data.len() as u64),
         );
         let mut body = head;
         body.extend(&data);
