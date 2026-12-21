@@ -81,6 +81,11 @@ pub struct Conversion {
     pub converted: Option<String>,
     /// Why it failed, when the server says.
     pub error: Option<String>,
+    /// On its end, the percent of the source's size it saved (negative when larger),
+    /// when the server says: with [`ConversionStatus::Done`], or with
+    /// [`ConversionStatus::Canceled`] when it saved less than the request's `min_gain`
+    /// and the server kept only the source ([`Self::kept_source`]).
+    pub gain: Option<f32>,
     pub request: Option<VideoConvertRequest>,
     /// Run by a plugin: the server lists it, and removing it cancels it there.
     pub plugin: bool,
@@ -97,13 +102,25 @@ impl Conversion {
             ConversionStatus::Downloading => self.step_text("Downloading"),
             ConversionStatus::Measuring => self.step_text("Measuring quality"),
             ConversionStatus::Converting => self.step_text("Converting"),
-            ConversionStatus::Done => "Done".to_owned(),
+            ConversionStatus::Done => match self.gain {
+                Some(gain) => format!("Done · {}", super::gain_text(gain)),
+                None => "Done".to_owned(),
+            },
             ConversionStatus::Failed => match &self.error {
                 Some(error) => format!("Failed: {error}"),
                 None => "Failed".to_owned(),
             },
-            ConversionStatus::Canceled => "Canceled".to_owned(),
+            ConversionStatus::Canceled => match self.gain.filter(|_| self.kept_source()) {
+                Some(gain) => format!("Original kept · only {}", super::gain_text(gain)),
+                None => "Canceled".to_owned(),
+            },
         }
+    }
+
+    /// Whether the server ended it keeping only the source: it saved less than the
+    /// request's `min_gain` (its `gain` says how much).
+    pub fn kept_source(&self) -> bool {
+        self.status == ConversionStatus::Canceled && self.gain.is_some()
     }
 
     /// "Converting", then its percent once it moved, then the time left when known.
@@ -217,6 +234,7 @@ impl Conversions {
             remaining: None,
             converted: None,
             error: None,
+            gain: None,
             plugin: plugin.is_some(),
             request: Some(request),
         };
@@ -424,6 +442,7 @@ fn event_conversion(message: ConvertMessage) -> Conversion {
         remaining: progress.remaining_secondes,
         converted: progress.converted_id,
         error: None,
+        gain: progress.gain,
         request: progress.request,
         plugin: false,
     }
@@ -440,6 +459,7 @@ fn job_conversion(job: PluginConvertQueueItem) -> Conversion {
         remaining: None,
         converted: job.converted_id,
         error: job.error,
+        gain: None,
         request: Some(job.request),
         plugin: true,
     }

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::types::media::Media;
 use rs_plugin_common_interfaces::video::{
     RsVideoCodec, RsVideoFormat, VideoAlignment, VideoConvertInterval, VideoConvertRequest,
-    VideoOverlay, VideoOverlayPosition, VideoOverlayType, VideoTextOverlay,
+    VideoDenoise, VideoOverlay, VideoOverlayPosition, VideoOverlayType, VideoTextOverlay,
 };
 
 #[cfg(feature = "mirror")]
@@ -299,6 +299,47 @@ pub fn parse_vmaf(text: &str) -> Option<f32> {
     (value.is_finite() && value > 0.0 && value <= 100.0).then_some(value)
 }
 
+/// The least saving the editor accepts, in percent of the source's size: empty for none
+/// (`Some(None)`), else a number from 0 to 100; `None` when not one.
+pub fn parse_min_gain(text: &str) -> Option<Option<f32>> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Some(None);
+    }
+    let value: f32 = text.trim_end_matches('%').trim().parse().ok()?;
+    (value.is_finite() && (0.0..=100.0).contains(&value)).then_some(Some(value))
+}
+
+/// The denoising levels, as the editor offers them after "Off".
+pub const DENOISE: [VideoDenoise; 3] = [
+    VideoDenoise::Light,
+    VideoDenoise::Medium,
+    VideoDenoise::Strong,
+];
+
+/// A denoising level's name: "Off", "Light", "Medium", "Strong".
+pub fn denoise_label(denoise: Option<VideoDenoise>) -> &'static str {
+    match denoise {
+        None => "Off",
+        Some(VideoDenoise::Light) => "Light",
+        Some(VideoDenoise::Medium) => "Medium",
+        Some(VideoDenoise::Strong) => "Strong",
+    }
+}
+
+/// What a conversion saved, from the server's percent (`ConvertProgress::gain`): "63%
+/// smaller", "3% larger", "same size".
+pub fn gain_text(gain: f32) -> String {
+    let percent = gain.round();
+    if percent > 0.0 {
+        format!("{percent:.0}% smaller")
+    } else if percent < 0.0 {
+        format!("{:.0}% larger", -percent)
+    } else {
+        "same size".to_owned()
+    }
+}
+
 /// A target quality as the editor shows it: `93`, `95.5`.
 pub fn format_vmaf(target: f32) -> String {
     if target.fract() == 0.0 {
@@ -561,6 +602,11 @@ pub struct ConvertForm {
     pub crf: String,
     /// The target quality ([`parse_vmaf`]), in [`QualityMode::Automatic`].
     pub vmaf: String,
+    /// The least the new file must save, in percent ([`parse_min_gain`]), empty for
+    /// none: saving less, the server keeps only the source.
+    pub min_gain: String,
+    /// Noise removed before encoding, `None` for none ([`Self::set_denoise`]).
+    pub denoise: Option<VideoDenoise>,
     pub framerate: String,
     pub no_audio: bool,
     /// The video convert plugin that runs it, `None` for the server's converter.
@@ -585,6 +631,8 @@ impl Default for ConvertForm {
             quality_mode: QualityMode::Fixed,
             crf: String::new(),
             vmaf: format_vmaf(DEFAULT_VMAF),
+            min_gain: String::new(),
+            denoise: None,
             framerate: String::new(),
             no_audio: false,
             plugin: None,
@@ -637,6 +685,8 @@ impl ConvertForm {
             },
             crf: number(request.crf),
             vmaf: format_vmaf(request.vmaf.unwrap_or(DEFAULT_VMAF)),
+            min_gain: request.min_gain.map(format_vmaf).unwrap_or_default(),
+            denoise: request.denoise,
             framerate: number(request.framerate),
             no_audio: request.no_audio,
             plugin: preset.plugin.clone(),
@@ -659,6 +709,15 @@ impl ConvertForm {
         let end = duration.unwrap_or(start + 5.0).max(start);
         self.texts.push(TextForm::new(start, end));
         self.overlays_need_codec();
+    }
+
+    /// Turns denoising on at `denoise`, or off. Denoising re-encodes: HEVC when it
+    /// copied the source's.
+    pub fn set_denoise(&mut self, denoise: Option<VideoDenoise>) {
+        self.denoise = denoise;
+        if denoise.is_some() && self.codec.is_none() {
+            self.codec = Some(RsVideoCodec::H265);
+        }
     }
 
     /// Picks how the quality is chosen. Automatic needs a codec: HEVC when it copied
@@ -891,6 +950,12 @@ impl ConvertForm {
                 "CRF must be a whole number between 0 and {MAX_CRF}."
             ));
         }
+        if parse_min_gain(&self.min_gain).is_none() {
+            errors.push("Least saving must be a number from 0 to 100.".to_owned());
+        }
+        if self.denoise.is_some() && self.codec.is_none() {
+            errors.push("Denoising needs a codec: H.264, HEVC or AV1.".to_owned());
+        }
         if !self.ratio.trim().is_empty() && parse_ratio(&self.ratio).is_none() {
             errors
                 .push("Aspect ratio must use whole numbers from 1 to 65535, like 16/9.".to_owned());
@@ -945,6 +1010,8 @@ impl ConvertForm {
             vmaf: (self.codec.as_ref())
                 .filter(|_| self.automatic())
                 .and_then(|_| parse_vmaf(&self.vmaf)),
+            min_gain: parse_min_gain(&self.min_gain).flatten(),
+            denoise: self.denoise.filter(|_| self.codec.is_some()),
             no_audio: self.no_audio,
             width: text(&self.width),
             height: text(&self.height),
