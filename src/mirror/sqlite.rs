@@ -284,19 +284,30 @@ const MIGRATIONS: &[&str] = &[
     // (`media_where`). An older version of the app dropped the field when it wrote a
     // person, and their `modified` tells nothing of it: the next sync reads every person
     // again (a kind without a watermark is fetched in full). A state that does not read
-    // starts a full sync anyway.
+    // starts a full sync anyway. Those with tags already are copied here: read again
+    // unchanged, they are not written. A row replaced fires no delete trigger, so the
+    // insert one clears it first; tags that are no list are none.
     "
     CREATE TABLE people_tags (library TEXT NOT NULL, tag TEXT NOT NULL, person TEXT NOT NULL,
         PRIMARY KEY (library, tag, person)) WITHOUT ROWID;
     CREATE INDEX people_tags_person ON people_tags(library, person);
+    INSERT OR IGNORE INTO people_tags (library, tag, person)
+        SELECT p.library, t.value, p.id
+        FROM people p, json_each(CASE WHEN json_valid(p.data) AND json_type(p.data, '$.tags') = 'array' THEN p.data ELSE '{}' END, '$.tags') t
+        WHERE t.type = 'text';
     CREATE TRIGGER people_tags_insert AFTER INSERT ON people BEGIN
+        DELETE FROM people_tags WHERE library = new.library AND person = new.id;
         INSERT OR IGNORE INTO people_tags (library, tag, person)
-            SELECT new.library, value, new.id FROM json_each(new.data, '$.tags') WHERE type = 'text';
+            SELECT new.library, value, new.id
+            FROM json_each(CASE WHEN json_valid(new.data) AND json_type(new.data, '$.tags') = 'array' THEN new.data ELSE '{}' END, '$.tags')
+            WHERE type = 'text';
     END;
     CREATE TRIGGER people_tags_update AFTER UPDATE OF data, library, id ON people BEGIN
         DELETE FROM people_tags WHERE library = old.library AND person = old.id;
         INSERT OR IGNORE INTO people_tags (library, tag, person)
-            SELECT new.library, value, new.id FROM json_each(new.data, '$.tags') WHERE type = 'text';
+            SELECT new.library, value, new.id
+            FROM json_each(CASE WHEN json_valid(new.data) AND json_type(new.data, '$.tags') = 'array' THEN new.data ELSE '{}' END, '$.tags')
+            WHERE type = 'text';
     END;
     CREATE TRIGGER people_tags_delete AFTER DELETE ON people BEGIN
         DELETE FROM people_tags WHERE library = old.library AND person = old.id;
@@ -2468,7 +2479,44 @@ mod tests {
             [LIB.to_owned(), state.to_string()],
         )
         .unwrap();
+        // People copied before: one with tags already, others with none that read.
+        for (id, data) in [
+            ("tagged", r#"{"tags": ["old", 3, "old"]}"#),
+            ("text", r#"{"tags": "old"}"#),
+            ("without", "{}"),
+            ("odd", "not json"),
+        ] {
+            conn.execute(
+                "INSERT INTO people (library, id, modified, gen, data) VALUES ('before', ?1, 1, 1, ?2)",
+                [id, data],
+            )
+            .unwrap();
+        }
         migrate(&mut conn).unwrap();
+        let tagged = |conn: &Connection| -> Vec<(String, String)> {
+            let mut rows = conn
+                .prepare("SELECT person, tag FROM people_tags WHERE library = 'before'")
+                .unwrap();
+            let rows = rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        assert_eq!(tagged(&conn), [("tagged".to_owned(), "old".to_owned())]);
+        // Replaced, their tags are the new row's; tags that are no list are none.
+        for (id, data) in [
+            ("tagged", r#"{"tags": ["new"]}"#),
+            ("text", r#"{"tags": {"a": "old"}}"#),
+        ] {
+            conn.execute(
+                "INSERT OR REPLACE INTO people (library, id, modified, gen, data)
+                    VALUES ('before', ?1, 2, 1, ?2)",
+                [id, data],
+            )
+            .unwrap();
+        }
+        assert_eq!(tagged(&conn), [("tagged".to_owned(), "new".to_owned())]);
+        conn.execute("DELETE FROM people WHERE library = 'before'", [])
+            .unwrap();
+        assert!(tagged(&conn).is_empty());
         let state: SyncState = conn
             .query_row(
                 "SELECT state FROM sync_state WHERE library = ?1",
