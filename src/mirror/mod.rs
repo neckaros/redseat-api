@@ -33,6 +33,7 @@
 
 mod actions;
 mod edits;
+mod elsewhere;
 mod items;
 mod queue;
 mod reads;
@@ -575,10 +576,10 @@ impl Mirror {
 
     /// Connects to the server: syncs every library in the background, the priority one
     /// first, and applies live events. Each (re)connection also reads again, once, what
-    /// the user watched in every movies and shows library, after its catch-up
-    /// ([`Self::refresh_viewing`]). Replaces an earlier connection. A mirror on
-    /// tokio ([`Self::open`], [`Self::with_store`]) must be connected from a tokio
-    /// runtime.
+    /// the user did on another device in every library, after its catch-up: what they
+    /// watched ([`Self::refresh_viewing`]), the medias they rated or stopped in.
+    /// Replaces an earlier connection. A mirror on tokio ([`Self::open`],
+    /// [`Self::with_store`]) must be connected from a tokio runtime.
     pub fn connect(&self, server: ServerApi) {
         self.disconnect();
         let inner = &self.inner;
@@ -1660,15 +1661,14 @@ impl Inner {
         }));
     }
 
-    /// The connection `epoch` was made: what the user watched in every movies and
-    /// shows library is read again once, after its catch-up.
+    /// The connection `epoch` was made: what the user did on another device in every
+    /// library is read once, after its catch-up.
     fn viewing_due(&self, epoch: u64) {
         let mut state = self.lock();
         if state.epoch != epoch {
             return;
         }
         state.viewing_due = (state.libraries.iter())
-            .filter(|library| viewing::viewing_kind(&library.kind).is_some())
             .map(|library| library.id.clone())
             .collect();
     }
@@ -1676,8 +1676,9 @@ impl Inner {
     /// Once per connection, right after a library's first sync that succeeded: what
     /// the user watched or where they stopped on another device, which a sync from a
     /// watermark never brings (the server leaves `modified` alone). A sync that read
-    /// the library's movies or episodes in full (`full`) brought it already. A
-    /// failure waits for the next connection; the refresh's writes are told like a
+    /// the library's movies, episodes or books in full (`full`) brought it already.
+    /// Then the medias' ratings and progress changed since the last time, in any
+    /// library. A failure waits for the next connection; what is written is told like a
     /// sync's.
     async fn catch_up_viewing(&self, api: &LibraryApi, full: &[SyncKind], epoch: u64) {
         let library = api.id();
@@ -1687,15 +1688,13 @@ impl Inner {
                 return;
             }
         }
-        let Some(kind) = self
-            .library(library)
-            .and_then(|l| viewing::viewing_kind(&l.kind))
-        else {
-            return;
-        };
-        if !full.contains(&kind) {
+        let kind = (self.library(library)).and_then(|l| viewing::viewing_kind(&l.kind));
+        if let Some(kind) = kind
+            && !full.contains(&kind)
+        {
             let _ = self.refresh_viewing(api, kind).await;
         }
+        let _ = self.catch_up_medias(api).await;
     }
 
     fn done(&self, library: &str, epoch: u64) {

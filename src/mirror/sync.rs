@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::elsewhere::Viewed;
 use super::store::{
     Changes, ItemIds, Removal, SyncKind, SyncState, ThumbRecord, TitleRating, Written,
 };
@@ -767,10 +768,10 @@ impl Inner {
                     },
                 )
             }
-            // The user's own (the server tells each user theirs).
+            // The user's own (the server tells each user theirs), here and below.
             ServerEvent::MediaRating(message) => {
-                let Some(rating) = TitleRating::from_server(message.rating) else {
-                    return Ok(());
+                let Some(rating) = TitleRating::from_server(message.rating.clone()) else {
+                    return self.media_rated(&message.library, message.rating).await;
                 };
                 (
                     message.library,
@@ -779,6 +780,24 @@ impl Inner {
                         ..Default::default()
                     },
                 )
+            }
+            ServerEvent::MediaProgress(message) => {
+                return (self.media_progressed(&message.library, message.progress)).await;
+            }
+            ServerEvent::Watched(watched) => {
+                let value = Viewed::Watched(Some(watched.date));
+                return self.viewed(&watched.kind, &[watched.id], value).await;
+            }
+            ServerEvent::Unwatched(unwatched) => {
+                let value = Viewed::Watched(None);
+                return self.viewed(&unwatched.kind, &unwatched.ids, value).await;
+            }
+            ServerEvent::ViewProgress(position) => {
+                let value = Viewed::Progress {
+                    progress: position.progress,
+                    modified: position.modified,
+                };
+                return self.viewed(&position.kind, &[position.id], value).await;
             }
             ServerEvent::Channels(message) => {
                 let (kept, removed) = split(

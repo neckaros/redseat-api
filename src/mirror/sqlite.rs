@@ -1623,6 +1623,31 @@ impl MirrorStore for SqliteStore {
         .await
     }
 
+    async fn ids_with(
+        &self,
+        library: &str,
+        kind: SyncKind,
+        field: &'static str,
+        value: String,
+    ) -> Result<Vec<String>> {
+        let Some(table) = table(kind) else {
+            return Ok(Vec::new());
+        };
+        let library = library.to_owned();
+        self.read(move |conn| {
+            // `json_each` gives a list's values, or the one value of another field.
+            let sql = format!(
+                "SELECT id FROM {table} t WHERE library = ?1 AND EXISTS ( \
+                 SELECT 1 FROM json_each(t.data, '$.{field}') v WHERE v.value = ?2 \
+                 OR substr(v.value, 1, length(?2) + 1) = ?2 || '|')"
+            );
+            let mut statement = conn.prepare_cached(&sql)?;
+            let rows = statement.query_map(params![library, value], |row| row.get(0))?;
+            rows.collect()
+        })
+        .await
+    }
+
     async fn items(
         &self,
         library: &str,

@@ -8,6 +8,7 @@ use base64::Engine;
 use serde_json::{Value, json};
 
 mod edits;
+mod elsewhere;
 
 use super::*;
 use crate::client::{ClientOptions, RedseatClient};
@@ -3509,7 +3510,7 @@ async fn a_title_s_rating_syncs_changes_at_once_and_goes_to_the_server() {
     let mut library = catalog_library("movies");
     library.ratings = vec![
         json!({"type": "movie", "refId": "film", "userRef": "me", "rating": 7.0, "modified": 50}),
-        // A media's own rating is the media's: not kept here.
+        // A media's own rating is the media's: written there, not kept here.
         json!({"type": "media", "refId": "m1", "userRef": "me", "rating": 3.0, "modified": 60}),
     ];
     let setup = setup(vec![library], |_| {}).await;
@@ -3520,6 +3521,9 @@ async fn a_title_s_rating_syncs_changes_at_once_and_goes_to_the_server() {
         async |kind: ElementType, id: &str| mirror.title_rating(lib(), &kind, id).await.unwrap();
     assert_eq!(rating(ElementType::Movie, "film").await, Some(7.0));
     assert_eq!(mirror.count(lib(), SyncKind::Ratings).await.unwrap(), 1);
+    mirror.wait_idle().await;
+    let media = mirror.media(lib(), "m1").await.unwrap().unwrap();
+    assert_eq!(media.item.rating, Some(3.0));
 
     // Rated: in the copy at once, told as a change of the show.
     let mut events = mirror.subscribe();
@@ -5843,6 +5847,8 @@ async fn live_channel_events_are_written_and_a_playlist_refresh_syncs_again() {
         ]}),
     );
     until("the live channel", async || names().await == ["M6"]).await;
+    // The sync the removal queued is over before the next step.
+    mirror.wait_idle().await;
 
     // A playlist refresh tells its channels without their streams: the library syncs
     // again, which reads them whole.

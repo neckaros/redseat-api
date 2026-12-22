@@ -3,9 +3,10 @@
 //! media's `progress` and `rating`.
 //!
 //! The server keeps them per user, and changing them does not change an item's
-//! `modified`: a sync from a watermark never brings them again. So a screen that shows
-//! them reads them again from the server when it opens ([`Mirror::refresh_viewing`]),
-//! and what this app changes is written to the copy at once.
+//! `modified`: a sync from a watermark never brings them again. What this app changes is
+//! written to the copy at once; what another device did comes by events and, after
+//! being offline, is read again once per connection (`elsewhere.rs`,
+//! [`Mirror::refresh_viewing`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
@@ -61,7 +62,7 @@ impl ViewingWrites {
     }
 
     /// No change started since `started`, nor is under way.
-    fn quiet_since(&self, started: u64) -> bool {
+    pub(super) fn quiet_since(&self, started: u64) -> bool {
         self.seen() == (0, started)
     }
 
@@ -312,8 +313,8 @@ impl Mirror {
         self.inner.store.file_links(library).await
     }
 
-    /// Reads the movies of a movies library, or the episodes of a shows library, again
-    /// from the server, and writes those whose per-user fields changed (watched on
+    /// Reads the movies of a movies library, the episodes of a shows library or the
+    /// books of a books library again from the server, and writes those whose per-user fields changed (watched on
     /// another device, a new resume position): they come as a change of the library,
     /// like a sync's. Nothing for other libraries. Needs the server. Never writes over
     /// a change of the user's made meanwhile (see [`ViewingWrites`]). Each connection
@@ -397,11 +398,12 @@ impl Mirror {
 }
 
 /// The kind holding what the user watched in a library of `kind`: the movies of a
-/// movies library, the episodes of a shows library.
+/// movies library, the episodes of a shows library, the books of a books library.
 pub(super) fn viewing_kind(kind: &LibraryType) -> Option<SyncKind> {
     match kind {
         LibraryType::Movies => Some(SyncKind::Movies),
         LibraryType::Shows => Some(SyncKind::Episodes),
+        LibraryType::Books => Some(SyncKind::Books),
         _ => None,
     }
 }

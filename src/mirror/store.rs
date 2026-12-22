@@ -153,6 +153,14 @@ pub struct SyncState {
     /// The media page a full media sync that was interrupted resumes from.
     #[serde(default)]
     pub media_resume: Option<String>,
+    /// The latest change of a media's rating read from the server's list of them (Unix
+    /// milliseconds): changing one leaves the media's `modified` alone. `None` reads
+    /// them all.
+    #[serde(default)]
+    pub ratings_read: Option<i64>,
+    /// The same of the progress of medias.
+    #[serde(default)]
+    pub progress_read: Option<i64>,
 }
 
 /// Items to write in one library, in one transaction.
@@ -446,6 +454,31 @@ pub trait MirrorStore: crate::transport::MaybeSend {
         kind: SyncKind,
         ids: Vec<String>,
     ) -> Result<Vec<serde_json::Value>>;
+    /// The ids of the items of a kind (medias aside) whose `field` (its JSON name) is
+    /// `value`; for a field that is a list, has it, details after a `|` aside. By
+    /// default, every item is read.
+    async fn ids_with(
+        &self,
+        library: &str,
+        kind: SyncKind,
+        field: &'static str,
+        value: String,
+    ) -> Result<Vec<String>> {
+        let is = |found: &serde_json::Value| {
+            (found.as_str()).is_some_and(|text| {
+                text.strip_prefix(value.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('|'))
+            })
+        };
+        let items = self.items(library, kind, None).await?;
+        Ok((items.iter())
+            .filter(|item| match &item[field] {
+                serde_json::Value::Array(values) => values.iter().any(is),
+                found => is(found),
+            })
+            .filter_map(|item| item["id"].as_str().map(str::to_owned))
+            .collect())
+    }
     /// The number of items of a kind.
     async fn count(&self, library: &str, kind: SyncKind) -> Result<u64>;
     /// What the medias of a library are the files of (their movies and episodes).

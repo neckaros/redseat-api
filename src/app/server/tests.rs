@@ -720,8 +720,14 @@ async fn a_change_of_the_users_is_told_as_a_change_of_its_library() {
     let (copy, changes) = open(&dir).await;
     connect(&copy, &fake);
     synced(&copy, "photos").await;
-    // The sync's burst told first: the deletion is not merged into it.
-    until_told(&changes, "photos").await;
+    // The media told as added first (a slow sync tells several bursts): in the same
+    // burst, added then deleted is nothing.
+    until("the medias told", async || {
+        (changes.lock().unwrap().iter()).any(|change| {
+            matches!(change.ids(SyncKind::Medias), Some(Ids::Listed(ids)) if ids.added.contains("m1"))
+        })
+    })
+    .await;
     copy.disconnect();
     changes.lock().unwrap().clear();
 

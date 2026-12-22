@@ -28,6 +28,7 @@ The other calls of a library, and of a server (`ping`, `get_history`):
 | Movies | `create_movie`, `update_movie`, `remove_movie`, `set_movie_watched`, `set_movie_progress`, `add_searched_movie_media`, `add_searched_movie_media_in_background` |
 | Books | `get_book`, `create_book`, `update_book`, `remove_book`, `set_book_watched`, `update_book_poster` |
 | Medias | `get_media_metadata`, `get_media_by_hash`, `update_media`, `set_media_progress`, `remove_medias`, `media_share_url`, `download_medias`, `download_medias_in_background` |
+| The user's ratings and progress | `get_ratings`, `set_rating`, `get_progresses` |
 | Channels | `get_channels`, `get_channel`, `add_tag_to_channel`, `remove_tag_from_channel`, `channel_stream_url`, `channel_hls_url`, `stop_channel_hls` |
 | Images | `get_serie_image`, `get_episode_image`, `get_movie_image`, `get_book_image`, `get_person_image`, `get_channel_image` (bytes), `channel_image_url` |
 | Requests through plugins | `process_request`, `process_request_bytes`, `check_request_permanent`, `add_request`, `request_share_url`, `request_share_stream_url` (a processed request, as it is); `process_request_answer` tells a source only the server can read (`ProcessedRequest::ServerOnly`) |
