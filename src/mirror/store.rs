@@ -662,8 +662,9 @@ pub trait MirrorStore: crate::transport::MaybeSend {
     async fn photos(&self, _filter: PhotoFilter) -> Result<Vec<BackupPhoto>> {
         Ok(Vec::new())
     }
-    /// Saves where photos stand. One no longer stored is not added again; false when
-    /// none is.
+    /// Saves where photos stand. One no longer stored is not added again, and a row whose
+    /// id is another photo's since (another name or date) is left as it is; false when
+    /// none is saved.
     async fn update_photos(&self, _photos: Vec<BackupPhoto>) -> Result<bool> {
         Err(no_photos())
     }

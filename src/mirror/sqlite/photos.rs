@@ -200,11 +200,13 @@ pub(super) fn read(conn: &Connection, filter: &PhotoFilter) -> rusqlite::Result<
 }
 
 /// Saves where these photos stand, those still there: one forgotten since (its backup
-/// turned off, its library removed) stays forgotten. Whether there was any.
+/// turned off, its library removed) stays forgotten, and what came of one says nothing
+/// of another the device gave its id since ([`add`]). Whether there was any.
 pub(super) fn update(tx: &Transaction<'_>, photos: &[BackupPhoto]) -> rusqlite::Result<bool> {
     let mut update = tx.prepare_cached(
         "UPDATE backup_photos SET state = ?3, media = ?4, run = ?5, attempts = ?6, \
-         next_try = ?7, problem = ?8, ask = 0 WHERE library = ?1 AND id = ?2",
+         next_try = ?7, problem = ?8, ask = 0 \
+         WHERE library = ?1 AND id = ?2 AND filename = ?9 AND created = ?10",
     )?;
     let mut found = false;
     for row in photos {
@@ -218,6 +220,8 @@ pub(super) fn update(tx: &Transaction<'_>, photos: &[BackupPhoto]) -> rusqlite::
             row.attempts,
             row.next_try,
             row.problem.map(PhotoProblem::name),
+            row.photo.filename,
+            row.photo.created,
         ])? > 0;
     }
     Ok(found)

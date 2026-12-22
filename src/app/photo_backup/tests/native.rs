@@ -297,6 +297,26 @@ async fn off_cancels_the_transfers() {
     assert_eq!(setup.state_of("a").await, Some(PhotoState::Sending));
 }
 
+/// The device gives the id of a photo being sent to a new one, which it cannot give yet.
+#[tokio::test]
+async fn the_end_of_a_transfer_is_not_that_of_another_photo_with_its_id() {
+    let setup = NativeSetup::new(Phone::with(&[("1", 1000)]), false).await;
+    setup.background().await;
+    let old = setup.started(1).await.remove(0);
+    {
+        let mut photos = setup.phone.photos.lock().unwrap();
+        photos[0].filename = "new.jpg".into();
+        photos[0].created = 9000;
+    }
+    setup.phone.cloud.lock().unwrap().push("1".into());
+    setup.backup.photos_changed().await.unwrap();
+    setup.background().await;
+    let done = answered(200, media("m-old", 1, json!({})));
+    setup.ended(&old, done).await;
+    let row = setup.row("1").await.unwrap();
+    assert_eq!((row.state, row.media), (PhotoState::Waiting, None));
+}
+
 #[tokio::test]
 async fn transfers_live_through_a_restart() {
     let phone = Phone::with(&[("a", 1), ("b", 2), ("c", 3)]);
