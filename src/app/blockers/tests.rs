@@ -394,8 +394,8 @@ mod live {
     use super::{Blockers, PluginSite, SignInButton, SiteCheck, Solve, cookie};
     use crate::Error;
     use crate::app::ServerCopy;
-    use crate::mirror::MirrorOptions;
     use crate::mirror::tests::{FakeServer, TempDir, sample_library, server_api, until};
+    use crate::mirror::{ConnectionState, MirrorEvent, MirrorOptions};
     use crate::transport::{Body, Method, Request, Response};
 
     fn ok(value: Value) -> Option<crate::Result<Response>> {
@@ -407,13 +407,52 @@ mod live {
             "waiting": [{"kind": "download", "library": "lib"}]})
     }
 
-    async fn connected(fake: &Arc<FakeServer>, dir: &TempDir) -> ServerCopy {
-        let copy = ServerCopy::open(MirrorOptions::new(dir.0.join("mirror.db")), |_: &_| {})
+    async fn opened(dir: &TempDir) -> ServerCopy {
+        ServerCopy::open(MirrorOptions::new(dir.0.join("mirror.db")), |_: &_| {})
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    /// Connects, and waits until the copy told so: the blockers opened after it read
+    /// once. Opened between the copy having its `api` and that event, they would read
+    /// again at the event, at any moment of the test.
+    async fn connect(copy: &ServerCopy, fake: &Arc<FakeServer>) {
+        let mut events = copy.mirror().subscribe();
         let server = Arc::clone(fake);
         copy.connect(async move { Ok::<_, Error>(server_api(server)) });
+        let connected = async {
+            while !matches!(
+                events.recv().await,
+                Ok(MirrorEvent::Connection(ConnectionState::Connected))
+            ) {}
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), connected)
+            .await
+            .expect("timed out: connected");
+    }
+
+    async fn connected(fake: &Arc<FakeServer>, dir: &TempDir) -> ServerCopy {
+        let copy = opened(dir).await;
+        connect(&copy, fake).await;
         copy
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn opened_before_the_connection_they_are_read_once_connected() {
+        let dir = TempDir::new();
+        let fake = FakeServer::new(vec![sample_library("lib")]);
+        *fake.plugins.lock().unwrap() =
+            Some(Arc::new(|request: &Request| match request.path.as_str() {
+                "/blockers" => ok(json!([blocker("b1", 10)])),
+                "/plugins" => ok(json!([])),
+                _ => None,
+            }));
+        let copy = opened(&dir).await;
+        let blockers = Blockers::open(copy.clone(), || {});
+        assert!(!blockers.loaded());
+
+        connect(&copy, &fake).await;
+        until("read", async || blockers.count() == 1).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -438,7 +477,6 @@ mod live {
         }));
         let copy = connected(&fake, &dir).await;
         let blockers = Blockers::open(copy.clone(), || {});
-        until("connected", async || fake.has_event_stream()).await;
         until("read", async || blockers.loaded()).await;
         until("read", async || blockers.count() == 1).await;
         let rows = blockers.rows();
@@ -545,7 +583,6 @@ mod live {
         }));
         let copy = connected(&fake, &dir).await;
         let blockers = Blockers::open(copy, || {});
-        until("connected", async || fake.has_event_stream()).await;
         until("read", async || blockers.loaded()).await;
 
         installed.store(true, Ordering::SeqCst);
@@ -630,7 +667,6 @@ mod live {
         let copy = connected(&fake, &dir).await;
         let blockers = Blockers::open(copy, || {});
         assert!(live.set(blockers.clone()).is_ok());
-        until("connected", async || fake.has_event_stream()).await;
         until("read", async || blockers.count() == 1).await;
 
         blockers.refresh().await;
