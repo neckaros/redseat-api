@@ -60,6 +60,7 @@
 //!   from a link or a source, or sent by a device.
 //! - [`person`]: a person's page: their names, life, bio and links, and the photos,
 //!   titles or books of theirs the library holds; changing them.
+//! - [`edit`]: the edit forms of a movie, a show and a tag, and deleting a title.
 //! - [`photos`] (feature `photos`, native): a photo decoder (HEIC and AVIF with their
 //!   features, orientation, Display P3 to sRGB, scaling, JPEG encoding) and, with
 //!   `mirror`, the viewers' full-size photos kept on disk ([`photos::FullPhotos`]).
@@ -84,6 +85,8 @@ pub mod convert;
 pub mod details;
 #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
 pub mod downloads;
+#[cfg(feature = "mirror")]
+pub mod edit;
 pub mod filter;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod hash;
@@ -121,7 +124,8 @@ pub mod uploads;
 #[cfg(feature = "mirror")]
 pub use crate::mirror::{
     Action, ActionCounts, ActionStatus, ArtworkRequest, BookChange, ItemIds, ItemImage,
-    PersonChange, QueuedAction, Related, RelatedEpisode, SyncKind,
+    MovieChange, PersonChange, QueuedAction, Related, RelatedEpisode, SerieChange, SyncKind,
+    TagChange,
 };
 #[cfg(feature = "mirror")]
 pub use server::{

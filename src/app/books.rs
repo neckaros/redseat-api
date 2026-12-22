@@ -30,6 +30,7 @@ use crate::types::book::{Book, BookType};
 use crate::types::element_type::ElementType;
 use crate::types::library::{LibraryRole, LibraryType, ServerLibraryForRead};
 use crate::types::media::{FileType, MediaQuery, RsSort, SqlOrder};
+use crate::types::other_ids::OtherIds;
 use crate::types::person::{Person, PersonType};
 use crate::types::serie::{Serie, SerieType};
 use crate::types::tag::Tag;
@@ -39,7 +40,7 @@ use super::ServerCopy;
 use super::catalog::{Fact, GENRE_SHELVES, SHELF_LIMIT, TitleSearch};
 use super::details::{Chip, RelationKind};
 use super::filter::{self, NamedRelation, Relation};
-use super::{text, tracks};
+use super::{edit, text, tracks};
 
 /// A genre needs this many books for a shelf of its own.
 const GENRE_MIN: usize = 3;
@@ -625,46 +626,68 @@ pub struct BookForm {
     pub volume: String,
     pub chapter: String,
     pub year: String,
+    /// Its publication date, Unix ms.
+    pub airdate: Option<i64>,
     pub overview: String,
+    pub pages: String,
     pub lang: String,
+    /// Its original title.
+    pub original: String,
     pub isbn13: String,
+    pub openlibrary_edition_id: String,
+    pub openlibrary_work_id: String,
+    pub google_books_volume_id: String,
+    pub asin: String,
+    /// Its ids in other sources, `source:id`.
+    pub otherids: Vec<String>,
 }
 
 impl BookForm {
     pub fn new(book: &Book) -> BookForm {
-        let number = |value: Option<f64>| value.map(|v| v.to_string()).unwrap_or_default();
         BookForm {
             name: book.name.clone(),
             kind: book.kind.clone(),
-            volume: number(book.volume),
-            chapter: number(book.chapter),
-            year: (book.year.filter(|y| *y != 0))
-                .map(|y| y.to_string())
-                .unwrap_or_default(),
-            overview: book.overview.clone().unwrap_or_default(),
-            lang: book.lang.clone().unwrap_or_default(),
-            isbn13: book.isbn13.clone().unwrap_or_default(),
+            volume: edit::typed(book.volume),
+            chapter: edit::typed(book.chapter),
+            year: edit::typed(book.year.filter(|y| *y != 0)),
+            airdate: book.airdate,
+            overview: edit::typed(book.overview.as_ref()),
+            pages: edit::typed(book.pages),
+            lang: edit::typed(book.lang.as_ref()),
+            original: edit::typed(book.original.as_ref()),
+            isbn13: edit::typed(book.isbn13.as_ref()),
+            openlibrary_edition_id: edit::typed(book.openlibrary_edition_id.as_ref()),
+            openlibrary_work_id: edit::typed(book.openlibrary_work_id.as_ref()),
+            google_books_volume_id: edit::typed(book.google_books_volume_id.as_ref()),
+            asin: edit::typed(book.asin.as_ref()),
+            otherids: edit::ids(&book.otherids),
         }
     }
 
     /// What is wrong with a number typed: the field's message, else `None`.
     pub fn problem(&self) -> Option<&'static str> {
         let number = |text: &str| text.trim().is_empty() || parse_number(text).is_some();
-        if !number(&self.volume) {
-            Some("The volume is a number, like 3 or 3.5.")
-        } else if !number(&self.chapter) {
-            Some("The chapter is a number, like 12 or 12.5.")
-        } else if !self.year.trim().is_empty() && self.year.trim().parse::<u16>().is_err() {
-            Some("The year is a number, like 1965.")
-        } else {
-            None
-        }
+        edit::problem([
+            (
+                number(&self.volume),
+                "The volume is a number, like 3 or 3.5.",
+            ),
+            (
+                number(&self.chapter),
+                "The chapter is a number, like 12 or 12.5.",
+            ),
+            (edit::is_whole::<u16>(&self.year), edit::YEAR),
+            (
+                edit::is_whole::<u32>(&self.pages),
+                "The pages are a number, like 310.",
+            ),
+        ])
     }
 
     /// What it changes in `book` (as read from the copy): the fields that differ. An
-    /// emptied name, type, volume, chapter or year changes nothing (the server cannot
-    /// clear a field), nor does a number that does not read ([`Self::problem`]); an
-    /// emptied description, language or ISBN goes as empty. Queue it with
+    /// emptied name, type, number or date changes nothing (the server cannot clear a
+    /// field), nor does a number that does not read ([`Self::problem`]); an emptied
+    /// text (description, language, ISBN...) goes as empty. Queue it with
     /// [`ServerCopy::update_book`].
     pub fn change(&self, book: &Book) -> BookChange {
         let before = BookForm::new(book);
@@ -681,15 +704,21 @@ impl BookForm {
         };
         change.volume = number(&self.volume, book.volume);
         change.chapter = number(&self.chapter, book.chapter);
-        change.year =
-            (self.year.trim().parse::<u16>().ok()).filter(|year| Some(*year) != book.year);
-        let text = |typed: &str, before: &str| {
-            let typed = typed.trim();
-            (typed != before.trim()).then(|| typed.to_owned())
-        };
-        change.overview = text(&self.overview, &before.overview);
-        change.lang = text(&self.lang, &before.lang);
-        change.isbn13 = text(&self.isbn13, &before.isbn13);
+        change.year = edit::whole(&self.year, book.year);
+        change.airdate = edit::chosen(&self.airdate, &before.airdate);
+        change.overview = edit::text(&self.overview, &before.overview);
+        change.pages = edit::whole(&self.pages, book.pages);
+        change.lang = edit::text(&self.lang, &before.lang);
+        change.original = edit::text(&self.original, &before.original);
+        change.isbn13 = edit::text(&self.isbn13, &before.isbn13);
+        change.openlibrary_edition_id =
+            edit::text(&self.openlibrary_edition_id, &before.openlibrary_edition_id);
+        change.openlibrary_work_id =
+            edit::text(&self.openlibrary_work_id, &before.openlibrary_work_id);
+        change.google_books_volume_id =
+            edit::text(&self.google_books_volume_id, &before.google_books_volume_id);
+        change.asin = edit::text(&self.asin, &before.asin);
+        change.otherids = edit::list(&self.otherids, &before.otherids).map(OtherIds);
         change
     }
 }
@@ -1128,8 +1157,7 @@ impl ServerCopy {
         self.mirror().set_book_watched(library, book, read).await
     }
 
-    /// Changes a book (its name, type, volume, chapter, year, description, language,
-    /// ISBN): in the copy at once, on the server when it can be reached (the copy's
+    /// Changes a book (its values, [`BookChange`]): in the copy at once, on the server when it can be reached (the copy's
     /// action queue, offline too; the server's admin role, [`BookAccess::edit`]).
     /// Nothing for an empty change. Make it with [`BookForm::change`].
     pub async fn update_book(&self, library: &str, book: &str, change: BookChange) -> Result<()> {

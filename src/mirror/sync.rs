@@ -2,10 +2,12 @@
 //! `syncLibraryContent`, `runLibraryMediaSync`, `syncDeletedItems` (`sync.ts`) and
 //! `process*Events` (`sse-sync.ts`).
 
+use std::collections::HashSet;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::elsewhere::Viewed;
 use super::store::{
     Changes, ItemIds, Removal, SyncKind, SyncState, ThumbRecord, TitleRating, Written,
 };
@@ -483,7 +485,7 @@ impl Inner {
                 fetched += fresh as u64;
                 let len = page.len;
                 previous = page.ids.first().cloned().zip(page.ids.last().cloned());
-                (self.write_fetched(library, generation, page.changes, started, Vec::new()))
+                (self.write_fetched(library, generation, page.changes, started, HashSet::new()))
                     .await?;
                 if len < PAGE_SIZE as usize {
                     break 'scan max;
@@ -560,7 +562,8 @@ impl Inner {
                 medias,
                 ..Default::default()
             };
-            (self.write_fetched(library, state.generation, changes, started, Vec::new())).await?;
+            (self.write_fetched(library, state.generation, changes, started, HashSet::new()))
+                .await?;
             if full {
                 state.media_resume = Some(next.clone());
             } else {
@@ -605,7 +608,8 @@ impl Inner {
 
         // A live media update that left its relations out: synced again, to read them.
         let mut catch_up = false;
-        let mut relations_kept = Vec::new();
+        // The items sent without their relations: the copy's stay.
+        let mut relations_kept = HashSet::new();
         let (library, changes) = match event {
             ServerEvent::Library(LibrarySocketMessage { action, library }) => {
                 return if action == ElementAction::Deleted {
@@ -630,7 +634,7 @@ impl Inner {
                     // (`write_fetched`), and a sync of the library reads the real ones
                     // back.
                     if media.relations.is_none() {
-                        relations_kept.push((SyncKind::Medias, media.item.id.clone()));
+                        relations_kept.insert((SyncKind::Medias, media.item.id.clone()));
                         catch_up = true;
                     }
                     medias.push(media);
@@ -683,6 +687,15 @@ impl Inner {
                     |s| &s.action,
                     |s| s.serie.item.id.clone(),
                 );
+                // Its relations are left out, as a book's.
+                for change in &kept {
+                    if change.serie.relations.is_none() {
+                        relations_kept.insert((SyncKind::Series, change.serie.item.id.clone()));
+                        catch_up = true;
+                    }
+                }
+                // What the server took out of a show removed, its events do not tell.
+                catch_up |= !removed.is_empty();
                 (
                     message.library,
                     Changes {
@@ -699,6 +712,13 @@ impl Inner {
                     |m| &m.action,
                     |m| m.movie.item.id.clone(),
                 );
+                // Its relations are left out, as a book's.
+                for change in &kept {
+                    if change.movie.relations.is_none() {
+                        relations_kept.insert((SyncKind::Movies, change.movie.item.id.clone()));
+                        catch_up = true;
+                    }
+                }
                 (
                     message.library,
                     Changes {
@@ -735,7 +755,7 @@ impl Inner {
                 // like the server's update of several medias.
                 for change in &kept {
                     if change.book.relations.is_none() {
-                        relations_kept.push((SyncKind::Books, change.book.item.id.clone()));
+                        relations_kept.insert((SyncKind::Books, change.book.item.id.clone()));
                         catch_up = true;
                     }
                 }
@@ -748,10 +768,10 @@ impl Inner {
                     },
                 )
             }
-            // The user's own (the server tells each user theirs).
+            // The user's own (the server tells each user theirs), here and below.
             ServerEvent::MediaRating(message) => {
-                let Some(rating) = TitleRating::from_server(message.rating) else {
-                    return Ok(());
+                let Some(rating) = TitleRating::from_server(message.rating.clone()) else {
+                    return self.media_rated(&message.library, message.rating).await;
                 };
                 (
                     message.library,
@@ -760,6 +780,24 @@ impl Inner {
                         ..Default::default()
                     },
                 )
+            }
+            ServerEvent::MediaProgress(message) => {
+                return (self.media_progressed(&message.library, message.progress)).await;
+            }
+            ServerEvent::Watched(watched) => {
+                let value = Viewed::Watched(Some(watched.date));
+                return self.viewed(&watched.kind, &[watched.id], value).await;
+            }
+            ServerEvent::Unwatched(unwatched) => {
+                let value = Viewed::Watched(None);
+                return self.viewed(&unwatched.kind, &unwatched.ids, value).await;
+            }
+            ServerEvent::ViewProgress(position) => {
+                let value = Viewed::Progress {
+                    progress: position.progress,
+                    modified: position.modified,
+                };
+                return self.viewed(&position.kind, &[position.id], value).await;
             }
             ServerEvent::Channels(message) => {
                 let (kept, removed) = split(

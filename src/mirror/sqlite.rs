@@ -824,6 +824,33 @@ fn remove(
     Ok(removed > 0)
 }
 
+/// Removes the episodes of a series the copy has no more: the server deletes them with
+/// it, and tells nothing of them.
+fn remove_episodes(
+    tx: &Transaction<'_>,
+    library: &str,
+    serie: &str,
+    written: &mut Written,
+) -> rusqlite::Result<()> {
+    let removed: Vec<String> = tx
+        .prepare_cached(
+            "DELETE FROM episodes WHERE library = ?1 AND serie = ?2 AND NOT EXISTS \
+             (SELECT 1 FROM series WHERE library = ?1 AND id = ?2) RETURNING id",
+        )?
+        .query_map(params![library, serie], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !removed.is_empty() {
+        written
+            .entry(SyncKind::Episodes)
+            .or_default()
+            .merge(ItemIds {
+                removed: removed.into_iter().collect(),
+                ..ItemIds::default()
+            });
+    }
+    Ok(())
+}
+
 fn apply_changes(
     tx: &Transaction<'_>,
     library: &str,
@@ -979,7 +1006,11 @@ fn apply_changes(
         note(&mut written, SyncKind::Channels, &channel.id, done);
     }
     for removal in &changes.removed {
-        if remove(tx, library, removal.kind, &removal.id, removal.date)? {
+        let removed = remove(tx, library, removal.kind, &removal.id, removal.date)?;
+        if removal.kind == SyncKind::Series {
+            remove_episodes(tx, library, &removal.id, &mut written)?;
+        }
+        if removed {
             written.entry(removal.kind).or_default().merge(ItemIds {
                 removed: [removal.id.clone()].into(),
                 ..ItemIds::default()
@@ -1588,6 +1619,31 @@ impl MirrorStore for SqliteStore {
                 .filter_map(|id| found.remove(id))
                 .map(|data| from_json(&data))
                 .collect()
+        })
+        .await
+    }
+
+    async fn ids_with(
+        &self,
+        library: &str,
+        kind: SyncKind,
+        field: &'static str,
+        value: String,
+    ) -> Result<Vec<String>> {
+        let Some(table) = table(kind) else {
+            return Ok(Vec::new());
+        };
+        let library = library.to_owned();
+        self.read(move |conn| {
+            // `json_each` gives a list's values, or the one value of another field.
+            let sql = format!(
+                "SELECT id FROM {table} t WHERE library = ?1 AND EXISTS ( \
+                 SELECT 1 FROM json_each(t.data, '$.{field}') v WHERE v.value = ?2 \
+                 OR substr(v.value, 1, length(?2) + 1) = ?2 || '|')"
+            );
+            let mut statement = conn.prepare_cached(&sql)?;
+            let rows = statement.query_map(params![library, value], |row| row.get(0))?;
+            rows.collect()
         })
         .await
     }

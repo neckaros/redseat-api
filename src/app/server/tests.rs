@@ -6,7 +6,9 @@ use serde_json::json;
 
 use super::*;
 use crate::mirror::MirrorOptions;
-use crate::mirror::tests::{FakeServer, TempDir, media, sample_library, server_api, until};
+use crate::mirror::tests::{
+    FakeServer, TempDir, catalog_library, media, sample_library, server_api, until,
+};
 
 /// A listener that records the changes it is told.
 fn recorder() -> (impl OnChange, Arc<Mutex<Vec<Change>>>) {
@@ -718,8 +720,14 @@ async fn a_change_of_the_users_is_told_as_a_change_of_its_library() {
     let (copy, changes) = open(&dir).await;
     connect(&copy, &fake);
     synced(&copy, "photos").await;
-    // The sync's burst told first: the deletion is not merged into it.
-    until_told(&changes, "photos").await;
+    // The media told as added first (a slow sync tells several bursts): in the same
+    // burst, added then deleted is nothing.
+    until("the medias told", async || {
+        (changes.lock().unwrap().iter()).any(|change| {
+            matches!(change.ids(SyncKind::Medias), Some(Ids::Listed(ids)) if ids.added.contains("m1"))
+        })
+    })
+    .await;
     copy.disconnect();
     changes.lock().unwrap().clear();
 
@@ -872,6 +880,61 @@ async fn a_person_s_page_reads_the_copy() {
     copy.update_person("photos", "alice", change).await.unwrap();
     let page = copy.person_page("photos", "alice").await.unwrap().unwrap();
     assert_eq!(page.name, "Alicia");
+}
+
+#[tokio::test]
+async fn titles_and_tags_are_edited_from_their_forms() {
+    use crate::app::edit::{MovieForm, SerieForm, TagForm};
+    use crate::types::element_type::ElementType;
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![catalog_library("shows")]);
+    let (copy, _) = open(&dir).await;
+    connect(&copy, &fake);
+    synced(&copy, "lib").await;
+
+    let film = copy.movie("lib", "film").await.unwrap().unwrap().item;
+    let form = MovieForm {
+        year: "1927".into(),
+        ..MovieForm::new(&film)
+    };
+    (copy.update_movie("lib", "film", form.change(&film)).await).unwrap();
+    let film = copy.movie("lib", "film").await.unwrap().unwrap().item;
+    assert_eq!(film.year, Some(1927));
+
+    let show = copy.serie("lib", "show").await.unwrap().unwrap().item;
+    let form = SerieForm {
+        name: "Renamed".into(),
+        ..SerieForm::new(&show)
+    };
+    (copy.update_serie("lib", "show", form.change(&show)).await).unwrap();
+    let show = copy.serie("lib", "show").await.unwrap().unwrap().item;
+    assert_eq!(show.name, "Renamed");
+
+    let tag = async |id: &str| {
+        let tags = copy.tags("lib").await.unwrap();
+        tags.into_iter().find(|tag| tag.id == id).unwrap()
+    };
+    let cats = tag("cats").await;
+    let form = TagForm {
+        name: "Felines".into(),
+        ..TagForm::new(&cats)
+    };
+    (copy.update_tag("lib", "cats", form.change(&cats)).await).unwrap();
+    assert_eq!(tag("cats").await.name, "Felines");
+    let under_itself = TagForm {
+        parent: Some("cats".into()),
+        ..TagForm::new(&tag("animals").await)
+    };
+    let change = under_itself.change(&tag("animals").await);
+    assert!(copy.update_tag("lib", "animals", change).await.is_err());
+
+    (copy
+        .remove_title("lib", &ElementType::Serie, "show", false)
+        .await)
+        .unwrap();
+    assert_eq!(copy.serie("lib", "show").await.unwrap(), None);
+    let person = copy.remove_title("lib", &ElementType::Person, "alice", false);
+    assert!(person.await.is_err(), "not a title");
 }
 
 #[tokio::test]

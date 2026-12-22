@@ -7,18 +7,24 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::edits::{
+    BookChange, BookUndo, MovieChange, MovieUndo, PersonChange, PersonUndo, SerieChange, SerieUndo,
+    TagChange, TagUndo, add, put_back, remove,
+};
+use super::items::{Item, Listed, Title, TitleUndo, of_kind, take};
 use super::store::{Changes, SyncKind, TitleRating};
 use crate::crypto::Key;
 use crate::library::MediaItem;
-use crate::types::book::{Book, BookForUpdate, BookType};
+use crate::types::book::{Book, BookForUpdate};
+use crate::types::channel::Channel;
 use crate::types::element_type::ElementType;
 use crate::types::episode::Episode;
 use crate::types::media::{FileEpisode, MediaForUpdate, MediaItemReference};
-use crate::types::movie::Movie;
-use crate::types::person::{Person, PersonForUpdate, PersonType, PersonWithRoles};
+use crate::types::movie::{Movie, MovieForUpdate};
+use crate::types::person::{Person, PersonWithRoles};
+use crate::types::serie::{Serie, SerieForUpdate};
+use crate::types::tag::Tag;
 use crate::types::{ItemWithRelations, Relations};
-use rs_plugin_common_interfaces::Gender;
-use rs_plugin_common_interfaces::url::RsLink;
 
 /// A change of the user's, applied to the copy at once and sent to the server when it
 /// can be reached ([`crate::Mirror::queue`]). Its JSON names (`type`) are the phone
@@ -154,475 +160,88 @@ pub enum Action {
         person: String,
         data: Box<PersonChange>,
     },
-    /// Changes a book: its name, type, place in its series, year, description,
-    /// language and ISBN ([`BookChange`]), sent as the server's book update (`PATCH`,
+    /// Changes a book: its name, type, place in its series, dates, description,
+    /// language and ids ([`BookChange`]), sent as the server's book update (`PATCH`,
     /// the admin role).
     #[serde(rename = "book.update")]
     BookUpdate { book: String, data: Box<BookChange> },
-}
-
-/// What an [`Action::BookUpdate`] changes: the fields of the server's
-/// [`BookForUpdate`] the apps edit, under the same names in JSON. Only the set fields
-/// change: the server cannot clear one (an empty description or language is how one
-/// goes). Its series is [`Action::BookSerie`]'s.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BookChange {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    pub kind: Option<BookType>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub volume: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub chapter: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub year: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub overview: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lang: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub isbn13: Option<String>,
-}
-
-impl BookChange {
-    /// Whether it changes nothing.
-    pub fn is_empty(&self) -> bool {
-        *self == BookChange::default()
-    }
-
-    /// The values it sets, in the order of [`BookField::ALL`].
-    fn values(&self) -> [bool; 8] {
-        [
-            self.name.is_some(),
-            self.kind.is_some(),
-            self.volume.is_some(),
-            self.chapter.is_some(),
-            self.year.is_some(),
-            self.overview.is_some(),
-            self.lang.is_some(),
-            self.isbn13.is_some(),
-        ]
-    }
-
-    /// Whether it replaces `older`, waiting for the same book: it sets each value
-    /// `older` sets.
-    fn replaces(&self, older: &BookChange) -> bool {
-        (older.values().iter().zip(self.values())).all(|(older, newer)| !older || newer)
-    }
-
-    /// The server's update with these fields.
-    pub fn update(&self) -> BookForUpdate {
-        BookForUpdate {
-            name: self.name.clone(),
-            kind: self.kind.clone(),
-            volume: self.volume,
-            chapter: self.chapter,
-            year: self.year,
-            overview: self.overview.clone(),
-            lang: self.lang.clone(),
-            isbn13: self.isbn13.clone(),
-            ..Default::default()
-        }
-    }
-
-    /// Changes a book as the server does, and says how to undo it: the values it
-    /// set, as they were.
-    fn apply(&self, book: &mut Book) -> BookUndo {
-        let undo = BookUndo {
-            before: Box::new(book.clone()),
-            values: (BookField::ALL.into_iter())
-                .zip(self.values())
-                .filter_map(|(field, set)| set.then_some(field))
-                .collect(),
-        };
-        if let Some(name) = &self.name {
-            book.name = name.clone();
-        }
-        if let Some(kind) = &self.kind {
-            book.kind = Some(kind.clone());
-        }
-        if let Some(volume) = self.volume {
-            book.volume = Some(volume);
-        }
-        if let Some(chapter) = self.chapter {
-            book.chapter = Some(chapter);
-        }
-        if let Some(year) = self.year {
-            book.year = Some(year);
-        }
-        if let Some(overview) = &self.overview {
-            book.overview = Some(overview.clone());
-        }
-        if let Some(lang) = &self.lang {
-            book.lang = Some(lang.clone());
-        }
-        if let Some(isbn13) = &self.isbn13 {
-            book.isbn13 = Some(isbn13.clone());
-        }
-        undo
-    }
-}
-
-/// A value a book's update sets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) enum BookField {
-    Name,
-    Type,
-    Volume,
-    Chapter,
-    Year,
-    Overview,
-    Lang,
-    Isbn13,
-}
-
-impl BookField {
-    /// In the order of [`BookChange::values`].
-    const ALL: [BookField; 8] = [
-        BookField::Name,
-        BookField::Type,
-        BookField::Volume,
-        BookField::Chapter,
-        BookField::Year,
-        BookField::Overview,
-        BookField::Lang,
-        BookField::Isbn13,
-    ];
-
-    /// Puts `from`'s value of this field in `to`.
-    fn copy(self, from: &Book, to: &mut Book) {
-        match self {
-            BookField::Name => to.name = from.name.clone(),
-            BookField::Type => to.kind = from.kind.clone(),
-            BookField::Volume => to.volume = from.volume,
-            BookField::Chapter => to.chapter = from.chapter,
-            BookField::Year => to.year = from.year,
-            BookField::Overview => to.overview = from.overview.clone(),
-            BookField::Lang => to.lang = from.lang.clone(),
-            BookField::Isbn13 => to.isbn13 = from.isbn13.clone(),
-        }
-    }
-}
-
-/// What discarding a book's update puts back: the values it set, as they were
-/// (`before`, the book before it: only its `values` are put back, so another change
-/// meanwhile never comes back through it).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub(super) struct BookUndo {
-    before: Box<Book>,
-    values: Vec<BookField>,
-}
-
-/// What an [`Action::PersonUpdate`] changes: the fields of the server's
-/// [`PersonForUpdate`] the apps edit, under the same names in JSON. Only the set fields
-/// change. The server applies `alt` (all the other names), then `add_alts`, then
-/// `remove_alts`; `add_socials`, then `remove_socials` (a link matches when it is the
-/// same in every field).
-///
-/// `add_social_url` is a URL pasted by the user: the server's URL plugins read it into
-/// a link, so the copy cannot show it before the server answers (its answer, or its
-/// event, brings the link). A date of 0 is how the phone app clears one: the server
-/// cannot clear a field.
-///
-/// In an encrypted library the names (`name`, the other names) and the links' platform
-/// and id are kept as typed in the copy and encrypted when sent, like a media's name;
-/// one to remove is sent as the server keeps it, and one the person has already is not
-/// added again. A pasted URL is read by the server first, then its link is encrypted
-/// and added. The bio is sent as typed: the web app keeps it in clear.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PersonChange {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// All its other names, replacing those it has.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub alt: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub add_alts: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remove_alts: Option<Vec<String>>,
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    pub kind: Option<PersonType>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bio: Option<String>,
-    /// Unix ms; 0 clears it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub birthday: Option<i64>,
-    /// Unix ms; 0 clears it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub death: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gender: Option<Gender>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub country: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub add_socials: Option<Vec<RsLink>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remove_socials: Option<Vec<RsLink>>,
-    /// A URL the server's plugins read into a link to add.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub add_social_url: Option<String>,
-}
-
-impl PersonChange {
-    /// Whether it changes nothing.
-    pub fn is_empty(&self) -> bool {
-        *self == PersonChange::default()
-    }
-
-    /// Whether it adds or removes other names or links (or reads a URL into one):
-    /// changes that apply to what the person has, kept in order.
-    fn changes_lists(&self) -> bool {
-        self.add_alts.is_some()
-            || self.remove_alts.is_some()
-            || self.add_socials.is_some()
-            || self.remove_socials.is_some()
-            || self.add_social_url.is_some()
-    }
-
-    /// The values it sets, by field.
-    fn values(&self) -> [bool; 8] {
-        [
-            self.name.is_some(),
-            self.alt.is_some(),
-            self.kind.is_some(),
-            self.bio.is_some(),
-            self.birthday.is_some(),
-            self.death.is_some(),
-            self.gender.is_some(),
-            self.country.is_some(),
-        ]
-    }
-
-    /// Whether it replaces `older`, waiting for the same person: `older` only sets
-    /// values (no other names or links added or removed), and this sets each of them
-    /// too. A newer `alt` replaces every other name, so it also covers an older one.
-    fn replaces(&self, older: &PersonChange) -> bool {
-        !older.changes_lists()
-            && (older.values().iter().zip(self.values())).all(|(older, newer)| !older || newer)
-    }
-
-    /// The server's update with these fields, as typed (see [`Self`] for an encrypted
-    /// library).
-    pub fn update(&self) -> PersonForUpdate {
-        PersonForUpdate {
-            name: self.name.clone(),
-            alt: self.alt.clone(),
-            add_alts: self.add_alts.clone(),
-            remove_alts: self.remove_alts.clone(),
-            kind: self.kind.clone(),
-            bio: self.bio.clone(),
-            birthday: self.birthday,
-            death: self.death,
-            gender: self.gender.clone(),
-            country: self.country.clone(),
-            add_socials: self.add_socials.clone(),
-            remove_socials: self.remove_socials.clone(),
-            add_social_url: self.add_social_url.clone(),
-            ..Default::default()
-        }
-    }
-
-    /// The fields whose value it sets.
-    fn fields(&self) -> Vec<PersonField> {
-        (PersonField::ALL.into_iter())
-            .zip(self.values())
-            .filter_map(|(field, set)| set.then_some(field))
-            .collect()
-    }
-
-    /// Changes a person as the server does (a pasted URL aside: only the server reads
-    /// it), and says how to undo it. With `key` (an encrypted library), a name or a
-    /// link removed or added matches the copy's encrypted ones by their text.
-    pub(super) fn apply(&self, person: &mut Person, key: Option<&Key>) -> PersonUndo {
-        let mut undo = PersonUndo {
-            before: Box::new(person.clone()),
-            values: self.fields(),
-            ..Default::default()
-        };
-        if let Some(name) = &self.name {
-            person.name = name.clone();
-        }
-        if let Some(kind) = &self.kind {
-            person.kind = Some(kind.clone());
-        }
-        if let Some(bio) = &self.bio {
-            person.bio = Some(bio.clone());
-        }
-        if let Some(birthday) = self.birthday {
-            person.birthday = Some(birthday);
-        }
-        if let Some(death) = self.death {
-            person.death = Some(death);
-        }
-        if let Some(gender) = &self.gender {
-            person.gender = Some(gender.clone());
-        }
-        if let Some(country) = &self.country {
-            person.country = Some(country.clone());
-        }
-        if let Some(alt) = &self.alt {
-            person.alt = Some(alt.clone());
-        }
-        if let Some(added) = &self.add_alts {
-            let alts = person.alt.get_or_insert_with(Vec::new);
-            for alt in added {
-                if !alts.iter().any(|stored| same_text(key, stored, alt)) {
-                    alts.push(alt.clone());
-                    undo.added_alts.push(alt.clone());
-                }
-            }
-        }
-        if let (Some(removed), Some(alts)) = (&self.remove_alts, person.alt.as_mut()) {
-            let (gone, kept) = (std::mem::take(alts).into_iter())
-                .partition(|stored| removed.iter().any(|alt| same_text(key, stored, alt)));
-            *alts = kept;
-            undo.removed_alts = gone;
-        }
-        if let Some(added) = &self.add_socials {
-            let socials = person.socials.get_or_insert_with(Vec::new);
-            for link in added {
-                if !socials.iter().any(|stored| same_link(key, stored, link)) {
-                    socials.push(link.clone());
-                    undo.added_socials.push(link.clone());
-                }
-            }
-        }
-        if let (Some(removed), Some(socials)) = (&self.remove_socials, person.socials.as_mut()) {
-            let (gone, kept) = (std::mem::take(socials).into_iter())
-                .partition(|stored| removed.iter().any(|link| same_link(key, stored, link)));
-            *socials = kept;
-            undo.removed_socials = gone;
-        }
-        undo
-    }
-}
-
-/// A value a person's update sets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) enum PersonField {
-    Name,
-    Alt,
-    Type,
-    Bio,
-    Birthday,
-    Death,
-    Gender,
-    Country,
-}
-
-impl PersonField {
-    /// In the order of [`PersonChange::values`].
-    const ALL: [PersonField; 8] = [
-        PersonField::Name,
-        PersonField::Alt,
-        PersonField::Type,
-        PersonField::Bio,
-        PersonField::Birthday,
-        PersonField::Death,
-        PersonField::Gender,
-        PersonField::Country,
-    ];
-
-    /// Puts `from`'s value of this field in `to`.
-    fn copy(self, from: &Person, to: &mut Person) {
-        match self {
-            PersonField::Name => to.name = from.name.clone(),
-            PersonField::Alt => to.alt = from.alt.clone(),
-            PersonField::Type => to.kind = from.kind.clone(),
-            PersonField::Bio => to.bio = from.bio.clone(),
-            PersonField::Birthday => to.birthday = from.birthday,
-            PersonField::Death => to.death = from.death,
-            PersonField::Gender => to.gender = from.gender.clone(),
-            PersonField::Country => to.country = from.country.clone(),
-        }
-    }
-}
-
-/// What discarding a person's update puts back, like a media's: the values it set,
-/// as they were (`before`, the person before it: only its `values` are put back, so
-/// another update replaced meanwhile never comes back through it), and the other
-/// names and links it really added or removed.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub(super) struct PersonUndo {
-    before: Box<Person>,
-    values: Vec<PersonField>,
-    pub(super) added_alts: Vec<String>,
-    removed_alts: Vec<String>,
-    pub(super) added_socials: Vec<RsLink>,
-    removed_socials: Vec<RsLink>,
-}
-
-impl PersonUndo {
-    /// Puts back what the update changed, in the reverse of its order.
-    fn undo(self, person: &mut Person) {
-        if !self.removed_socials.is_empty() || !self.added_socials.is_empty() {
-            let socials = person.socials.get_or_insert_with(Vec::new);
-            for link in self.removed_socials {
-                if !socials.contains(&link) {
-                    socials.push(link);
-                }
-            }
-            socials.retain(|link| !self.added_socials.contains(link));
-        }
-        if !self.removed_alts.is_empty() || !self.added_alts.is_empty() {
-            let alts = person.alt.get_or_insert_with(Vec::new);
-            for alt in self.removed_alts {
-                if !alts.contains(&alt) {
-                    alts.push(alt);
-                }
-            }
-            alts.retain(|alt| !self.added_alts.contains(alt));
-        }
-        for field in self.values {
-            field.copy(&self.before, person);
-        }
-        // A list it made, left empty: as it was.
-        if self.before.alt.is_none() && person.alt.as_ref().is_some_and(Vec::is_empty) {
-            person.alt = None;
-        }
-        if self.before.socials.is_none() && person.socials.as_ref().is_some_and(Vec::is_empty) {
-            person.socials = None;
-        }
-    }
-
-    /// Takes the values of an older update it replaces (one that only sets values):
-    /// discarding it then gives what was before them both.
-    pub(super) fn keep_older(&mut self, older: PersonUndo) {
-        for field in older.values {
-            field.copy(&older.before, &mut self.before);
-            if !self.values.contains(&field) {
-                self.values.push(field);
-            }
-        }
-    }
-}
-
-/// Whether `stored` (as the copy keeps it: encrypted in an encrypted library, unless
-/// typed here) is the text `wanted`.
-pub(super) fn same_text(key: Option<&Key>, stored: &str, wanted: &str) -> bool {
-    stored == wanted
-        || key.is_some_and(|key| {
-            redseat_crypto::decrypt_text(key, stored).is_ok_and(|clear| clear == wanted)
-        })
-}
-
-/// Whether `stored` is the link `wanted`, its platform and id compared as texts
-/// ([`same_text`]).
-pub(super) fn same_link(key: Option<&Key>, stored: &RsLink, wanted: &RsLink) -> bool {
-    stored == wanted
-        || (stored.kind == wanted.kind
-            && stored.file == wanted.file
-            && stored.user == wanted.user
-            && stored.plugin == wanted.plugin
-            && same_text(key, &stored.platform, &wanted.platform)
-            && same_text(key, &stored.id, &wanted.id))
+    /// Changes a movie: its name, type, status, dates, description, ratings and ids
+    /// ([`MovieChange`]), sent as the server's movie update (`PATCH`).
+    #[serde(rename = "movie.update")]
+    MovieUpdate {
+        movie: String,
+        data: Box<MovieChange>,
+    },
+    #[serde(rename = "movie.addTags")]
+    MovieAddTags {
+        movie: String,
+        tags: Vec<MediaItemReference>,
+    },
+    /// Tag ids.
+    #[serde(rename = "movie.removeTags")]
+    MovieRemoveTags { movie: String, tags: Vec<String> },
+    /// Adds a movie to series (collections).
+    #[serde(rename = "movie.addSeries")]
+    MovieAddSeries {
+        movie: String,
+        series: Vec<FileEpisode>,
+    },
+    /// Removes a movie from series: each entry matches by id, season and episode, as
+    /// the movie has them.
+    #[serde(rename = "movie.removeSeries")]
+    MovieRemoveSeries {
+        movie: String,
+        series: Vec<FileEpisode>,
+    },
+    /// Changes a show: its name and other names, type, status, year, trailer, ratings
+    /// and ids ([`SerieChange`]), sent as the server's series update (`PATCH`).
+    #[serde(rename = "series.update")]
+    SerieUpdate {
+        serie: String,
+        data: Box<SerieChange>,
+    },
+    #[serde(rename = "series.addTags")]
+    SerieAddTags {
+        serie: String,
+        tags: Vec<MediaItemReference>,
+    },
+    /// Tag ids.
+    #[serde(rename = "series.removeTags")]
+    SerieRemoveTags { serie: String, tags: Vec<String> },
+    /// Changes a tag: its name, parent, other names and other ids ([`TagChange`]), sent
+    /// as the server's tag update (`PATCH`). Its descendants' paths follow at once.
+    #[serde(rename = "tag.update")]
+    TagUpdate { tag: String, data: Box<TagChange> },
+    /// Removes a movie, with the medias that are its files (`delete_medias`, the admin
+    /// role) or only their link to it.
+    #[serde(rename = "movie.delete")]
+    MovieDelete {
+        movie: String,
+        #[serde(rename = "deleteMedias", default)]
+        delete_medias: bool,
+    },
+    /// Removes a show and its episodes, with its medias (`delete_medias`, the admin
+    /// role) or only their link to it. Its movies and books stay, out of it.
+    #[serde(rename = "series.delete")]
+    SerieDelete {
+        serie: String,
+        #[serde(rename = "deleteMedias", default)]
+        delete_medias: bool,
+    },
+    /// Removes a book, with the medias that are its files (`delete_medias`, the admin
+    /// role) or only their link to it.
+    #[serde(rename = "book.delete")]
+    BookDelete {
+        book: String,
+        #[serde(rename = "deleteMedias", default)]
+        delete_medias: bool,
+    },
+    /// Adds tags (ids) to a channel of a live TV library.
+    #[serde(rename = "channel.addTags")]
+    ChannelAddTags { channel: String, tags: Vec<String> },
+    /// Removes tags (ids) from a channel.
+    #[serde(rename = "channel.removeTags")]
+    ChannelRemoveTags { channel: String, tags: Vec<String> },
 }
 
 /// Where an action stands.
@@ -730,6 +349,20 @@ impl Action {
             Action::TitleRating { .. } => "title.rating",
             Action::PersonUpdate { .. } => "person.update",
             Action::BookUpdate { .. } => "book.update",
+            Action::MovieUpdate { .. } => "movie.update",
+            Action::MovieAddTags { .. } => "movie.addTags",
+            Action::MovieRemoveTags { .. } => "movie.removeTags",
+            Action::MovieAddSeries { .. } => "movie.addSeries",
+            Action::MovieRemoveSeries { .. } => "movie.removeSeries",
+            Action::SerieUpdate { .. } => "series.update",
+            Action::SerieAddTags { .. } => "series.addTags",
+            Action::SerieRemoveTags { .. } => "series.removeTags",
+            Action::TagUpdate { .. } => "tag.update",
+            Action::MovieDelete { .. } => "movie.delete",
+            Action::SerieDelete { .. } => "series.delete",
+            Action::BookDelete { .. } => "book.delete",
+            Action::ChannelAddTags { .. } => "channel.addTags",
+            Action::ChannelRemoveTags { .. } => "channel.removeTags",
         }
     }
 
@@ -754,8 +387,21 @@ impl Action {
             | Action::MediaRemoveBook { media, .. }
             | Action::MediaRating { media, .. }
             | Action::MediaProgress { media, .. } => (SyncKind::Medias, media.clone()),
-            Action::MovieWatched { movie, .. } | Action::MovieProgress { movie, .. } => {
-                (SyncKind::Movies, movie.clone())
+            Action::MovieWatched { movie, .. }
+            | Action::MovieProgress { movie, .. }
+            | Action::MovieUpdate { movie, .. }
+            | Action::MovieAddTags { movie, .. }
+            | Action::MovieRemoveTags { movie, .. }
+            | Action::MovieAddSeries { movie, .. }
+            | Action::MovieRemoveSeries { movie, .. }
+            | Action::MovieDelete { movie, .. } => (SyncKind::Movies, movie.clone()),
+            Action::SerieUpdate { serie, .. }
+            | Action::SerieAddTags { serie, .. }
+            | Action::SerieRemoveTags { serie, .. }
+            | Action::SerieDelete { serie, .. } => (SyncKind::Series, serie.clone()),
+            Action::TagUpdate { tag, .. } => (SyncKind::Tags, tag.clone()),
+            Action::ChannelAddTags { channel, .. } | Action::ChannelRemoveTags { channel, .. } => {
+                (SyncKind::Channels, channel.clone())
             }
             Action::EpisodeWatched {
                 serie,
@@ -775,7 +421,8 @@ impl Action {
             | Action::BookAddPeople { book, .. }
             | Action::BookRemovePeople { book, .. }
             | Action::BookSerie { book, .. }
-            | Action::BookUpdate { book, .. } => (SyncKind::Books, book.clone()),
+            | Action::BookUpdate { book, .. }
+            | Action::BookDelete { book, .. } => (SyncKind::Books, book.clone()),
             Action::TitleRating { kind, id, .. } => (SyncKind::Ratings, TitleRating::key(kind, id)),
             Action::PersonUpdate { person, .. } => (SyncKind::People, person.clone()),
         }
@@ -865,20 +512,71 @@ impl Action {
             }
             Action::PersonUpdate { .. } => "Update person".to_owned(),
             Action::BookUpdate { .. } => "Update book".to_owned(),
+            Action::MovieUpdate { .. } => "Update movie".to_owned(),
+            Action::MovieAddTags { tags, .. } => {
+                format!("Add {} to movie", plural(tags.len(), "tag", "tags"))
+            }
+            Action::MovieRemoveTags { tags, .. } => {
+                format!("Remove {} from movie", plural(tags.len(), "tag", "tags"))
+            }
+            Action::MovieAddSeries { series, .. } => format!(
+                "Add movie to {}",
+                plural(series.len(), "collection", "collections")
+            ),
+            Action::MovieRemoveSeries { series, .. } => format!(
+                "Remove movie from {}",
+                plural(series.len(), "collection", "collections")
+            ),
+            Action::SerieUpdate { .. } => "Update series".to_owned(),
+            Action::SerieAddTags { tags, .. } => {
+                format!("Add {} to series", plural(tags.len(), "tag", "tags"))
+            }
+            Action::SerieRemoveTags { tags, .. } => {
+                format!("Remove {} from series", plural(tags.len(), "tag", "tags"))
+            }
+            Action::TagUpdate { data, .. } => match &data.name {
+                Some(name) if data.renames_only() => format!("Rename tag to \"{name}\""),
+                _ => "Update tag details".to_owned(),
+            },
+            Action::MovieDelete { .. } => "Delete movie".to_owned(),
+            Action::SerieDelete { .. } => "Delete series".to_owned(),
+            Action::BookDelete { .. } => "Delete book".to_owned(),
+            Action::ChannelAddTags { tags, .. } => {
+                format!("Add {} to channel", plural(tags.len(), "tag", "tags"))
+            }
+            Action::ChannelRemoveTags { tags, .. } => {
+                format!("Remove {} from channel", plural(tags.len(), "tag", "tags"))
+            }
         }
     }
 
     /// Whether queuing `self` removes `older`, not sent yet: a newer value of the same
     /// field of the same item (setting a media's movie, or its book, replaces a removal
-    /// of it), or anything on a media `self` deletes. Additions and removals of
+    /// of it), or anything on a media or a title `self` deletes (the title's rating and
+    /// a show's episodes too; its medias deleted with it are the queue's to find, see
+    /// [`crate::Mirror::queue`]). Additions and removals of
     /// relations are kept, in order, and so is a removal of a movie or a book: it
     /// applies only to the media's one, which a set waiting before it may be (set B,
     /// then remove B: alone, the removal would leave the movie the server has). A
     /// book's series replaces an older one only when it changes all it did
-    /// ([`book_serie_replaces`]). A person's update replaces an older one that only
-    /// sets values it sets too ([`PersonChange`]): other names and links added or
-    /// removed stay, in order.
+    /// ([`book_serie_replaces`]). An update of an item's values replaces an older one
+    /// that only sets values it sets too ([`PersonChange`]): other names and links added
+    /// or removed stay, in order.
     pub fn replaces(&self, older: &Action) -> bool {
+        if let Some(title) = self.deleted_title() {
+            return match older {
+                Action::EpisodeWatched { serie, .. } | Action::EpisodeProgress { serie, .. } => {
+                    title.is(SyncKind::Series, serie)
+                }
+                Action::TitleRating { kind, id, .. } => {
+                    TitleRating::title_kind(kind).is_some_and(|kind| title.is(kind, id))
+                }
+                _ => {
+                    let (kind, id) = older.target();
+                    title.is(kind, &id)
+                }
+            };
+        }
         if self.target() != older.target() {
             return false;
         }
@@ -889,6 +587,18 @@ impl Action {
             },
             Action::BookUpdate { data, .. } => match older {
                 Action::BookUpdate { data: older, .. } => data.replaces(older),
+                _ => false,
+            },
+            Action::MovieUpdate { data, .. } => match older {
+                Action::MovieUpdate { data: older, .. } => data.replaces(older),
+                _ => false,
+            },
+            Action::SerieUpdate { data, .. } => match older {
+                Action::SerieUpdate { data: older, .. } => data.replaces(older),
+                _ => false,
+            },
+            Action::TagUpdate { data, .. } => match older {
+                Action::TagUpdate { data: older, .. } => data.replaces(older),
                 _ => false,
             },
             Action::BookSerie { serie, volume, .. } => match older {
@@ -933,12 +643,59 @@ impl Action {
         }
     }
 
-    /// Whether it changes what the user watched (a media's progress, a movie's, an
-    /// episode's or a book's per-user fields).
+    /// The movie, show or book it deletes.
+    pub(super) fn deleted_title(&self) -> Option<Title<'_>> {
+        let (kind, id, medias) = match self {
+            Action::MovieDelete {
+                movie,
+                delete_medias,
+            } => (SyncKind::Movies, movie, delete_medias),
+            Action::SerieDelete {
+                serie,
+                delete_medias,
+            } => (SyncKind::Series, serie, delete_medias),
+            Action::BookDelete {
+                book,
+                delete_medias,
+            } => (SyncKind::Books, book, delete_medias),
+            _ => return None,
+        };
+        Some(Title {
+            kind,
+            id,
+            medias: *medias,
+        })
+    }
+
+    /// Whether it changes which movie, series or book an item belongs to: what a
+    /// title's deletion takes with it depends on it.
+    pub(super) fn changes_links(&self) -> bool {
+        matches!(
+            self,
+            Action::MediaAddSeries { .. }
+                | Action::MediaRemoveSeries { .. }
+                | Action::MediaMovie { .. }
+                | Action::MediaRemoveMovie { .. }
+                | Action::MediaBook { .. }
+                | Action::MediaRemoveBook { .. }
+                | Action::MovieAddSeries { .. }
+                | Action::MovieRemoveSeries { .. }
+                | Action::BookSerie { .. }
+        )
+    }
+
+    /// Whether it puts a tag under another one, or at the root.
+    pub(super) fn moves_tag(&self) -> bool {
+        matches!(self, Action::TagUpdate { data, .. } if data.parent.is_some())
+    }
+
+    /// Whether it changes what the user watched (a media's progress or rating, a
+    /// movie's, an episode's or a book's per-user fields).
     pub(super) fn is_viewing(&self) -> bool {
         matches!(
             self,
             Action::MediaProgress { .. }
+                | Action::MediaRating { .. }
                 | Action::MovieWatched { .. }
                 | Action::MovieProgress { .. }
                 | Action::EpisodeWatched { .. }
@@ -1049,6 +806,48 @@ impl Action {
         Some(update)
     }
 
+    /// The change of a movie sent with the server's update of a movie (`PATCH`). `None`
+    /// for the actions sent otherwise.
+    pub(super) fn movie_update(&self) -> Option<MovieForUpdate> {
+        Some(match self {
+            Action::MovieUpdate { data, .. } => data.update(),
+            Action::MovieAddTags { tags, .. } => MovieForUpdate {
+                add_tags: Some(tags.clone()),
+                ..Default::default()
+            },
+            Action::MovieRemoveTags { tags, .. } => MovieForUpdate {
+                remove_tags: Some(tags.clone()),
+                ..Default::default()
+            },
+            Action::MovieAddSeries { series, .. } => MovieForUpdate {
+                add_series: Some(series.clone()),
+                ..Default::default()
+            },
+            Action::MovieRemoveSeries { series, .. } => MovieForUpdate {
+                remove_series: Some(series.clone()),
+                ..Default::default()
+            },
+            _ => return None,
+        })
+    }
+
+    /// The change of a show sent with the server's update of a series (`PATCH`), as
+    /// typed. `None` for the actions sent otherwise.
+    pub(super) fn serie_update(&self) -> Option<SerieForUpdate> {
+        Some(match self {
+            Action::SerieUpdate { data, .. } => data.update(),
+            Action::SerieAddTags { tags, .. } => SerieForUpdate {
+                add_tags: Some(tags.clone()),
+                ..Default::default()
+            },
+            Action::SerieRemoveTags { tags, .. } => SerieForUpdate {
+                remove_tags: Some(tags.clone()),
+                ..Default::default()
+            },
+            _ => return None,
+        })
+    }
+
     /// Changes a media as the action does, and says how to undo it. Changing again
     /// what is already changed changes nothing: the server's version may have it.
     pub(super) fn apply_media(&self, media: &mut MediaItem) -> Option<Undo> {
@@ -1101,21 +900,11 @@ impl Action {
             let relations = media.relations.get_or_insert_with(Default::default);
             self.change_references(relations, undo);
             match self {
-                Action::MediaAddSeries { series, .. } => {
-                    let list = relations.series.get_or_insert_with(Vec::new);
-                    for serie in series {
-                        if !list.contains(serie) {
-                            list.push(serie.clone());
-                            undo.remove_series.push(serie.clone());
-                        }
-                    }
-                }
+                Action::MediaAddSeries { series, .. } => add_series(relations, series, undo),
                 Action::MediaRemoveSeries { series, .. } => {
-                    let list = relations.series.get_or_insert_with(Vec::new);
-                    let (removed, kept) = (std::mem::take(list).into_iter())
-                        .partition(|stored| series.iter().any(|s| episode_matches(s, stored)));
-                    *list = kept;
-                    undo.add_series = removed;
+                    remove_series(relations, undo, |stored| {
+                        series.iter().any(|wanted| episode_matches(wanted, stored))
+                    });
                 }
                 _ => {}
             }
@@ -1123,14 +912,20 @@ impl Action {
         Some(undo)
     }
 
-    /// Adds or removes the tags or people of a media's or a book's relations, and
-    /// notes in `undo` what it really did.
+    /// Adds or removes the tags or people of an item's relations, and notes in `undo`
+    /// what it really did.
     fn change_references(&self, relations: &mut Relations, undo: &mut RelationsUndo) {
         match self {
-            Action::MediaAddTags { tags, .. } | Action::BookAddTags { tags, .. } => {
+            Action::MediaAddTags { tags, .. }
+            | Action::BookAddTags { tags, .. }
+            | Action::MovieAddTags { tags, .. }
+            | Action::SerieAddTags { tags, .. } => {
                 (undo.remove_tags, undo.restore_tags) = add_references(&mut relations.tags, tags);
             }
-            Action::MediaRemoveTags { tags, .. } | Action::BookRemoveTags { tags, .. } => {
+            Action::MediaRemoveTags { tags, .. }
+            | Action::BookRemoveTags { tags, .. }
+            | Action::MovieRemoveTags { tags, .. }
+            | Action::SerieRemoveTags { tags, .. } => {
                 undo.add_tags = remove_references(&mut relations.tags, tags);
             }
             Action::MediaAddPeople { people, .. } | Action::BookAddPeople { people, .. } => {
@@ -1153,17 +948,86 @@ impl Action {
 
     /// Changes a movie as the action does (at `at`, Unix ms: the progress's date), and
     /// says how to undo it.
-    pub(super) fn apply_movie(&self, movie: &mut Movie, at: i64) -> Option<Undo> {
+    pub(super) fn apply_movie(
+        &self,
+        movie: &mut ItemWithRelations<Movie>,
+        at: i64,
+    ) -> Option<Undo> {
+        let item = &mut movie.item;
         match self {
             Action::MovieWatched { date, .. } => {
-                Some(Undo::Watched(std::mem::replace(&mut movie.watched, *date)))
+                Some(Undo::Watched(std::mem::replace(&mut item.watched, *date)))
             }
             Action::MovieProgress { progress, .. } => Some(Undo::Progress {
-                progress: movie.progress.replace(*progress),
-                modified: movie.progress_modified.replace(at.max(0) as u64),
+                progress: item.progress.replace(*progress),
+                modified: item.progress_modified.replace(at.max(0) as u64),
             }),
+            Action::MovieUpdate { data, .. } => Some(Undo::Movie(data.apply(item))),
+            Action::MovieAddTags { .. }
+            | Action::MovieRemoveTags { .. }
+            | Action::MovieAddSeries { .. }
+            | Action::MovieRemoveSeries { .. } => {
+                let mut undo = RelationsUndo::default();
+                let relations = movie.relations.get_or_insert_with(Default::default);
+                self.change_references(relations, &mut undo);
+                match self {
+                    Action::MovieAddSeries { series, .. } => {
+                        add_series(relations, series, &mut undo);
+                    }
+                    // As the server removes them: the same season and episode.
+                    Action::MovieRemoveSeries { series, .. } => {
+                        remove_series(relations, &mut undo, |stored| {
+                            series.iter().any(|wanted| {
+                                (&wanted.id, wanted.season, wanted.episode)
+                                    == (&stored.id, stored.season, stored.episode)
+                            })
+                        });
+                    }
+                    _ => {}
+                }
+                Some(Undo::Relations(undo))
+            }
             _ => None,
         }
+    }
+
+    /// Changes a show as the action does, like [`Self::apply_movie`].
+    pub(super) fn apply_serie(&self, serie: &mut ItemWithRelations<Serie>) -> Option<Undo> {
+        match self {
+            Action::SerieUpdate { data, .. } => Some(Undo::Show(data.apply(&mut serie.item))),
+            Action::SerieAddTags { .. } | Action::SerieRemoveTags { .. } => {
+                let mut undo = RelationsUndo::default();
+                let relations = serie.relations.get_or_insert_with(Default::default);
+                self.change_references(relations, &mut undo);
+                Some(Undo::Relations(undo))
+            }
+            _ => None,
+        }
+    }
+
+    /// Changes a tag as the action does, like [`Self::apply_person`]: its path, and its
+    /// descendants', follow apart ([`super::items::repath`]).
+    pub(super) fn apply_tag(&self, tag: &mut Tag, key: Option<&Key>) -> Option<Undo> {
+        match self {
+            Action::TagUpdate { data, .. } => Some(Undo::Tag(data.apply(tag, key))),
+            _ => None,
+        }
+    }
+
+    /// Changes a channel as the action does, like [`Self::apply_movie`].
+    pub(super) fn apply_channel(&self, channel: &mut Channel) -> Option<Undo> {
+        let same = |stored: &String, wanted: &String| stored == wanted;
+        let (mut added, mut removed) = (Vec::new(), Vec::new());
+        match self {
+            Action::ChannelAddTags { tags, .. } => {
+                added = add(&mut channel.tags, &Some(tags.clone()), same);
+            }
+            Action::ChannelRemoveTags { tags, .. } => {
+                removed = remove(&mut channel.tags, &Some(tags.clone()), same);
+            }
+            _ => return None,
+        }
+        Some(Undo::Channel { added, removed })
     }
 
     /// Changes a book as the action does, like [`Self::apply_movie`]. Its series is
@@ -1264,6 +1128,27 @@ fn episode_matches(wanted: &FileEpisode, stored: &FileEpisode) -> bool {
         && (wanted.episode.is_none() || wanted.episode == stored.episode)
 }
 
+/// Adds a media or a movie to `series`, but those it is in; notes them in `undo`.
+fn add_series(relations: &mut Relations, series: &[FileEpisode], undo: &mut RelationsUndo) {
+    let list = relations.series.get_or_insert_with(Vec::new);
+    for serie in series {
+        if !list.contains(serie) {
+            list.push(serie.clone());
+            undo.remove_series.push(serie.clone());
+        }
+    }
+}
+
+/// Removes a media or a movie from the series `removed` picks; notes them in `undo`.
+fn remove_series(
+    relations: &mut Relations,
+    undo: &mut RelationsUndo,
+    removed: impl Fn(&FileEpisode) -> bool,
+) {
+    let list = relations.series.get_or_insert_with(Vec::new);
+    (undo.add_series, *list) = std::mem::take(list).into_iter().partition(removed);
+}
+
 /// Adds the references not there yet, and makes a person's the one a model scored (a
 /// model's score validated: the reference added has no model); returns the ids
 /// added and the model's references replaced.
@@ -1321,7 +1206,7 @@ fn remove_references(
 
 /// What discarding an action puts back: the media it deleted, or the values it
 /// replaced (the relations it really added or removed).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "camelCase")]
 pub(super) enum Undo {
     Media {
@@ -1354,6 +1239,19 @@ pub(super) enum Undo {
     Person(PersonUndo),
     /// A book's values as they were.
     Book(BookUndo),
+    /// A movie's values as they were.
+    Movie(MovieUndo),
+    /// A show's values as they were.
+    Show(SerieUndo),
+    /// A tag's name, parent, other names and other ids as they were.
+    Tag(TagUndo),
+    /// The tags really added to a channel, or removed from it.
+    Channel {
+        added: Vec<String>,
+        removed: Vec<String>,
+    },
+    /// What a title's deletion took or unlinked.
+    Title(Box<TitleUndo>),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1388,8 +1286,17 @@ fn book_serie_replaces(
 }
 
 impl RelationsUndo {
-    /// Puts back the tags and people.
-    fn undo_references(&self, relations: &mut Relations) {
+    /// Puts back the tags, people and series.
+    fn undo(self, relations: &mut Relations) {
+        if !self.add_series.is_empty() || !self.remove_series.is_empty() {
+            let series = relations.series.get_or_insert_with(Vec::new);
+            for serie in &self.add_series {
+                if !series.contains(serie) {
+                    series.push(serie.clone());
+                }
+            }
+            series.retain(|s| !self.remove_series.contains(s));
+        }
         add_references(&mut relations.tags, &self.add_tags);
         remove_references(&mut relations.tags, &self.remove_tags);
         restore_references(&mut relations.tags, &self.restore_tags);
@@ -1415,6 +1322,33 @@ impl Undo {
         serde_json::from_value(value.clone()).ok()
     }
 
+    /// Whether it is of what the user watched (or a media's rating): a field the server
+    /// keeps per user.
+    pub(super) fn is_viewing(&self) -> bool {
+        matches!(
+            self,
+            Undo::MediaProgress(_) | Undo::Rating(_) | Undo::Watched(_) | Undo::Progress { .. }
+        )
+    }
+
+    /// Whether it is of the relations of an item of `kind` (a title's deletion also
+    /// takes a book out of its series, a field of its own).
+    pub(super) fn is_relations(&self, kind: SyncKind) -> bool {
+        match self {
+            Undo::Relations(_) | Undo::Movies(_) | Undo::Books(_) => true,
+            Undo::Title(_) => kind != SyncKind::Books,
+            _ => false,
+        }
+    }
+
+    /// What a title's deletion keeps.
+    pub(super) fn title(value: Option<&serde_json::Value>) -> Option<TitleUndo> {
+        match Undo::from_json(value?)? {
+            Undo::Title(undo) => Some(*undo),
+            _ => None,
+        }
+    }
+
     /// Puts back in a media what an action changed (not a deleted media: see
     /// [`Undo::Media`]).
     pub(super) fn undo_media(self, media: &mut MediaItem) {
@@ -1435,30 +1369,46 @@ impl Undo {
             Undo::Rating(rating) => media.item.rating = rating,
             Undo::MediaProgress(progress) => media.item.progress = progress,
             Undo::Relations(undo) => {
-                let relations = media.relations.get_or_insert_with(Default::default);
-                undo.undo_references(relations);
-                if !undo.add_series.is_empty() || !undo.remove_series.is_empty() {
-                    let series = relations.series.get_or_insert_with(Vec::new);
-                    for serie in undo.add_series {
-                        if !series.contains(&serie) {
-                            series.push(serie);
-                        }
-                    }
-                    series.retain(|s| !undo.remove_series.contains(s));
-                }
+                undo.undo(media.relations.get_or_insert_with(Default::default));
             }
             _ => {}
         }
     }
 
-    pub(super) fn undo_movie(self, movie: &mut Movie) {
+    pub(super) fn undo_movie(self, movie: &mut ItemWithRelations<Movie>) {
         match self {
-            Undo::Watched(date) => movie.watched = date,
+            Undo::Watched(date) => movie.item.watched = date,
             Undo::Progress { progress, modified } => {
-                movie.progress = progress;
-                movie.progress_modified = modified;
+                movie.item.progress = progress;
+                movie.item.progress_modified = modified;
+            }
+            Undo::Movie(undo) => undo.undo(&mut movie.item),
+            Undo::Relations(undo) => {
+                undo.undo(movie.relations.get_or_insert_with(Default::default));
             }
             _ => {}
+        }
+    }
+
+    pub(super) fn undo_serie(self, serie: &mut ItemWithRelations<Serie>) {
+        match self {
+            Undo::Show(undo) => undo.undo(&mut serie.item),
+            Undo::Relations(undo) => {
+                undo.undo(serie.relations.get_or_insert_with(Default::default));
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn undo_tag(self, tag: &mut Tag) {
+        if let Undo::Tag(undo) = self {
+            undo.undo(tag);
+        }
+    }
+
+    pub(super) fn undo_channel(self, channel: &mut Channel) {
+        if let Undo::Channel { added, removed } = self {
+            put_back(&mut channel.tags, removed, &added, true);
         }
     }
 
@@ -1475,13 +1425,9 @@ impl Undo {
                 book.item.chapter = chapter;
             }
             Undo::Relations(undo) => {
-                undo.undo_references(book.relations.get_or_insert_with(Default::default));
+                undo.undo(book.relations.get_or_insert_with(Default::default));
             }
-            Undo::Book(undo) => {
-                for field in undo.values {
-                    field.copy(&undo.before, &mut book.item);
-                }
-            }
+            Undo::Book(undo) => undo.undo(&mut book.item),
             _ => {}
         }
     }
@@ -1509,6 +1455,9 @@ impl Undo {
 #[derive(Default)]
 pub(super) struct Rebased {
     pub(super) left_out: Vec<(i64, MediaItem)>,
+    /// What each title's deletion waiting took of it whole: the title, its episodes, the
+    /// medias deleted with it.
+    pub(super) taken: Vec<(i64, Changes)>,
     pub(super) undos: Vec<RebasedUndo>,
 }
 
@@ -1518,8 +1467,9 @@ pub(super) type RebasedUndo = (i64, SyncKind, String, Undo);
 /// Applies the actions waiting in `library` (in queue order) to what the server sent,
 /// which does not have them yet: a media whose deletion waits is left out, the other
 /// changes are made again. Waiting and failed actions both count. Returns the medias
-/// left out, with the id of their deletion (what discarding it would put back), and
-/// the other actions' undo against what the server sent.
+/// left out, with the id of their deletion (what discarding it would put back), what the
+/// titles' deletions took, and the actions' undo against what the server sent. The
+/// paths of tags are left to [`super::items::repath`].
 pub(super) fn rebase<'a>(
     actions: impl IntoIterator<Item = &'a QueuedAction>,
     library: &str,
@@ -1546,28 +1496,32 @@ pub(super) fn rebase<'a>(
         }
     }
     for queued in actions {
+        if let Some(title) = queued.action.deleted_title() {
+            let sent = changes.keys();
+            let taken = take(changes, &title);
+            // An item it held that is not the title's any more: held no longer.
+            let held = Undo::title(queued.undo.as_ref()).unwrap_or_default();
+            let mut undos: HashMap<_, _> = (held.keys().into_iter())
+                .filter(|key| sent.contains(key))
+                .map(|key| (key, TitleUndo::default()))
+                .collect();
+            for key in taken.gone.keys() {
+                undos.remove(&key);
+            }
+            undos.extend((taken.unlinked.split().into_iter()).map(|(key, unlinked)| {
+                let gone = Changes::default();
+                (key, TitleUndo { gone, unlinked })
+            }));
+            rebased.taken.push((queued.id, taken.gone));
+            for ((kind, id), undo) in undos {
+                (rebased.undos).push((queued.id, kind, id, Undo::Title(Box::new(undo))));
+            }
+            continue;
+        }
         let (kind, id) = queued.action.target();
-        let undo = match kind {
-            SyncKind::Medias => (changes.medias.iter_mut())
-                .find(|m| m.item.id == id)
-                .and_then(|media| queued.action.apply_media(media)),
-            SyncKind::Movies => (changes.movies.iter_mut())
-                .find(|m| m.item.id == id)
-                .and_then(|movie| queued.action.apply_movie(&mut movie.item, queued.created)),
-            SyncKind::Episodes => (changes.episodes.iter_mut())
-                .find(|e| e.id() == id)
-                .and_then(|episode| queued.action.apply_episode(episode, queued.created)),
-            SyncKind::Books => (changes.books.iter_mut())
-                .find(|b| b.item.id == id)
-                .and_then(|book| queued.action.apply_book(book)),
-            SyncKind::Ratings => (changes.ratings.iter_mut())
-                .find(|r| r.id == id)
-                .and_then(|rating| queued.action.apply_rating(rating)),
-            SyncKind::People => (changes.people.iter_mut())
-                .find(|p| p.id == id)
-                .and_then(|person| queued.action.apply_person(person, key)),
-            _ => None,
-        };
+        let undo = of_kind!(kind, T => (T::list_mut(changes).iter_mut())
+            .find(|item| item.key() == id)
+            .and_then(|item| item.apply(&queued.action, queued.created, key)));
         if let Some(undo) = undo {
             rebased.undos.push((queued.id, kind, id, undo));
         }
@@ -1581,6 +1535,8 @@ mod tests {
     use crate::types::ItemWithRelations;
     use crate::types::Relations;
     use crate::types::media::Media;
+    use crate::types::person::PersonType;
+    use rs_plugin_common_interfaces::url::RsLink;
 
     fn media(id: &str, tags: &[&str]) -> MediaItem {
         ItemWithRelations {

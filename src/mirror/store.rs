@@ -153,21 +153,54 @@ pub struct SyncState {
     /// The media page a full media sync that was interrupted resumes from.
     #[serde(default)]
     pub media_resume: Option<String>,
+    /// The latest change of a media's rating read from the server's list of them (Unix
+    /// milliseconds): changing one leaves the media's `modified` alone. `None` reads
+    /// them all.
+    #[serde(default)]
+    pub ratings_read: Option<i64>,
+    /// The same of the progress of medias.
+    #[serde(default)]
+    pub progress_read: Option<i64>,
+}
+
+/// Whether the `field` of an item (as JSON) is `value`, or has it when it is a list,
+/// details after a `|` aside ([`MirrorStore::ids_with`]).
+pub(super) fn has_value(item: &serde_json::Value, field: &str, value: &str) -> bool {
+    let is = |found: &serde_json::Value| {
+        (found.as_str())
+            .and_then(|text| text.strip_prefix(value))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('|'))
+    };
+    match &item[field] {
+        serde_json::Value::Array(values) => values.iter().any(is),
+        found => is(found),
+    }
 }
 
 /// Items to write in one library, in one transaction.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Changes {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub medias: Vec<MediaItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<Tag>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub people: Vec<Person>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub series: Vec<ItemWithRelations<Serie>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub movies: Vec<ItemWithRelations<Movie>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub episodes: Vec<Episode>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub books: Vec<ItemWithRelations<Book>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ratings: Vec<TitleRating>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub channels: Vec<Channel>,
-    /// Items to remove.
+    /// Items to remove (not kept in JSON).
+    #[serde(skip)]
     pub removed: Vec<Removal>,
 }
 
@@ -435,6 +468,22 @@ pub trait MirrorStore: crate::transport::MaybeSend {
         kind: SyncKind,
         ids: Vec<String>,
     ) -> Result<Vec<serde_json::Value>>;
+    /// The ids of the items of a kind (medias aside) whose `field` (its JSON name) is
+    /// `value`; for a field that is a list, has it, details after a `|` aside. By
+    /// default, every item is read.
+    async fn ids_with(
+        &self,
+        library: &str,
+        kind: SyncKind,
+        field: &'static str,
+        value: String,
+    ) -> Result<Vec<String>> {
+        let items = self.items(library, kind, None).await?;
+        Ok((items.iter())
+            .filter(|item| has_value(item, field, &value))
+            .filter_map(|item| item["id"].as_str().map(str::to_owned))
+            .collect())
+    }
     /// The number of items of a kind.
     async fn count(&self, library: &str, kind: SyncKind) -> Result<u64>;
     /// What the medias of a library are the files of (their movies and episodes).

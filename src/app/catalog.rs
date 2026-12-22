@@ -2061,10 +2061,10 @@ impl ServerCopy {
         }
     }
 
-    /// Reads what the user watched in a movies or shows library again from the server
-    /// (see [`Mirror::refresh_viewing`](crate::Mirror::refresh_viewing)): call it when
-    /// its screen opens. The copy already does it once per connection, after the
-    /// library's catch-up. Needs the server.
+    /// Reads what the user watched in a movies, shows or books library again from the
+    /// server (see [`Mirror::refresh_viewing`](crate::Mirror::refresh_viewing)). The copy
+    /// already does it once per connection, after the library's catch-up, and live
+    /// events bring what another device does since. Needs the server.
     pub async fn refresh_viewing(&self, library: &str) -> Result<()> {
         self.mirror().refresh_viewing(library).await
     }

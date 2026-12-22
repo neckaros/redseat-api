@@ -14,13 +14,14 @@ use crate::library::MediaItem;
 use crate::mirror::{Action, PersonChange};
 use crate::types::library::LibraryType;
 use crate::types::media::MediaQuery;
+use crate::types::other_ids::OtherIds;
 use crate::types::person::{Person, PersonType, PersonWithRoles};
 use rs_plugin_common_interfaces::Gender;
 use rs_plugin_common_interfaces::url::RsLink;
 
 use super::books::{BookTile, Bookshelf};
 use super::catalog::{Catalog, Tile};
-use super::{ServerCopy, details, grid_query, text};
+use super::{ServerCopy, details, edit, grid_query, text};
 
 /// The photos of a person a page shows: the newest.
 pub const RECENT_PHOTOS: usize = 24;
@@ -116,17 +117,7 @@ pub fn person_page(person: Person, works: PersonWorks, now: i64) -> PersonPage {
 
 /// A person's other names, trimmed, each once (without case), without their name.
 pub fn aka(person: &Person) -> Vec<String> {
-    let name = person.name.trim().to_lowercase();
-    let mut seen = vec![name];
-    let mut names = Vec::new();
-    for alt in person.alt.iter().flatten().map(|a| a.trim()) {
-        let folded = alt.to_lowercase();
-        if !alt.is_empty() && !seen.contains(&folded) {
-            seen.push(folded);
-            names.push(alt.to_owned());
-        }
-    }
-    names
+    edit::other_names(&person.name, &person.alt)
 }
 
 /// A person's type as a label: the canonical ones by name, a library's own as
@@ -249,6 +240,14 @@ pub struct PersonForm {
     pub death: Option<i64>,
     pub gender: Option<Gender>,
     pub country: String,
+    pub imdb: String,
+    pub slug: String,
+    /// A number, as typed ([`Self::problem`]).
+    pub tmdb: String,
+    /// A number, as typed.
+    pub trakt: String,
+    /// Their ids in other sources, `source:id`.
+    pub otherids: Vec<String>,
 }
 
 impl PersonForm {
@@ -262,13 +261,27 @@ impl PersonForm {
             death: person.death.filter(|d| *d != 0),
             gender: person.gender.clone(),
             country: person.country.clone().unwrap_or_default(),
+            imdb: edit::typed(person.imdb.as_ref()),
+            slug: edit::typed(person.slug.as_ref()),
+            tmdb: edit::typed(person.tmdb),
+            trakt: edit::typed(person.trakt),
+            otherids: edit::ids(&person.otherids),
         }
+    }
+
+    /// What is wrong with a number typed: the field's message, else `None`.
+    pub fn problem(&self) -> Option<&'static str> {
+        edit::problem([
+            (edit::is_whole::<u64>(&self.tmdb), edit::TMDB),
+            (edit::is_whole::<u64>(&self.trakt), edit::TRAKT),
+        ])
     }
 
     /// What it changes in `person` (as read from the copy): the fields that differ,
     /// the other names added and removed (kept in order in the queue, like the phone
-    /// app's). An emptied name changes nothing; a type or a gender cannot be cleared
-    /// (the server cannot clear a field); an emptied date goes as 0, as the phone app
+    /// app's). An emptied name changes nothing; a type, a gender or a number cannot be
+    /// cleared (the server cannot clear a field), nor does a number that does not read
+    /// change anything ([`Self::problem`]); an emptied date goes as 0, as the phone app
     /// sends it. Queue it with [`ServerCopy::update_person`].
     pub fn change(&self, person: &Person) -> PersonChange {
         let before = PersonForm::new(person);
@@ -277,26 +290,8 @@ impl PersonForm {
         if !name.is_empty() && name != person.name {
             change.name = Some(name.to_owned());
         }
-        let typed: Vec<String> = (self.aka.iter())
-            .map(|a| a.trim().to_owned())
-            .filter(|a| !a.is_empty())
-            .collect();
-        let added: Vec<String> = (typed.iter())
-            .filter(|a| !before.aka.contains(a))
-            .cloned()
-            .collect();
-        // A name shown once can be stored several times (spaces, case): each goes,
-        // as stored, but one typed again as it is stored.
-        let gone: Vec<String> = (before.aka.iter())
-            .filter(|a| !typed.contains(a))
-            .map(|a| a.to_lowercase())
-            .collect();
-        let removed: Vec<String> = (person.alt.iter().flatten())
-            .filter(|alt| gone.contains(&alt.trim().to_lowercase()) && !typed.contains(alt))
-            .cloned()
-            .collect();
-        change.add_alts = (!added.is_empty()).then_some(added);
-        change.remove_alts = (!removed.is_empty()).then_some(removed);
+        (change.add_alts, change.remove_alts) =
+            edit::names_changed(&self.aka, &before.aka, &person.alt);
         if self.kind.is_some() && self.kind != before.kind {
             change.kind = self.kind.clone();
         }
@@ -317,6 +312,11 @@ impl PersonForm {
         if country != before.country.trim() {
             change.country = Some(country.to_owned());
         }
+        change.imdb = edit::text(&self.imdb, &before.imdb);
+        change.slug = edit::text(&self.slug, &before.slug);
+        change.tmdb = edit::whole(&self.tmdb, person.tmdb);
+        change.trakt = edit::whole(&self.trakt, person.trakt);
+        change.otherids = edit::list(&self.otherids, &before.otherids).map(OtherIds);
         change
     }
 }
