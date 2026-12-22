@@ -910,6 +910,38 @@ async fn a_person_s_page_reads_the_copy() {
     assert!(tags().await.is_empty());
 }
 
+/// The server and the copy order an encrypted library's items by names they cannot read.
+#[tokio::test]
+async fn an_encrypted_library_s_people_and_tags_come_by_their_names() {
+    use crate::app::people::PeopleGrouping;
+    let dir = TempDir::new();
+    let key = redseat_crypto::derive_text_key("secret");
+    let names = ["Alice", "bob", "Carol", "dave", "Erin", "Zoe"];
+    let encrypted = |name: &str| {
+        json!({"id": name, "name": redseat_crypto::encrypt_text(&key, name).unwrap(),
+            "path": "/", "posterv": 0, "modified": 10, "added": 10, "generated": false})
+    };
+    let mut library = sample_library("vault");
+    library.info["crypt"] = json!(true);
+    library.medias.clear();
+    library.people = names.map(encrypted).to_vec();
+    library.tags = names.map(encrypted).to_vec();
+    let fake = FakeServer::new(vec![library]);
+    let (copy, _) = open(&dir).await;
+    connect(&copy, &fake);
+    synced(&copy, "vault").await;
+    (copy.mirror().set_passphrase("vault", "secret").await).unwrap();
+
+    let people = copy.people("vault").await.unwrap();
+    assert_eq!(people.iter().map(|p| &p.name).collect::<Vec<_>>(), names);
+    let tags = copy.tags("vault").await.unwrap();
+    assert_eq!(tags.iter().map(|t| &t.name).collect::<Vec<_>>(), names);
+    let shelf = copy.people_shelf("vault").await.unwrap();
+    let list = shelf.list("", PeopleGrouping::None);
+    let shown = (list.groups[0].people.iter()).map(|place| &shelf.people()[*place].name);
+    assert_eq!(shown.collect::<Vec<_>>(), names);
+}
+
 #[tokio::test]
 async fn titles_and_tags_are_edited_from_their_forms() {
     use crate::app::edit::{MovieForm, SerieForm, TagForm};

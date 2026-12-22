@@ -13,13 +13,12 @@ use rs_plugin_common_interfaces::Gender;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::types::person::Person;
+use crate::types::person::{Person, PersonType};
 use crate::types::tag::Tag;
 
 use super::ServerCopy;
 use super::details::{self, Names};
 use super::filter::fold;
-use super::person::kind_label;
 
 /// What the named people are grouped by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -97,13 +96,55 @@ struct Heading {
     detail: Option<String>,
 }
 
-impl Heading {
-    /// A value as written: the same one in other letters' case is the same group.
-    fn value(value: &str) -> Option<Self> {
-        let name = value.trim();
-        (!name.is_empty()).then(|| Heading {
-            key: fold(name),
-            name: name.to_owned(),
+/// The types and genders every app knows, as they are written.
+const KNOWN_KINDS: [PersonType; 10] = [
+    PersonType::Actor,
+    PersonType::Director,
+    PersonType::Writer,
+    PersonType::Producer,
+    PersonType::Creator,
+    PersonType::Author,
+    PersonType::Family,
+    PersonType::Friends,
+    PersonType::Singer,
+    PersonType::Character,
+];
+const KNOWN_GENDERS: [&str; 4] = ["Female", "Male", "Animal", "Other"];
+
+/// How each value of a library is written, by its folded text: the same one in another
+/// case or with other accents is the same group. A known one as every app writes it,
+/// else the first by letters of the ways it is written, whoever matches a search.
+struct Spellings(BTreeMap<String, String>);
+
+impl Spellings {
+    fn new<'a>(
+        known: impl IntoIterator<Item = &'a str>,
+        written: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let known: BTreeMap<String, String> = (known.into_iter())
+            .map(|name| (fold(name), name.to_owned()))
+            .collect();
+        let mut names = known.clone();
+        for name in written.into_iter().map(str::trim) {
+            let key = fold(name);
+            if known.contains_key(&key) {
+                continue;
+            }
+            let kept = names.entry(key).or_insert_with(|| name.to_owned());
+            if name < kept.as_str() {
+                *kept = name.to_owned();
+            }
+        }
+        Spellings(names)
+    }
+
+    /// The group of a value; none when it is blank.
+    fn heading(&self, value: &str) -> Option<Heading> {
+        let key = fold(value.trim());
+        let name = self.0.get(&key).filter(|_| !key.is_empty())?.clone();
+        Some(Heading {
+            key,
+            name,
             detail: None,
         })
     }
@@ -129,10 +170,19 @@ pub struct PeopleShelf {
 }
 
 impl PeopleShelf {
-    /// From the people of a library in the order they show, its tags, and how many
-    /// medias each person is in (by id; none when missing).
-    pub fn new(people: Vec<Person>, tags: Vec<Tag>, medias: &BTreeMap<String, u64>) -> Self {
+    /// From the people of a library, its tags, and how many medias each person is in (by
+    /// id; none when missing), in any order.
+    pub fn new(mut people: Vec<Person>, tags: Vec<Tag>, medias: &BTreeMap<String, u64>) -> Self {
+        details::sort_by_name(&mut people, |person| &person.id, |person| &person.name);
         let names = Names::new(vec![], tags, vec![], vec![], vec![]);
+        let kinds = Spellings::new(
+            KNOWN_KINDS.iter().map(PersonType::as_str),
+            (people.iter()).filter_map(|person| Some(person.kind.as_ref()?.as_str())),
+        );
+        let genders = Spellings::new(
+            KNOWN_GENDERS,
+            (people.iter()).filter_map(|person| Some(gender_name(person.gender.as_ref()?))),
+        );
         let entries = people
             .iter()
             .map(|person| Entry {
@@ -140,10 +190,9 @@ impl PeopleShelf {
                     .chain(person.alt.iter().flatten())
                     .map(|name| fold(name))
                     .collect(),
-                kind: (person.kind.as_ref())
-                    .and_then(kind_label)
-                    .and_then(|kind| Heading::value(&kind)),
-                gender: person.gender.as_ref().and_then(gender_label),
+                kind: (person.kind.as_ref()).and_then(|kind| kinds.heading(kind.as_str())),
+                gender: (person.gender.as_ref())
+                    .and_then(|gender| genders.heading(gender_name(gender))),
                 tags: details::person_tags(person, &names)
                     .into_iter()
                     .map(|chip| Heading {
@@ -223,16 +272,16 @@ impl PeopleShelf {
     }
 }
 
-/// A person's gender as a group; none when not known.
-fn gender_label(gender: &Gender) -> Option<Heading> {
-    Heading::value(match gender {
+/// A person's gender as written; blank when not known.
+fn gender_name(gender: &Gender) -> &str {
+    match gender {
         Gender::Female => "Female",
         Gender::Male => "Male",
         Gender::Animal => "Animal",
         Gender::Other => "Other",
         Gender::Custom(gender) => gender,
         Gender::Unknown => "",
-    })
+    }
 }
 
 impl ServerCopy {
@@ -249,7 +298,6 @@ impl ServerCopy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::person::PersonType;
 
     fn person(id: &str, name: &str) -> Person {
         Person {
@@ -351,6 +399,38 @@ mod tests {
         assert_eq!(list.groups[0].key, "friends");
         assert_eq!(list.groups[0].detail.as_deref(), Some("/life"));
         assert_eq!(list.count, 6, "each counted once");
+    }
+
+    /// The people by name whatever the order given, accents aside; a group named the same
+    /// whoever a search finds.
+    #[test]
+    fn neither_the_order_nor_a_group_s_name_depends_on_who_comes_first() {
+        let with = |id: &str, name: &str, kind: &str, gender: Gender| Person {
+            kind: Some(PersonType::from(kind)),
+            gender: Some(gender),
+            ..person(id, name)
+        };
+        // An accent alone.
+        let blank = "\u{301}";
+        let people = vec![
+            with("z", "Zoe", "Actor", Gender::Female),
+            with("e", "Élodie", "voice", Gender::Custom("female".into())),
+            with("b", "bob", "Voice", Gender::Custom(blank.into())),
+            with("a", "Alice", "actor", Gender::Unknown),
+        ];
+        let shelf = PeopleShelf::new(people, vec![], &BTreeMap::new());
+        assert_eq!(
+            groups(&shelf, &shelf.list("", PeopleGrouping::Type)),
+            expected(&[("Actor", &["a", "z"]), ("Voice", &["b", "e"])])
+        );
+        assert_eq!(
+            groups(&shelf, &shelf.list("elodie", PeopleGrouping::Type)),
+            expected(&[("Voice", &["e"])])
+        );
+        assert_eq!(
+            groups(&shelf, &shelf.list("", PeopleGrouping::Gender)),
+            expected(&[("Female", &["e", "z"]), ("No Gender", &["a", "b"])])
+        );
     }
 
     #[test]

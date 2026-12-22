@@ -10,7 +10,7 @@ use std::time::Duration;
 use futures_util::future::{AbortHandle, Either, abortable, select};
 use tokio::sync::{Notify, broadcast};
 
-use super::details::{Names, RelationKind};
+use super::details::{Names, RelationKind, sort_by_name};
 use super::reveal::Reveal;
 use super::text;
 use crate::client::AuthorizedUrl;
@@ -1260,8 +1260,9 @@ impl ServerCopy {
 
     /// The people of a library, by name, from the copy.
     pub async fn people(&self, library: &str) -> Result<Vec<Person>> {
-        let items = self.shared.mirror.people(library).await?;
-        Ok(self.reveal(library, items))
+        let mut items = self.reveal(library, self.shared.mirror.people(library).await?);
+        sort_by_name(&mut items, |item| &item.id, |item| &item.name);
+        Ok(items)
     }
 
     /// One person of a library, from the copy.
@@ -1279,8 +1280,9 @@ impl ServerCopy {
 
     /// The tags of a library, by name, from the copy.
     pub async fn tags(&self, library: &str) -> Result<Vec<Tag>> {
-        let items = self.shared.mirror.tags(library).await?;
-        Ok(self.reveal(library, items))
+        let mut items = self.reveal(library, self.shared.mirror.tags(library).await?);
+        sort_by_name(&mut items, |item| &item.id, |item| &item.name);
+        Ok(items)
     }
 
     /// One tag of a library, from the copy.
@@ -1289,7 +1291,8 @@ impl ServerCopy {
         Ok(self.reveal(library, items))
     }
 
-    /// The series of a library, by name, from the copy.
+    /// The series of a library, from the copy, in its order: by name as stored, so in
+    /// none in an encrypted library.
     pub async fn series(&self, library: &str) -> Result<Vec<ItemWithRelations<Serie>>> {
         let items = self.shared.mirror.series(library).await?;
         Ok(self.reveal(library, items))
@@ -1312,7 +1315,8 @@ impl ServerCopy {
         self.shared.mirror.episode(library, id).await
     }
 
-    /// The movies of a library, by name, from the copy.
+    /// The movies of a library, from the copy, in its order: by name as stored, so in
+    /// none in an encrypted library.
     pub async fn movies(&self, library: &str) -> Result<Vec<ItemWithRelations<Movie>>> {
         let items = self.shared.mirror.movies(library).await?;
         Ok(self.reveal(library, items))
@@ -1324,7 +1328,8 @@ impl ServerCopy {
         Ok(self.reveal(library, items))
     }
 
-    /// The books of a library, by name, from the copy.
+    /// The books of a library, from the copy, in its order: by name as stored, so in
+    /// none in an encrypted library.
     pub async fn books(&self, library: &str) -> Result<Vec<ItemWithRelations<Book>>> {
         let items = self.shared.mirror.books(library).await?;
         Ok(self.reveal(library, items))

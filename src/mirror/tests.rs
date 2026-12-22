@@ -23,7 +23,7 @@ use crate::types::{book::Book, episode::Episode, movie::Movie, person::Person, s
 pub(crate) struct FakeLibrary {
     pub(crate) info: Value,
     pub(crate) medias: Vec<Value>,
-    tags: Vec<Value>,
+    pub(crate) tags: Vec<Value>,
     pub(crate) people: Vec<Value>,
     pub(crate) series: Vec<Value>,
     pub(crate) movies: Vec<Value>,
