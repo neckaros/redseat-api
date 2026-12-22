@@ -263,6 +263,66 @@ fn generated_tags_come_after_the_others() {
 }
 
 #[test]
+fn the_tags_of_the_people_of_a_media_name_who_has_them() {
+    let tagged = |id: &str, name: &str, tags: &[&str]| Person {
+        tags: Some(tags.iter().map(|t| (*t).to_owned()).collect()),
+        ..person(id, name)
+    };
+    let names = Names {
+        people: Items::new(
+            vec![
+                // t1 is on the media by a person's choice, t2 only by a model's score.
+                tagged("p1", "Alice", &["t4", "t1", "t2"]),
+                tagged("p2", "Bob", &["t2", "gone"]),
+                tagged("p3", "Carol", &["t2"]),
+                tagged("p4", "Not on it", &["t5"]),
+            ],
+            |p| &p.id,
+            |p| &p.name,
+        ),
+        ..names()
+    };
+    let mut media = photo();
+    let relations = media.relations.as_mut().unwrap();
+    relations.people = Some(["p1", "p2", "p3"].map(|id| reference(id, None)).into());
+    relations.tags = Some(vec![reference("t1", None), scored("t2", 85)]);
+    let details = MediaDetails::new(&media, &names);
+    let shown: Vec<(&str, Option<&str>, &str)> = (details.people_tags.iter())
+        .map(|t| {
+            let chip = &t.chip;
+            (chip.name.as_str(), chip.detail.as_deref(), t.from.as_str())
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("cat", Some("/animals"), "from Alice, Bob and Carol"),
+            ("gone", None, "from Bob"),
+            ("summer", None, "from Alice"),
+        ]
+    );
+    assert_eq!(details.people_tags[0].people, ["p1", "p2", "p3"]);
+    assert!(
+        MediaDetails::new(&photo(), &super::Names::default())
+            .people_tags
+            .is_empty()
+    );
+
+    // A person's own, by name, and what their field offers: what they have marked.
+    let alice = names.person_item("p1").unwrap();
+    let tags = person_tags(alice, &names);
+    let shown: Vec<&str> = tags.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(shown, ["beach", "cat", "summer"]);
+    let offered: Vec<(String, bool)> = (person_tag_choices("al", &names, &tags, 5).into_iter())
+        .map(|c| (c.name, c.present))
+        .collect();
+    assert_eq!(
+        offered,
+        [("cat".to_owned(), true), ("alpine".to_owned(), false)]
+    );
+}
+
+#[test]
 fn a_tag_picker_offers_tags_only() {
     let names = names();
     let found = |typed: &str, skip: &[&str]| -> Vec<String> {

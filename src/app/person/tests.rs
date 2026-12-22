@@ -5,6 +5,7 @@ use super::{
 };
 use crate::app::books::Bookshelf;
 use crate::app::catalog::Catalog;
+use crate::app::details::Names;
 use crate::mirror::FileLinks;
 use crate::types::book::Book;
 use crate::types::media::MediaItemReference;
@@ -115,7 +116,12 @@ fn a_page_shows_names_type_country_bio_and_links() {
         ]),
         ..alice()
     };
-    let page = person_page(person, PersonWorks::Titles(Vec::new()), 0);
+    let page = person_page(
+        person,
+        PersonWorks::Titles(Vec::new()),
+        &Names::default(),
+        0,
+    );
     assert_eq!(page.name, "Alice");
     assert_eq!(page.aka, ["Al", "Ally"], "each once, without the name");
     assert_eq!(page.kind.as_deref(), Some("Family friend"));
@@ -138,7 +144,7 @@ fn a_page_shows_names_type_country_bio_and_links() {
         kind: Some(PersonType::Actor),
         ..alice()
     };
-    let page = person_page(actor, PersonWorks::Titles(Vec::new()), 0);
+    let page = person_page(actor, PersonWorks::Titles(Vec::new()), &Names::default(), 0);
     assert_eq!(page.kind.as_deref(), Some("Actor"));
     assert!(page.aka.is_empty() && page.bio.is_empty() && page.socials.is_empty());
     assert_eq!((page.life, page.country), (None, None));
@@ -251,6 +257,7 @@ fn a_photos_page_keeps_the_count_and_the_newest() {
             count: 120,
             recent: Vec::new(),
         },
+        &Names::default(),
         0,
     );
     assert_eq!(

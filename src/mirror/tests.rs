@@ -951,6 +951,7 @@ fn update_person(person: &mut Person, mut update: crate::types::person::PersonFo
     person.tmdb = update.tmdb.or(person.tmdb);
     person.trakt = update.trakt.or(person.trakt);
     person.otherids = update.otherids.or(person.otherids.take());
+    lists(&mut person.tags, None, update.add_tags, update.remove_tags);
     lists(
         &mut person.alt,
         update.alt,
@@ -2633,7 +2634,7 @@ async fn removes_the_unversioned_thumbnails_of_an_older_mirror_at_open() {
     let folder = path.parent().unwrap().join("thumbs").join("lib");
     std::fs::rename(folder.join("m1-0_10"), folder.join("m1")).unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch(super::sqlite::UNDO_MIGRATIONS_6_TO_9)
+    conn.execute_batch(super::sqlite::UNDO_MIGRATIONS_6_TO_10)
         .unwrap();
     conn.pragma_update(None, "user_version", 4).unwrap();
     drop(conn);
@@ -3608,6 +3609,80 @@ async fn a_title_s_rating_syncs_changes_at_once_and_goes_to_the_server() {
     }
     assert_eq!(rating(ElementType::Movie, "film").await, Some(4.0));
     assert_eq!(rating(ElementType::Book, "novel").await, None);
+}
+
+#[tokio::test]
+async fn a_person_s_tag_finds_their_medias_at_once_offline_and_live() {
+    use super::edits::PersonChange;
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let found = async || {
+        let query = MediaQuery {
+            tags: vec!["animals".into()],
+            tags_confidence: Some(90),
+            people: vec!["alice".into()],
+            ..Default::default()
+        };
+        let page = mirror.medias(lib(), &query).await.unwrap();
+        ids(&page.medias)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<String>>()
+    };
+    let update = |add: Option<&str>, remove: Option<&str>| Action::PersonUpdate {
+        person: "alice".into(),
+        data: Box::new(PersonChange {
+            add_tags: add.map(|tag| vec![tag.to_owned()]),
+            remove_tags: remove.map(|tag| vec![tag.to_owned()]),
+            ..Default::default()
+        }),
+    };
+    // Off the media itself: only the person's tag can find it.
+    let own = Action::MediaRemoveTags {
+        media: "m1".into(),
+        tags: vec!["animals".into()],
+    };
+    mirror.queue(lib(), vec![own]).await.unwrap();
+    sent(mirror).await;
+    assert!(found().await.is_empty());
+
+    // Offline, a tag under the one searched: found at once, and no more once discarded.
+    mirror.disconnect();
+    let tagged = update(Some("cats"), None);
+    mirror.queue(lib(), vec![tagged.clone()]).await.unwrap();
+    assert_eq!(found().await, ["m1"]);
+    let waiting = mirror.actions(None)[0].id;
+    mirror.discard(waiting).await.unwrap();
+    assert!(found().await.is_empty());
+    let person = mirror.person(lib(), "alice").await.unwrap().unwrap();
+    assert_eq!(person.tags, None, "as it was");
+
+    // Queued again, then sent: the server has it.
+    mirror.queue(lib(), vec![tagged]).await.unwrap();
+    let before = synced_at(mirror, "lib");
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", before).await;
+    sent(mirror).await;
+    assert_eq!(found().await, ["m1"]);
+    setup.fake.edit("lib", |library| {
+        assert_eq!(library.people[0]["tags"], json!(["cats"]));
+    });
+
+    // Taken off on another device: the person's event alone is enough.
+    until("the event stream", async || setup.fake.has_event_stream()).await;
+    let mut live = mirror.person(lib(), "alice").await.unwrap().unwrap();
+    (live.tags, live.modified) = (None, live.modified + 1);
+    setup.fake.send_event(
+        "people",
+        "people",
+        json!({"library": "lib", "people": [{"action": "updated", "person": live}]}),
+    );
+    until("the medias are found no more", async || {
+        found().await.is_empty()
+    })
+    .await;
 }
 
 #[tokio::test]

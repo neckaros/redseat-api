@@ -66,7 +66,7 @@ pub use runtime::TokioRuntime;
 pub use runtime::{BoxFuture, Runtime};
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 #[cfg(test)]
-pub(crate) use sqlite::UNDO_MIGRATIONS_6_TO_9;
+pub(crate) use sqlite::UNDO_MIGRATIONS_6_TO_10;
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 pub use sqlite::{SCHEMA_VERSION, SqliteStore, needs_update};
 pub use store::{

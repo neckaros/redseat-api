@@ -278,12 +278,41 @@ const MIGRATIONS: &[&str] = &[
     DROP INDEX media_people_person;
     CREATE INDEX media_people_person ON media_people(library, person, media, conf);
     ",
+    // 10: the tags of each person (`Person::tags`), copied from `data` by triggers on
+    // every write and removal, whatever makes it (a sync, the user's change, the action
+    // queue): the tag filter finds the medias of the people who have a tag through them
+    // (`media_where`). An older version of the app dropped the field when it wrote a
+    // person, and their `modified` tells nothing of it: the next sync reads every person
+    // again (a kind without a watermark is fetched in full). A state that does not read
+    // starts a full sync anyway.
+    "
+    CREATE TABLE people_tags (library TEXT NOT NULL, tag TEXT NOT NULL, person TEXT NOT NULL,
+        PRIMARY KEY (library, tag, person)) WITHOUT ROWID;
+    CREATE INDEX people_tags_person ON people_tags(library, person);
+    CREATE TRIGGER people_tags_insert AFTER INSERT ON people BEGIN
+        INSERT OR IGNORE INTO people_tags (library, tag, person)
+            SELECT new.library, value, new.id FROM json_each(new.data, '$.tags') WHERE type = 'text';
+    END;
+    CREATE TRIGGER people_tags_update AFTER UPDATE OF data, library, id ON people BEGIN
+        DELETE FROM people_tags WHERE library = old.library AND person = old.id;
+        INSERT OR IGNORE INTO people_tags (library, tag, person)
+            SELECT new.library, value, new.id FROM json_each(new.data, '$.tags') WHERE type = 'text';
+    END;
+    CREATE TRIGGER people_tags_delete AFTER DELETE ON people BEGIN
+        DELETE FROM people_tags WHERE library = old.library AND person = old.id;
+    END;
+    UPDATE sync_state SET state = json_remove(state, '$.watermarks.people') WHERE json_valid(state);
+    ",
 ];
 
-/// Takes migrations 6 to 9 back, for tests that make a copy of an older version from
+/// Takes migrations 6 to 10 back, for tests that make a copy of an older version from
 /// a new one (then `user_version` set back).
 #[cfg(test)]
-pub(crate) const UNDO_MIGRATIONS_6_TO_9: &str = "
+pub(crate) const UNDO_MIGRATIONS_6_TO_10: &str = "
+    DROP TRIGGER people_tags_insert;
+    DROP TRIGGER people_tags_update;
+    DROP TRIGGER people_tags_delete;
+    DROP TABLE people_tags;
     DROP INDEX medias_text;
     DROP INDEX medias_duration;
     DROP INDEX media_tags_tag;
@@ -1064,7 +1093,8 @@ fn sort_column(sort: &RsSort) -> &'static str {
 }
 
 /// `WHERE` and its parameters for a media query, like the server's: tags include
-/// their child tags, several tags, people or series must all match, types any.
+/// their child tags and are looked for on the media and on its people (`people_tags`),
+/// several tags, people or series must all match, types any.
 fn media_where(library: &str, query: &MediaQuery, with_page_key: bool) -> (String, Vec<SqlValue>) {
     let mut clauses = vec!["m.library = ?".to_owned()];
     let mut values = vec![SqlValue::Text(library.to_owned())];
@@ -1076,20 +1106,25 @@ fn media_where(library: &str, query: &MediaQuery, with_page_key: bool) -> (Strin
         values.extend(query.types.iter().map(|t| SqlValue::Text(t.to_string())));
     }
     for tag in &query.tags {
+        // A person's tags have no confidence: the filter's is for the medias' own.
         let conf = if query.tags_confidence.is_some() {
             " AND IFNULL(conf, 100) >= ?"
         } else {
             ""
         };
         clauses.push(format!(
-            "m.id IN (SELECT media FROM media_tags WHERE library = ? AND tag IN (\
-             WITH RECURSIVE sub(id) AS (SELECT ? UNION SELECT t.id FROM tags t JOIN sub \
-             ON t.parent = sub.id WHERE t.library = ?) SELECT id FROM sub){conf})"
+            "m.id IN (WITH RECURSIVE sub(id) AS (SELECT ? UNION SELECT t.id FROM tags t JOIN sub \
+             ON t.parent = sub.id WHERE t.library = ?) \
+             SELECT media FROM media_tags WHERE library = ? AND tag IN (SELECT id FROM sub){conf} \
+             UNION ALL \
+             SELECT media FROM media_people WHERE library = ? AND person IN (\
+             SELECT person FROM people_tags WHERE library = ? AND tag IN (SELECT id FROM sub)))"
         ));
-        values.extend([text(library), text(tag), text(library)]);
+        values.extend([text(tag), text(library), text(library)]);
         if let Some(conf) = query.tags_confidence {
             values.push(SqlValue::Integer(conf.into()));
         }
+        values.extend([text(library), text(library)]);
     }
     for person in &query.people {
         clauses.push(
@@ -2420,6 +2455,141 @@ mod tests {
         assert_eq!(found(Some("beach"), None), ["a", "c"]);
         assert_eq!(found(None, Some(60)), ["b"]);
         assert_eq!(found(Some("beach"), Some(10)), ["c"]);
+    }
+
+    /// Migration 10: a tag filter finds the medias of the people who have the tag, or one
+    /// under it, whatever writes or removes them, and every person is read again once.
+    #[test]
+    fn a_tag_finds_the_medias_of_its_people() {
+        let mut conn = database(9);
+        let state = json!({"generation": 1, "watermarks": {"people": 50, "medias": 60}});
+        conn.execute(
+            "INSERT INTO sync_state (library, state) VALUES (?1, ?2), ('odd', 'not json')",
+            [LIB.to_owned(), state.to_string()],
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        let state: SyncState = conn
+            .query_row(
+                "SELECT state FROM sync_state WHERE library = ?1",
+                [LIB],
+                |r| Ok(from_json(&r.get::<_, String>(0)?).unwrap()),
+            )
+            .unwrap();
+        assert_eq!(state.watermarks, [(SyncKind::Medias, 60)].into());
+
+        let library = json!({"id": LIB, "name": "Photos", "type": "photos", "roles": ["admin"]});
+        conn.execute(
+            "INSERT OR REPLACE INTO libraries (id, position, data) VALUES (?1, 0, ?2)",
+            [LIB.to_owned(), library.to_string()],
+        )
+        .unwrap();
+        let tag = |id: &str, parent: Option<&str>| {
+            serde_json::from_value(json!({"id": id, "name": id, "parent": parent, "alt": null,
+                "modified": 1, "added": 1, "generated": false, "path": "/"}))
+            .unwrap()
+        };
+        let person = |id: &str, tags: &[&str], modified: u64| crate::types::person::Person {
+            id: id.into(),
+            name: id.into(),
+            tags: Some(tags.iter().map(|t| (*t).to_owned()).collect()),
+            modified,
+            ..Default::default()
+        };
+        let media = |id: &str, relations: serde_json::Value| {
+            serde_json::from_value(json!({"id": id, "name": id, "type": "photo",
+                "mimetype": "image/jpeg", "added": 1, "modified": 1, "relations": relations}))
+            .unwrap()
+        };
+        let write = |conn: &mut Connection, changes: Changes| {
+            let tx = conn.transaction().unwrap();
+            apply_changes(&tx, LIB, 1, changes).unwrap();
+            tx.commit().unwrap();
+        };
+        let found = |conn: &Connection, tags: &[&str], conf: Option<u16>| {
+            let query = MediaQuery {
+                tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+                tags_confidence: conf,
+                sort: RsSort::Name,
+                order: SqlOrder::ASC,
+                ..Default::default()
+            };
+            ids(&read_medias(conn, LIB, &query, 0).unwrap())
+        };
+        let changes = Changes {
+            tags: vec![
+                tag("people", None),
+                tag("family", Some("people")),
+                tag("beach", None),
+            ],
+            people: vec![
+                // Listed twice: kept once.
+                person("alice", &["family", "family"], 1),
+                person("bob", &["family"], 1),
+            ],
+            medias: vec![
+                media(
+                    "both",
+                    json!({"people": [{"id": "alice"}, {"id": "bob"}],
+                    "tags": [{"id": "family"}]}),
+                ),
+                media(
+                    "by-alice",
+                    json!({"people": [{"id": "alice", "conf": 10}],
+                    "tags": [{"id": "beach", "conf": 40}]}),
+                ),
+                media("neither", json!({"people": [{"id": "carol"}]})),
+            ],
+            ..Default::default()
+        };
+        write(&mut conn, changes);
+        // Once each, by the tag or the one above it; the confidence is for the medias' own.
+        assert_eq!(found(&conn, &["family"], None), ["both", "by-alice"]);
+        assert_eq!(found(&conn, &["people"], Some(90)), ["both", "by-alice"]);
+        assert!(found(&conn, &["beach"], Some(90)).is_empty());
+        // Several tags: each on the media or on any of its people.
+        assert_eq!(found(&conn, &["people", "beach"], None), ["by-alice"]);
+        let query = MediaQuery {
+            tags: vec!["people".into()],
+            ..query(&RsSort::Created, &SqlOrder::DESC, &[])
+        };
+        let plan = plan(&conn, &query, 0);
+        for index in ["media_people_person", "media_tags_tag"] {
+            let covering = format!("USING COVERING INDEX {index}");
+            assert!(plan.iter().any(|s| s.contains(&covering)), "{plan:#?}");
+        }
+        let tags_read = "people_tags USING PRIMARY KEY (library=? AND tag=?)";
+        assert!(plan.iter().any(|s| s.contains(tags_read)), "{plan:#?}");
+
+        // Taken off, then the person removed: the medias' own tags stay.
+        let untagged = Changes {
+            people: vec![person("alice", &[], 2)],
+            ..Default::default()
+        };
+        write(&mut conn, untagged);
+        assert_eq!(found(&conn, &["family"], None), ["both"]);
+        let tagged = Changes {
+            people: vec![person("alice", &["family"], 3)],
+            ..Default::default()
+        };
+        write(&mut conn, tagged);
+        assert_eq!(found(&conn, &["family"], None), ["both", "by-alice"]);
+        let removed = Changes {
+            removed: ["alice", "bob"]
+                .map(|id| super::super::store::Removal {
+                    kind: SyncKind::People,
+                    id: id.into(),
+                    date: None,
+                })
+                .into(),
+            ..Default::default()
+        };
+        write(&mut conn, removed);
+        assert_eq!(found(&conn, &["family"], None), ["both"]);
+        let left: i64 = (conn)
+            .query_row("SELECT COUNT(*) FROM people_tags", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     /// The ids matching a query among some: those a filter keeps, none without ids.

@@ -152,7 +152,7 @@ pub enum Action {
         id: String,
         rating: u16,
     },
-    /// Changes a person: its name, other names, type, bio, dates, gender, country and
+    /// Changes a person: its name, other names, type, bio, dates, gender, country, tags and
     /// links ([`PersonChange`]), sent as the server's person update (`PATCH`, the
     /// admin role). `data`, as the phone app's payload.
     #[serde(rename = "person.update")]
@@ -1869,6 +1869,7 @@ mod tests {
             name: "Alice".into(),
             alt: Some(vec!["Ally".into(), "A.".into()]),
             socials: Some(vec![link("instagram", "alice")]),
+            tags: Some(vec!["family".into(), "work".into()]),
             ..Default::default()
         };
         let mut person = before.clone();
@@ -1883,9 +1884,12 @@ mod tests {
             remove_socials: Some(vec![link("instagram", "alice")]),
             // Only the server reads it.
             add_social_url: Some("https://example.com".into()),
+            add_tags: Some(vec!["family".into(), "friends".into()]),
+            remove_tags: Some(vec!["work".into(), "nobody-s".into()]),
             ..Default::default()
         });
         let undo = action.apply_person(&mut person, None).unwrap();
+        assert_eq!(person.tags, Some(vec!["family".into(), "friends".into()]));
         assert_eq!(person.name, "Alicia");
         assert_eq!(person.alt, Some(vec!["Ally".into(), "Al".into()]));
         assert_eq!(person.socials, Some(vec![link("x", "alicia")]));
@@ -1910,6 +1914,57 @@ mod tests {
         });
         replace.apply_person(&mut person, None);
         assert_eq!(person.alt, Some(vec!["B".into(), "C".into()]));
+    }
+
+    #[test]
+    fn a_person_s_tags_go_as_ids_and_wait_in_order() {
+        let tag = |add: &[&str], remove: &[&str]| {
+            let list = |ids: &[&str]| {
+                (!ids.is_empty()).then(|| ids.iter().map(|id| (*id).to_owned()).collect())
+            };
+            person_update(PersonChange {
+                add_tags: list(add),
+                remove_tags: list(remove),
+                ..Default::default()
+            })
+        };
+        let add = tag(&["family"], &[]);
+        assert_eq!(
+            serde_json::to_value(&add).unwrap(),
+            serde_json::json!({"type": "person.update", "person": "alice",
+                "data": {"addTags": ["family"]}})
+        );
+        let remove = tag(&[], &["family"]);
+        let Action::PersonUpdate { data, .. } = &remove else {
+            panic!("an update");
+        };
+        assert_eq!(data.update().remove_tags, Some(vec!["family".to_owned()]));
+        // A tag taken off never drops the one waiting that gives it.
+        assert!(!remove.replaces(&add));
+        assert!(!tag(&["work"], &[]).replaces(&add));
+
+        // An undo an older version of the app kept says nothing of tags.
+        let mut person = Person {
+            id: "alice".into(),
+            tags: Some(vec!["family".into()]),
+            ..Default::default()
+        };
+        let undo = person_update(PersonChange {
+            bio: Some("New".into()),
+            ..Default::default()
+        })
+        .apply_person(&mut person, None)
+        .unwrap();
+        let mut old = undo.to_json().unwrap();
+        let kept = old["value"].as_object_mut().unwrap();
+        for tags in ["addedTags", "removedTags"] {
+            assert!(kept.remove(tags).is_some(), "{kept:?}");
+        }
+        Undo::from_json(&old).unwrap().undo_person(&mut person);
+        assert_eq!(
+            (person.bio, person.tags),
+            (None, Some(vec!["family".into()]))
+        );
     }
 
     #[test]
