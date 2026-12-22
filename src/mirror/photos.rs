@@ -252,15 +252,19 @@ pub(crate) fn media_of<'a>(
 
 #[cfg(all(feature = "app", not(target_arch = "wasm32")))]
 impl Queue {
-    /// The medias of `library` whose deletion waits: not in the copy, but still on the
-    /// server, and back if the deletion is discarded.
+    /// The medias of `library` whose deletion waits, alone or with their title: not in
+    /// the copy, but still on the server, and back if the deletion is discarded.
     fn deletions_waiting(&self, library: &str) -> Vec<MediaItem> {
         (self.actions_of(library).into_iter())
-            .filter(|action| matches!(action.action, Action::MediaDelete { .. }))
-            .filter_map(
+            .filter(|action| {
+                matches!(action.action, Action::MediaDelete { .. })
+                    || action.action.deleted_title().is_some()
+            })
+            .flat_map(
                 |action| match action.undo.as_ref().and_then(Undo::from_json) {
-                    Some(Undo::Media { media }) => Some(*media),
-                    _ => None,
+                    Some(Undo::Media { media }) => vec![*media],
+                    Some(Undo::Title(undo)) => undo.gone.medias,
+                    _ => Vec::new(),
                 },
             )
             .collect()

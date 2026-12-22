@@ -662,10 +662,11 @@ pub trait MirrorStore: crate::transport::MaybeSend {
     async fn photos(&self, _filter: PhotoFilter) -> Result<Vec<BackupPhoto>> {
         Ok(Vec::new())
     }
-    /// Saves where photos stand. One no longer stored is not added again, and a row whose
-    /// id is another photo's since (another name or date) is left as it is; false when
-    /// none is saved.
-    async fn update_photos(&self, _photos: Vec<BackupPhoto>) -> Result<bool> {
+    /// Saves where photos stand: each as it was read, and as it is now. A row that
+    /// changed since (its state, its run, or its name or date: another photo with its
+    /// id) is left as it is, and one no longer stored is not added again; false when none
+    /// is saved.
+    async fn update_photos(&self, _photos: Vec<(BackupPhoto, BackupPhoto)>) -> Result<bool> {
         Err(no_photos())
     }
     /// Makes the photos refused, or waiting for a next try, due now: those of `ids`, or

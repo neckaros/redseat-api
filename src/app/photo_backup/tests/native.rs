@@ -35,7 +35,11 @@ async fn open_native(setup: &Setup) -> (PhotoBackup, Heard, Jobs) {
 
 impl NativeSetup {
     async fn new(phone: Arc<Phone>, crypt: bool) -> NativeSetup {
-        let mut setup = Setup::new(phone, &[("photos", crypt)]).await;
+        NativeSetup::with(phone, &[("photos", crypt)]).await
+    }
+
+    async fn with(phone: Arc<Phone>, libraries: &[(&str, bool)]) -> NativeSetup {
+        let mut setup = Setup::new(phone, libraries).await;
         let jobs;
         (setup.backup, setup.heard, jobs) = open_native(&setup).await;
         NativeSetup { setup, jobs }
@@ -315,6 +319,107 @@ async fn the_end_of_a_transfer_is_not_that_of_another_photo_with_its_id() {
     setup.ended(&old, done).await;
     let row = setup.row("1").await.unwrap();
     assert_eq!((row.state, row.media), (PhotoState::Waiting, None));
+    assert_eq!(setup.backup.state().pass.sent, 0);
+}
+
+/// The new photo is sent while the old one still is.
+#[tokio::test]
+async fn a_photo_with_the_id_of_one_being_sent_replaces_it() {
+    let setup = NativeSetup::new(Phone::with(&[("1", 1000)]), false).await;
+    setup.background().await;
+    let old = setup.started(1).await.remove(0);
+    {
+        let mut photos = setup.phone.photos.lock().unwrap();
+        photos[0].filename = "new.jpg".into();
+        photos[0].created = 9000;
+    }
+    setup.backup.photos_changed().await.unwrap();
+    setup.background().await;
+    let mut told = setup.told(2).await;
+    let Some(TransferEvent::Start(new)) = told.pop() else {
+        panic!("not started");
+    };
+    let (id, run) = (old.id, old.run);
+    assert_eq!(told, [TransferEvent::Cancel { id, run }]);
+    assert_eq!(setup.bodies(), [new.body]);
+}
+
+/// The first library has photos enough for every pass.
+#[tokio::test]
+async fn libraries_go_in_turn_in_the_background() {
+    let ids: Vec<String> = (0..TRANSFERS * 2).map(|n| format!("p{n}")).collect();
+    let photos: Vec<(&str, i64)> = (ids.iter().zip(1..)).map(|(id, n)| (&**id, n)).collect();
+    let libraries = [("one", false), ("two", false)];
+    let setup = NativeSetup::with(Phone::with(&photos), &libraries).await;
+    for library in ["one", "two", "one"] {
+        setup.background().await;
+        let jobs = setup.started(TRANSFERS).await;
+        assert!(jobs.iter().all(|job| job.id.library == library));
+        for job in jobs {
+            let sent = answered(200, media(&format!("m-{}", job.run), 1, json!({})));
+            setup.ended(&job, sent).await;
+        }
+    }
+}
+
+/// What came of a transfer is known only once the server was pinged.
+#[tokio::test]
+async fn a_pass_waits_for_what_came_of_its_transfers() {
+    let setup = NativeSetup::new(Phone::with(&[("a", 1000)]), false).await;
+    setup.background().await;
+    let job = setup.started(1).await.remove(0);
+    *setup.fake.held.lock().unwrap() = Some("/ping".into());
+    let held = setup.fake.gate.lock().await;
+    let backup = setup.backup.clone();
+    let end = tokio::spawn(async move {
+        let lost = TransferEnd::Lost;
+        backup.transfer_ended(&job.id, job.run, lost).await
+    });
+    until("ended", async || {
+        setup.backup.pending_transfers().is_empty()
+    })
+    .await;
+    let backup = setup.backup.clone();
+    let pass = tokio::spawn(async move { backup.run(BackupMode::Foreground).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!pass.is_finished());
+    drop(held);
+    end.await.unwrap().unwrap();
+    let pass = pass.await.unwrap().unwrap();
+    assert_eq!(pass.transferring, 0);
+    let row = setup.row("a").await.unwrap();
+    assert_eq!((row.state, row.attempts), (PhotoState::Waiting, 1));
+    assert_eq!(pass.next, Some(row.next_try));
+}
+
+/// Off, then on again, while the end of a transfer is looked at: what comes of it says
+/// nothing of the transfer given since.
+#[tokio::test]
+async fn a_late_end_leaves_the_next_transfer_alone() {
+    let setup = NativeSetup::new(Phone::with(&[("a", 1000)]), false).await;
+    setup.background().await;
+    let job = setup.started(1).await.remove(0);
+    *setup.fake.held.lock().unwrap() = Some("/ping".into());
+    let held = setup.fake.gate.lock().await;
+    let backup = setup.backup.clone();
+    let end = tokio::spawn(async move {
+        let lost = TransferEnd::Lost;
+        backup.transfer_ended(&job.id, job.run, lost).await
+    });
+    until("ended", async || {
+        setup.backup.pending_transfers().is_empty()
+    })
+    .await;
+    setup.backup.set_enabled("photos", false).await.unwrap();
+    setup.backup.set_enabled("photos", true).await.unwrap();
+    setup.background().await;
+    // Nothing to cancel: it ended.
+    let next = setup.started(1).await.remove(0);
+    drop(held);
+    end.await.unwrap().unwrap();
+    let row = setup.row("a").await.unwrap();
+    assert_eq!((row.state, row.run), (PhotoState::Sending, Some(next.run)));
+    assert_eq!(setup.backup.pending_transfers(), [next]);
 }
 
 #[tokio::test]

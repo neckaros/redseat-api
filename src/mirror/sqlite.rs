@@ -2229,7 +2229,7 @@ impl MirrorStore for SqliteStore {
         self.read(move |conn| photos::read(conn, &filter)).await
     }
 
-    async fn update_photos(&self, photos: Vec<BackupPhoto>) -> Result<bool> {
+    async fn update_photos(&self, photos: Vec<(BackupPhoto, BackupPhoto)>) -> Result<bool> {
         self.write(move |tx| photos::update(tx, &photos)).await
     }
 

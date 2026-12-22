@@ -102,7 +102,8 @@ pub(crate) struct FakeServer {
     /// with these statuses; 0 is a lost connection, 1 one lost after the server made
     /// the change, 200 goes through.
     pub(crate) action_errors: Mutex<VecDeque<u16>>,
-    /// Changes (every method but GET) of this path wait on `gate`, then are answered.
+    /// Changes (every method but GET, and pings) of this path wait on `gate`, then are
+    /// answered.
     pub(crate) held: Mutex<Option<String>>,
     /// Every request and event stream is refused with 401, as a server refusing the
     /// token; counted in `refused`.
@@ -854,7 +855,7 @@ impl Transport for FakeServer {
             });
         }
         let held = self.held.lock().unwrap().clone();
-        if request.method != crate::transport::Method::Get
+        if (request.method != crate::transport::Method::Get || request.path == "/ping")
             && held.as_deref() == Some(request.path.as_str())
         {
             let _open = self.gate.lock().await;
@@ -1058,7 +1059,7 @@ fn to_value(value: impl serde::Serialize) -> Value {
     serde_json::to_value(value).unwrap()
 }
 
-fn serie(id: &str, name: &str, modified: u64) -> Value {
+pub(crate) fn serie(id: &str, name: &str, modified: u64) -> Value {
     to_value(Serie {
         id: id.into(),
         name: name.into(),

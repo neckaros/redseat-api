@@ -12,7 +12,7 @@ use sha2::Digest as _;
 use super::*;
 use crate::app::uploads::send::FileInfos;
 use crate::mirror::tests::{
-    FakeLibrary, FakeServer, TempDir, library_info, media, server_api, sync_again, until,
+    FakeLibrary, FakeServer, TempDir, library_info, media, serie, server_api, sync_again, until,
 };
 use crate::mirror::{MirrorOptions, SyncKind, SyncState};
 use crate::transport::{Body, Method, Request, Response};
@@ -349,10 +349,14 @@ impl Setup {
 
     /// The time of a photo's next try comes.
     async fn time_comes(&self, id: &str) {
-        let mut row = self.row(id).await.unwrap();
+        let row = self.row(id).await.unwrap();
         assert!(row.next_try > now_ms(), "{row:?}");
-        row.next_try = 1;
-        assert!(self.backup.store().update_photos(vec![row]).await.unwrap());
+        let due = BackupPhoto {
+            next_try: 1,
+            ..row.clone()
+        };
+        let saved = self.backup.store().update_photos(vec![(row, due)]).await;
+        assert!(saved.unwrap());
     }
 
     /// Puts a media sent from a photo in the library and its copy.
@@ -681,6 +685,11 @@ async fn what_the_phone_cannot_give() {
     let row = setup.row("later").await.unwrap();
     assert_eq!(row.problem, Some(PhotoProblem::Unavailable));
     assert_eq!(row.attempts, 1);
+    // Due, but passed over in the background: the next pass is not at once, for ever.
+    setup.time_comes("later").await;
+    let before = now_ms();
+    let pass = setup.backup.run(BackupMode::Background).await.unwrap();
+    assert!(pass.next.unwrap() >= before + millis(RETRY_FIRST));
 }
 
 #[tokio::test]

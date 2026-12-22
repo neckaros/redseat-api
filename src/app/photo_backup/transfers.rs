@@ -102,6 +102,15 @@ impl Native {
     fn tell(&self, event: TransferEvent) {
         let _ = self.jobs.send(event);
     }
+
+    /// Stops a transfer, unless it ended, and removes its body.
+    fn cancel(&self, id: PhotoId, transfer: &Transfer) {
+        let run = transfer.run;
+        if !transfer.ended {
+            self.tell(TransferEvent::Cancel { id, run });
+        }
+        drop(Removed(Some(self.body(run))));
+    }
 }
 
 /// A photo the system sends.
@@ -110,15 +119,19 @@ pub(super) struct Transfer {
     row: BackupPhoto,
     /// `None` for one given before the app started.
     job: Option<TransferJob>,
+    /// The app reported its end: here until what came of it is stored.
+    ended: bool,
 }
 
 impl PhotoBackup {
     /// Like [`Self::open`], the files sent by the system: `on_transfer` is given each,
     /// its body written in `dir` (the backup's own folder, one per server).
     ///
-    /// Then, at each launch, call [`Self::reconcile_transfers`] once with what the
-    /// system still runs, after reporting the ends it kept for the app: until then the
-    /// transfers of before count as running. A pass in the foreground waits for its
+    /// Then, at each launch, report the ends the system kept for the app, before the copy
+    /// connects ([`ServerCopy::connect`]): else a media deleted since would be linked
+    /// after the server told its deletion. And call [`Self::reconcile_transfers`] once
+    /// with what the system still runs: until then the transfers of before count as
+    /// running. A pass in the foreground waits for its
     /// transfers; one in the background gives [`TRANSFERS`] and ends: run another when
     /// one ended.
     pub async fn open_native(
@@ -152,7 +165,7 @@ impl PhotoBackup {
         let Some(native) = &self.shared.native else {
             if !sending.is_empty() {
                 self.store()
-                    .update_photos(sending.into_iter().map(due).collect())
+                    .update_photos(sending.into_iter().map(due_again).collect())
                     .await?;
             }
             return Ok(());
@@ -168,6 +181,7 @@ impl PhotoBackup {
                     run,
                     row: row.clone(),
                     job: None,
+                    ended: false,
                 };
                 state.transfers.insert(PhotoId::of(&row), transfer);
             }
@@ -221,34 +235,36 @@ impl PhotoBackup {
         let sending = BackupPhoto {
             state: PhotoState::Sending,
             run: Some(run),
-            ..row
+            ..row.clone()
         };
         // Whole even if the pass stops now: a run stored is a job given.
         let this = self.clone();
         let task = self.shared.runtime.spawn(async move {
-            // Forgotten since: nothing is to send.
-            if !(this.store().update_photos(vec![sending.clone()])).await? {
+            // The library is not turned off, or on again, in the middle.
+            let _settings = this.shared.settings.lock().await;
+            let Some(native) = &this.shared.native else {
+                return Ok(());
+            };
+            // Off, no longer shared, or the photo forgotten: nothing is to send.
+            if !lock(&this.shared.state).is_on(&id.library)
+                || !(this.store().update_photos(vec![(row, sending.clone())])).await?
+            {
                 return Ok(());
             }
-            {
-                let mut state = lock(&this.shared.state);
-                if state.is_on(&id.library)
-                    && let Some(native) = &this.shared.native
-                {
-                    let transfer = Transfer {
-                        run,
-                        row: sending,
-                        job: Some(job.clone()),
-                    };
-                    state.transfers.insert(id, transfer);
-                    written.keep();
-                    // Under the lock: never after its own cancel.
-                    native.tell(TransferEvent::Start(job));
-                    return Ok(());
-                }
+            let transfer = Transfer {
+                run,
+                row: sending,
+                job: Some(job.clone()),
+                ended: false,
+            };
+            let mut state = lock(&this.shared.state);
+            // One of another photo the device gave this id since: nobody waits for it.
+            if let Some(old) = state.transfers.insert(id.clone(), transfer) {
+                native.cancel(id, &old);
             }
-            // No longer shared meanwhile: to send if it comes back.
-            this.store().update_photos(vec![due(sending)]).await?;
+            written.keep();
+            // Under the lock: never after its own cancel.
+            native.tell(TransferEvent::Start(job));
             Ok(())
         });
         task.await.unwrap_or_else(|error| {
@@ -271,8 +287,11 @@ impl PhotoBackup {
     }
 
     /// Cancels the transfers `which` says, and removes their bodies. Gives their photos,
-    /// to send again.
-    pub(super) fn cancel_transfers(&self, which: impl Fn(&PhotoId) -> bool) -> Vec<BackupPhoto> {
+    /// to send again, for [`crate::mirror::MirrorStore::update_photos`].
+    pub(super) fn cancel_transfers(
+        &self,
+        which: impl Fn(&PhotoId) -> bool,
+    ) -> Vec<(BackupPhoto, BackupPhoto)> {
         let Some(native) = &self.shared.native else {
             return Vec::new();
         };
@@ -284,10 +303,8 @@ impl PhotoBackup {
             .collect();
         for id in ids {
             if let Some(transfer) = state.transfers.remove(&id) {
-                let run = transfer.run;
-                native.tell(TransferEvent::Cancel { id, run });
-                drop(Removed(Some(native.body(run))));
-                rows.push(due(transfer.row));
+                native.cancel(id, &transfer);
+                rows.push(due_again(transfer.row));
             }
         }
         drop(state);
@@ -298,6 +315,7 @@ impl PhotoBackup {
     /// The jobs given since the app started and not ended.
     pub fn pending_transfers(&self) -> Vec<TransferJob> {
         (lock(&self.shared.state).transfers.values())
+            .filter(|transfer| !transfer.ended)
             .filter_map(|transfer| transfer.job.clone())
             .collect()
     }
@@ -322,7 +340,8 @@ impl PhotoBackup {
                 }
             }
             state.transfers.retain(|id, transfer| {
-                let kept = transfer.job.is_some()
+                let kept = transfer.ended
+                    || transfer.job.is_some()
                     || (running.iter()).any(|(r, run)| r == id && *run == transfer.run);
                 if !kept {
                     lost.push(transfer.row.clone());
@@ -336,7 +355,7 @@ impl PhotoBackup {
                 drop(Removed(Some(native.body(row.run.unwrap_or(0)))));
             }
             self.store()
-                .update_photos(lost.into_iter().map(due).collect())
+                .update_photos(lost.into_iter().map(due_again).collect())
                 .await?;
         }
         self.refresh().await
@@ -360,24 +379,31 @@ impl PhotoBackup {
         let body = native.body(run);
         let row = {
             let mut state = lock(&self.shared.state);
-            if (state.transfers.get(id)).is_none_or(|transfer| transfer.run != run) {
-                return Ok(());
-            }
-            let Some(transfer) = state.transfers.remove(id) else {
+            // Kept until its row is stored: a pass waits for that, not for the answer.
+            let transfer = state.transfers.get_mut(id);
+            let Some(transfer) = transfer.filter(|t| t.run == run && !t.ended) else {
                 return Ok(());
             };
+            transfer.ended = true;
+            let row = transfer.row.clone();
             // No longer the one shown as sent.
             state
                 .shown
                 .current
                 .take_if(|current| current.photo.id == id.photo && current.library == id.library);
-            transfer.row
+            row
         };
-        let this = self.clone();
+        let (this, id) = (self.clone(), id.clone());
         // Whole even if the caller stops waiting.
         let task = self.shared.runtime.spawn(async move {
             drop(Removed(Some(body)));
             let stored = this.answered(row, end).await;
+            {
+                let transfers = &mut lock(&this.shared.state).transfers;
+                if transfers.get(&id).is_some_and(|t| t.run == run) {
+                    transfers.remove(&id);
+                }
+            }
             this.shared.freed.notify_waiters();
             stored?;
             this.refresh().await
@@ -397,11 +423,11 @@ impl PhotoBackup {
                 struct Added {
                     id: String,
                 }
-                match serde_json::from_slice::<Added>(&body) {
-                    Ok(media) => return self.done_as(row, media.id, false).await,
+                return match serde_json::from_slice::<Added>(&body) {
+                    Ok(media) if !media.id.is_empty() => self.done_as(row, media.id, false).await,
                     // The media may be there: the next try finds it.
-                    Err(_) => return self.failed_as(row, PhotoProblem::Server).await,
-                }
+                    _ => self.failed_as(row, PhotoProblem::Server).await,
+                };
             }
             TransferEnd::Answered { status, body } => Error::from_status(status, None, &body),
             TransferEnd::Lost => Error::Network {
@@ -414,24 +440,26 @@ impl PhotoBackup {
         }
         if !matches!(self.not_sent(row.clone(), &error).await?, Step::Next) {
             // Not its fault: not counted, but not at once either.
-            let row = BackupPhoto {
+            let (read, due) = due_again(row);
+            let later = BackupPhoto {
                 next_try: now_ms().saturating_add(millis(RETRY_FIRST)),
-                ..due(row)
+                ..due
             };
-            self.store().update_photos(vec![row]).await?;
+            self.store().update_photos(vec![(read, later)]).await?;
         }
         Ok(())
     }
 }
 
-/// A photo the system no longer sends: to send again.
-fn due(row: BackupPhoto) -> BackupPhoto {
-    BackupPhoto {
+/// A photo the system no longer sends, as it was and to send again.
+fn due_again(row: BackupPhoto) -> (BackupPhoto, BackupPhoto) {
+    let due = BackupPhoto {
         state: PhotoState::Waiting,
         run: None,
         next_try: 0,
-        ..row
-    }
+        ..row.clone()
+    };
+    (row, due)
 }
 
 /// Writes a body as it is read: never whole in memory.

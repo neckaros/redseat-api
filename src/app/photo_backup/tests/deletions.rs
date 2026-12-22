@@ -232,6 +232,27 @@ async fn not_a_photo_whose_other_media_waits_to_be_deleted() {
     assert_eq!(setup.to_delete().await, Vec::<String>::new());
 }
 
+/// The same with a show whose medias are deleted with it.
+#[tokio::test]
+async fn not_a_photo_whose_other_media_waits_with_its_show() {
+    let setup = Setup::linked().await;
+    let mut other = media("m-other", 11, json!({"series": [{"id": "show"}]}));
+    other["origin"] = origin("a");
+    setup.fake.edit("photos", |library| {
+        library.series.push(serie("show", "A show", 11));
+        library.medias.push(other);
+    });
+    sync_again(setup.copy.mirror(), "photos").await;
+    assert!(setup.in_copy("m-other").await);
+    setup.fake.action_errors.lock().unwrap().push_back(403);
+    let show = ElementType::Serie;
+    let deleted = setup.copy.remove_title("photos", &show, "show", true).await;
+    deleted.unwrap();
+    assert!(!setup.in_copy("m-other").await);
+    setup.delete("m-a", 20).await;
+    assert_eq!(setup.to_delete().await, Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn not_a_photo_not_backed_up() {
     let setup = Setup::plain(&[("a", 1000)]).await;

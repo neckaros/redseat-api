@@ -873,11 +873,14 @@ impl PhotoBackup {
             let mirror = self.shared.copy.mirror();
             let other = (mirror.media_of_photo(&row.library, &platform, &row.photo)).await?;
             match (other, row.media.clone()) {
-                (Some(media), _) => kept.push(BackupPhoto {
-                    state: PhotoState::Done,
-                    media: Some(media),
-                    ..row
-                }),
+                (Some(media), _) => {
+                    let linked = BackupPhoto {
+                        state: PhotoState::Done,
+                        media: Some(media),
+                        ..row.clone()
+                    };
+                    kept.push((row, linked));
+                }
                 (None, Some(media)) => list.push(PhotoToDelete {
                     library: row.library,
                     photo: row.photo,
@@ -894,7 +897,8 @@ impl PhotoBackup {
     }
 
     /// These photos are no longer on the device: forgotten in every library. For those
-    /// of [`Self::photos_to_delete`], and any other the app deletes.
+    /// of [`Self::photos_to_delete`], and any other the app deletes. What the system is
+    /// sending of them to another library goes on: its whole body is written.
     pub async fn photos_deleted(&self, photos: Vec<String>) -> Result<()> {
         self.release(&photos);
         self.store().forget_photos(photos).await?;
@@ -965,8 +969,13 @@ impl PhotoBackup {
         let retry = waiting()
             .filter_map(|library| library.counts.next_try)
             .min();
+        // One due already was passed over (reserved, in the cloud in the background) or
+        // became due during the pass: soon, but not at once, or passes would run in a
+        // loop.
+        let soon = now.saturating_add(millis(RETRY_FIRST));
+        let retry = retry.map(|at| if at > now { at } else { soon });
         let next = match stopped {
-            Some(PassStop::Offline) => Some(now + millis(RETRY_FIRST)),
+            Some(PassStop::Offline) => Some(soon),
             Some(PassStop::Cancelled) if waiting().any(|l| l.counts.waiting > 0) => Some(now),
             _ => retry,
         };
@@ -1014,7 +1023,9 @@ impl PhotoBackup {
                 step = self.back_up(&library, mode) => step?,
             };
             match step {
-                Step::Next | Step::Full => {}
+                Step::Next => {}
+                // The next pass begins with the libraries after this one.
+                Step::Full => break,
                 Step::Offline => return Ok(Some(PassStop::Offline)),
                 Step::Locked => {
                     lock(&self.shared.state)
@@ -1275,17 +1286,16 @@ impl PhotoBackup {
             run: None,
             next_try: 0,
             problem: None,
-            ..row
+            ..row.clone()
         };
-        let stored = self.store().update_photos(vec![done]).await?;
-        {
-            let pass = &mut lock(&self.shared.state).shown.pass;
-            match there {
-                true => pass.already_there += 1,
-                false => pass.sent += 1,
+        if self.store().update_photos(vec![(row, done)]).await? {
+            {
+                let pass = &mut lock(&self.shared.state).shown.pass;
+                match there {
+                    true => pass.already_there += 1,
+                    false => pass.sent += 1,
+                }
             }
-        }
-        if stored {
             self.shared.tell(PhotoBackupEvent::Links {
                 library: library.clone(),
             });
@@ -1309,10 +1319,9 @@ impl PhotoBackup {
                 false => now_ms().saturating_add(millis(retry_delay(attempts))),
             },
             problem: Some(problem),
-            ..row
+            ..row.clone()
         };
-        self.store().update_photos(vec![failed]).await?;
-        if refused {
+        if self.store().update_photos(vec![(row, failed)]).await? && refused {
             lock(&self.shared.state).shown.pass.failed += 1;
         }
         self.photo_ended(&library).await
