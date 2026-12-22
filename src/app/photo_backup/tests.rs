@@ -675,6 +675,17 @@ async fn what_the_phone_cannot_give() {
     // Not downloaded in the background, and not counted against it.
     let row = setup.row("cloud").await.unwrap();
     assert_eq!((row.attempts, row.next_try), (0, 0));
+    // It is still to send, even alone.
+    setup
+        .backup
+        .photos_deleted(vec!["odd".into()])
+        .await
+        .unwrap();
+    setup.phone.fail("odd", PhotoError::Gone);
+    let before = now_ms();
+    let pass = setup.backup.run(BackupMode::Background).await.unwrap();
+    assert!(pass.next.unwrap() >= before + millis(RETRY_FIRST));
+    assert_eq!(setup.backup.state().phase, BackupPhase::Waiting);
     assert_eq!(setup.run().await.sent, 1);
     assert_eq!(setup.state_of("cloud").await, Some(PhotoState::Done));
 

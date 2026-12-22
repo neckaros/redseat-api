@@ -279,7 +279,7 @@ pub(super) fn keep(tx: &Transaction<'_>, ids: &[String]) -> rusqlite::Result<()>
 pub(super) fn counts(conn: &Connection, library: &str) -> rusqlite::Result<BackupCounts> {
     let mut counts = BackupCounts::default();
     let mut statement = conn.prepare_cached(
-        "SELECT state, COUNT(*), MIN(CASE WHEN next_try > 0 THEN next_try END) \
+        "SELECT state, COUNT(*), MIN(next_try) \
          FROM backup_photos WHERE library = ?1 GROUP BY state",
     )?;
     let mut rows = statement.query([library])?;

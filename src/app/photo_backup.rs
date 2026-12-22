@@ -969,9 +969,9 @@ impl PhotoBackup {
         let retry = waiting()
             .filter_map(|library| library.counts.next_try)
             .min();
-        // One due already was passed over (reserved, in the cloud in the background) or
-        // became due during the pass: soon, but not at once, or passes would run in a
-        // loop.
+        // One due already was passed over (reserved, in the cloud in the background, no
+        // transfer free) or became due during the pass: soon, but not at once, or passes
+        // would run in a loop.
         let soon = now.saturating_add(millis(RETRY_FIRST));
         let retry = retry.map(|at| if at > now { at } else { soon });
         let next = match stopped {

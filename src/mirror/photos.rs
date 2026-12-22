@@ -180,7 +180,8 @@ pub struct BackupCounts {
     pub done: u64,
     /// Refused: they need the user.
     pub failed: u64,
-    /// The earliest next try of those waiting for one, in Unix milliseconds.
+    /// The earliest next try of those to send, in Unix milliseconds; 0: at once. `None`
+    /// when there are none.
     pub next_try: Option<i64>,
 }
 
