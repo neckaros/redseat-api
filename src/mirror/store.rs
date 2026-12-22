@@ -163,6 +163,20 @@ pub struct SyncState {
     pub progress_read: Option<i64>,
 }
 
+/// Whether the `field` of an item (as JSON) is `value`, or has it when it is a list,
+/// details after a `|` aside ([`MirrorStore::ids_with`]).
+pub(super) fn has_value(item: &serde_json::Value, field: &str, value: &str) -> bool {
+    let is = |found: &serde_json::Value| {
+        (found.as_str())
+            .and_then(|text| text.strip_prefix(value))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('|'))
+    };
+    match &item[field] {
+        serde_json::Value::Array(values) => values.iter().any(is),
+        found => is(found),
+    }
+}
+
 /// Items to write in one library, in one transaction.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -464,18 +478,9 @@ pub trait MirrorStore: crate::transport::MaybeSend {
         field: &'static str,
         value: String,
     ) -> Result<Vec<String>> {
-        let is = |found: &serde_json::Value| {
-            (found.as_str()).is_some_and(|text| {
-                text.strip_prefix(value.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('|'))
-            })
-        };
         let items = self.items(library, kind, None).await?;
         Ok((items.iter())
-            .filter(|item| match &item[field] {
-                serde_json::Value::Array(values) => values.iter().any(is),
-                found => is(found),
-            })
+            .filter(|item| has_value(item, field, &value))
             .filter_map(|item| item["id"].as_str().map(str::to_owned))
             .collect())
     }

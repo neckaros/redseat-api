@@ -27,7 +27,7 @@ use super::actions::{
 };
 use super::edits::{PersonChange, TagChange};
 use super::items::{Item, ItemKey, Items, Listed, of_kind, touched};
-use super::store::{Changes, Removal, SyncKind, TitleRating, Written};
+use super::store::{Changes, Removal, SyncKind, TitleRating, Written, has_value};
 use super::{Inner, MAX_RETRY_DELAY, Mirror, MirrorEvent, RETRY_DELAY};
 use crate::client::now_ms;
 use crate::crypto::Key;
@@ -263,6 +263,32 @@ impl Queue {
             }
         }
         None
+    }
+
+    /// The items of `kind` that the deletions of titles waiting in `library` keep, whose
+    /// `field` has `value`: those [`super::MirrorStore::ids_with`] no longer finds.
+    pub(super) fn held_with(
+        &self,
+        library: &str,
+        kind: SyncKind,
+        field: &str,
+        value: &str,
+    ) -> Vec<String> {
+        let state = self.lock();
+        let mut ids = Vec::new();
+        for action in (state.actions.iter())
+            .filter(|a| a.library == library && a.action.deleted_title().is_some())
+        {
+            let gone = Undo::title(action.undo.as_ref()).unwrap_or_default().gone;
+            of_kind!(kind, T => ids.extend(
+                (T::list(&gone).iter())
+                    .filter(|item| {
+                        serde_json::to_value(item).is_ok_and(|item| has_value(&item, field, value))
+                    })
+                    .map(Item::key)
+            ));
+        }
+        ids
     }
 
     /// Takes out of an item read from the copy what the actions waiting on it did, the

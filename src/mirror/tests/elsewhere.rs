@@ -34,8 +34,12 @@ fn tell_unwatched(fake: &FakeServer, kind: &str, ids: &[&str]) {
 }
 
 fn tell_position(fake: &FakeServer, kind: &str, id: &str, progress: u64) {
+    tell_position_at(fake, kind, id, progress, 77);
+}
+
+fn tell_position_at(fake: &FakeServer, kind: &str, id: &str, progress: u64, modified: i64) {
     let payload = json!({"type": kind, "id": id, "userRef": "me", "progress": progress,
-        "modified": 77});
+        "modified": modified});
     fake.send_event("view_progress", "viewProgress", payload);
 }
 
@@ -225,6 +229,10 @@ async fn titles_watched_or_stopped_elsewhere_come_live_by_their_history_ids() {
     assert_eq!(film("local").await, (None, Some(600), Some(77)));
     // The local id is the film's in both.
     assert_eq!(film("movies").await, (None, Some(600), Some(77)));
+    // The same position, saved again later.
+    tell_position_at(fake, "movie", "movie:redseat/film", 600, 88);
+    until("its new date", async || film("local").await.2 == Some(88)).await;
+    assert_eq!(film("movies").await, (None, Some(600), Some(88)));
 
     // Watched: its position goes.
     tell_watched(fake, "movie", "movie:imdb/tt1", 1000);
@@ -293,6 +301,68 @@ async fn a_title_the_user_watched_here_stays_watched_until_discarded() {
     assert_eq!(film("movies").await, mine);
     mirror.discard_failed(None).await.unwrap();
     assert_eq!(film("movies").await, Some(1000), "the server's");
+}
+
+#[tokio::test]
+async fn a_title_deleted_here_comes_back_as_watched_elsewhere() {
+    let setup = setup(viewed_libraries(), |_| {}).await;
+    let (mirror, fake) = (&setup.mirror, &setup.fake);
+    mirror.connect(server_api(fake.clone()));
+    for library in ["movies", "local", "shows", "books"] {
+        synced(mirror, library, None).await;
+    }
+    mirror.wait_idle().await;
+    let episode = mirror.episodes("shows", Some("show")).await.unwrap()[0].clone();
+    // Refused: the titles are only in the queue.
+    fake.action_errors.lock().unwrap().extend([403, 403, 403]);
+    let delete_medias = false;
+    let deletions = [
+        (
+            "movies",
+            Action::MovieDelete {
+                movie: "film".into(),
+                delete_medias,
+            },
+        ),
+        (
+            "shows",
+            Action::SerieDelete {
+                serie: "show".into(),
+                delete_medias,
+            },
+        ),
+        (
+            "books",
+            Action::BookDelete {
+                book: "two".into(),
+                delete_medias,
+            },
+        ),
+    ];
+    for (library, deletion) in deletions {
+        mirror.queue(library, vec![deletion]).await.unwrap();
+    }
+    until("refused", async || mirror.pending(None).failed == 3).await;
+
+    tell_watched(fake, "movie", "movie:imdb/tt1", 1000);
+    let id = format!("episode:imdb/tt2/{}/{}", episode.season, episode.number);
+    tell_watched(fake, "episode", &id, 2000);
+    tell_watched(fake, "book", "book:olwid/OL1W|volume:2", 3000);
+    tell_watched(fake, "book", "book:isbn13/978", 3001);
+    let read = async |book: &str| {
+        let book = mirror.book("books", book).await.unwrap();
+        book.and_then(|book| book.item.watched)
+    };
+    until("the last event", async || read("book").await == Some(3001)).await;
+    assert_eq!(mirror.movie("movies", "film").await.unwrap(), None);
+
+    mirror.discard_failed(None).await.unwrap();
+    let film = mirror.movie("movies", "film").await.unwrap().unwrap().item;
+    assert_eq!(film.watched, Some(1000));
+    let episodes = mirror.episodes("shows", Some("show")).await.unwrap();
+    let back = episodes.iter().find(|e| e.id() == episode.id()).unwrap();
+    assert_eq!(back.watched, Some(2000));
+    assert_eq!((read("two").await, read("one").await), (Some(3000), None));
 }
 
 #[tokio::test]

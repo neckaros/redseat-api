@@ -278,7 +278,10 @@ impl Inner {
         let mut found = match (id.source.as_str(), id.field(kind)) {
             ("redseat", _) => vec![id.value.clone()],
             (_, Some((field, value))) => {
-                (self.store.ids_with(library, titles, field, value)).await?
+                // One whose deletion waits is only in the queue.
+                let mut found = self.queue.held_with(library, titles, field, &value);
+                found.extend((self.store.ids_with(library, titles, field, value)).await?);
+                found
             }
             _ => Vec::new(),
         };
@@ -299,7 +302,9 @@ impl Inner {
             let books =
                 (self.stored_map::<ItemWithRelations<Book>>(library, found.clone())).await?;
             found.retain(|book| {
-                (books.get(book)).is_some_and(|book| {
+                let book = (books.get(book).cloned())
+                    .or_else(|| self.queue.held::<ItemWithRelations<Book>>(library, book));
+                book.is_some_and(|book| {
                     (book.item.volume, book.item.chapter) == (id.volume, id.chapter)
                 })
             });
@@ -428,13 +433,12 @@ impl Viewed {
         match (self, position) {
             (Viewed::Watched(date), _) => std::mem::replace(watched, date) != date,
             (Viewed::Progress { progress, modified }, Some((stored, saved))) => {
+                // The same position saved again is newer: Continue Watching goes by it.
                 let progress = (progress > 0).then_some(progress);
-                if *stored == progress {
-                    return false;
-                }
-                *stored = progress;
-                *saved = progress.map(|_| modified);
-                true
+                let modified = progress.map(|_| modified);
+                let changed = (*stored, *saved) != (progress, modified);
+                (*stored, *saved) = (progress, modified);
+                changed
             }
             (Viewed::Progress { .. }, None) => false,
         }
