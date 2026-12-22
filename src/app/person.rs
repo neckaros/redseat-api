@@ -21,6 +21,7 @@ use rs_plugin_common_interfaces::url::RsLink;
 
 use super::books::{BookTile, Bookshelf};
 use super::catalog::{Catalog, Tile};
+use super::details::{Chip, Names};
 use super::{ServerCopy, details, edit, grid_query, text};
 
 /// The photos of a person a page shows: the newest.
@@ -43,6 +44,9 @@ pub struct PersonPage {
     /// Their bio, in paragraphs.
     pub bio: Vec<String>,
     pub socials: Vec<SocialLink>,
+    /// Their tags, by name ([`details::person_tags`]): a tag filter finds the medias they
+    /// are on by them.
+    pub tags: Vec<Chip>,
     /// What the library holds of them.
     pub works: PersonWorks,
 }
@@ -93,8 +97,8 @@ pub struct BookCredit {
 }
 
 /// A person's page from the person and what the library holds of them, at `now`
-/// (Unix ms: their age).
-pub fn person_page(person: Person, works: PersonWorks, now: i64) -> PersonPage {
+/// (Unix ms: their age). `names` names their tags.
+pub fn person_page(person: Person, works: PersonWorks, names: &Names, now: i64) -> PersonPage {
     let name = person.name.trim().to_owned();
     PersonPage {
         aka: aka(&person),
@@ -109,6 +113,7 @@ pub fn person_page(person: Person, works: PersonWorks, now: i64) -> PersonPage {
             .cloned()
             .map(social_link)
             .collect(),
+        tags: details::person_tags(&person, names),
         works,
         name,
         person,
@@ -352,7 +357,13 @@ impl ServerCopy {
                 }
             }
         };
-        Ok(Some(person_page(person, works, now_ms())))
+        // The tags alone: nothing else of the names is read for the page.
+        let tags = match person.tags.as_ref().is_some_and(|tags| !tags.is_empty()) {
+            true => self.tags(library).await?,
+            false => Vec::new(),
+        };
+        let names = Names::new(vec![], tags, vec![], vec![], vec![]);
+        Ok(Some(person_page(person, works, &names, now_ms())))
     }
 
     /// The address of a person's link: at once when known ([`SocialLink::url`]), else
@@ -387,6 +398,25 @@ impl ServerCopy {
             data: Box::new(change),
         };
         self.queue(library, vec![action]).await
+    }
+
+    /// Gives a person a tag of the library, like [`Self::update_person`]: what a tag
+    /// filter finds changes at once, their medias do not.
+    pub async fn add_person_tag(&self, library: &str, person: &str, tag: &str) -> Result<()> {
+        let change = PersonChange {
+            add_tags: Some(vec![tag.to_owned()]),
+            ..Default::default()
+        };
+        self.update_person(library, person, change).await
+    }
+
+    /// Takes a tag off a person, like [`Self::add_person_tag`].
+    pub async fn remove_person_tag(&self, library: &str, person: &str, tag: &str) -> Result<()> {
+        let change = PersonChange {
+            remove_tags: Some(vec![tag.to_owned()]),
+            ..Default::default()
+        };
+        self.update_person(library, person, change).await
     }
 }
 

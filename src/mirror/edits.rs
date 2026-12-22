@@ -442,6 +442,9 @@ impl BookChange {
 /// one to remove is sent as the server keeps it, and one the person has already is not
 /// added again. A pasted URL is read by the server first, then its link is encrypted
 /// and added. The bio is sent as typed: the web app keeps it in clear.
+///
+/// `add_tags`, then `remove_tags`: ids of the library's tags the person has. The medias
+/// they are on are found by them, and are not changed.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersonChange {
@@ -486,6 +489,12 @@ pub struct PersonChange {
     /// A URL the server's plugins read into a link to add.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub add_social_url: Option<String>,
+    /// Tag ids.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub add_tags: Option<Vec<String>>,
+    /// Tag ids.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remove_tags: Option<Vec<String>>,
 }
 
 values!(PersonChange of Person, PersonField {
@@ -505,7 +514,7 @@ values!(PersonChange of Person, PersonField {
 });
 
 impl PersonChange {
-    /// Whether it adds or removes other names or links (or reads a URL into one):
+    /// Whether it adds or removes other names, links or tags (or reads a URL into a link):
     /// changes that apply to what the person has, kept in order.
     fn changes_lists(&self) -> bool {
         self.add_alts.is_some()
@@ -513,10 +522,12 @@ impl PersonChange {
             || self.add_socials.is_some()
             || self.remove_socials.is_some()
             || self.add_social_url.is_some()
+            || self.add_tags.is_some()
+            || self.remove_tags.is_some()
     }
 
     /// Whether it replaces `older`, waiting for the same person: `older` only sets
-    /// values (no other names or links added or removed), and this sets each of them
+    /// values (no other names, links or tags added or removed), and this sets each of them
     /// too. A newer `alt` replaces every other name, so it also covers an older one.
     pub(super) fn replaces(&self, older: &PersonChange) -> bool {
         !older.changes_lists() && self.covers(older)
@@ -544,6 +555,8 @@ impl PersonChange {
             add_socials: self.add_socials.clone(),
             remove_socials: self.remove_socials.clone(),
             add_social_url: self.add_social_url.clone(),
+            add_tags: self.add_tags.clone(),
+            remove_tags: self.remove_tags.clone(),
             ..Default::default()
         }
     }
@@ -556,12 +569,15 @@ impl PersonChange {
         self.set(person);
         let text = |stored: &String, wanted: &String| same_text(key, stored, wanted);
         let link = |stored: &RsLink, wanted: &RsLink| same_link(key, stored, wanted);
+        let id = |stored: &String, wanted: &String| stored == wanted;
         PersonUndo {
             values: self.fields(),
             added_alts: add(&mut person.alt, &self.add_alts, text),
             removed_alts: remove(&mut person.alt, &self.remove_alts, text),
             added_socials: add(&mut person.socials, &self.add_socials, link),
             removed_socials: remove(&mut person.socials, &self.remove_socials, link),
+            added_tags: add(&mut person.tags, &self.add_tags, id),
+            removed_tags: remove(&mut person.tags, &self.remove_tags, id),
             before,
         }
     }
@@ -569,7 +585,7 @@ impl PersonChange {
 
 /// What discarding a person's update puts back, like a media's: the values it set,
 /// as they were (`before`, the person before it: only its `values` are put back), and
-/// the other names and links it really added or removed.
+/// the other names, links and tags it really added or removed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PersonUndo {
@@ -579,6 +595,11 @@ pub(super) struct PersonUndo {
     removed_alts: Vec<String>,
     pub(super) added_socials: Vec<RsLink>,
     removed_socials: Vec<RsLink>,
+    /// The tags: not in an undo an older version of the app kept.
+    #[serde(default)]
+    added_tags: Vec<String>,
+    #[serde(default)]
+    removed_tags: Vec<String>,
 }
 
 impl PersonUndo {
@@ -592,6 +613,8 @@ impl PersonUndo {
             socials,
         );
         put_back(&mut person.alt, self.removed_alts, &self.added_alts, alt);
+        let tags = self.before.tags.is_some();
+        put_back(&mut person.tags, self.removed_tags, &self.added_tags, tags);
         for field in self.values {
             field.copy(&self.before, person);
         }

@@ -264,6 +264,92 @@ pub struct TagChip {
     pub generated: bool,
 }
 
+/// A tag of people on the media, not a person's choice on the media itself: a tag filter
+/// finds the media through them ([`MediaDetails::people_tags`]). It is taken off the
+/// person, never off the media.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeopleTag {
+    /// Its detail is the tag's path.
+    pub chip: Chip,
+    /// The people of the media who have it: their ids, in the media's order.
+    pub people: Vec<String>,
+    /// "from Alice", "from Alice and Bob", "from Alice, Bob and Carol".
+    pub from: String,
+}
+
+/// The tags of the people of a media, by name, without those `own` says a person set on
+/// the media itself.
+fn people_tags(people: &[Chip], names: &Names, own: impl Fn(&str) -> bool) -> Vec<PeopleTag> {
+    let mut tags: Vec<PeopleTag> = Vec::new();
+    for chip in people {
+        let person = names.person_item(&chip.id);
+        for id in person.and_then(|p| p.tags.as_ref()).into_iter().flatten() {
+            if own(id) {
+                continue;
+            }
+            match tags.iter_mut().find(|tag| tag.chip.id == *id) {
+                Some(tag) if tag.people.contains(&chip.id) => {}
+                Some(tag) => tag.people.push(chip.id.clone()),
+                None => tags.push(PeopleTag {
+                    chip: person_tag(names, id),
+                    people: vec![chip.id.clone()],
+                    from: String::new(),
+                }),
+            }
+        }
+    }
+    for tag in &mut tags {
+        let people: Vec<&str> = (tag.people.iter())
+            .map(|id| names.person(id).unwrap_or(id))
+            .collect();
+        tag.from = match people.as_slice() {
+            [others @ .., last] if !others.is_empty() => {
+                format!("from {} and {last}", others.join(", "))
+            }
+            people => format!("from {}", people.concat()),
+        };
+    }
+    tags.sort_by_cached_key(|tag| by_name(&tag.chip));
+    tags
+}
+
+/// A tag of a person as a chip: its path as the detail.
+fn person_tag(names: &Names, id: &str) -> Chip {
+    let path = names.tag_item(id).map(|tag| tag.path.as_str());
+    Chip::new(names, RelationKind::Tag, id, tag_label(None, None, path))
+}
+
+/// The order of chips by name, without case or accents.
+fn by_name(chip: &Chip) -> (String, String, String) {
+    (fold(&chip.name), chip.name.clone(), chip.id.clone())
+}
+
+/// The tags of a person ([`Person::tags`]) as their page shows them, by name.
+pub fn person_tags(person: &Person, names: &Names) -> Vec<Chip> {
+    let mut tags: Vec<Chip> = (person.tags.iter().flatten())
+        .map(|id| person_tag(names, id))
+        .collect();
+    tags.sort_by_cached_key(by_name);
+    tags
+}
+
+/// What a person's "Add Tag" field offers for `typed`: the tags the words typed find,
+/// like [`tag_choices`] (generated ones too, after the others, without the folders of
+/// the AI tags), `limit` at most. Those the person has (`tags`, [`person_tags`]) are
+/// marked [`AddChoice::present`]. Offer to create one when [`can_create_tag`] says so.
+pub fn person_tag_choices(
+    typed: &str,
+    names: &Names,
+    tags: &[Chip],
+    limit: usize,
+) -> Vec<AddChoice> {
+    let mut choices = tag_choices(typed, names, &[], limit);
+    for choice in &mut choices {
+        choice.present = tags.iter().any(|tag| tag.id == choice.id);
+    }
+    choices
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DateKind {
     /// When it was made (a photo taken): `Media::created`.
@@ -496,6 +582,9 @@ pub struct MediaDetails {
     pub tags: Vec<TagChip>,
     /// The tags the server's model made, sorted alike.
     pub generated_tags: Vec<TagChip>,
+    /// The tags of its people a person did not also set on it, by name. One a model
+    /// scored on it is here too.
+    pub people_tags: Vec<PeopleTag>,
 }
 
 impl MediaDetails {
@@ -525,12 +614,17 @@ impl MediaDetails {
             }),
             _ => None,
         };
-        let people = (relations
+        let people: Vec<Chip> = (relations
             .and_then(|r| r.people.as_ref())
             .into_iter()
             .flatten())
         .map(|p| Chip::new(names, RelationKind::Person, &p.id, None))
         .collect();
+        let set = |id: &str| {
+            let tags = relations.and_then(|r| r.tags.as_ref());
+            (tags.into_iter().flatten()).any(|tag| tag.id == id && tag.model.is_none())
+        };
+        let people_tags = people_tags(&people, names, set);
         let series = (relations
             .and_then(|r| r.series.as_ref())
             .into_iter()
@@ -601,6 +695,7 @@ impl MediaDetails {
             book,
             tags,
             generated_tags,
+            people_tags,
         }
     }
 }

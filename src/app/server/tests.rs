@@ -880,6 +880,22 @@ async fn a_person_s_page_reads_the_copy() {
     copy.update_person("photos", "alice", change).await.unwrap();
     let page = copy.person_page("photos", "alice").await.unwrap().unwrap();
     assert_eq!(page.name, "Alicia");
+
+    // Tagged, then not: the page names the tag, with its folders.
+    assert!(page.tags.is_empty());
+    let tags = async || {
+        let page = copy.person_page("photos", "alice").await.unwrap().unwrap();
+        (page.tags.into_iter())
+            .map(|tag| (tag.name, tag.detail))
+            .collect::<Vec<_>>()
+    };
+    (copy.add_person_tag("photos", "alice", "cats").await).unwrap();
+    assert_eq!(
+        tags().await,
+        [("cats".to_owned(), Some("/cats".to_owned()))]
+    );
+    (copy.remove_person_tag("photos", "alice", "cats").await).unwrap();
+    assert!(tags().await.is_empty());
 }
 
 #[tokio::test]
