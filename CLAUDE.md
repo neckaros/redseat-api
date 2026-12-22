@@ -23,7 +23,7 @@ This file holds what every change needs. How each part works, and why, is in `do
 | Module | Port of | What |
 |--------|---------|------|
 | `transport` | `api/src/transport.ts` | `Transport` trait, `Request`/`Response`, raw events |
-| `error` | `RedseatErrorKind` | One `Error` enum, `ErrorKind`, `Error::from_status` (a 409 whose body is a `MediaReadiness` is `Error::NotReady`, `Error::readiness`) |
+| `error` | `RedseatErrorKind` | One `Error` enum, `ErrorKind`, `Error::from_status` (a 409 whose body is a `MediaReadiness` is `Error::NotReady`, `Error::readiness`; a refused duplicate is `Error::Duplicate`, with the id of the item there) |
 | `cloud` | mobile `core/src/services/auth.ts`, `api-http/src/control-plane.ts` | Cloud sign-in (better-auth), session, server list (with the owner's `uid`, `CloudServer::owned_by`), server token, leaving a server or forgetting a saved one (`remove_saved_server`), deleting an owned one (`delete_server`). Cloud types (`CloudServer`, `ServerToken`...) live here |
 | `call` | none | `Call<T>`: one request and the reader of its answer, without I/O. See "Calls without I/O" below |
 | `client` | `api/src/client.ts` | `RedseatClient`: auth header, token refresh before expiry and after a 401, typed `/sse` stream |
@@ -65,7 +65,7 @@ Library code never unwraps (`deny(clippy::unwrap_used...)`). The crate needs Rus
 - **The mirror's engine** (`mirror/mod.rs`, `mirror/sync.rs`) never starts a task, waits or touches a file itself: it goes through `MirrorStore`, `ThumbStore` and `Runtime`, which is what lets it build on wasm.
 - **Schema**: a new server field needs no migration (items are kept as JSON); a new filtered or sorted column does.
 - **Encrypted libraries** are stored as sent, names included, and their files stay encrypted on disk. `ServerCopy` decrypts what it hands the apps.
-- **`src/uniffi_remote.rs`** declares the shared crate's enums again: check them when that crate changes.
+- **`src/uniffi_remote.rs`** declares the shared crate's types that cross UniFFI again: check them when that crate changes.
 
 ## Calls without I/O
 

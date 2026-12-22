@@ -15,6 +15,10 @@
 //! duration, size and a frame). The file is encrypted as it is sent, with the
 //! library's key and a new IV; its name with the library's text key. Durations are
 //! whole seconds ([`duration_seconds`]): the server's unit for every media.
+//!
+//! What the app knows of a file goes with it ([`SentFile`], [`Uploads::send_with`]):
+//! all of it in an encrypted library, only what the server cannot read from the file
+//! elsewhere ([`FileInfos`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -26,8 +30,10 @@ use base64::Engine as _;
 use tokio::sync::Semaphore;
 
 use super::{Shared, Upload, UploadStatus, Uploads, forget_ended, lock};
+use crate::app::ServerCopy;
 use crate::app::filter::{MediaFilter, Relation};
 use crate::app::hash::file_hash;
+use crate::crypto::Key;
 use crate::error::{Error, Result};
 use crate::library::{LibraryApi, UploadFile};
 use crate::mirror::runtime::{Task, blocking, spawn};
@@ -36,6 +42,7 @@ use crate::types::media::{
     DEFAULT_MIME, FileEpisode, FileType, MediaForUpdate, MediaItemReference,
 };
 use crate::types::progress::RsProgressType;
+use rs_plugin_common_interfaces::RsLink;
 use rs_plugin_common_interfaces::domain::media::UploadProgressMessage;
 use rs_plugin_common_interfaces::request::{RsGroupDownload, RsRequest};
 
@@ -158,6 +165,109 @@ pub struct VideoInfo {
 /// Called on a blocking thread; `None` when the file cannot be read.
 pub trait VideoReader: Send + Sync {
     fn read(&self, path: &Path) -> Option<VideoInfo>;
+}
+
+/// What the app knows of a file it sends: a phone's photo library knows the date and the
+/// position of a photo its exported copy may lack.
+///
+/// In a library that is not encrypted only the dates, the position and the origin are
+/// sent: the server reads all the rest from the file, but neither the date nor the
+/// position of a video, nor the date of a photo without EXIF. In an encrypted library
+/// everything is sent, over what is read here of the file.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct FileInfos {
+    /// When it was taken, in Unix milliseconds. Else when it was modified.
+    pub created: Option<i64>,
+    /// When it was modified, in Unix milliseconds. Else the file's own date.
+    pub modified: Option<i64>,
+    /// Where it was taken, in degrees: sent when both are given.
+    pub lat: Option<f64>,
+    pub long: Option<f64>,
+    /// What it is a copy of: a photo of a device by its platform, id and file name.
+    pub origin: Option<RsLink>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// A video's length in whole seconds, never milliseconds.
+    pub duration: Option<u64>,
+    /// The EXIF orientation, 1 to 8.
+    pub orientation: Option<u8>,
+    /// The camera: its make, then its model.
+    pub model: Option<String>,
+    /// The focal length in millimeters.
+    pub focal: Option<u64>,
+    pub iso: Option<u64>,
+    pub f_number: Option<f64>,
+    /// The exposure time in seconds, as the server writes it: `1/250`, `2`.
+    pub sspeed: Option<String>,
+    pub color_space: Option<String>,
+    /// The name of its colour profile.
+    pub icc: Option<String>,
+}
+
+impl FileInfos {
+    /// Puts in `info` what goes with a file in any library, `modified` being the file's
+    /// own date. Without both halves there is no position: none is made up.
+    fn fill(&self, info: &mut MediaForUpdate, modified: Option<i64>) {
+        info.modified = self.modified.or(modified);
+        info.created = self.created.or(info.modified);
+        if let (Some(lat), Some(long)) = (self.lat, self.long) {
+            info.lat = Some(lat);
+            info.long = Some(long);
+        }
+        info.origin = self.origin.clone();
+    }
+
+    /// Puts in `info` the rest, for an encrypted library, `read` being what was read
+    /// here of the file.
+    fn fill_encrypted(&self, info: &mut MediaForUpdate, read: &ReadHere) {
+        // One size or the other: never a side of each.
+        (info.width, info.height) = match (self.width, self.height) {
+            (Some(width), Some(height)) => (Some(width), Some(height)),
+            _ => (read.width, read.height),
+        };
+        info.mp = (info.width.zip(info.height))
+            .map(|(width, height)| (u64::from(width) * u64::from(height) / 1_000_000) as u32);
+        info.duration = self.duration.or(read.duration);
+        info.orientation = self.orientation;
+        info.model = self.model.clone();
+        info.focal = self.focal;
+        info.iso = self.iso;
+        info.f_number = self.f_number;
+        info.sspeed = self.sspeed.clone();
+        info.color_space = self.color_space.clone();
+        info.icc = self.icc.clone();
+    }
+}
+
+/// A file to send, with what the app knows of it ([`Uploads::send_with`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct SentFile {
+    pub path: PathBuf,
+    /// The name it gets in the library: the path's by default, which a copy made for
+    /// the send may not have.
+    pub name: Option<String>,
+    /// Its type: read from the name's extension by default ([`mime_of`]).
+    pub mimetype: Option<String>,
+    pub infos: FileInfos,
+}
+
+impl SentFile {
+    /// The file at `path`, with nothing else known of it.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        SentFile {
+            path: path.into(),
+            ..Default::default()
+        }
+    }
+
+    /// The name it gets in the library.
+    pub(crate) fn name(&self) -> String {
+        (self.name.clone().filter(|name| !name.is_empty()))
+            .or_else(|| (self.path.file_name()).map(|name| name.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "file".to_owned())
+    }
 }
 
 /// Whether a file is left out of a send: what systems and cameras leave beside photos
@@ -377,21 +487,20 @@ impl Uploads {
                 return;
             };
             for (path, length) in files {
-                let id = new_id();
-                let filename = (path.file_name())
-                    .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-                let mut upload = local(&id, &target.library, filename, UploadStatus::Waiting);
-                upload.total = Some(length);
-                upload.update();
-                lock(&shared.list).push(upload);
-                let run = shared.sending.run();
-                let weak = Arc::downgrade(&shared);
-                let task = send_one(weak, id.clone(), run, target.clone(), path);
-                shared.sending.start(&shared, id, run, task);
+                shared.add_file(&target, SentFile::new(path), Some(length));
             }
             shared.tell();
         };
         spawn(self.shared.copy.runtime().as_ref(), Box::pin(future));
+    }
+
+    /// Sends files with what the app knows of them ([`SentFile`]), as
+    /// [`Self::send_files`] does: each is one file, listed at once.
+    pub fn send_with(&self, target: UploadTarget, files: Vec<SentFile>) {
+        for file in files {
+            self.shared.add_file(&target, file, None);
+        }
+        self.shared.tell();
     }
 
     /// Has the server download `url` into `target`'s library, with its plugins (a
@@ -495,7 +604,7 @@ impl Uploads {
                 requests: vec![request],
                 ..Default::default()
             };
-            let api = api(&shared, &library);
+            let api = api(&shared.copy, &library);
             // Not kept while the server answers: closing the uploads stops it.
             drop(shared);
             let result = match api {
@@ -553,6 +662,20 @@ impl Sending {
     }
 }
 
+impl Shared {
+    /// Lists `file`, of `length` bytes when known, and starts its send.
+    fn add_file(self: &Arc<Self>, target: &UploadTarget, file: SentFile, length: Option<u64>) {
+        let id = new_id();
+        let mut upload = local(&id, &target.library, file.name(), UploadStatus::Waiting);
+        upload.total = length;
+        upload.update();
+        lock(&self.list).push(upload);
+        let run = self.sending.run();
+        let task = send_one(Arc::downgrade(self), id.clone(), run, target.clone(), file);
+        self.sending.start(self, id, run, task);
+    }
+}
+
 /// An add of this device, as listed before the server tells of it.
 fn local(id: &str, library: &str, filename: String, status: UploadStatus) -> Upload {
     let mut upload = Upload {
@@ -574,7 +697,13 @@ fn local(id: &str, library: &str, filename: String, status: UploadStatus) -> Upl
 }
 
 /// Reads, then sends one file, once its turn comes.
-async fn send_one(shared: Weak<Shared>, id: String, run: u64, target: UploadTarget, path: PathBuf) {
+async fn send_one(
+    shared: Weak<Shared>,
+    id: String,
+    run: u64,
+    target: UploadTarget,
+    file: SentFile,
+) {
     let gate = match shared.upgrade() {
         Some(shared) => Arc::clone(&shared.sending.gate),
         None => return,
@@ -583,7 +712,7 @@ async fn send_one(shared: Weak<Shared>, id: String, run: u64, target: UploadTarg
         return;
     };
     set_status(&shared, &id, UploadStatus::Preparing);
-    let result = send_file(&shared, &id, &target, &path).await;
+    let result = send_file(&shared, &id, &target, &file).await;
     let Some(shared) = shared.upgrade() else {
         return;
     };
@@ -616,56 +745,121 @@ async fn send_one(shared: Weak<Shared>, id: String, run: u64, target: UploadTarg
     shared.tell();
 }
 
-/// Reads `path` and sends it as `id`.
+/// Reads `file` and sends it as `id`.
 async fn send_file(
     shared: &Weak<Shared>,
     id: &str,
     target: &UploadTarget,
-    path: &Path,
+    file: &SentFile,
 ) -> Result<Sent> {
-    let (api, text_key, reader, runtime) = {
+    let sender = {
         let shared = shared.upgrade().ok_or_else(gone)?;
-        let api = api(&shared, &target.library)?;
-        let text_key = shared.copy.mirror().text_key(&target.library);
         let reader = lock(&shared.sending.reader).clone();
-        (api, text_key, reader, shared.sending.runtime.clone())
+        let runtime = shared.sending.runtime.clone();
+        FileSender::new(&shared.copy, &target.library, reader, runtime)?
     };
-    let metadata = on_disk(runtime.as_ref(), path, |path| std::fs::metadata(path)).await?;
-    let length = metadata.len();
-    let name = (path.file_name()).map_or_else(
-        || "file".to_owned(),
-        |name| name.to_string_lossy().into_owned(),
-    );
-    let mime = mime_of(&name);
-    // Unknown, the server guesses it from the name.
-    let known = (mime != DEFAULT_MIME).then_some(mime);
-    let hash = on_disk(runtime.as_ref(), path, file_hash).await?;
-    if let Some(media) = api.media_exists(&hash).await? {
-        return Ok(Sent::Duplicate(media.id));
+    let (info, body) = match sender.read(file, id, target.infos()).await? {
+        FileRead::There(media) => return Ok(Sent::Duplicate(media)),
+        FileRead::New(info, body) => (info, body),
+    };
+    let progress_of = shared.clone();
+    let progress_id = id.to_owned();
+    let sent = (sender.api).upload_media(&info, body, move |current, total| {
+        sent_bytes(&progress_of, &progress_id, current, total);
+    });
+    match sent.await {
+        Ok(media) => Ok(Sent::Added(media.id)),
+        // Added by another device since its hash was asked.
+        Err(Error::Duplicate { id, .. }) => Ok(Sent::Duplicate(id)),
+        Err(error) => Err(error),
     }
-    let modified = (metadata.modified().ok())
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|since| since.as_millis() as i64);
-    let mut info = MediaForUpdate {
-        name: Some(name.clone()),
-        mimetype: known.map(str::to_owned),
-        size: Some(length),
-        md5: Some(hash),
-        created: modified,
-        modified,
-        upload_id: Some(id.to_owned()),
-        ..target.infos()
-    };
-    let file = on_disk(runtime.as_ref(), path, |path| std::fs::File::open(path)).await?;
-    let file = if api.is_encrypted() {
+}
+
+/// What the files of one library are read and sent with.
+pub(crate) struct FileSender {
+    pub(crate) api: LibraryApi,
+    text_key: Option<Key>,
+    reader: Option<Arc<dyn VideoReader>>,
+    /// The tokio runtime files are read on; without one, on the calling thread.
+    runtime: Option<tokio::runtime::Handle>,
+}
+
+/// A file read before it is sent.
+pub(crate) enum FileRead {
+    /// The library has a file with its hash: this media. There is nothing to send.
+    There(String),
+    /// What to send: its infos and its bytes, encrypted for an encrypted library.
+    New(Box<MediaForUpdate>, UploadFile),
+}
+
+impl FileSender {
+    /// Fails when the server is not connected.
+    pub(crate) fn new(
+        copy: &ServerCopy,
+        library: &str,
+        reader: Option<Arc<dyn VideoReader>>,
+        runtime: Option<tokio::runtime::Handle>,
+    ) -> Result<FileSender> {
+        Ok(FileSender {
+            api: api(copy, library)?,
+            text_key: copy.mirror().text_key(library),
+            reader,
+            runtime,
+        })
+    }
+
+    /// Reads `file` to send it as `upload_id`: its hash first, asked of the server,
+    /// then what goes with it, over `infos`.
+    pub(crate) async fn read(
+        &self,
+        file: &SentFile,
+        upload_id: &str,
+        infos: MediaForUpdate,
+    ) -> Result<FileRead> {
+        let (api, path) = (&self.api, file.path.as_path());
+        let runtime = self.runtime.clone();
+        let metadata = on_disk(runtime.as_ref(), path, |path| std::fs::metadata(path)).await?;
+        let length = metadata.len();
+        let name = file.name();
+        let mime = match &file.mimetype {
+            Some(mime) if !mime.is_empty() => mime.as_str(),
+            _ => mime_of(&name),
+        };
+        // Unknown, the server guesses it from the name.
+        let known = (mime != DEFAULT_MIME).then_some(mime);
+        let hash = on_disk(runtime.as_ref(), path, file_hash).await?;
+        if let Some(media) = api.media_exists(&hash).await? {
+            return Ok(FileRead::There(media.id));
+        }
+        let modified = (metadata.modified().ok())
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|since| since.as_millis() as i64);
+        let mut info = MediaForUpdate {
+            name: Some(name.clone()),
+            mimetype: known.map(str::to_owned),
+            size: Some(length),
+            md5: Some(hash),
+            upload_id: Some(upload_id.to_owned()),
+            ..infos
+        };
+        file.infos.fill(&mut info, modified);
+        let opened = on_disk(runtime.as_ref(), path, |path| std::fs::File::open(path)).await?;
+        if !api.is_encrypted() {
+            let body = UploadFile {
+                filename: name,
+                mime: known.unwrap_or_default().to_owned(),
+                length,
+                chunks: plain_chunks(runtime, opened),
+            };
+            return Ok(FileRead::New(Box::new(info), body));
+        }
         let key = api.key().ok_or(Error::PassphraseRequired)?;
-        let text_key = text_key.ok_or(Error::PassphraseRequired)?;
+        let text_key = self.text_key.ok_or(Error::PassphraseRequired)?;
         let kind = kind_of(mime);
+        let reader = self.reader.clone();
         let read = read_here(runtime.clone(), path.to_owned(), kind.clone(), reader).await;
         info.kind = Some(kind);
-        info.width = read.width;
-        info.height = read.height;
-        info.duration = read.duration;
+        file.infos.fill_encrypted(&mut info, &read);
         let iv = redseat_crypto::random_iv()?;
         let thumb = read.thumb.unwrap_or_default();
         let sent = redseat_crypto::estimated_encrypted_size(length, thumb.len() as u64, 0);
@@ -681,28 +875,14 @@ async fn send_file(
         info.name = Some(encrypted_name.clone());
         let thumb = (!thumb.is_empty()).then_some((thumb.as_slice(), "image/jpeg"));
         let encryptor = redseat_crypto::FileEncryptor::new(&key, &iv, Some(mime), thumb, None)?;
-        UploadFile {
+        let body = UploadFile {
             filename: encrypted_name,
             mime: known.unwrap_or_default().to_owned(),
             length: sent,
-            chunks: encrypted_chunks(runtime, file, encryptor),
-        }
-    } else {
-        UploadFile {
-            filename: name,
-            mime: known.unwrap_or_default().to_owned(),
-            length,
-            chunks: plain_chunks(runtime, file),
-        }
-    };
-    let progress_of = shared.clone();
-    let progress_id = id.to_owned();
-    let media = api
-        .upload_media(&info, file, move |current, total| {
-            sent_bytes(&progress_of, &progress_id, current, total);
-        })
-        .await?;
-    Ok(Sent::Added(media.id))
+            chunks: encrypted_chunks(runtime, opened, encryptor),
+        };
+        Ok(FileRead::New(Box::new(info), body))
+    }
 }
 
 /// What is read here of a file for an encrypted library.
@@ -939,10 +1119,8 @@ fn new_id() -> String {
     format!("device-{hex}")
 }
 
-fn api(shared: &Shared, library: &str) -> Result<LibraryApi> {
-    shared
-        .copy
-        .mirror()
+fn api(copy: &ServerCopy, library: &str) -> Result<LibraryApi> {
+    copy.mirror()
         .library_api(library)
         .ok_or_else(|| Error::Network {
             message: "Connect to the server to add files.".to_owned(),

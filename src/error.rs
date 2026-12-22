@@ -38,6 +38,8 @@ pub enum ErrorKind {
     /// 409 from a read of a media or a source that waits: for the user's choice, or
     /// being prepared ([`Error::readiness`]).
     NotReady,
+    /// 409 from an add: the library has the item already ([`Error::Duplicate`]).
+    Duplicate,
 }
 
 /// The error of every fallible call of the crate.
@@ -103,6 +105,14 @@ pub enum Error {
     /// the source waits for ([`Error::readiness`]).
     #[error("This media isn’t ready to play.")]
     NotReady(Box<MediaReadiness>),
+    /// An add the server refused with 409: the library has the item already.
+    #[error("{message}")]
+    Duplicate {
+        /// The item already there: a media's id for a file sent.
+        id: String,
+        message: String,
+        path: Option<String>,
+    },
 }
 
 /// Result type of the crate.
@@ -127,6 +137,7 @@ impl Error {
             Error::Crypto(_) => ErrorKind::Crypto,
             Error::Storage { .. } => ErrorKind::Storage,
             Error::NotReady(_) => ErrorKind::NotReady,
+            Error::Duplicate { .. } => ErrorKind::Duplicate,
         }
     }
 
@@ -137,7 +148,7 @@ impl Error {
             Error::Forbidden { .. } => Some(403),
             Error::NotFound { .. } => Some(404),
             Error::Server { status, .. } => Some(*status),
-            Error::NotReady(_) => Some(409),
+            Error::NotReady(_) | Error::Duplicate { .. } => Some(409),
             _ => None,
         }
     }
@@ -152,7 +163,8 @@ impl Error {
             | Error::NotFound { path, .. }
             | Error::Server { path, .. }
             | Error::MalformedResponse { path, .. }
-            | Error::Transport { path, .. } => path.as_deref(),
+            | Error::Transport { path, .. }
+            | Error::Duplicate { path, .. } => path.as_deref(),
             _ => None,
         }
     }
@@ -205,6 +217,11 @@ impl Error {
             return Error::NotReady(Box::new(readiness));
         }
         let message = body_message(body).unwrap_or_else(|| format!("HTTP {status}"));
+        if status == 409
+            && let Some(id) = duplicate_id(body)
+        {
+            return Error::Duplicate { id, message, path };
+        }
         match status {
             401 => Error::Unauthorized {
                 message,
@@ -225,6 +242,16 @@ impl Error {
             },
         }
     }
+}
+
+/// The item a refused add names as already there: the server's `DUPLICATE` error
+/// (`{"error":{"value":{"type":"DUPLICATE","id":"..."}}}`).
+fn duplicate_id(body: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let error = &value["error"]["value"];
+    (error["type"] == "DUPLICATE")
+        .then(|| error["id"].as_str().map(str::to_owned))
+        .flatten()
 }
 
 /// The message of an error's JSON body: a top-level field, or the Redseat server's
@@ -285,5 +312,17 @@ mod tests {
         // A typed error without a message: none.
         let body = br#"{"error":{"value":{"type":"NOT_FOUND"},"reqUuid":"u1"}}"#;
         assert_eq!(Error::from_status(409, None, body).to_string(), "HTTP 409");
+    }
+
+    #[test]
+    fn a_refused_duplicate_names_the_item_there() {
+        let body =
+            br#"{"error":{"value":{"type":"DUPLICATE","id":"m1","element":{}},"reqUuid":"u1"}}"#;
+        let error = Error::from_status(409, Some("/x"), body);
+        assert!(matches!(&error, Error::Duplicate { id, .. } if id == "m1"));
+        assert_eq!(
+            (error.kind(), error.status(), error.path()),
+            (ErrorKind::Duplicate, Some(409), Some("/x"))
+        );
     }
 }

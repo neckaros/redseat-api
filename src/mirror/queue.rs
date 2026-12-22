@@ -407,6 +407,7 @@ fn failure(error: &Error) -> Failure {
         | Error::PassphraseRequired
         | Error::Transport { status: None, .. } => Failure::Offline,
         Error::Forbidden { .. }
+        | Error::Duplicate { .. }
         | Error::Transport {
             status: Some(_), ..
         } => Failure::Refused,

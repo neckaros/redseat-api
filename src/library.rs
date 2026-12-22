@@ -1017,7 +1017,23 @@ impl LibraryApi {
         file: UploadFile,
         progress: impl Fn(u64, u64) + MaybeSend + 'static,
     ) -> Result<Media> {
-        let path = self.path("/medias");
+        let body = self.upload_body(info, file, progress)?;
+        let request = Request::post(self.uploads_path());
+        self.client.send_stream(request, body).await?.json()
+    }
+
+    /// The path files are added to ([`Self::upload_media`]).
+    pub(crate) fn uploads_path(&self) -> String {
+        self.path("/medias")
+    }
+
+    /// The body of [`Self::upload_media`], read as it is sent.
+    pub(crate) fn upload_body(
+        &self,
+        info: &MediaForUpdate,
+        file: UploadFile,
+        progress: impl Fn(u64, u64) + MaybeSend + 'static,
+    ) -> Result<StreamBody> {
         let info = serde_json::to_string(info)
             .map_err(|e| Error::transport(format!("invalid media infos: {e}")))?;
         let boundary = upload_boundary()?;
@@ -1038,13 +1054,11 @@ impl LibraryApi {
         let chunks = futures_util::stream::iter([Ok(head)])
             .chain(chunks)
             .chain(futures_util::stream::iter([Ok(tail)]));
-        let body = StreamBody {
+        Ok(StreamBody {
             content_type: format!("multipart/form-data; boundary={boundary}"),
             length,
             chunks: Box::pin(chunks),
-        };
-        let response = self.client.send_stream(Request::post(path), body).await?;
-        response.json()
+        })
     }
 
     /// The number of medias matching `query` (its `limit` and `page_key` are ignored).
