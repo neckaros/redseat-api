@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -168,6 +168,8 @@ struct Site {
     hashes: Mutex<HashMap<String, String>>,
     got: Mutex<Vec<Got>>,
     answers: Mutex<VecDeque<Answer>>,
+    /// A proxy answers for the server, which is down.
+    proxied: AtomicBool,
 }
 
 impl Site {
@@ -175,6 +177,9 @@ impl Site {
         let ok = |value: Value| Some(Ok(response(200, &value)));
         let path: Vec<&str> = request.path.trim_start_matches('/').split('/').collect();
         match path[..] {
+            ["ping"] if self.proxied.load(Ordering::SeqCst) => {
+                Some(Err(Error::from_status(502, None, b"")))
+            }
             ["ping"] => ok(json!({})),
             ["libraries", _, "medias", "exist"] => {
                 let hash = (request.query.iter())
@@ -695,6 +700,23 @@ async fn without_the_server_the_pass_stops_and_counts_nothing() {
     assert!(setup.phone.prepared().len() <= 1);
     setup.fake.down.store(false, Ordering::SeqCst);
     until("back", async || setup.fake.has_event_stream()).await;
+    assert_eq!(setup.run().await.sent, 2);
+}
+
+/// Each photo would be read, then fail alike.
+#[tokio::test]
+async fn a_server_down_behind_a_proxy_or_a_token_refused_stops_the_pass() {
+    let setup = Setup::plain(&[("a", 1000), ("b", 2000)]).await;
+    for (status, proxied) in [(502, true), (401, false)] {
+        setup.site.proxied.store(proxied, Ordering::SeqCst);
+        setup.site.answers([Answer::Refuses(status, json!({}))]);
+        setup.phone.prepared();
+        let pass = setup.run().await;
+        assert_eq!(pass.stopped, Some(PassStop::Offline), "{status}");
+        assert_eq!(setup.phone.prepared(), ["a"], "{status}");
+        let row = setup.row("a").await.unwrap();
+        assert_eq!((row.state, row.attempts), (PhotoState::Waiting, 0));
+    }
     assert_eq!(setup.run().await.sent, 2);
 }
 

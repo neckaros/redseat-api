@@ -259,6 +259,19 @@ async fn a_transfer_lost_with_the_network_is_not_counted() {
     assert!(again.run > job.run);
     setup.ended(&again, TransferEnd::Lost).await;
     assert_eq!(setup.row("a").await.unwrap().attempts, 1);
+    // The answer of a proxy for a server down, or a token refused and not renewed: not
+    // the photo's failure either, and it is to send again.
+    for (status, proxied) in [(502, true), (401, false)] {
+        setup.site.proxied.store(proxied, Ordering::SeqCst);
+        setup.time_comes("a").await;
+        setup.background().await;
+        let job = setup.started(1).await.remove(0);
+        setup.ended(&job, answered(status, json!({}))).await;
+        let row = setup.row("a").await.unwrap();
+        assert_eq!((row.state, row.run), (PhotoState::Waiting, None));
+        assert_eq!(row.attempts, 1, "{status}");
+        assert!(row.next_try > now_ms());
+    }
 }
 
 #[tokio::test]

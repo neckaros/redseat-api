@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 
 use super::{
     BackupPhoto, DevicePhotos, OnPhotoBackup, PhotoBackup, PhotoId, PhotoProblem, PhotoState,
-    RETRY_FIRST, Removed, VideoReader, lock, millis, progressed,
+    RETRY_FIRST, Removed, Step, VideoReader, lock, millis, progressed,
 };
 use crate::app::ServerCopy;
 use crate::client::{AuthorizedUrl, now_ms};
@@ -230,20 +230,25 @@ impl PhotoBackup {
             if !(this.store().update_photos(vec![sending.clone()])).await? {
                 return Ok(());
             }
-            let mut state = lock(&this.shared.state);
-            if state.is_on(&id.library)
-                && let Some(native) = &this.shared.native
             {
-                let transfer = Transfer {
-                    run,
-                    row: sending,
-                    job: Some(job.clone()),
-                };
-                state.transfers.insert(id, transfer);
-                written.keep();
-                // Under the lock: never after its own cancel.
-                native.tell(TransferEvent::Start(job));
+                let mut state = lock(&this.shared.state);
+                if state.is_on(&id.library)
+                    && let Some(native) = &this.shared.native
+                {
+                    let transfer = Transfer {
+                        run,
+                        row: sending,
+                        job: Some(job.clone()),
+                    };
+                    state.transfers.insert(id, transfer);
+                    written.keep();
+                    // Under the lock: never after its own cancel.
+                    native.tell(TransferEvent::Start(job));
+                    return Ok(());
+                }
             }
+            // No longer shared meanwhile: to send if it comes back.
+            this.store().update_photos(vec![due(sending)]).await?;
             Ok(())
         });
         task.await.unwrap_or_else(|error| {
@@ -404,19 +409,18 @@ impl PhotoBackup {
                 path: None,
             },
         };
-        match error {
-            Error::Duplicate { id, .. } => self.done_as(row, id, true).await,
-            Error::Network { .. } if !self.is_reachable().await => {
-                // Not its fault: not counted, but not at once either.
-                let row = BackupPhoto {
-                    next_try: now_ms().saturating_add(millis(RETRY_FIRST)),
-                    ..due(row)
-                };
-                self.store().update_photos(vec![row]).await?;
-                Ok(())
-            }
-            error => self.not_sent(row, &error).await.map(|_| ()),
+        if let Error::Duplicate { id, .. } = error {
+            return self.done_as(row, id, true).await;
         }
+        if !matches!(self.not_sent(row.clone(), &error).await?, Step::Next) {
+            // Not its fault: not counted, but not at once either.
+            let row = BackupPhoto {
+                next_try: now_ms().saturating_add(millis(RETRY_FIRST)),
+                ..due(row)
+            };
+            self.store().update_photos(vec![row]).await?;
+        }
+        Ok(())
     }
 }
 

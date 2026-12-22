@@ -190,7 +190,7 @@ pub enum BackupMode {
 pub enum PassStop {
     /// [`PhotoBackup::cancel`].
     Cancelled,
-    /// The server cannot be reached.
+    /// The server cannot be reached, or no longer takes the user's token.
     Offline,
 }
 
@@ -452,7 +452,7 @@ impl Drop for Shared {
 enum Step {
     /// On with the next.
     Next,
-    /// The server cannot be reached.
+    /// The server cannot be reached, or no longer takes the user's token.
     Offline,
     /// The library's passphrase is no longer set.
     Locked,
@@ -462,15 +462,14 @@ enum Step {
 
 /// Why a photo was not sent.
 enum Cause {
-    /// No connection: not the photo's fault, once the server is known not to answer.
-    Offline,
     Locked,
+    /// [`PhotoProblem::Server`] is not the photo's fault when the server is not usable
+    /// ([`PhotoBackup::is_usable`]).
     Problem(PhotoProblem),
 }
 
 fn cause(error: &Error) -> Cause {
     match error.kind() {
-        ErrorKind::Network | ErrorKind::Timeout | ErrorKind::Cancelled => Cause::Offline,
         ErrorKind::PassphraseRequired => Cause::Locked,
         ErrorKind::Storage => Cause::Problem(PhotoProblem::Unreadable),
         _ => Cause::Problem(match error.status() {
@@ -1240,36 +1239,30 @@ impl PhotoBackup {
 
     /// What an error means for a photo, and for the pass.
     async fn not_sent(&self, row: BackupPhoto, error: &Error) -> Result<Step> {
-        self.renew_refused(error).await;
-        match cause(error) {
-            Cause::Locked => Ok(Step::Locked),
-            Cause::Offline if !self.is_reachable().await => Ok(Step::Offline),
+        let problem = match cause(error) {
+            Cause::Locked => return Ok(Step::Locked),
+            // The next photos would fail alike, each read for nothing.
+            Cause::Problem(PhotoProblem::Server) if !self.is_usable(error).await => {
+                return Ok(Step::Offline);
+            }
             // The server answers: something about this photo loses the connection. It
             // waits like another failure, so those after it are sent.
-            Cause::Offline => {
-                self.failed_as(row, PhotoProblem::Server).await?;
-                Ok(Step::Next)
-            }
-            Cause::Problem(problem) => {
-                self.failed_as(row, problem).await?;
-                Ok(Step::Next)
-            }
-        }
+            Cause::Problem(problem) => problem,
+        };
+        self.failed_as(row, problem).await?;
+        Ok(Step::Next)
     }
 
-    /// A token refused on a file is not renewed by itself (its body is gone).
-    async fn renew_refused(&self, error: &Error) {
-        if error.kind() == ErrorKind::Unauthorized
-            && let Some(api) = self.shared.copy.api()
-        {
-            let _ = api.client().renew_token().await;
-        }
-    }
-
-    async fn is_reachable(&self) -> bool {
-        match self.shared.copy.api() {
-            Some(api) => api.ping(Some(PING_TIMEOUT)).await.is_ok(),
-            None => false,
+    /// Whether the server still answers this user after `error`: a proxy may answer for
+    /// one that is down, and a token refused on a file is not renewed by itself (its
+    /// body is gone).
+    async fn is_usable(&self, error: &Error) -> bool {
+        let Some(api) = self.shared.copy.api() else {
+            return false;
+        };
+        match error.kind() {
+            ErrorKind::Unauthorized => api.client().renew_token().await.is_ok(),
+            _ => api.ping(Some(PING_TIMEOUT)).await.is_ok(),
         }
     }
 
