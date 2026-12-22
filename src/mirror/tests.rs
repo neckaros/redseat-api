@@ -29,7 +29,7 @@ pub(crate) struct FakeLibrary {
     pub(crate) movies: Vec<Value>,
     pub(crate) episodes: Vec<Value>,
     pub(crate) books: Vec<Value>,
-    deleted: Vec<RsDeleted>,
+    pub(crate) deleted: Vec<RsDeleted>,
     thumbs: HashMap<String, Vec<u8>>,
     /// The user's ratings (`RsMediaRating`), as `GET /ratings` lists them.
     pub(crate) ratings: Vec<Value>,
@@ -103,7 +103,7 @@ pub(crate) struct FakeServer {
     /// the change, 200 goes through.
     pub(crate) action_errors: Mutex<VecDeque<u16>>,
     /// Changes (every method but GET) of this path wait on `gate`, then are answered.
-    held: Mutex<Option<String>>,
+    pub(crate) held: Mutex<Option<String>>,
     /// Every request and event stream is refused with 401, as a server refusing the
     /// token; counted in `refused`.
     pub(crate) refuse: std::sync::atomic::AtomicBool,
@@ -2634,7 +2634,7 @@ async fn removes_the_unversioned_thumbnails_of_an_older_mirror_at_open() {
     let folder = path.parent().unwrap().join("thumbs").join("lib");
     std::fs::rename(folder.join("m1-0_10"), folder.join("m1")).unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch(super::sqlite::UNDO_MIGRATIONS_6_TO_10)
+    conn.execute_batch(super::sqlite::UNDO_MIGRATIONS_6_TO_11)
         .unwrap();
     conn.pragma_update(None, "user_version", 4).unwrap();
     drop(conn);

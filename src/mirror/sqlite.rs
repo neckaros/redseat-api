@@ -16,6 +16,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_i
 use serde::Serialize;
 
 use super::actions::{ActionStatus, QueuedAction};
+use super::photos::{
+    BackupCounts, BackupPhoto, DevicePhoto, MediaOrigin, PhotoBackupLibrary, PhotoFilter, PhotoScan,
+};
 use super::store::{
     BookFile, Changes, EpisodeSpan, FileLinks, ItemIds, MEDIA_GEO_MAX_CELLS, MirrorStore, SyncKind,
     SyncState, ThumbRecord, TitleRating, Written,
@@ -31,6 +34,7 @@ use crate::types::ItemWithRelations;
 use crate::types::library::{LibraryType, ServerLibraryForRead};
 use crate::types::media::{MediaGeoCell, MediaQuery, RsSort, SqlOrder};
 
+mod photos;
 mod titles;
 
 /// The schema version this crate writes. A file with a newer one is refused.
@@ -314,12 +318,40 @@ const MIGRATIONS: &[&str] = &[
     END;
     UPDATE sync_state SET state = json_remove(state, '$.watermarks.people') WHERE json_valid(state);
     ",
+    // 11: the photo backup (`photos.rs`): the libraries it is on for, and one row per
+    // library and photo of the device, with the media it is linked to. `ask` marks one
+    // whose media was deleted, until the user answers. The indexes give the photos to
+    // send in order, those of a media, and those to ask about. The id in a media's
+    // origin becomes a column, copied from `data` here, then written with the media
+    // (`write_media`): the backup looks for each photo by it.
+    "
+    CREATE TABLE photo_backups (library TEXT PRIMARY KEY NOT NULL, enabled INTEGER NOT NULL,
+        begun INTEGER NOT NULL, asked INTEGER NOT NULL, scan TEXT NOT NULL);
+    CREATE TABLE backup_photos (library TEXT NOT NULL, id TEXT NOT NULL,
+        filename TEXT NOT NULL, created INTEGER NOT NULL,
+        state TEXT NOT NULL DEFAULT 'waiting', media TEXT, run INTEGER,
+        attempts INTEGER NOT NULL DEFAULT 0, next_try INTEGER NOT NULL DEFAULT 0,
+        problem TEXT, ask INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (library, id));
+    CREATE INDEX backup_photos_id ON backup_photos(id);
+    CREATE INDEX backup_photos_due ON backup_photos(library, state, created, id, next_try);
+    CREATE INDEX backup_photos_media ON backup_photos(library, media) WHERE media IS NOT NULL;
+    CREATE INDEX backup_photos_ask ON backup_photos(created, id) WHERE ask = 1;
+    ALTER TABLE medias ADD COLUMN origin_id TEXT;
+    UPDATE medias SET origin_id = json_extract(data, '$.origin.id')
+        WHERE json_type(data, '$.origin.id') = 'text';
+    CREATE INDEX medias_origin ON medias(library, origin_id) WHERE origin_id IS NOT NULL;
+    ",
 ];
 
-/// Takes migrations 6 to 10 back, for tests that make a copy of an older version from
+/// Takes migrations 6 to 11 back, for tests that make a copy of an older version from
 /// a new one (then `user_version` set back).
 #[cfg(test)]
-pub(crate) const UNDO_MIGRATIONS_6_TO_10: &str = "
+pub(crate) const UNDO_MIGRATIONS_6_TO_11: &str = "
+    DROP TABLE photo_backups;
+    DROP TABLE backup_photos;
+    DROP INDEX medias_origin;
+    ALTER TABLE medias DROP COLUMN origin_id;
     DROP TRIGGER people_tags_insert;
     DROP TRIGGER people_tags_update;
     DROP TRIGGER people_tags_delete;
@@ -768,6 +800,11 @@ fn write_media(
                     (item.description.clone()).map_or(SqlValue::Null, SqlValue::Text),
                 ),
                 ("duration", u64_value(item.duration.map(|d| d as u64))),
+                (
+                    "origin_id",
+                    (item.origin.as_ref())
+                        .map_or(SqlValue::Null, |origin| SqlValue::Text(origin.id.clone())),
+                ),
             ],
         },
     )?;
@@ -1088,6 +1125,8 @@ fn remove_library_data(tx: &Transaction<'_>, library: &str) -> rusqlite::Result<
     tx.execute("DELETE FROM sync_state WHERE library = ?1", [library])?;
     tx.execute("DELETE FROM actions WHERE library = ?1", [library])?;
     tx.execute("DELETE FROM thumbs WHERE library = ?1", [library])?;
+    tx.execute("DELETE FROM photo_backups WHERE library = ?1", [library])?;
+    tx.execute("DELETE FROM backup_photos WHERE library = ?1", [library])?;
     Ok(())
 }
 
@@ -2153,6 +2192,74 @@ impl MirrorStore for SqliteStore {
     ) -> Result<Option<u64>> {
         let library = library.to_owned();
         self.read(move |conn| titles::tagged_count(conn, &library, table, &tags).map(Some))
+            .await
+    }
+
+    async fn photo_backups(&self) -> Result<Vec<PhotoBackupLibrary>> {
+        self.read(photos::libraries).await
+    }
+
+    async fn set_photo_backup(&self, library: &str, enabled: bool) -> Result<Vec<BackupPhoto>> {
+        let library = library.to_owned();
+        self.write(move |tx| photos::set_enabled(tx, &library, enabled))
+            .await
+    }
+
+    async fn begin_photo_backup(&self, library: &str) -> Result<()> {
+        let library = library.to_owned();
+        self.write(move |tx| photos::begin(tx, &library)).await
+    }
+
+    async fn ask_photo_scan(&self) -> Result<()> {
+        self.write(photos::ask_full_scan).await
+    }
+
+    async fn add_photos(
+        &self,
+        library: &str,
+        photos: Vec<DevicePhoto>,
+        scan: PhotoScan,
+    ) -> Result<bool> {
+        let library = library.to_owned();
+        self.write(move |tx| photos::add(tx, &library, &photos, &scan))
+            .await
+    }
+
+    async fn photos(&self, filter: PhotoFilter) -> Result<Vec<BackupPhoto>> {
+        self.read(move |conn| photos::read(conn, &filter)).await
+    }
+
+    async fn update_photos(&self, photos: Vec<BackupPhoto>) -> Result<bool> {
+        self.write(move |tx| photos::update(tx, &photos)).await
+    }
+
+    async fn retry_photos(&self, library: Option<String>, ids: Option<Vec<String>>) -> Result<()> {
+        self.write(move |tx| photos::retry(tx, library.as_deref(), ids.as_deref()))
+            .await
+    }
+
+    async fn forget_photos(&self, ids: Vec<String>) -> Result<()> {
+        self.write(move |tx| photos::forget(tx, &ids)).await
+    }
+
+    async fn keep_photos(&self, ids: Vec<String>) -> Result<()> {
+        self.write(move |tx| photos::keep(tx, &ids)).await
+    }
+
+    async fn photo_counts(&self, library: &str) -> Result<BackupCounts> {
+        let library = library.to_owned();
+        self.read(move |conn| photos::counts(conn, &library)).await
+    }
+
+    async fn photo_medias_deleted(&self, library: &str, medias: Vec<String>) -> Result<bool> {
+        let library = library.to_owned();
+        self.write(move |tx| photos::medias_deleted(tx, &library, &medias))
+            .await
+    }
+
+    async fn medias_of_origin(&self, library: &str, id: &str) -> Result<Vec<MediaOrigin>> {
+        let (library, id) = (library.to_owned(), id.to_owned());
+        self.read(move |conn| photos::medias_of_origin(conn, &library, &id))
             .await
     }
 
@@ -3262,5 +3369,54 @@ mod tests {
         assert_eq!(cells.len(), 4, "{cells:?}");
         assert_eq!((cells[0].count, cells[0].media.as_str()), (2, "paris-2"));
         assert_eq!(cells.iter().map(|c| c.count).sum::<u64>(), 5);
+    }
+
+    /// Migration 11: the photo backup's tables, and the id in the origins of the medias
+    /// there, then of those written.
+    #[test]
+    fn a_copy_of_the_previous_version_finds_medias_by_origin() {
+        let mut conn = database(10);
+        let media = |id: &str, modified: i64, origin: serde_json::Value| {
+            json!({"id": id, "name": id, "type": "photo", "mimetype": "image/jpeg",
+                "added": 0, "modified": modified, "origin": origin})
+        };
+        let origin = |id: &str| json!({"platform": "ios", "type": null, "id": id, "file": "a.jpg"});
+        for item in [
+            media("m1", 1, origin("p1")),
+            media("m2", 1, serde_json::Value::Null),
+            media("m3", 1, json!({"id": 5})),
+        ] {
+            conn.execute(
+                "INSERT INTO medias (library, id, type, name, added, modified, gen, data) \
+                 VALUES (?1, ?2, 'photo', '', 0, 1, 1, ?3)",
+                params![LIB, item["id"].as_str(), item.to_string()],
+            )
+            .unwrap();
+        }
+        migrate(&mut conn).unwrap();
+        let found = |conn: &Connection, id: &str| -> Vec<String> {
+            let found = photos::medias_of_origin(conn, LIB, id).unwrap();
+            assert!(found.iter().all(|m| m.platform.as_deref() == Some("ios")));
+            found.into_iter().map(|m| m.media).collect()
+        };
+        assert_eq!(found(&conn, "p1"), ["m1"]);
+        let ids: i64 =
+            (conn.query_row("SELECT COUNT(origin_id) FROM medias", [], |r| r.get(0))).unwrap();
+        assert_eq!(ids, 1);
+        assert!(photos::libraries(&conn).unwrap().is_empty());
+
+        let written = |conn: &mut Connection, item: serde_json::Value| {
+            let changes = Changes {
+                medias: vec![serde_json::from_value(item).unwrap()],
+                ..Default::default()
+            };
+            let tx = conn.transaction().unwrap();
+            apply_changes(&tx, LIB, 2, changes).unwrap();
+            tx.commit().unwrap();
+        };
+        written(&mut conn, media("m2", 2, origin("p1")));
+        written(&mut conn, media("m1", 2, origin("p2")));
+        assert_eq!(found(&conn, "p1"), ["m2"]);
+        assert_eq!(found(&conn, "p2"), ["m1"]);
     }
 }

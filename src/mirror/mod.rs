@@ -35,6 +35,7 @@ mod actions;
 mod edits;
 mod elsewhere;
 mod items;
+pub mod photos;
 mod queue;
 mod reads;
 pub(crate) mod runtime;
@@ -66,7 +67,7 @@ pub use runtime::TokioRuntime;
 pub use runtime::{BoxFuture, Runtime};
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 #[cfg(test)]
-pub(crate) use sqlite::UNDO_MIGRATIONS_6_TO_10;
+pub(crate) use sqlite::UNDO_MIGRATIONS_6_TO_11;
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 pub use sqlite::{SCHEMA_VERSION, SqliteStore, needs_update};
 pub use store::{
@@ -340,6 +341,12 @@ pub enum MirrorEvent {
     /// event, to its admins): the copy keeps nothing of it. See
     /// [`app::blockers`](crate::app::blockers) (feature `app`).
     Blockers(BlockersMessage),
+    /// The server deleted medias that photos of this device are linked to: they are to
+    /// ask the user about. See [`app::photo_backup`](crate::app::photo_backup)
+    /// (feature `app`).
+    Photos {
+        library: String,
+    },
 }
 
 /// The state of a mirror, at once.

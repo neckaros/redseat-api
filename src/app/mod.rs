@@ -58,6 +58,8 @@
 //!   `mirror`) the server's conversions as they go.
 //! - [`uploads`]: the files the server adds to its libraries as they go: downloaded
 //!   from a link or a source, or sent by a device.
+//! - [`photo_backup`] (native): a phone's photos backed up to photo libraries: the
+//!   passes, what is sent, linked or failed, and the photos whose media was deleted.
 //! - [`person`]: a person's page: their names, life, bio and links, and the photos,
 //!   titles or books of theirs the library holds; changing them.
 //! - [`edit`]: the edit forms of a movie, a show and a tag, and deleting a title.
@@ -104,6 +106,8 @@ pub mod person;
 pub mod person_follows;
 #[cfg(feature = "mirror")]
 pub mod person_queue;
+#[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
+pub mod photo_backup;
 #[cfg(all(feature = "photos", not(target_arch = "wasm32")))]
 pub mod photos;
 #[cfg(feature = "mirror")]

@@ -131,6 +131,8 @@ impl Inner {
         if !changes.is_empty() {
             written = self.store.apply(library, generation, changes).await?;
         }
+        self.photos_deleted(library, self.queue.deleted_medias(library, &removals))
+            .await?;
         // An item the server removed: the actions waiting on it are moot, dropped
         // (discarding a deletion would bring back what is gone).
         changed.extend(self.queue.forget_held(library, &removals));

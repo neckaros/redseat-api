@@ -6,11 +6,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use super::actions::QueuedAction;
+use super::photos::{
+    BackupCounts, BackupPhoto, DevicePhoto, MediaOrigin, PhotoBackupLibrary, PhotoFilter, PhotoScan,
+};
 use super::titles::{
     EpisodeQuery, EpisodeRow, NextUp, NextUpRule, Ranked, TagCount, TitleCondition, TitleKey,
     TitleQuery, TitleRow, TitleTable,
 };
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::library::MediaItem;
 use crate::types::ItemWithRelations;
 use crate::types::book::Book;
@@ -370,6 +373,10 @@ impl FileLinks {
     }
 }
 
+fn no_photos() -> Error {
+    Error::storage("this copy keeps no photo backup")
+}
+
 /// Storage of a mirror: one server's libraries. Every call is one transaction.
 ///
 /// Items are kept as the shared types, so new server fields need no change here.
@@ -615,6 +622,88 @@ pub trait MirrorStore: crate::transport::MaybeSend {
         _tags: Vec<String>,
     ) -> Result<Option<u64>> {
         Ok(None)
+    }
+
+    // --- The photo backup (`super::photos`). The defaults keep nothing: a store without
+    // these backs up no photo.
+
+    /// The libraries whose photo backup was turned on once.
+    async fn photo_backups(&self) -> Result<Vec<PhotoBackupLibrary>> {
+        Ok(Vec::new())
+    }
+    /// Turns the photo backup of a stored library on (everything is scanned again) or
+    /// off, which forgets its photos not done and gives those that were
+    /// [`super::photos::PhotoState::Sending`]. Both in one transaction with the setting.
+    async fn set_photo_backup(&self, _library: &str, _enabled: bool) -> Result<Vec<BackupPhoto>> {
+        Err(no_photos())
+    }
+    /// A pass begins with this library: it is the last begun
+    /// ([`PhotoBackupLibrary::begun`]).
+    async fn begin_photo_backup(&self, _library: &str) -> Result<()> {
+        Err(no_photos())
+    }
+    /// Asks a full scan of every library ([`PhotoBackupLibrary::asked`]).
+    async fn ask_photo_scan(&self) -> Result<()> {
+        Err(no_photos())
+    }
+    /// Adds the photos of a scan's page to a library's queue, leaving those it has as
+    /// they are, and saves where the scan is, in one transaction. Nothing, and false,
+    /// when the library's backup is off. A photo whose name and date both changed is
+    /// another one with a reused id: it is to send.
+    async fn add_photos(
+        &self,
+        _library: &str,
+        _photos: Vec<DevicePhoto>,
+        _scan: PhotoScan,
+    ) -> Result<bool> {
+        Err(no_photos())
+    }
+    /// The photos `filter` keeps.
+    async fn photos(&self, _filter: PhotoFilter) -> Result<Vec<BackupPhoto>> {
+        Ok(Vec::new())
+    }
+    /// Saves where photos stand. One no longer stored is not added again; false when
+    /// none is.
+    async fn update_photos(&self, _photos: Vec<BackupPhoto>) -> Result<bool> {
+        Err(no_photos())
+    }
+    /// Makes the photos refused, or waiting for a next try, due now: those of `ids`, or
+    /// all; in a library, or in every one.
+    async fn retry_photos(
+        &self,
+        _library: Option<String>,
+        _ids: Option<Vec<String>>,
+    ) -> Result<()> {
+        Err(no_photos())
+    }
+    /// Forgets photos no longer on the device, in every library.
+    async fn forget_photos(&self, _ids: Vec<String>) -> Result<()> {
+        Err(no_photos())
+    }
+    /// The user keeps these photos whose media was deleted
+    /// ([`PhotoFilter::ToDelete`]): not asked again.
+    async fn keep_photos(&self, _ids: Vec<String>) -> Result<()> {
+        Err(no_photos())
+    }
+    async fn photo_counts(&self, _library: &str) -> Result<BackupCounts> {
+        Ok(BackupCounts::default())
+    }
+    /// The server deleted `medias`: the photos done with one of them that the copy no
+    /// longer has become [`super::photos::PhotoState::Deleted`], to ask the user about.
+    /// Whether there was any.
+    async fn photo_medias_deleted(&self, _library: &str, _medias: Vec<String>) -> Result<bool> {
+        Ok(false)
+    }
+    /// The medias of a library whose origin has the id `id`. By default, every media is
+    /// read.
+    async fn medias_of_origin(&self, library: &str, id: &str) -> Result<Vec<MediaOrigin>> {
+        let medias = self.medias(library, MediaQuery::default(), 0).await?;
+        Ok((medias.into_iter())
+            .filter_map(|media| {
+                let origin = media.item.origin.filter(|origin| origin.id == id)?;
+                Some(MediaOrigin::of(media.item.id, &origin))
+            })
+            .collect())
     }
 
     /// Closes the store ([`super::Mirror::close`]): once it returns, no write is under

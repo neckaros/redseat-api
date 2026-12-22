@@ -45,7 +45,7 @@ Library code never unwraps (`deny(clippy::unwrap_used...)`). The crate needs Rus
 |-----|----------------|
 | `docs/FEATURES.md` | Cargo features, their targets and pinned versions, the types UniFFI marks and how to add one |
 | `docs/CALLS.md` | The calls of `ServerApi` and `LibraryApi` by subject, media files and uploads, search streams |
-| `docs/MIRROR.md` | The local copy: schema and migrations, sync, scheduling, connection, thumbnail cache, artwork, what the user watched, ratings, changes made on another device, the action queue |
+| `docs/MIRROR.md` | The local copy: schema and migrations, sync, scheduling, connection, thumbnail cache, artwork, what the user watched, ratings, changes made on another device, the action queue, the photo backup's tables |
 | `docs/APP_STATE.md` | `app` in general: its files and parts, what goes there, runtime, account, connection, library view, encrypted names |
 | `docs/CATALOG.md` | Movies and shows: catalog, combined catalog, home queries, edit forms (a tag's too) |
 | `docs/BOOKS.md` | Books, the album reader, lookup of new titles |
@@ -53,7 +53,7 @@ Library code never unwraps (`deny(clippy::unwrap_used...)`). The crate needs Rus
 | `docs/PLAYBACK.md` | Tracks, player, live TV, readiness before playing |
 | `docs/SOURCES.md` | Files found by plugins: groups, ranking, play, add, preview |
 | `docs/PHOTOS.md` | The photo decoder and full-size cache, details panel, filters |
-| `docs/TRANSFERS.md` | Downloads, video conversions, uploads |
+| `docs/TRANSFERS.md` | Downloads, video conversions, uploads, the photo backup |
 | `docs/SERVER_SETTINGS.md` | A server's settings: overview, libraries, backups, plugins, sites, and blockers |
 
 ## Rules that apply everywhere
