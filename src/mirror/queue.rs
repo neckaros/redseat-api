@@ -534,8 +534,9 @@ impl Inner {
             let mut replaced: Vec<i64> = Vec::new();
             // The actions kept made again without those replaced.
             let mut redone: HashSet<i64> = HashSet::new();
-            let mut queued: Vec<QueuedAction> = Vec::new();
-            for action in actions {
+            // Those of this call are replaced and made again like the ones queued before
+            // them: in `older` too, by an id below 0 until the store gives theirs.
+            for (new, action) in (1..).zip(actions) {
                 items.check(&action)?;
                 // Those it replaces are undone first: discarding it gives what was
                 // before them.
@@ -547,11 +548,11 @@ impl Inner {
                 if !dropped.is_empty() {
                     redone.extend(items.redo(&mut older, &dropped));
                     older.retain(|old| !dropped.contains(&old.id));
-                    replaced.extend(dropped);
+                    replaced.extend(dropped.into_iter().filter(|id| *id > 0));
                 }
                 let undo = items.apply(&action, now);
-                queued.push(QueuedAction {
-                    id: 0,
+                older.push(QueuedAction {
+                    id: -new,
                     library: library.to_owned(),
                     action,
                     status: ActionStatus::Pending,
@@ -562,6 +563,7 @@ impl Inner {
                     undo: undo.and_then(|undo| undo.to_json()),
                 });
             }
+            let (queued, mut older): (Vec<_>, Vec<_>) = older.into_iter().partition(|a| a.id < 0);
             let generation = self.generation(library).await?;
             let (ids, written) = (self.store)
                 .queue_actions(
@@ -1011,7 +1013,10 @@ impl Inner {
             | Action::BookRemovePeople { book, .. }
             | Action::BookSerie { book, .. }
             | Action::BookUpdate { book, .. } => {
-                let update = action.book_update().ok_or_else(unknown)?;
+                let mut update = action.book_update().ok_or_else(unknown)?;
+                if let Some(name) = update.name.take() {
+                    update.name = Some(self.text_to_send(api, name)?);
+                }
                 return Ok(Changes {
                     books: vec![api.update_book(book, &update).await?],
                     ..Default::default()
@@ -1022,7 +1027,10 @@ impl Inner {
             | Action::MovieRemoveTags { movie, .. }
             | Action::MovieAddSeries { movie, .. }
             | Action::MovieRemoveSeries { movie, .. } => {
-                let update = action.movie_update().ok_or_else(unknown)?;
+                let mut update = action.movie_update().ok_or_else(unknown)?;
+                if let Some(name) = update.name.take() {
+                    update.name = Some(self.text_to_send(api, name)?);
+                }
                 return Ok(Changes::movie(api.update_movie(movie, &update).await?));
             }
             Action::SerieUpdate { serie, .. }

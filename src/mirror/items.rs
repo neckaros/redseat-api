@@ -557,8 +557,12 @@ impl Items {
     }
 
     /// Makes an action's change; returns how to undo it (`None`: the copy does not
-    /// have its item).
+    /// have its item, or the server will refuse it now, see [`Self::check`]: a tag put
+    /// under another whose own move was discarded).
     pub(super) fn apply(&mut self, action: &Action, at: i64) -> Option<Undo> {
+        if self.check(action).is_err() {
+            return None;
+        }
         if let Some(title) = action.deleted_title() {
             return Some(Undo::Title(Box::new(self.delete_title(&title))));
         }

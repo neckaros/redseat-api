@@ -1041,7 +1041,7 @@ async fn a_channel_s_tags_survive_a_sync_and_live_events_until_sent() {
 }
 
 #[tokio::test]
-async fn an_encrypted_library_s_tags_and_shows_go_with_encrypted_names() {
+async fn an_encrypted_library_s_tags_and_titles_go_with_encrypted_names() {
     let text_key = redseat_crypto::derive_text_key("secret");
     let encrypt = |text: &str| redseat_crypto::encrypt_text(&text_key, text).unwrap();
     let decrypt = |text: &str| redseat_crypto::decrypt_text(&text_key, text).unwrap();
@@ -1069,12 +1069,16 @@ async fn an_encrypted_library_s_tags_and_shows_go_with_encrypted_names() {
             alt: Some(vec!["Shows".into()]),
             ..Default::default()
         }),
+        movie_change(MovieChange {
+            name: Some("The film".into()),
+            ..Default::default()
+        }),
     ];
     // Without the passphrase they wait; the copy has what was typed.
     mirror.queue(lib(), edits).await.unwrap();
     let cats = mirror.tag(lib(), "cats").await.unwrap().unwrap();
     assert_eq!(cats.name, "Kittens");
-    assert_eq!(mirror.pending(None).pending, 2);
+    assert_eq!(mirror.pending(None).pending, 3);
     mirror.set_passphrase(lib(), "secret").await.unwrap();
     // Sent again after an answer lost: nothing is added twice.
     setup.fake.action_errors.lock().unwrap().push_back(1);
@@ -1089,5 +1093,60 @@ async fn an_encrypted_library_s_tags_and_shows_go_with_encrypted_names() {
         let show: Serie = serde_json::from_value(library.series[0].clone()).unwrap();
         assert_eq!(decrypt(&show.name), "The show");
         assert_eq!(decrypt(&show.alt.unwrap()[0]), "Shows");
+        let film: Movie = serde_json::from_value(library.movies[0].clone()).unwrap();
+        assert_eq!(decrypt(&film.name), "The film");
     });
+}
+
+#[tokio::test]
+async fn a_tag_s_move_the_discard_of_another_makes_impossible_is_left_out() {
+    let mut library = sample_library("lib");
+    library.tags = vec![tag("a", Some("c"), 10), tag("c", None, 11)];
+    library.tags[0]["path"] = json!("/c/");
+    library.tags[1]["path"] = json!("/");
+    let setup = setup(vec![library], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.disconnect();
+    let before = whole(mirror, false).await;
+    // `a` to the root, then `c` under it.
+    mirror.queue(lib(), vec![move_tag("a", "")]).await.unwrap();
+    mirror.queue(lib(), vec![move_tag("c", "a")]).await.unwrap();
+    let ids: Vec<i64> = mirror.actions(None).iter().map(|a| a.id).collect();
+    // Without the first, each would be under the other: the server refuses that.
+    mirror.discard(ids[0]).await.unwrap();
+    assert_eq!(whole(mirror, false).await, before);
+    assert_eq!(mirror.pending(None).pending, 1);
+    mirror.discard(ids[1]).await.unwrap();
+    assert_eq!(whole(mirror, false).await, before);
+}
+
+#[tokio::test]
+async fn actions_queued_together_replace_each_other_like_those_queued_before() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.disconnect();
+    let before = whole(mirror, false).await;
+    let rename = |name: &str| Action::MediaRename {
+        media: "m1".into(),
+        name: name.into(),
+    };
+    let name = async || mirror.media(lib(), "m1").await.unwrap().unwrap().item.name;
+    mirror.queue(lib(), vec![rename("One")]).await.unwrap();
+    let batch = vec![rename("Two"), rate_media("m1", 3), rename("Three")];
+    mirror.queue(lib(), batch).await.unwrap();
+    let kept: Vec<Action> = mirror.actions(None).into_iter().map(|a| a.action).collect();
+    assert_eq!(kept, [rate_media("m1", 3), rename("Three")]);
+    assert_eq!(name().await, "Three");
+    // A deletion takes what came before it in the same call.
+    let batch = vec![rename("Four"), Action::MediaDelete { media: "m1".into() }];
+    mirror.queue(lib(), batch).await.unwrap();
+    let kept = mirror.actions(None);
+    assert_eq!(kept.len(), 1);
+    assert!(mirror.media(lib(), "m1").await.unwrap().is_none());
+    mirror.discard(kept[0].id).await.unwrap();
+    assert_eq!(whole(mirror, false).await, before);
 }

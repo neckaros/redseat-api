@@ -451,4 +451,42 @@ async fn what_was_done_elsewhere_while_offline_is_read_at_the_next_connection() 
     };
     assert_eq!(after("progresses"), ["109"]);
     assert_eq!(after("ratings").first().unwrap(), "99");
+
+    // The newest change read is where the next read starts, whatever came before it.
+    mirror.disconnect();
+    fake.clear_requests();
+    let before = synced_at(mirror, "lib");
+    mirror.connect(server_api(fake.clone()));
+    synced(mirror, "lib", before).await;
+    mirror.wait_idle().await;
+    assert_eq!(after("progresses"), ["209"]);
+    assert_eq!(after("ratings").first().unwrap(), "200");
+}
+
+#[tokio::test]
+async fn an_event_come_during_the_catch_up_does_not_undo_it() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let (mirror, fake) = (&setup.mirror, &setup.fake);
+    mirror.connect(server_api(fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.wait_idle().await;
+    let older = mirror.media(lib(), "m1").await.unwrap().unwrap();
+    let started = mirror.inner.viewing.started();
+    fake.edit("lib", |library| {
+        library.ratings.push(rating("m1", 6., 900));
+        library.progresses.push(progress("m1", 44, 910));
+    });
+    let api = mirror.library_api(lib()).unwrap();
+    mirror.inner.catch_up_medias(&api).await.unwrap();
+    assert_eq!(marks(mirror, "m1").await, (Some(6.), Some(44)));
+    // Read from the server before, written after.
+    let changes = Changes {
+        medias: vec![older],
+        ..Default::default()
+    };
+    (mirror.inner)
+        .write_fetched(lib(), 0, changes, started, HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(marks(mirror, "m1").await, (Some(6.), Some(44)));
 }

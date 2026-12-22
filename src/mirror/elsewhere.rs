@@ -366,9 +366,15 @@ impl Inner {
 
     /// Writes the user's values of medias, read once `started` changes of the user's
     /// had started: `false` and nothing written when one started since or is under way.
-    async fn mark_medias(&self, library: &str, marks: &[Marked], started: u64) -> Result<bool> {
+    /// What it writes counts as a change, in `started` too.
+    async fn mark_medias(
+        &self,
+        library: &str,
+        marks: &[Marked],
+        started: &mut u64,
+    ) -> Result<bool> {
         let _write = self.viewing.write.lock().await;
-        if !self.viewing.quiet_since(started) {
+        if !self.viewing.quiet_since(*started) {
             return Ok(false);
         }
         let ids: Vec<String> = marks.iter().map(|(id, _, _)| id.clone()).collect();
@@ -378,7 +384,11 @@ impl Inner {
         let set = |media: &mut MediaItem| {
             (marks.get(media.item.id.as_str())).is_some_and(|mark| mark.set(media))
         };
-        self.change_viewing_locked(library, ids, set).await?;
+        if self.change_viewing_locked(library, ids, set).await? {
+            // A page or an event read from the server before now is older than this.
+            drop(self.viewing.begin());
+            *started += 1;
+        }
         Ok(true)
     }
 
@@ -404,10 +414,10 @@ impl Inner {
                 // The user's changes on their way to the server get there meanwhile.
                 self.runtime.sleep(REREAD_DELAY).await;
             }
-            let started = self.viewing.started();
+            let mut started = self.viewing.started();
             let marks = kind.fetch(api, reached).await?;
             for chunk in marks.chunks(CHUNK) {
-                if !self.mark_medias(library, chunk, started).await? {
+                if !self.mark_medias(library, chunk, &mut started).await? {
                     // A change came meanwhile: these may be older.
                     continue 'read;
                 }

@@ -724,20 +724,23 @@ impl FakeServer {
                 let limit = param(request, "limit").map_or(usize::MAX, |v| v.parse().unwrap());
                 Value::Array(values.into_iter().skip(offset).take(limit).collect())
             }
-            // All at once, by date, as the server lists them.
+            // All at once, by date, the newest first unless asked, as the server lists them.
             [kind @ ("ratings" | "progresses")] => {
                 let after = param(request, "after").and_then(|v| v.parse::<i64>().ok());
                 let values = match *kind {
                     "ratings" => &library.ratings,
                     _ => &library.progresses,
                 };
-                Value::Array(
-                    (values.iter())
-                        .filter(|r| param(request, "type").is_none_or(|kind| r["type"] == kind))
-                        .filter(|r| after.is_none_or(|after| r["modified"].as_i64() > Some(after)))
-                        .cloned()
-                        .collect(),
-                )
+                let mut values: Vec<Value> = (values.iter())
+                    .filter(|r| param(request, "type").is_none_or(|kind| r["type"] == kind))
+                    .filter(|r| after.is_none_or(|after| r["modified"].as_i64() > Some(after)))
+                    .cloned()
+                    .collect();
+                values.sort_by_key(|r| r["modified"].as_i64());
+                if param(request, "order") != Some("ASC") {
+                    values.reverse();
+                }
+                Value::Array(values)
             }
             ["medias"] => Value::Array(medias(&library.medias, &filter())),
             ["medias", "count"] => {

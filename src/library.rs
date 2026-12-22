@@ -2060,7 +2060,7 @@ pub mod calls {
     use crate::types::library_stats::LibraryStats;
     use crate::types::media::{
         DetectedFaceResult, FaceAssign, FaceEmbedding, FaceUnassign, Media, MediaFileQuery,
-        MediaForUpdate, MediaGeoCell, MediaQuery,
+        MediaForUpdate, MediaGeoCell, MediaQuery, SqlOrder,
     };
     use crate::types::media_progress::RsMediaProgress;
     use crate::types::media_rating::RsMediaRating;
@@ -3197,8 +3197,11 @@ pub mod calls {
             after: Option<i64>,
             #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
             kind: Option<ElementType>,
+            order: SqlOrder,
         }
-        list(library, "/ratings", &Query { after, kind })
+        // The server's own order is the newest first.
+        let order = SqlOrder::ASC;
+        list(library, "/ratings", &Query { after, kind, order })
     }
 
     /// [`super::LibraryApi::get_progresses`].
@@ -3207,8 +3210,11 @@ pub mod calls {
         struct Query {
             #[serde(skip_serializing_if = "Option::is_none")]
             after: Option<i64>,
+            order: SqlOrder,
         }
-        list(library, "/progresses", &Query { after })
+        // The server's own order is the newest first.
+        let order = SqlOrder::ASC;
+        list(library, "/progresses", &Query { after, order })
     }
 
     /// [`super::LibraryApi::set_rating`].
