@@ -208,13 +208,15 @@ pub fn media_duration(media: &Media) -> Option<f64> {
 
 // --- One-click conversions
 
-/// The grid's one-click conversions: HEVC in MP4 at a target quality (VMAF) the
+/// The grid's one-click conversions: HEVC or AV1 in MP4 at a target quality (VMAF) the
 /// server keeps with the smallest file, never changing the picture (a frame rate
 /// or size change would make the server refuse the target).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Quality {
     /// No visible difference, even in the hardest scenes (VMAF 95).
     Same,
+    /// As [`Self::Same`], in AV1: smaller files, for players that read it.
+    Av1Same,
     /// A slight difference only side by side, on a large screen (VMAF 90).
     Good,
     /// Softer on a TV, fine on a phone or a laptop (VMAF 85).
@@ -222,20 +224,33 @@ pub enum Quality {
 }
 
 impl Quality {
-    pub const ALL: [Quality; 3] = [Quality::Same, Quality::Good, Quality::Phone];
+    pub const ALL: [Quality; 4] = [
+        Quality::Same,
+        Quality::Av1Same,
+        Quality::Good,
+        Quality::Phone,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Quality::Same => "Same Quality",
+            Quality::Av1Same => "AV1 Same Quality",
             Quality::Good => "Good Quality",
             Quality::Phone => "Phone Quality",
+        }
+    }
+
+    pub fn codec(self) -> RsVideoCodec {
+        match self {
+            Quality::Av1Same => RsVideoCodec::AV1,
+            Quality::Same | Quality::Good | Quality::Phone => RsVideoCodec::H265,
         }
     }
 
     /// The target quality the server keeps: the VMAF score against the source.
     pub fn vmaf(self) -> f32 {
         match self {
-            Quality::Same => 95.0,
+            Quality::Same | Quality::Av1Same => 95.0,
             Quality::Good => 90.0,
             Quality::Phone => 85.0,
         }
@@ -254,6 +269,8 @@ impl Quality {
         };
         let table: [u16; 3] = match self {
             Quality::Same => [26, 25, 24],
+            // AV1's scale is longer (0 to 63).
+            Quality::Av1Same => [30, 29, 28],
             Quality::Good => [30, 27, 26],
             Quality::Phone => [36, 34, 32],
         };
@@ -264,6 +281,7 @@ impl Quality {
     /// cannot measure the target.
     pub fn request(self, media: &Media) -> VideoConvertRequest {
         VideoConvertRequest {
+            codec: Some(self.codec()),
             crf: Some(self.crf(media)),
             ..vmaf_request(self.vmaf())
         }
@@ -358,7 +376,8 @@ pub enum QualityMode {
     Fixed,
     /// The server measures samples of the video and picks the highest CRF that keeps a
     /// target quality: the smallest file with no visible difference. Only for a plain
-    /// re-encode by the server's converter ([`ConvertForm::automatic_unavailable`]).
+    /// re-encode ([`ConvertForm::automatic_unavailable`]); with a plugin's converter too,
+    /// the server measuring before it hands the video over.
     Automatic,
 }
 
@@ -731,13 +750,11 @@ impl ConvertForm {
 
     /// Why [`QualityMode::Automatic`] cannot be used with the other fields, `None` when
     /// it can: the server measures only a plain re-encode (no trim, framing, frame rate,
-    /// watermark or texts) and a plugin's converter does not measure at all. The UI
-    /// disables the choice with this reason.
+    /// watermark or texts), whichever converter runs it. The UI disables the choice with
+    /// this reason.
     pub fn automatic_unavailable(&self) -> Option<&'static str> {
         let set = |text: &str| !text.trim().is_empty();
-        if self.plugin.is_some() {
-            Some("Automatic quality needs the server's converter.")
-        } else if set(&self.start) || set(&self.end) {
+        if set(&self.start) || set(&self.end) {
             Some("Automatic quality can't be used with a trim.")
         } else if self.has_framing() {
             Some("Automatic quality can't be used with a resize, crop or aspect ratio.")

@@ -314,8 +314,8 @@ fn video(width: usize, height: usize, fps: f64) -> Media {
 fn one_click_qualities_keep_a_target_with_the_web_tables_crf_beside_it() {
     assert_eq!(
         Quality::ALL.map(Quality::vmaf),
-        [95.0, 90.0, 85.0],
-        "same, good, phone"
+        [95.0, 95.0, 90.0, 85.0],
+        "same, same in AV1, good, phone"
     );
     assert_eq!(Quality::Phone.crf(&video(3840, 2160, 30.0)), 36);
     assert_eq!(Quality::Phone.crf(&video(1440, 2560, 30.0)), 34);
@@ -328,6 +328,9 @@ fn one_click_qualities_keep_a_target_with_the_web_tables_crf_beside_it() {
     assert_eq!(request.vmaf, Some(90.0));
     // The CRF of a server that cannot measure the target.
     assert_eq!(request.crf, Some(26));
+    let av1 = Quality::Av1Same.request(&video(3840, 2160, 30.0));
+    assert_eq!(av1.codec, Some(RsVideoCodec::AV1));
+    assert_eq!((av1.vmaf, av1.crf), (Some(95.0), Some(30)));
     // The picture is never changed: the server refuses a target beside it.
     assert_eq!(request.framerate, None);
     assert_eq!(request.width, None);
@@ -483,7 +486,7 @@ fn automatic_quality_sends_a_target_and_no_crf() {
 }
 
 #[test]
-fn automatic_quality_is_only_for_a_plain_re_encode_by_the_server() {
+fn automatic_quality_is_only_for_a_plain_re_encode() {
     let plain = ConvertForm {
         quality_mode: QualityMode::Automatic,
         codec: Some(RsVideoCodec::H265),
@@ -494,13 +497,13 @@ fn automatic_quality_is_only_for_a_plain_re_encode_by_the_server() {
         assert_eq!(form.automatic_unavailable(), Some(reason));
         assert_eq!(form.errors(Some(30.0)), [reason]);
     };
-    refused(
-        ConvertForm {
-            plugin: Some("cloud".into()),
-            ..plain.clone()
-        },
-        "Automatic quality needs the server's converter.",
-    );
+    // By a plugin too: the server measures before it hands the video over.
+    let by_plugin = ConvertForm {
+        plugin: Some("cloud".into()),
+        ..plain.clone()
+    };
+    assert!(by_plugin.errors(Some(30.0)).is_empty());
+    assert_eq!(by_plugin.request(Some(30.0)).vmaf, Some(93.0));
     refused(
         ConvertForm {
             end: "0:10".into(),
