@@ -662,7 +662,7 @@ fn a_book_s_form_changes_only_what_differs() {
     // Its publication, its original title, its pages and its ids.
     let published = BookForm {
         airdate: Some(457_920_000_000),
-        original: "アキラ".into(),
+        original: "アキラ".into(),
         pages: "359".into(),
         openlibrary_edition_id: "OL1M".into(),
         openlibrary_work_id: "OL1W".into(),
@@ -673,7 +673,7 @@ fn a_book_s_form_changes_only_what_differs() {
     };
     let expected = BookChange {
         airdate: Some(457_920_000_000),
-        original: Some("アキラ".into()),
+        original: Some("アキラ".into()),
         pages: Some(359),
         openlibrary_edition_id: Some("OL1M".into()),
         openlibrary_work_id: Some("OL1W".into()),
