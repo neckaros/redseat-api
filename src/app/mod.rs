@@ -97,6 +97,8 @@ pub mod live;
 pub mod lookup;
 pub mod overview;
 #[cfg(feature = "mirror")]
+pub mod people;
+#[cfg(feature = "mirror")]
 pub mod person;
 #[cfg(feature = "mirror")]
 pub mod person_follows;

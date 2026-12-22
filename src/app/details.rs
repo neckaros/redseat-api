@@ -37,6 +37,12 @@ use super::text;
 
 /// A library's items of one kind, sorted by name (without case or accents), with an
 /// index by id.
+/// The order of a library's items by name, without case or accents, then id: of their
+/// names as read, which the copy cannot order in an encrypted library.
+pub(super) fn sort_by_name<T>(list: &mut [T], id: fn(&T) -> &str, name: fn(&T) -> &str) {
+    list.sort_by_cached_key(|item| (fold(name(item)), name(item).to_owned(), id(item).to_owned()));
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct Items<T> {
     list: Vec<T>,
@@ -54,9 +60,7 @@ impl<T> Default for Items<T> {
 
 impl<T> Items<T> {
     fn new(mut list: Vec<T>, id: fn(&T) -> &str, name: fn(&T) -> &str) -> Self {
-        list.sort_by_cached_key(|item| {
-            (fold(name(item)), name(item).to_owned(), id(item).to_owned())
-        });
+        sort_by_name(&mut list, id, name);
         let index = (list.iter().enumerate())
             .map(|(at, item)| (id(item).to_owned(), at))
             .collect();
