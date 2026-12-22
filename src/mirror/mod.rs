@@ -888,6 +888,12 @@ impl Mirror {
         self.inner.store.count_medias(library, query).await
     }
 
+    /// How many medias of a library each person is in, by the person's id; those in none
+    /// are left out.
+    pub async fn people_media_counts(&self, library: &str) -> Result<BTreeMap<String, u64>> {
+        self.inner.store.people_media_counts(library).await
+    }
+
     /// The medias matching `query` that have a position, grouped into map cells of
     /// `cell` degrees: see [`MirrorStore::media_geo`]. `cell` is kept between 0.0001
     /// and 180 degrees, as the server; `query.gps_square` limits the cells to an area.

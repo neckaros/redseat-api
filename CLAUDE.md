@@ -49,7 +49,7 @@ Library code never unwraps (`deny(clippy::unwrap_used...)`). The crate needs Rus
 | `docs/APP_STATE.md` | `app` in general: its files and parts, what goes there, runtime, account, connection, library view, encrypted names |
 | `docs/CATALOG.md` | Movies and shows: catalog, combined catalog, home queries, edit forms (a tag's too) |
 | `docs/BOOKS.md` | Books, the album reader, lookup of new titles |
-| `docs/PEOPLE.md` | A person's page, the people import queue |
+| `docs/PEOPLE.md` | The people's list and its groups, a person's page, the people import queue |
 | `docs/PLAYBACK.md` | Tracks, player, live TV, readiness before playing |
 | `docs/SOURCES.md` | Files found by plugins: groups, ranking, play, add, preview |
 | `docs/PHOTOS.md` | The photo decoder and full-size cache, details panel, filters |

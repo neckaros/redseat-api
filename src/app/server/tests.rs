@@ -154,8 +154,10 @@ async fn a_live_change_names_its_items() {
     connect(&copy, &fake);
     synced(&copy, "photos").await;
     until("the event stream", async || fake.has_event_stream()).await;
-    // The first sync's own change, told at the end of its burst.
+    // The first sync's own change, told at the end of its burst; what is left of it comes
+    // in the next one.
     until_told(&changes, "photos").await;
+    tokio::time::sleep(BURST_WINDOW * 2).await;
     changes.lock().unwrap().clear();
 
     fake.send_event(
@@ -847,6 +849,7 @@ async fn creates_a_person_of_a_media_s_account() {
 #[tokio::test]
 async fn a_person_s_page_reads_the_copy() {
     use crate::app::PersonChange;
+    use crate::app::people::PeopleGrouping;
     use crate::app::person::PersonWorks;
     let dir = TempDir::new();
     let fake = FakeServer::new(vec![sample_library("photos")]);
@@ -894,6 +897,15 @@ async fn a_person_s_page_reads_the_copy() {
         tags().await,
         [("cats".to_owned(), Some("/cats".to_owned()))]
     );
+    // The people's list groups them by it, and knows how many medias they are in.
+    let shelf = copy.people_shelf("photos").await.unwrap();
+    let list = shelf.list("alicia", PeopleGrouping::Tag);
+    let [group] = &list.groups[..] else {
+        panic!("one group: {list:?}");
+    };
+    assert_eq!(group.name, "cats");
+    assert_eq!(shelf.people()[group.people[0]].id, "alice");
+    assert_eq!(shelf.medias(group.people[0]), 1);
     (copy.remove_person_tag("photos", "alice", "cats").await).unwrap();
     assert!(tags().await.is_empty());
 }

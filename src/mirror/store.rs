@@ -411,6 +411,9 @@ pub trait MirrorStore: crate::transport::MaybeSend {
     ) -> Result<Vec<MediaItem>>;
     /// The number of medias matching `query` (without its page key and limit).
     async fn count_medias(&self, library: &str, query: MediaQuery) -> Result<u64>;
+    /// How many medias of a library each person is in, by the person's id; those in none
+    /// are left out.
+    async fn people_media_counts(&self, library: &str) -> Result<BTreeMap<String, u64>>;
     /// The medias matching `query` (without its page key and limit) that have a
     /// position, grouped into the cells of a world grid of `cell` degrees from latitude
     /// -90 and longitude -180, as the server's `GET .../medias/geo`: each cell's average

@@ -6,7 +6,7 @@
 //! does. Media relations (tags, people, series, movies, books) also go in link tables
 //! for the filters. The schema version is SQLite's `user_version`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
@@ -1329,6 +1329,23 @@ fn read_medias(
     rows.map(|data| from_json(&data?)).collect()
 }
 
+/// The medias of each person, from the index `media_people_person` alone. A media may
+/// name a person more than once.
+const PEOPLE_MEDIA_COUNTS: &str =
+    "SELECT person, COUNT(DISTINCT media) FROM media_people WHERE library = ?1 GROUP BY person";
+
+/// [`MirrorStore::people_media_counts`] on a connection.
+fn people_media_counts(
+    conn: &Connection,
+    library: &str,
+) -> rusqlite::Result<BTreeMap<String, u64>> {
+    let mut statement = conn.prepare_cached(PEOPLE_MEDIA_COUNTS)?;
+    let rows = statement.query_map([library], |row| {
+        Ok((row.get(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+    })?;
+    rows.collect()
+}
+
 /// [`MirrorStore::media_geo`] on a connection.
 fn read_media_geo(
     conn: &Connection,
@@ -1550,6 +1567,12 @@ impl MirrorStore for SqliteStore {
             Ok(count.max(0) as u64)
         })
         .await
+    }
+
+    async fn people_media_counts(&self, library: &str) -> Result<BTreeMap<String, u64>> {
+        let library = library.to_owned();
+        self.read(move |conn| people_media_counts(conn, &library))
+            .await
     }
 
     async fn media_geo(
@@ -2638,6 +2661,37 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM people_tags", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn the_medias_of_each_person_are_counted_from_the_index() {
+        let conn = database(SCHEMA_VERSION);
+        for (library, media, person) in [
+            (LIB, "m1", "alice"),
+            (LIB, "m1", "alice"),
+            (LIB, "m1", "bob"),
+            (LIB, "m2", "alice"),
+            ("other", "m3", "alice"),
+        ] {
+            conn.execute(
+                "INSERT INTO media_people (library, media, person) VALUES (?1, ?2, ?3)",
+                [library, media, person],
+            )
+            .unwrap();
+        }
+        let counts = people_media_counts(&conn, LIB).unwrap();
+        assert_eq!(counts, [("alice".into(), 2), ("bob".into(), 1)].into());
+        assert!(people_media_counts(&conn, "none").unwrap().is_empty());
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {PEOPLE_MEDIA_COUNTS}"))
+            .unwrap()
+            .query_map([LIB], |row| row.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let index = "COVERING INDEX media_people_person";
+        assert!(plan.iter().any(|s| s.contains(index)), "{plan:?}");
+        assert!(!plan.iter().any(|s| s.contains("FOR GROUP BY")), "{plan:?}");
     }
 
     /// The ids matching a query among some: those a filter keeps, none without ids.
