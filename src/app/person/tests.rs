@@ -291,6 +291,28 @@ fn a_form_changes_what_differs() {
     // An emptied name changes nothing.
     form.name = "  ".into();
     assert_eq!(form.change(&person).name, None);
+
+    // Their ids in the metadata sources.
+    let mut form = PersonForm {
+        imdb: "nm1".into(),
+        slug: "alice".into(),
+        tmdb: "31".into(),
+        trakt: "x".into(),
+        otherids: vec!["guide:9".into()],
+        ..PersonForm::new(&person)
+    };
+    assert_eq!(form.problem(), Some("The Trakt ID is a number, like 481."));
+    form.trakt = "32".into();
+    assert_eq!(form.problem(), None);
+    let expected = crate::mirror::PersonChange {
+        imdb: Some("nm1".into()),
+        slug: Some("alice".into()),
+        tmdb: Some(31),
+        trakt: Some(32),
+        otherids: Some(vec!["guide:9".to_owned()].into()),
+        ..Default::default()
+    };
+    assert_eq!(form.change(&person), expected);
 }
 
 #[test]

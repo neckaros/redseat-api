@@ -8,35 +8,33 @@
 //! - **Sending** (`replay`): one runner at a time, while connected, in queue order.
 //!   Deletions of medias go together, and so do the same change of several medias
 //!   (`update_medias`). An item's actions go one after the other: one waits while an
-//!   older one is not done. A library whose passphrase is not set waits: its names are
+//!   older one is not done; a title's deletion changes every item linked to it, and
+//!   waits for the older changes of links. A library whose passphrase is not set waits: its names are
 //!   encrypted when sent. Done or gone (404): removed, the server's answer written. The
 //!   server unreachable: kept, without counting. Refused (403, another 4xx): failed.
 //!   Another error: counted, failed after [`MAX_ATTEMPTS`]. Actions left for later are
 //!   tried again after a growing delay; failed ones at each new connection.
 //! - **The sync** writes what the server sends with the waiting actions applied again
 //!   ([`super::actions::rebase`]), under the same lock: it never brings back a deleted
-//!   media nor undoes a change not sent yet. Once the server deleted a media, a page
-//!   read before still leaves it out (`Queue::drop_deleted`).
+//!   media nor undoes a change not sent yet. Once the server deleted a media or a title,
+//!   a page read before still leaves it out (`Queue::drop_deleted`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::actions::{
-    Action, ActionCounts, ActionStatus, MAX_ATTEMPTS, PersonChange, QueuedAction, RebasedUndo,
-    Undo, rebase,
+    Action, ActionCounts, ActionStatus, MAX_ATTEMPTS, QueuedAction, RebasedUndo, Undo, rebase,
 };
+use super::edits::{PersonChange, TagChange};
+use super::items::{Item, ItemKey, Items, Listed, of_kind, touched};
 use super::store::{Changes, Removal, SyncKind, TitleRating, Written};
 use super::{Inner, MAX_RETRY_DELAY, Mirror, MirrorEvent, RETRY_DELAY};
 use crate::client::now_ms;
 use crate::crypto::Key;
 use crate::error::{Error, ErrorKind, Result};
 use crate::library::{LibraryApi, MediaItem};
-use crate::types::ItemWithRelations;
-use crate::types::book::Book;
-use crate::types::episode::Episode;
-use crate::types::media::Media;
-use crate::types::movie::Movie;
-use crate::types::person::{Person, PersonForUpdate};
+use crate::types::person::PersonForUpdate;
+use crate::types::tag::TagForUpdate;
 use rs_plugin_common_interfaces::url::RsLink;
 
 /// Actions sent in one request at most: deletions, or one change of several medias.
@@ -59,10 +57,10 @@ struct QueueState {
     failures: u32,
     /// A later run is scheduled.
     timer: bool,
-    /// The medias the server deleted for this app, by library: with the changes
+    /// The items the server deleted for this app, by library: with the changes
     /// started once it had ([`super::viewing::ViewingWrites::started`]). A page read
     /// before may still have them.
-    deleted: HashMap<String, HashMap<String, u64>>,
+    deleted: HashMap<String, HashMap<ItemKey, u64>>,
 }
 
 impl Queue {
@@ -81,8 +79,8 @@ impl Queue {
 
     /// Applies the actions waiting in `library`, but `sent`, to what the server sent. A
     /// media whose deletion waits becomes what discarding the deletion puts back, when
-    /// newer than the one kept: the sync goes past it meanwhile. Returns the deletions
-    /// changed, to store, and the other actions' undo against what the server sent: to
+    /// newer than the one kept: the sync goes past it meanwhile; so does what the
+    /// deletion of a title deletes with it. Returns the deletions changed, to store, and the other actions' undo against what the server sent: to
     /// keep for the items the copy takes ([`Queue::accept`]). `key`: the library's
     /// text key, when encrypted and set.
     pub(super) fn rebase(
@@ -115,7 +113,25 @@ impl Queue {
                 changed.push(action.clone());
             }
         }
-        (changed, rebased.undos)
+        let mut held = HashSet::new();
+        for (id, taken) in rebased.taken {
+            let Some(action) = (state.actions.iter_mut()).find(|a| a.id == id) else {
+                continue;
+            };
+            let mut undo = Undo::title(action.undo.as_ref()).unwrap_or_default();
+            let keys = undo.hold(taken);
+            if !keys.is_empty() {
+                action.undo = Undo::Title(Box::new(undo)).to_json();
+                changed.push(action.clone());
+                held.extend(keys);
+            }
+        }
+        drop(state);
+        // What the actions before a deletion did to an item it holds now.
+        let (held_undos, undos) = (rebased.undos.into_iter())
+            .partition(|(_, kind, item, _)| held.contains(&(*kind, item.clone())));
+        changed.extend(self.accept(&held, held_undos));
+        (changed, undos)
     }
 
     /// Keeps the undo found by [`Queue::rebase`] of the actions whose item the server
@@ -123,17 +139,27 @@ impl Queue {
     /// server last sent. Returns the actions changed, to store.
     pub(super) fn accept(
         &self,
-        current: &HashSet<(SyncKind, String)>,
+        current: &HashSet<ItemKey>,
         undos: Vec<RebasedUndo>,
     ) -> Vec<QueuedAction> {
         let mut state = self.lock();
         let mut changed = Vec::new();
         for (id, kind, item, undo) in undos {
-            if !current.contains(&(kind, item)) {
+            let key = (kind, item);
+            if !current.contains(&key) {
                 continue;
             }
             if let Some(action) = state.actions.iter_mut().find(|a| a.id == id) {
-                let undo = undo.to_json();
+                let undo = match undo {
+                    // Only of this item: the deletion holds others.
+                    Undo::Title(newer) => {
+                        let mut held = Undo::title(action.undo.as_ref()).unwrap_or_default();
+                        held.replace(&key, *newer);
+                        Undo::Title(Box::new(held))
+                    }
+                    undo => undo,
+                }
+                .to_json();
                 if action.undo != undo {
                     action.undo = undo;
                     changed.push(action.clone());
@@ -144,9 +170,10 @@ impl Queue {
     }
 
     /// The actions waiting in `library`, not being sent, on an item the server removed
-    /// (`removals`): the copy removed it (`written`), or it is a media whose deletion
-    /// waits and the removal is not older than the media the deletion keeps (the
-    /// store's rule: an item modified after a removal came back since, and stays).
+    /// (`removals`): the copy removed it (`written`; a show's episodes too), or it is a
+    /// media or a title whose deletion waits and the removal is not older than what the
+    /// deletion keeps (the store's rule: an item modified after a removal came back
+    /// since, and stays).
     pub(super) fn gone(&self, library: &str, removals: &[Removal], written: &Written) -> Vec<i64> {
         if removals.is_empty() {
             return Vec::new();
@@ -155,29 +182,57 @@ impl Queue {
         (state.actions.iter())
             .filter(|a| a.library == library && a.status != ActionStatus::Sending)
             .filter(|a| {
-                let (kind, id) = a.action.target();
-                let Some(removal) = removals.iter().find(|r| r.kind == kind && r.id == id) else {
-                    return false;
-                };
-                if written
-                    .get(&kind)
-                    .is_some_and(|ids| ids.removed.contains(&id))
-                {
+                let key = a.action.target();
+                if (written.get(&key.0)).is_some_and(|ids| ids.removed.contains(&key.1)) {
                     return true;
                 }
-                let kept = match &a.action {
-                    Action::MediaDelete { .. } => a.undo.as_ref().and_then(Undo::from_json),
-                    _ => None,
+                let Some(removal) = removals.iter().find(|r| (r.kind, &r.id) == (key.0, &key.1))
+                else {
+                    return false;
                 };
-                match kept {
-                    Some(Undo::Media { media }) => {
-                        (removal.date).is_none_or(|date| media.item.modified.unwrap_or(0) <= date)
-                    }
-                    _ => false,
-                }
+                let kept = match a.undo.as_ref().and_then(Undo::from_json) {
+                    Some(Undo::Media { media }) => media.modified(),
+                    Some(Undo::Title(undo)) => undo.gone.versions().remove(&key).unwrap_or(0),
+                    _ => return false,
+                };
+                removal.date.is_none_or(|date| kept <= date)
             })
             .map(|a| a.id)
             .collect()
+    }
+
+    /// The items the server removed (`removals`) that the deletion of a title holds are
+    /// not put back any more. Returns the deletions changed, to store.
+    pub(super) fn forget_held(&self, library: &str, removals: &[Removal]) -> Vec<QueuedAction> {
+        let mut changed = Vec::new();
+        if removals.is_empty() {
+            return changed;
+        }
+        let mut state = self.lock();
+        for action in (state.actions.iter_mut())
+            .filter(|a| a.library == library && a.action.deleted_title().is_some())
+        {
+            let Some(mut undo) = Undo::title(action.undo.as_ref()) else {
+                continue;
+            };
+            let mut held = undo.gone.versions();
+            held.extend(undo.unlinked.versions());
+            let mut forgot = false;
+            for removal in removals {
+                let key = (removal.kind, removal.id.clone());
+                if (held.get(&key))
+                    .is_some_and(|kept| removal.date.is_none_or(|date| *kept <= date))
+                {
+                    undo.forget(&key);
+                    forgot = true;
+                }
+            }
+            if forgot {
+                action.undo = Undo::Title(Box::new(undo)).to_json();
+                changed.push(action.clone());
+            }
+        }
+        changed
     }
 
     /// Forgets actions the store removed.
@@ -185,17 +240,29 @@ impl Queue {
         self.lock().actions.retain(|a| !ids.contains(&a.id));
     }
 
-    /// The media a deletion waiting in `library` keeps, to put back if discarded.
-    pub(super) fn deleted_media(&self, library: &str, media: &str) -> Option<MediaItem> {
+    /// The item a deletion waiting in `library` keeps, to put back if discarded.
+    pub(super) fn held<T: Item>(&self, library: &str, id: &str) -> Option<T> {
         let state = self.lock();
-        let action = state.actions.iter().find(|a| {
-            a.library == library
-                && matches!(&a.action, Action::MediaDelete { media: id } if id == media)
-        })?;
-        match action.undo.as_ref().and_then(Undo::from_json)? {
-            Undo::Media { media } => Some(*media),
-            _ => None,
+        for action in state.actions.iter().filter(|a| a.library == library) {
+            if action.action.deleted_title().is_none()
+                && !matches!(&action.action, Action::MediaDelete { media } if media == id)
+            {
+                continue;
+            }
+            let mut held = match action.undo.as_ref().and_then(Undo::from_json) {
+                Some(Undo::Media { media }) => Changes {
+                    medias: vec![*media],
+                    ..Default::default()
+                },
+                Some(Undo::Title(undo)) => undo.gone,
+                _ => continue,
+            };
+            let items = std::mem::take(T::list_mut(&mut held));
+            if let Some(item) = items.into_iter().find(|item| item.key() == id) {
+                return Some(item);
+            }
         }
+        None
     }
 
     /// Takes out of an item read from the copy what the actions waiting on it did, the
@@ -215,7 +282,8 @@ impl Queue {
         let waiting = (state.actions.iter().rev()).filter(|a| {
             a.library == library
                 && !sent.contains(&a.id)
-                && a.action.target() == (kind, id.to_owned())
+                && (a.action.deleted_title().is_some()
+                    || a.action.target() == (kind, id.to_owned()))
         });
         for action in waiting {
             if let Some(value) = action.undo.as_ref().and_then(Undo::from_json) {
@@ -226,22 +294,40 @@ impl Queue {
 
     /// The ratings of `library` that actions waiting or failed make, by key.
     pub(super) fn rated(&self, library: &str) -> Vec<String> {
+        self.targets(library, |a| matches!(a, Action::TitleRating { .. }))
+    }
+
+    /// The tags of `library` that actions waiting or failed change.
+    pub(super) fn updated_tags(&self, library: &str) -> Vec<String> {
+        self.targets(library, |a| matches!(a, Action::TagUpdate { .. }))
+    }
+
+    fn targets(&self, library: &str, select: impl Fn(&Action) -> bool) -> Vec<String> {
         let state = self.lock();
         (state.actions.iter())
-            .filter(|a| a.library == library)
-            .filter(|a| matches!(a.action, Action::TitleRating { .. }))
+            .filter(|a| a.library == library && select(&a.action))
             .map(|a| a.action.target().1)
             .collect()
     }
 
-    /// Drops from a page read from the server since `started` the medias it deleted
-    /// for this app after: the page is older than the deletion.
+    /// Whether one of these actions deletes a title.
+    pub(super) fn delete_a_title(&self, ids: &[i64]) -> bool {
+        let state = self.lock();
+        (state.actions.iter()).any(|a| ids.contains(&a.id) && a.action.deleted_title().is_some())
+    }
+
+    /// Drops from a page read from the server since `started` the items it deleted for
+    /// this app after: the page is older than the deletion.
     pub(super) fn drop_deleted(&self, library: &str, changes: &mut Changes, started: u64) {
         let state = self.lock();
-        if let Some(deleted) = state.deleted.get(library) {
-            (changes.medias)
-                .retain(|media| deleted.get(&media.item.id).is_none_or(|at| started >= *at));
+        let Some(deleted) = state.deleted.get(library) else {
+            return;
+        };
+        let kept = |key: &ItemKey| deleted.get(key).is_none_or(|at| started >= *at);
+        for kind in SyncKind::ALL {
+            of_kind!(kind, T => T::list_mut(changes).retain(|item| kept(&(kind, item.key()))));
         }
+        (changes.episodes).retain(|episode| kept(&(SyncKind::Series, episode.serie.clone())));
     }
 
     /// Forgets the actions of a removed library (the store removed them with it).
@@ -249,6 +335,20 @@ impl Queue {
         let mut state = self.lock();
         state.actions.retain(|a| a.library != library);
         state.deleted.remove(library);
+    }
+}
+
+impl QueueState {
+    /// Keeps the undo of `redone`, made again; returns these actions, to store.
+    fn keep_undos(&mut self, redone: Vec<QueuedAction>) -> Vec<QueuedAction> {
+        let mut changed = Vec::new();
+        for queued in redone {
+            if let Some(action) = self.actions.iter_mut().find(|a| a.id == queued.id) {
+                action.undo = queued.undo;
+                changed.push(action.clone());
+            }
+        }
+        changed
     }
 }
 
@@ -288,225 +388,14 @@ fn failure(error: &Error) -> Failure {
     }
 }
 
-/// The items queued actions change, read from the copy once, then changed in turn.
-#[derive(Default)]
-struct Items {
-    medias: HashMap<String, MediaItem>,
-    movies: HashMap<String, ItemWithRelations<Movie>>,
-    episodes: HashMap<String, Episode>,
-    books: HashMap<String, ItemWithRelations<Book>>,
-    ratings: HashMap<String, TitleRating>,
-    people: HashMap<String, Person>,
-    changed: HashSet<(SyncKind, String)>,
-    removed: Vec<Removal>,
-    /// The library's text key, when encrypted and set: names compared as texts.
-    key: Option<Key>,
-}
-
-impl Items {
-    async fn read(
-        inner: &Inner,
-        library: &str,
-        ids: HashMap<SyncKind, Vec<String>>,
-    ) -> Result<Self> {
-        let mut items = Items {
-            key: inner.text_key_of(library),
-            ..Default::default()
-        };
-        for (kind, ids) in ids {
-            match kind {
-                SyncKind::Medias => {
-                    for media in inner.stored::<MediaItem>(library, kind, ids).await? {
-                        items.medias.insert(media.item.id.clone(), media);
-                    }
-                }
-                SyncKind::Movies => {
-                    let movies = inner.stored::<ItemWithRelations<Movie>>(library, kind, ids);
-                    for movie in movies.await? {
-                        items.movies.insert(movie.item.id.clone(), movie);
-                    }
-                }
-                SyncKind::Episodes => {
-                    for episode in inner.stored::<Episode>(library, kind, ids).await? {
-                        items.episodes.insert(episode.id(), episode);
-                    }
-                }
-                SyncKind::Books => {
-                    let books = inner.stored::<ItemWithRelations<Book>>(library, kind, ids);
-                    for book in books.await? {
-                        items.books.insert(book.item.id.clone(), book);
-                    }
-                }
-                SyncKind::Ratings => {
-                    for rating in inner.stored::<TitleRating>(library, kind, ids).await? {
-                        items.ratings.insert(rating.id.clone(), rating);
-                    }
-                }
-                SyncKind::People => {
-                    for person in inner.stored::<Person>(library, kind, ids).await? {
-                        items.people.insert(person.id.clone(), person);
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(items)
-    }
-
-    /// The ids of the items `actions` change, by kind.
-    fn targets<'a>(
-        actions: impl IntoIterator<Item = &'a Action>,
-    ) -> HashMap<SyncKind, Vec<String>> {
-        let mut ids: HashMap<SyncKind, Vec<String>> = HashMap::new();
-        let mut seen = HashSet::new();
-        for action in actions {
-            let target = action.target();
-            if seen.insert(target.clone()) {
-                ids.entry(target.0).or_default().push(target.1);
-            }
-        }
-        ids
-    }
-
-    /// Makes an action's change; returns how to undo it (`None`: the copy does not
-    /// have its item).
-    fn apply(&mut self, action: &Action, at: i64) -> Option<Undo> {
-        let (kind, id) = action.target();
-        let undo = match kind {
-            SyncKind::Medias if matches!(action, Action::MediaDelete { .. }) => {
-                let media = self.medias.remove(&id)?;
-                self.changed.remove(&(kind, id.clone()));
-                self.removed.push(Removal {
-                    kind,
-                    id,
-                    date: None,
-                });
-                return Some(Undo::Media {
-                    media: Box::new(media),
-                });
-            }
-            SyncKind::Medias => action.apply_media(self.medias.get_mut(&id)?),
-            SyncKind::Movies => action.apply_movie(&mut self.movies.get_mut(&id)?.item, at),
-            SyncKind::Episodes => action.apply_episode(self.episodes.get_mut(&id)?, at),
-            SyncKind::Books => action.apply_book(self.books.get_mut(&id)?),
-            SyncKind::People => action.apply_person(self.people.get_mut(&id)?, self.key.as_ref()),
-            // A title the copy has no rating of gets one: undone, it goes.
-            SyncKind::Ratings => match self.ratings.get_mut(&id) {
-                Some(rating) => action.apply_rating(rating),
-                None => {
-                    let rating = action.new_rating()?;
-                    self.removed.retain(|r| !(r.kind == kind && r.id == id));
-                    self.ratings.insert(id.clone(), rating);
-                    Some(Undo::Rating(None))
-                }
-            },
-            _ => None,
-        };
-        self.changed.insert((kind, id));
-        undo
-    }
-
-    /// Puts back what an action changed.
-    fn undo(&mut self, action: &Action, undo: Undo) {
-        let (kind, id) = action.target();
-        match (kind, undo) {
-            (SyncKind::Medias, Undo::Media { media }) => {
-                self.removed.retain(|r| !(r.kind == kind && r.id == id));
-                self.medias.insert(id.clone(), *media);
-            }
-            (SyncKind::Medias, undo) => match self.medias.get_mut(&id) {
-                Some(media) => undo.undo_media(media),
-                None => return,
-            },
-            (SyncKind::Movies, undo) => match self.movies.get_mut(&id) {
-                Some(movie) => undo.undo_movie(&mut movie.item),
-                None => return,
-            },
-            (SyncKind::Episodes, undo) => match self.episodes.get_mut(&id) {
-                Some(episode) => undo.undo_episode(episode),
-                None => return,
-            },
-            (SyncKind::Books, undo) => match self.books.get_mut(&id) {
-                Some(book) => undo.undo_book(book),
-                None => return,
-            },
-            (SyncKind::People, undo) => match self.people.get_mut(&id) {
-                Some(person) => undo.undo_person(person),
-                None => return,
-            },
-            (SyncKind::Ratings, Undo::Rating(before)) => match before {
-                Some(before) => match self.ratings.get_mut(&id) {
-                    Some(rating) => rating.rating = f64::from(before),
-                    None => return,
-                },
-                // There was none: it goes.
-                None => {
-                    if self.ratings.remove(&id).is_some() {
-                        self.changed.remove(&(kind, id.clone()));
-                        self.removed.push(Removal {
-                            kind,
-                            id,
-                            date: None,
-                        });
-                    }
-                    return;
-                }
-            },
-            _ => return,
-        }
-        self.changed.insert((kind, id));
-    }
-
-    fn into_changes(self) -> Changes {
-        let Items {
-            medias,
-            movies,
-            episodes,
-            books,
-            ratings,
-            people,
-            changed,
-            removed,
-            key: _,
-        } = self;
-        let changed = |kind, id: &String| changed.contains(&(kind, id.clone()));
-        Changes {
-            medias: (medias.into_iter())
-                .filter(|(id, _)| changed(SyncKind::Medias, id))
-                .map(|(_, media)| media)
-                .collect(),
-            movies: (movies.into_iter())
-                .filter(|(id, _)| changed(SyncKind::Movies, id))
-                .map(|(_, movie)| movie)
-                .collect(),
-            episodes: (episodes.into_iter())
-                .filter(|(id, _)| changed(SyncKind::Episodes, id))
-                .map(|(_, episode)| episode)
-                .collect(),
-            books: (books.into_iter())
-                .filter(|(id, _)| changed(SyncKind::Books, id))
-                .map(|(_, book)| book)
-                .collect(),
-            ratings: (ratings.into_iter())
-                .filter(|(id, _)| changed(SyncKind::Ratings, id))
-                .map(|(_, rating)| rating)
-                .collect(),
-            people: (people.into_iter())
-                .filter(|(id, _)| changed(SyncKind::People, id))
-                .map(|(_, person)| person)
-                .collect(),
-            removed,
-            ..Default::default()
-        }
-    }
-}
-
 impl Mirror {
     /// Queues changes of the user's in `library`, in order: the copy changes at once
     /// (told as any change), and the server gets them when it can be reached, now if
     /// connected. A newer value of a field replaces one not sent yet
-    /// ([`Action::replaces`]); a deletion drops what waits for its media. Works offline;
-    /// the actions stay across restarts.
+    /// ([`Action::replaces`]); a deletion drops what waits for its media or its title
+    /// (and for the medias deleted with it). A tag put under one of its own descendants
+    /// is refused, and nothing is queued. Works offline; the actions stay across
+    /// restarts.
     pub async fn queue(&self, library: &str, actions: Vec<Action>) -> Result<()> {
         self.inner.queue_actions(library, actions).await
     }
@@ -574,8 +463,8 @@ impl Mirror {
     }
 
     /// Drops an action not being sent, and puts back in the copy what it changed: a
-    /// deleted media comes back, a tag added goes away, a rating or a name is the one
-    /// before.
+    /// deleted media or title comes back, a tag added goes away, a rating or a name is
+    /// the one before.
     pub async fn discard(&self, id: i64) -> Result<()> {
         self.inner.discard(|a| a.id == id).await
     }
@@ -611,40 +500,30 @@ impl Inner {
         let written = {
             let _write = self.viewing.write.lock().await;
             let now = now_ms();
-            let mut items = Items::read(self, library, Items::targets(&actions)).await?;
-            let older: Vec<QueuedAction> = (self.queue.lock().actions.iter())
-                .filter(|old| old.library == library && old.status != ActionStatus::Sending)
+            let mut older: Vec<QueuedAction> = (self.queue.lock().actions.iter())
+                .filter(|old| old.library == library)
                 .cloned()
                 .collect();
+            let mut items = Items::read(self, library, &actions, &older, &HashSet::new()).await?;
             let mut replaced: Vec<i64> = Vec::new();
+            // The actions kept made again without those replaced.
+            let mut redone: HashSet<i64> = HashSet::new();
             let mut queued: Vec<QueuedAction> = Vec::new();
             for action in actions {
-                let mut undo = items.apply(&action, now);
-                // It puts back what was before the actions it replaces, the newest
-                // first: discarding it gives what was before the oldest.
-                for old in older
-                    .iter()
-                    .rev()
-                    .filter(|old| action.replaces(&old.action))
-                {
-                    if !replaced.contains(&old.id) {
-                        replaced.push(old.id);
-                    }
-                    let old_undo = old.undo.as_ref().and_then(Undo::from_json);
-                    if let (Some(Undo::Person(newer)), Some(Undo::Person(older))) =
-                        (undo.as_mut(), old_undo.clone())
-                    {
-                        // Only its values: another update made meanwhile keeps its own.
-                        newer.keep_older(older);
-                    } else if old.action.name() == action.name() {
-                        undo = old_undo.or(undo);
-                    } else if let (Some(Undo::Media { media }), Some(old_undo)) =
-                        (undo.as_mut(), old_undo)
-                    {
-                        // A deletion: the media it keeps without the other change.
-                        old_undo.undo_media(media);
-                    }
+                items.check(&action)?;
+                // Those it replaces are undone first: discarding it gives what was
+                // before them.
+                let dropped: HashSet<i64> = (older.iter())
+                    .filter(|old| old.status != ActionStatus::Sending)
+                    .filter(|old| items.drops(&action, &old.action))
+                    .map(|old| old.id)
+                    .collect();
+                if !dropped.is_empty() {
+                    redone.extend(items.redo(&mut older, &dropped));
+                    older.retain(|old| !dropped.contains(&old.id));
+                    replaced.extend(dropped);
                 }
+                let undo = items.apply(&action, now);
                 queued.push(QueuedAction {
                     id: 0,
                     library: library.to_owned(),
@@ -667,11 +546,19 @@ impl Inner {
                     items.into_changes(),
                 )
                 .await?;
-            let mut state = self.queue.lock();
-            state.actions.retain(|a| !replaced.contains(&a.id));
-            for (mut action, id) in queued.into_iter().zip(ids) {
-                action.id = id;
-                state.actions.push(action);
+            older.retain(|old| redone.contains(&old.id));
+            let redone = {
+                let mut state = self.queue.lock();
+                state.actions.retain(|a| !replaced.contains(&a.id));
+                let redone = state.keep_undos(older);
+                for (mut action, id) in queued.into_iter().zip(ids) {
+                    action.id = id;
+                    state.actions.push(action);
+                }
+                redone
+            };
+            if !redone.is_empty() {
+                self.store.update_actions(redone).await?;
             }
             written
         };
@@ -745,47 +632,26 @@ impl Inner {
             libraries.sort();
             libraries.dedup();
             for library in libraries {
-                let dropped: Vec<&QueuedAction> =
-                    chosen.iter().filter(|a| a.library == library).collect();
-                let ids: Vec<i64> = dropped.iter().map(|a| a.id).collect();
-                let targets: HashSet<_> = dropped.iter().map(|a| a.action.target()).collect();
-                let kept: Vec<QueuedAction> = (self.queue.lock().actions.iter())
-                    .filter(|a| {
-                        a.library == library
-                            && !ids.contains(&a.id)
-                            && targets.contains(&a.action.target())
-                    })
+                let ids: HashSet<i64> = (chosen.iter())
+                    .filter(|a| a.library == library)
+                    .map(|a| a.id)
+                    .collect();
+                let mut queued: Vec<QueuedAction> = (self.queue.lock().actions.iter())
+                    .filter(|a| a.library == library)
                     .cloned()
                     .collect();
-                let read = Items::targets(dropped.iter().map(|a| &a.action));
-                let mut items = Items::read(self, &library, read).await?;
-                // The newest first: each puts back what was before it.
-                let mut all: Vec<&QueuedAction> = dropped.iter().copied().chain(&kept).collect();
-                all.sort_by_key(|a| a.id);
-                for action in all.iter().rev() {
-                    if let Some(undo) = action.undo.as_ref().and_then(Undo::from_json) {
-                        items.undo(&action.action, undo);
-                    }
-                }
-                let undos: HashMap<i64, Option<serde_json::Value>> = (kept.iter())
-                    .map(|a| {
-                        let undo = items.apply(&a.action, a.created);
-                        (a.id, undo.and_then(|undo| undo.to_json()))
-                    })
-                    .collect();
+                let mut items = Items::read(self, &library, &[], &queued, &ids).await?;
+                let redone = items.redo(&mut queued, &ids);
+                queued.retain(|a| redone.contains(&a.id));
+                let ids: Vec<i64> = ids.into_iter().collect();
                 let generation = self.generation(&library).await?;
                 let written = (self.store)
                     .remove_actions(&library, generation, ids.clone(), items.into_changes())
                     .await?;
-                let redone: Vec<QueuedAction> = {
+                let redone = {
                     let mut state = self.queue.lock();
                     state.actions.retain(|a| !ids.contains(&a.id));
-                    (state.actions.iter_mut())
-                        .filter_map(|a| {
-                            a.undo = undos.get(&a.id)?.clone();
-                            Some(a.clone())
-                        })
-                        .collect()
+                    state.keep_undos(queued)
                 };
                 if !redone.is_empty() {
                     self.store.update_actions(redone).await?;
@@ -920,8 +786,21 @@ impl Inner {
         let pending: Vec<QueuedAction> = {
             let state = self.queue.lock();
             let mut items = HashSet::new();
+            // The libraries with an older change of links: the deletion of a title waits
+            // for it, so the server deletes the medias the copy showed as the title's.
+            let mut links = HashSet::new();
             (state.actions.iter())
-                .filter(|a| items.insert((a.library.as_str(), a.action.target())))
+                .filter(|a| {
+                    let library = a.library.as_str();
+                    let mut oldest = a.action.deleted_title().is_none() || !links.contains(library);
+                    for item in touched(a) {
+                        oldest &= items.insert((library, item));
+                    }
+                    if a.action.changes_links() {
+                        links.insert(library);
+                    }
+                    oldest
+                })
                 .filter(|a| a.status == ActionStatus::Pending && !skipped.contains(&a.id))
                 .cloned()
                 .collect()
@@ -990,11 +869,11 @@ impl Inner {
         // A refresh page read before the server has the change must not undo it.
         let viewing = batch[0].action.is_viewing().then(|| self.viewing.begin());
         let result = match self.send(api, batch).await {
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Answers::default()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Changes::default()),
             result => result,
         };
         let step = match result {
-            Ok(answers) => match self.sent(&library, &ids, answers).await {
+            Ok(answer) => match self.sent(&library, &ids, answer).await {
                 Ok(()) => Step::Next,
                 Err(_) => {
                     self.set_pending(&ids, None);
@@ -1053,11 +932,13 @@ impl Inner {
         }
     }
 
-    /// Sends a batch ([`Self::next_batch`]): the server's answer for changes of medias
-    /// or of a book.
-    async fn send(&self, api: &LibraryApi, batch: &[QueuedAction]) -> Result<Answers> {
+    /// Sends a batch ([`Self::next_batch`]): the items the server answers it changed,
+    /// written before the action goes, so a sync page read before cannot undo it.
+    async fn send(&self, api: &LibraryApi, batch: &[QueuedAction]) -> Result<Changes> {
+        let action = &batch[0].action;
+        let unknown = || Error::transport(format!("cannot send a {} action", action.name()));
         let medias = || -> Vec<String> { batch.iter().map(|a| a.action.target().1).collect() };
-        match &batch[0].action {
+        match action {
             Action::MediaDelete { .. } => {
                 api.remove_medias(&medias()).await?;
             }
@@ -1089,47 +970,105 @@ impl Inner {
             Action::BookWatched { book, date } => {
                 api.set_book_watched(book, date.unwrap_or(0)).await?;
             }
-            // The answer is written before the action goes: a sync page read before
-            // it cannot undo the change.
             Action::TitleRating { kind, id, rating } => {
                 let rating = api.set_rating(kind, id, f64::from(*rating)).await?;
-                return Ok(Answers {
+                return Ok(Changes {
                     ratings: TitleRating::from_server(rating).into_iter().collect(),
                     ..Default::default()
                 });
             }
             // The server's answer has the book's relations, but its event that follows
-            // has none: the copy keeps its own (`keep_relations`). The answer is
-            // written before the action goes: a sync page read before it cannot
-            // undo the change.
-            action @ (Action::BookAddTags { book, .. }
+            // has none: the copy keeps its own (`keep`).
+            Action::BookAddTags { book, .. }
             | Action::BookRemoveTags { book, .. }
             | Action::BookAddPeople { book, .. }
             | Action::BookRemovePeople { book, .. }
             | Action::BookSerie { book, .. }
-            | Action::BookUpdate { book, .. }) => {
-                let update = action.book_update().ok_or_else(|| {
-                    Error::transport(format!("cannot send a {} action", action.name()))
-                })?;
-                let book = api.update_book(book, &update).await?;
-                return Ok(Answers {
-                    books: vec![book],
+            | Action::BookUpdate { book, .. } => {
+                let update = action.book_update().ok_or_else(unknown)?;
+                return Ok(Changes {
+                    books: vec![api.update_book(book, &update).await?],
                     ..Default::default()
                 });
             }
-            // Written like a book's answer: before the action goes.
+            Action::MovieUpdate { movie, .. }
+            | Action::MovieAddTags { movie, .. }
+            | Action::MovieRemoveTags { movie, .. }
+            | Action::MovieAddSeries { movie, .. }
+            | Action::MovieRemoveSeries { movie, .. } => {
+                let update = action.movie_update().ok_or_else(unknown)?;
+                return Ok(Changes::movie(api.update_movie(movie, &update).await?));
+            }
+            Action::SerieUpdate { serie, .. }
+            | Action::SerieAddTags { serie, .. }
+            | Action::SerieRemoveTags { serie, .. } => {
+                let mut update = action.serie_update().ok_or_else(unknown)?;
+                if let Some(name) = update.name.take() {
+                    update.name = Some(self.text_to_send(api, name)?);
+                }
+                if let Some(alt) = update.alt.take() {
+                    let alt = alt.into_iter().map(|alt| self.text_to_send(api, alt));
+                    update.alt = Some(alt.collect::<Result<_>>()?);
+                }
+                return Ok(Changes {
+                    series: vec![api.update_serie(serie, &update).await?],
+                    ..Default::default()
+                });
+            }
+            Action::TagUpdate { tag, data } => {
+                let update = self.tag_to_send(api, tag, data).await?;
+                return Ok(Changes {
+                    tags: vec![api.update_tag(tag, &update).await?],
+                    ..Default::default()
+                });
+            }
+            Action::MovieDelete {
+                movie,
+                delete_medias,
+            } => {
+                api.remove_movie(movie, *delete_medias).await?;
+            }
+            Action::SerieDelete {
+                serie,
+                delete_medias,
+            } => {
+                api.remove_serie(serie, *delete_medias).await?;
+            }
+            Action::BookDelete {
+                book,
+                delete_medias,
+            } => {
+                api.remove_book(book, *delete_medias).await?;
+            }
+            // The server answers nothing of the channel: read once it has the tags (sent
+            // again after a failure, a tag there is not added twice).
+            Action::ChannelAddTags { channel, tags } => {
+                for tag in tags {
+                    api.add_tag_to_channel(channel, tag).await?;
+                }
+                return Ok(Changes {
+                    channels: vec![api.get_channel(channel).await?],
+                    ..Default::default()
+                });
+            }
+            Action::ChannelRemoveTags { channel, tags } => {
+                for tag in tags {
+                    api.remove_tag_from_channel(channel, tag).await?;
+                }
+                return Ok(Changes {
+                    channels: vec![api.get_channel(channel).await?],
+                    ..Default::default()
+                });
+            }
             Action::PersonUpdate { person, data } => {
                 let update = self.person_to_send(api, person, data).await?;
-                let person = api.update_person(person, &update).await?;
-                return Ok(Answers {
-                    people: vec![person],
+                return Ok(Changes {
+                    people: vec![api.update_person(person, &update).await?],
                     ..Default::default()
                 });
             }
             action => {
-                let mut update = action.media_update().ok_or_else(|| {
-                    Error::transport(format!("cannot send a {} action", action.name()))
-                })?;
+                let mut update = action.media_update().ok_or_else(unknown)?;
                 if let Some(name) = update.name.take() {
                     update.name = Some(self.text_to_send(api, name)?);
                 }
@@ -1137,13 +1076,18 @@ impl Inner {
                     update.description = Some(self.text_to_send(api, description)?);
                 }
                 let medias = api.update_medias(&medias(), &update).await?;
-                return Ok(Answers {
-                    medias,
+                return Ok(Changes {
+                    medias: (medias.into_iter())
+                        .map(|item| MediaItem {
+                            item,
+                            relations: None,
+                        })
+                        .collect(),
                     ..Default::default()
                 });
             }
         }
-        Ok(Answers::default())
+        Ok(Changes::default())
     }
 
     /// A name or a description as the server keeps it: encrypted with the library's
@@ -1235,84 +1179,63 @@ impl Inner {
         Ok(update)
     }
 
-    /// Removes actions the server has: the medias it answered are written to the copy
-    /// (their relations as the copy has them), and the book it answered (with its
-    /// relations, the user's watched date as the copy has it), with the actions still
-    /// waiting applied. Their newer date keeps an older page of a sync from undoing
-    /// the change.
-    async fn sent(&self, library: &str, ids: &[i64], answers: Answers) -> Result<()> {
-        let Answers {
-            medias: answers,
-            books,
-            ratings,
-            people,
-        } = answers;
+    /// A tag's update as the server takes it: in an encrypted library, its names go
+    /// encrypted, and its other names as a whole list, like a person's
+    /// ([`Self::person_to_send`]).
+    async fn tag_to_send(
+        &self,
+        api: &LibraryApi,
+        id: &str,
+        change: &TagChange,
+    ) -> Result<TagForUpdate> {
+        let mut update = change.update();
+        if !api.is_encrypted() {
+            return Ok(update);
+        }
+        if let Some(name) = update.name.take() {
+            update.name = Some(self.text_to_send(api, name)?);
+        }
+        if update.add_alts.take().is_none() & update.remove_alts.take().is_none() {
+            return Ok(update);
+        }
+        let key = (self.text_key_of(api.id())).ok_or(Error::PassphraseRequired)?;
+        let mut tag = api.get_tag(id).await?.ok_or_else(|| Error::NotFound {
+            message: format!("no tag {id} on the server"),
+            path: None,
+        })?;
+        let added = change.apply(&mut tag, Some(&key)).added_alts;
+        let alt = (tag.alt.unwrap_or_default().into_iter())
+            .map(|alt| match added.contains(&alt) {
+                true => self.text_to_send(api, alt),
+                false => Ok(alt),
+            })
+            .collect::<Result<_>>()?;
+        update.alt = Some(alt);
+        Ok(update)
+    }
+
+    /// Removes actions the server has, and writes the items it answered to the copy: the
+    /// user's own values (watched, progress, a media's rating) as the copy has them, its
+    /// relations too when the answer has none, with the actions still waiting applied.
+    /// Their newer date keeps an older page of a sync from undoing the change. A title
+    /// deleted: the library syncs again, for what the server took out of it.
+    async fn sent(&self, library: &str, ids: &[i64], answer: Changes) -> Result<()> {
+        let titles = self.queue.delete_a_title(ids);
         let written = {
             let _write = self.viewing.write.lock().await;
-            // The server's rating and person, without the actions still waiting:
-            // `rebase` makes them again.
-            let mut changes = Changes {
-                ratings,
-                people,
-                ..Default::default()
-            };
-            if !books.is_empty() {
-                let wanted = books.iter().map(|b| b.item.id.clone()).collect();
-                let stored: HashMap<String, ItemWithRelations<Book>> = (self
-                    .stored::<ItemWithRelations<Book>>(library, SyncKind::Books, wanted)
-                    .await?
-                    .into_iter())
-                .map(|book| (book.item.id.clone(), book))
-                .collect();
-                for mut book in books {
-                    let id = book.item.id.clone();
-                    // The copy's watched date, and its relations if the answer has
-                    // none, without what the actions still waiting did.
-                    let from_copy = book.relations.is_none();
-                    if let Some(stored) = stored.get(&id) {
-                        book.item.watched = stored.item.watched;
-                        if from_copy {
-                            book.relations = stored.relations.clone();
-                        }
-                    }
-                    (self.queue).undo_waiting(library, SyncKind::Books, &id, ids, |undo| {
-                        if from_copy || matches!(undo, Undo::Watched(_)) {
-                            undo.undo_book(&mut book)
-                        }
-                    });
-                    changes.books.push(book);
-                }
-            }
-            if !answers.is_empty() {
-                let wanted = answers.iter().map(|m| m.id.clone()).collect();
-                let stored: HashMap<String, MediaItem> = (self
-                    .stored::<MediaItem>(library, SyncKind::Medias, wanted)
-                    .await?
-                    .into_iter())
-                .map(|media| (media.item.id.clone(), media))
-                .collect();
-                // The answer has no relations: the copy's, without what the actions
-                // still waiting did. A media whose deletion was queued meanwhile is not
-                // in the copy: the deletion's media stands in, and `rebase` makes the
-                // answer what discarding the deletion puts back.
-                for answer in answers {
-                    let media = (stored.get(&answer.id).cloned())
-                        .or_else(|| self.queue.deleted_media(library, &answer.id));
-                    let Some(mut media) = media else {
-                        continue;
-                    };
-                    (self.queue).undo_waiting(library, SyncKind::Medias, &answer.id, ids, |undo| {
-                        undo.undo_media(&mut media)
-                    });
-                    changes.medias.push(MediaItem {
-                        item: answer,
-                        relations: media.relations,
-                    });
-                }
-            }
+            let mut changes = answer;
+            let all = changes.keys();
+            // A media whose deletion was queued meanwhile is not in the copy: the
+            // deletion's stands in, and `rebase` makes the answer what discarding the
+            // deletion puts back. One in neither is left to the sync: its answer has no
+            // relations.
+            let missing = self.keep(library, &mut changes, ids, true, &all).await?;
+            (changes.medias).retain(|m| !missing.contains(&(SyncKind::Medias, m.key())));
+            let renamed: Vec<String> = changes.tags.iter().map(|tag| tag.id.clone()).collect();
             let key = self.text_key_of(library);
             let (mut changed, undos) =
                 (self.queue).rebase(library, &mut changes, ids, key.as_ref());
+            self.repath(library, &mut changes, renamed).await?;
             let current = self.current(library, &changes, &undos).await?;
             changed.extend(self.queue.accept(&current, undos));
             let generation = self.generation(library).await?;
@@ -1325,32 +1248,29 @@ impl Inner {
             let mut state = self.queue.lock();
             // A page read before the server deleted them never writes them again
             // (`Queue::drop_deleted`): the action that kept them out is gone.
-            let deleted: Vec<String> = (state.actions.iter())
-                .filter(|a| ids.contains(&a.id))
-                .filter_map(|a| match &a.action {
-                    Action::MediaDelete { media } => Some(media.clone()),
-                    _ => None,
-                })
-                .collect();
+            let mut deleted: Vec<ItemKey> = Vec::new();
+            for action in state.actions.iter().filter(|a| ids.contains(&a.id)) {
+                if action.action.deleted_title().is_some() {
+                    deleted.push(action.action.target());
+                    let undo = Undo::title(action.undo.as_ref()).unwrap_or_default();
+                    deleted.extend(undo.gone.keys());
+                } else if matches!(action.action, Action::MediaDelete { .. }) {
+                    deleted.push(action.action.target());
+                }
+            }
             if !deleted.is_empty() {
                 drop(self.viewing.begin());
                 let at = self.viewing.started();
-                let medias = state.deleted.entry(library.to_owned()).or_default();
-                medias.extend(deleted.into_iter().map(|media| (media, at)));
+                let items = state.deleted.entry(library.to_owned()).or_default();
+                items.extend(deleted.into_iter().map(|item| (item, at)));
             }
             state.actions.retain(|a| !ids.contains(&a.id));
             written
         };
-        self.told(library, written).await
+        self.told(library, written).await?;
+        if titles {
+            self.enqueue(library, false);
+        }
+        Ok(())
     }
-}
-
-/// What the server answered a batch: the medias changed, the book, the rating, or the
-/// person.
-#[derive(Default)]
-struct Answers {
-    medias: Vec<Media>,
-    books: Vec<ItemWithRelations<Book>>,
-    ratings: Vec<TitleRating>,
-    people: Vec<Person>,
 }

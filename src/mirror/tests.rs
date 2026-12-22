@@ -7,6 +7,8 @@ use std::time::Duration;
 use base64::Engine;
 use serde_json::{Value, json};
 
+mod edits;
+
 use super::*;
 use crate::client::{ClientOptions, RedseatClient};
 use crate::cloud::ServerToken;
@@ -30,6 +32,9 @@ pub(crate) struct FakeLibrary {
     thumbs: HashMap<String, Vec<u8>>,
     /// The user's ratings (`RsMediaRating`), as `GET /ratings` lists them.
     pub(crate) ratings: Vec<Value>,
+    /// How far the user is in medias (`RsMediaProgress`), as `GET /progresses` lists
+    /// them.
+    pub(crate) progresses: Vec<Value>,
     /// A live TV library's channels, as `GET /channels` lists them.
     pub(crate) channels: Vec<Value>,
 }
@@ -524,6 +529,13 @@ impl FakeServer {
             };
             return Ok(json_response(answer));
         }
+        // A movie, a show, a tag or a channel changed, a title deleted.
+        if request.method != crate::transport::Method::Get
+            && let Some(library) = (state.libraries.iter_mut()).find(|l| l.info["id"] == path[1])
+            && let Some(answer) = edits::change(library, request, &path[2..])
+        {
+            return answer.map(json_response);
+        }
         // A book's update (`PATCH /books/:id`), as the server applies it: answered
         // with its relations. An empty series takes it out of its series.
         if request.method == crate::transport::Method::Patch
@@ -564,6 +576,14 @@ impl FakeServer {
                 overview: update.overview.clone(),
                 lang: update.lang.clone(),
                 isbn13: update.isbn13.clone(),
+                airdate: update.airdate,
+                pages: update.pages,
+                original: update.original.clone(),
+                openlibrary_edition_id: update.openlibrary_edition_id.clone(),
+                openlibrary_work_id: update.openlibrary_work_id.clone(),
+                google_books_volume_id: update.google_books_volume_id.clone(),
+                asin: update.asin.clone(),
+                otherids: update.otherids.clone(),
                 volume: update.volume.filter(|_| update.serie_ref.is_none()),
                 ..Default::default()
             })
@@ -673,6 +693,14 @@ impl FakeServer {
             .ok_or_else(|| crate::Error::from_status(404, Some(&request.path), b""))?;
         let value = match &path[2..] {
             ["tags"] => list(&library.tags, request),
+            ["tags", id] => (library.tags.iter())
+                .find(|t| item_id(t) == *id)
+                .cloned()
+                .unwrap_or(Value::Null),
+            ["channels", id] => (library.channels.iter())
+                .find(|c| item_id(c) == *id)
+                .cloned()
+                .ok_or_else(|| crate::Error::from_status(404, Some(&request.path), b""))?,
             ["people"] => list(&library.people, request),
             ["people", id] => (library.people.iter())
                 .find(|p| item_id(p) == *id)
@@ -696,10 +724,15 @@ impl FakeServer {
                 Value::Array(values.into_iter().skip(offset).take(limit).collect())
             }
             // All at once, by date, as the server lists them.
-            ["ratings"] => {
+            [kind @ ("ratings" | "progresses")] => {
                 let after = param(request, "after").and_then(|v| v.parse::<i64>().ok());
+                let values = match *kind {
+                    "ratings" => &library.ratings,
+                    _ => &library.progresses,
+                };
                 Value::Array(
-                    (library.ratings.iter())
+                    (values.iter())
+                        .filter(|r| param(request, "type").is_none_or(|kind| r["type"] == kind))
                         .filter(|r| after.is_none_or(|after| r["modified"].as_i64() > Some(after)))
                         .cloned()
                         .collect(),
@@ -909,6 +942,11 @@ fn update_person(person: &mut Person, mut update: crate::types::person::PersonFo
     person.death = update.death.or(person.death);
     person.gender = update.gender.or(person.gender.take());
     person.country = update.country.or(person.country.take());
+    person.imdb = update.imdb.or(person.imdb.take());
+    person.slug = update.slug.or(person.slug.take());
+    person.tmdb = update.tmdb.or(person.tmdb);
+    person.trakt = update.trakt.or(person.trakt);
+    person.otherids = update.otherids.or(person.otherids.take());
     lists(
         &mut person.alt,
         update.alt,
@@ -1079,6 +1117,7 @@ pub(crate) fn sample_library(id: &str) -> FakeLibrary {
         })],
         deleted: Vec::new(),
         ratings: Vec::new(),
+        progresses: Vec::new(),
         channels: Vec::new(),
         thumbs: (1..=3)
             .map(|i| (format!("m{i}"), vec![i as u8; 10]))
@@ -1494,6 +1533,8 @@ async fn applies_live_events_then_catches_up_after_a_reconnection() {
     })
     .await;
     assert!(mirror.series(lib()).await.unwrap()[0].relations.is_some());
+    // And reads the server's in a sync, over before the next step.
+    mirror.wait_idle().await;
 
     // Missed while the stream is down: the reconnection catches up.
     let before = synced_at(mirror, "lib");
@@ -1504,7 +1545,10 @@ async fn applies_live_events_then_catches_up_after_a_reconnection() {
     synced(mirror, "lib", before).await;
     until("the reconnection", async || setup.fake.has_event_stream()).await;
     assert!(mirror.media(lib(), "missed").await.unwrap().is_some());
-    assert_eq!(mirror.status().connection, ConnectionState::Connected);
+    until("connected", async || {
+        mirror.status().connection == ConnectionState::Connected
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -2710,7 +2754,7 @@ async fn runs_on_the_storage_and_the_runtime_it_is_given() {
 }
 
 /// The library with a bit of everything, as a movies or shows library.
-fn catalog_library(kind: &str) -> FakeLibrary {
+pub(crate) fn catalog_library(kind: &str) -> FakeLibrary {
     let mut library = sample_library("lib");
     library.info["type"] = json!(kind);
     library
@@ -3561,7 +3605,7 @@ async fn a_title_s_rating_syncs_changes_at_once_and_goes_to_the_server() {
 
 #[tokio::test]
 async fn a_person_s_update_syncs_changes_at_once_and_goes_to_the_server() {
-    use super::actions::PersonChange;
+    use super::edits::PersonChange;
     let setup = setup(vec![sample_library("lib")], |_| {}).await;
     let mirror = &setup.mirror;
     mirror.connect(server_api(setup.fake.clone()));
@@ -3690,7 +3734,7 @@ async fn a_person_s_update_syncs_changes_at_once_and_goes_to_the_server() {
 
 #[tokio::test]
 async fn a_replaced_person_s_update_leaves_the_others_undo_right() {
-    use super::actions::PersonChange;
+    use super::edits::PersonChange;
     let setup = setup(vec![sample_library("lib")], |_| {}).await;
     let mirror = &setup.mirror;
     mirror.connect(server_api(setup.fake.clone()));
@@ -3770,7 +3814,7 @@ async fn a_replaced_person_s_update_leaves_the_others_undo_right() {
 
 #[tokio::test]
 async fn an_encrypted_person_s_names_go_encrypted() {
-    use super::actions::PersonChange;
+    use super::edits::PersonChange;
     use rs_plugin_common_interfaces::url::RsLink;
     let text_key = redseat_crypto::derive_text_key("secret");
     let encrypt = |text: &str| redseat_crypto::encrypt_text(&text_key, text).unwrap();
@@ -3829,7 +3873,7 @@ async fn an_encrypted_person_s_names_go_encrypted() {
 
 #[tokio::test]
 async fn an_encrypted_person_s_names_go_replaced_added_then_removed() {
-    use super::actions::PersonChange;
+    use super::edits::PersonChange;
     let text_key = redseat_crypto::derive_text_key("secret");
     let encrypt = |text: &str| redseat_crypto::encrypt_text(&text_key, text).unwrap();
     let decrypt = |text: &str| redseat_crypto::decrypt_text(&text_key, text).unwrap();
@@ -3890,7 +3934,7 @@ async fn an_encrypted_person_s_names_go_replaced_added_then_removed() {
 
 #[tokio::test]
 async fn an_encrypted_person_s_update_sent_again_adds_nothing_twice() {
-    use super::actions::PersonChange;
+    use super::edits::PersonChange;
     let text_key = redseat_crypto::derive_text_key("secret");
     let encrypt = |text: &str| redseat_crypto::encrypt_text(&text_key, text).unwrap();
     let decrypt = |text: &str| redseat_crypto::decrypt_text(&text_key, text).unwrap();

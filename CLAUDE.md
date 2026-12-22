@@ -47,7 +47,7 @@ Library code never unwraps (`deny(clippy::unwrap_used...)`). The crate needs Rus
 | `docs/CALLS.md` | The calls of `ServerApi` and `LibraryApi` by subject, media files and uploads, search streams |
 | `docs/MIRROR.md` | The local copy: schema and migrations, sync, scheduling, connection, thumbnail cache, artwork, what the user watched, ratings, the action queue |
 | `docs/APP_STATE.md` | `app` in general: its files and parts, what goes there, runtime, account, connection, library view, encrypted names |
-| `docs/CATALOG.md` | Movies and shows: catalog, combined catalog, home queries |
+| `docs/CATALOG.md` | Movies and shows: catalog, combined catalog, home queries, edit forms (a tag's too) |
 | `docs/BOOKS.md` | Books, the album reader, lookup of new titles |
 | `docs/PEOPLE.md` | A person's page, the people import queue |
 | `docs/PLAYBACK.md` | Tracks, player, live TV, readiness before playing |

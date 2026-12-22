@@ -1,5 +1,6 @@
 //! What the user watched and where they stopped: the per-user fields of movies and
-//! episodes (`watched`, `progress`, `progress_modified`), and a media's `progress`.
+//! episodes (`watched`, `progress`, `progress_modified`), a book's `watched`, and a
+//! media's `progress` and `rating`.
 //!
 //! The server keeps them per user, and changing them does not change an item's
 //! `modified`: a sync from a watermark never brings them again. So a screen that shows
@@ -11,19 +12,16 @@ use std::sync::{Mutex, PoisonError};
 
 use serde::de::DeserializeOwned;
 
-use super::actions::{Action, RebasedUndo, Undo};
+use super::actions::{Action, RebasedUndo};
+use super::items::{Item, ItemKey, Listed, of_kind, repath};
 use super::store::{Changes, FileLinks, SyncKind, Written};
 use super::sync::{PAGE_OVERLAP, fetch_page};
 use super::{Inner, Mirror, MirrorEvent, PAGE_SIZE, not_connected};
 use crate::client::now_ms;
 use crate::error::{Error, Result};
-use crate::library::{LibraryApi, MediaItem};
-use crate::types::ItemWithRelations;
-use crate::types::book::Book;
+use crate::library::LibraryApi;
 use crate::types::episode::Episode;
 use crate::types::library::LibraryType;
-use crate::types::media::Media;
-use crate::types::movie::Movie;
 
 /// Pages read at most by [`Mirror::refresh_viewing`]: a server that ignores `offset`
 /// would otherwise be read forever.
@@ -37,10 +35,9 @@ const MAX_PAGE_READS: usize = 3;
 /// old value. So what is written from a page read since `started` checks, under
 /// `write` (which the changes' own writes to the copy take too), that no change
 /// started since nor is under way: else a refresh reads the page again, and a sync or
-/// an event keeps the stored watched and progress, a media's progress too
-/// ([`Inner::write_fetched`]). A
-/// deletion of medias the server did counts as a change started too: a page read
-/// before it leaves them out (`Queue::drop_deleted`).
+/// an event keeps the stored ones ([`Inner::write_fetched`]). A deletion of medias or
+/// titles the server did counts as a change started too: a page read before it leaves
+/// them out (`Queue::drop_deleted`).
 #[derive(Default)]
 pub(super) struct ViewingWrites {
     /// Changes under way, and changes started so far.
@@ -91,28 +88,24 @@ impl Drop for Pending<'_> {
 
 impl Inner {
     /// Writes a page of a sync or an event read from the server since `started`
-    /// ([`ViewingWrites::started`]); the medias and books `relations_kept` keep the
-    /// copy's relations (sent without them). If a change of the user's started since, or is
-    /// under way, its movies and episodes keep the stored watched and progress (its books the stored
-    /// watched): the
-    /// page may be older than the change.
+    /// ([`ViewingWrites::started`]); the items `relations_kept` keep the copy's relations
+    /// (sent without them). If a change of the user's started since, or is under way,
+    /// they keep the stored watched, progress and rating: the page may be older than the
+    /// change.
     pub(super) async fn write_fetched(
         &self,
         library: &str,
         generation: i64,
         mut changes: Changes,
         started: u64,
-        relations_kept: Vec<(SyncKind, String)>,
+        relations_kept: HashSet<ItemKey>,
     ) -> Result<()> {
         let _write = self.viewing.write.lock().await;
-        if !relations_kept.is_empty() {
-            self.keep_relations(library, &mut changes, relations_kept)
-                .await?;
+        let viewing = !self.viewing.quiet_since(started);
+        if viewing || !relations_kept.is_empty() {
+            (self.keep(library, &mut changes, &[], viewing, &relations_kept)).await?;
         }
-        if !self.viewing.quiet_since(started) {
-            self.keep_viewing(library, &mut changes).await?;
-        }
-        // Nor does it undo a change of the user's not sent yet, or bring back a media
+        // Nor does it undo a change of the user's not sent yet, or bring back an item
         // deleted since.
         self.queue.drop_deleted(library, &mut changes, started);
         self.write_rebased(library, generation, changes).await
@@ -129,6 +122,7 @@ impl Inner {
     ) -> Result<()> {
         let key = self.text_key_of(library);
         let (mut changed, undos) = (self.queue).rebase(library, &mut changes, &[], key.as_ref());
+        self.repath(library, &mut changes, Vec::new()).await?;
         let current = self.current(library, &changes, &undos).await?;
         changed.extend(self.queue.accept(&current, undos));
         let removals = changes.removed.clone();
@@ -138,7 +132,10 @@ impl Inner {
         }
         // An item the server removed: the actions waiting on it are moot, dropped
         // (discarding a deletion would bring back what is gone).
+        changed.extend(self.queue.forget_held(library, &removals));
         let gone = self.queue.gone(library, &removals, &written);
+        // A title gone: what the server left of what was linked to it is read again.
+        let titles = self.queue.delete_a_title(&gone);
         if !gone.is_empty() {
             (self.store)
                 .remove_actions(library, generation, gone.clone(), Changes::default())
@@ -155,6 +152,47 @@ impl Inner {
                 library: library.to_owned(),
             });
         }
+        if titles {
+            self.enqueue(library, false);
+        }
+        Ok(())
+    }
+
+    /// While updates of tags wait (or for the tags `renamed` by an answer), the paths of
+    /// the tags the server sent and of the copy's follow them, as in the copy when they
+    /// were queued ([`repath`]).
+    pub(super) async fn repath(
+        &self,
+        library: &str,
+        changes: &mut Changes,
+        mut renamed: Vec<String>,
+    ) -> Result<()> {
+        if changes.tags.is_empty() {
+            return Ok(());
+        }
+        renamed.extend(self.queue.updated_tags(library));
+        if renamed.is_empty() {
+            return Ok(());
+        }
+        let mut tags = self.stored_tags(library).await?;
+        for tag in &changes.tags {
+            if (tags.get(&tag.id)).is_none_or(|stored| tag.modified >= stored.modified) {
+                tags.insert(tag.id.clone(), tag.clone());
+            }
+        }
+        let mut moved: HashSet<String> = HashSet::new();
+        for tag in renamed {
+            moved.extend(repath(&mut tags, &tag));
+        }
+        for tag in &mut changes.tags {
+            if let Some(whole) = tags.get(&tag.id)
+                && whole.modified == tag.modified
+            {
+                tag.path = whole.path.clone();
+                moved.remove(&tag.id);
+            }
+        }
+        (changes.tags).extend(moved.iter().filter_map(|id| tags.remove(id)));
         Ok(())
     }
 
@@ -166,51 +204,19 @@ impl Inner {
         library: &str,
         changes: &Changes,
         undos: &[RebasedUndo],
-    ) -> Result<HashSet<(SyncKind, String)>> {
-        let mut sent: HashMap<(SyncKind, String), i64> = HashMap::new();
-        for media in &changes.medias {
-            sent.insert(
-                (SyncKind::Medias, media.item.id.clone()),
-                media.item.modified.unwrap_or(0),
-            );
-        }
-        for movie in &changes.movies {
-            let modified = i64::try_from(movie.item.modified).unwrap_or(i64::MAX);
-            sent.insert((SyncKind::Movies, movie.item.id.clone()), modified);
-        }
-        for episode in &changes.episodes {
-            let modified = i64::try_from(episode.modified).unwrap_or(i64::MAX);
-            sent.insert((SyncKind::Episodes, episode.id()), modified);
-        }
-        for book in &changes.books {
-            let modified = i64::try_from(book.item.modified).unwrap_or(i64::MAX);
-            sent.insert((SyncKind::Books, book.item.id.clone()), modified);
-        }
-        for rating in &changes.ratings {
-            sent.insert((SyncKind::Ratings, rating.id.clone()), rating.modified);
-        }
-        for person in &changes.people {
-            let modified = i64::try_from(person.modified).unwrap_or(i64::MAX);
-            sent.insert((SyncKind::People, person.id.clone()), modified);
-        }
+    ) -> Result<HashSet<ItemKey>> {
+        let sent = changes.versions();
         let mut wanted: HashMap<SyncKind, Vec<String>> = HashMap::new();
         for (_, kind, item, _) in undos {
             if sent.contains_key(&(*kind, item.clone())) {
                 wanted.entry(*kind).or_default().push(item.clone());
             }
         }
-        let mut stored: HashMap<(SyncKind, String), i64> = HashMap::new();
+        let mut stored: HashMap<ItemKey, i64> = HashMap::new();
         for (kind, ids) in wanted {
-            for value in self.store.items_by_id(library, kind, ids).await? {
-                let modified = value["modified"].as_i64().unwrap_or(0);
-                let id = match kind {
-                    SyncKind::Episodes => serde_json::from_value::<Episode>(value)
-                        .map(|e| e.id())
-                        .unwrap_or_default(),
-                    _ => value["id"].as_str().unwrap_or_default().to_owned(),
-                };
-                stored.insert((kind, id), modified);
-            }
+            of_kind!(kind, T => for item in self.stored::<T>(library, kind, ids).await? {
+                stored.insert((kind, item.key()), item.modified());
+            });
         }
         Ok((sent.into_iter())
             .filter(|(key, modified)| stored.get(key).is_none_or(|kept| modified >= kept))
@@ -218,157 +224,60 @@ impl Inner {
             .collect())
     }
 
-    /// Gives the medias `ids` (sent without their relations) the copy's relations,
-    /// without what the actions waiting did: `rebase` makes it again. Under the copy's
-    /// write lock, so the copy and the queue agree.
-    async fn keep_relations(
+    /// Completes what the server sent with the copy's values, without what the actions
+    /// waiting (but `sent`) did: `rebase` makes it again. With `viewing`, the user's own
+    /// (watched, progress, a media's rating); for those of the items `relations` sent
+    /// without them, their relations. An item whose deletion waits: the deletion's
+    /// stands in. Returns the items in neither. Under the copy's write lock, so the copy
+    /// and the queue agree.
+    pub(super) async fn keep(
         &self,
         library: &str,
         changes: &mut Changes,
-        kept: Vec<(SyncKind, String)>,
-    ) -> Result<()> {
-        let ids = |wanted: SyncKind| -> Vec<String> {
-            (kept.iter())
-                .filter(|(kind, _)| *kind == wanted)
-                .map(|(_, id)| id.clone())
-                .collect()
-        };
-        let (medias, books) = (ids(SyncKind::Medias), ids(SyncKind::Books));
-        if !books.is_empty() {
-            let stored: HashMap<String, ItemWithRelations<Book>> = (self
-                .stored::<ItemWithRelations<Book>>(library, SyncKind::Books, books)
-                .await?
-                .into_iter())
-            .map(|book| (book.item.id.clone(), book))
-            .collect();
-            for book in changes.books.iter_mut().filter(|b| b.relations.is_none()) {
-                let Some(stored) = stored.get(&book.item.id) else {
-                    continue;
-                };
-                book.relations = stored.relations.clone();
-                let id = book.item.id.clone();
-                (self.queue).undo_waiting(library, SyncKind::Books, &id, &[], |undo| {
-                    if matches!(undo, Undo::Relations(_)) {
-                        undo.undo_book(book)
+        sent: &[i64],
+        viewing: bool,
+        relations: &HashSet<ItemKey>,
+    ) -> Result<HashSet<ItemKey>> {
+        let mut missing = HashSet::new();
+        for kind in [
+            SyncKind::Medias,
+            SyncKind::Movies,
+            SyncKind::Series,
+            SyncKind::Episodes,
+            SyncKind::Books,
+        ] {
+            of_kind!(kind, T => {
+                let ids: Vec<String> = T::list(changes).iter().map(Item::key).collect();
+                let mut stored = self.stored_map::<T>(library, ids).await?;
+                for item in T::list_mut(changes) {
+                    let id = item.key();
+                    let kept = stored.remove(&id).or_else(|| self.queue.held(library, &id));
+                    let Some(mut kept) = kept else {
+                        missing.insert((kind, id));
+                        continue;
+                    };
+                    if viewing {
+                        item.keep_viewing(&kept);
                     }
-                });
-            }
-        }
-        if medias.is_empty() {
-            return Ok(());
-        }
-        let stored: HashMap<String, MediaItem> = (self
-            .stored::<MediaItem>(library, SyncKind::Medias, medias)
-            .await?
-            .into_iter())
-        .map(|media| (media.item.id.clone(), media))
-        .collect();
-        for media in changes.medias.iter_mut().filter(|m| m.relations.is_none()) {
-            // A media whose deletion waits: the deletion's media stands in.
-            let kept = (stored.get(&media.item.id).cloned())
-                .or_else(|| self.queue.deleted_media(library, &media.item.id));
-            let Some(kept) = kept else {
-                continue;
-            };
-            media.relations = kept.relations;
-            let id = media.item.id.clone();
-            (self.queue).undo_waiting(library, SyncKind::Medias, &id, &[], |undo| {
-                if matches!(undo, Undo::Relations(_)) {
-                    undo.undo_media(media)
+                    let mut from_copy = false;
+                    if let (Some(to), Some(from)) = (item.relations(), kept.relations())
+                        && to.is_none()
+                        && relations.contains(&(kind, id.clone()))
+                    {
+                        *to = from.take();
+                        from_copy = true;
+                    }
+                    self.queue.undo_waiting(library, kind, &id, sent, |undo| {
+                        if (viewing && undo.is_viewing())
+                            || (from_copy && undo.is_relations(kind))
+                        {
+                            item.undo(undo);
+                        }
+                    });
                 }
             });
         }
-        Ok(())
-    }
-
-    async fn keep_viewing(&self, library: &str, changes: &mut Changes) -> Result<()> {
-        if !changes.medias.is_empty() {
-            let ids = changes.medias.iter().map(|m| m.item.id.clone()).collect();
-            let stored: HashMap<String, Media> = (self
-                .stored::<MediaItem>(library, SyncKind::Medias, ids)
-                .await?
-                .into_iter())
-            .map(|media| (media.item.id.clone(), media.item))
-            .collect();
-            for media in &mut changes.medias {
-                if let Some(stored) = stored.get(&media.item.id) {
-                    media.item.progress = stored.progress;
-                }
-            }
-            // The copy's progress without the actions waiting: `rebase` makes them
-            // again. The page's other fields are the server's.
-            for media in &mut changes.medias {
-                let id = media.item.id.clone();
-                (self.queue).undo_waiting(library, SyncKind::Medias, &id, &[], |undo| {
-                    if matches!(undo, Undo::MediaProgress(_)) {
-                        undo.undo_media(media)
-                    }
-                });
-            }
-        }
-        if !changes.movies.is_empty() {
-            let ids = changes.movies.iter().map(|m| m.item.id.clone()).collect();
-            let stored: HashMap<String, Movie> = (self
-                .stored::<ItemWithRelations<Movie>>(library, SyncKind::Movies, ids)
-                .await?
-                .into_iter())
-            .map(|movie| (movie.item.id.clone(), movie.item))
-            .collect();
-            for movie in &mut changes.movies {
-                if let Some(stored) = stored.get(&movie.item.id) {
-                    movie.item.watched = stored.watched;
-                    movie.item.progress = stored.progress;
-                    movie.item.progress_modified = stored.progress_modified;
-                }
-                let id = movie.item.id.clone();
-                (self.queue).undo_waiting(library, SyncKind::Movies, &id, &[], |undo| {
-                    undo.undo_movie(&mut movie.item)
-                });
-            }
-        }
-        if !changes.episodes.is_empty() {
-            let ids = changes.episodes.iter().map(Episode::id).collect();
-            let stored: HashMap<String, Episode> = (self
-                .stored::<Episode>(library, SyncKind::Episodes, ids)
-                .await?
-                .into_iter())
-            .map(|episode| (episode.id(), episode))
-            .collect();
-            for episode in &mut changes.episodes {
-                if let Some(stored) = stored.get(&episode.id()) {
-                    episode.watched = stored.watched;
-                    episode.progress = stored.progress;
-                    episode.progress_modified = stored.progress_modified;
-                }
-                let id = episode.id();
-                (self.queue).undo_waiting(library, SyncKind::Episodes, &id, &[], |undo| {
-                    undo.undo_episode(episode)
-                });
-            }
-        }
-        if !changes.books.is_empty() {
-            let ids = changes.books.iter().map(|b| b.item.id.clone()).collect();
-            let stored: HashMap<String, Book> = (self
-                .stored::<ItemWithRelations<Book>>(library, SyncKind::Books, ids)
-                .await?
-                .into_iter())
-            .map(|book| (book.item.id.clone(), book.item))
-            .collect();
-            for book in &mut changes.books {
-                if let Some(stored) = stored.get(&book.item.id) {
-                    book.item.watched = stored.watched;
-                }
-                // Only what was copied from the copy: the rest is the server's, its
-                // relations kept apart (`keep_relations`).
-                let id = book.item.id.clone();
-                (self.queue).undo_waiting(library, SyncKind::Books, &id, &[], |undo| {
-                    if matches!(undo, Undo::Watched(_)) {
-                        undo.undo_book(book)
-                    }
-                });
-            }
-        }
-        Ok(())
+        Ok(missing)
     }
 
     pub(super) async fn stored<T: DeserializeOwned>(
@@ -377,7 +286,15 @@ impl Inner {
         kind: SyncKind,
         ids: Vec<String>,
     ) -> Result<Vec<T>> {
-        let values = self.store.items_by_id(library, kind, ids).await?;
+        self.parsed(kind, self.store.items_by_id(library, kind, ids).await?)
+    }
+
+    /// Items of `kind` as the store gives them.
+    pub(super) fn parsed<T: DeserializeOwned>(
+        &self,
+        kind: SyncKind,
+        values: Vec<serde_json::Value>,
+    ) -> Result<Vec<T>> {
         (values.into_iter())
             .map(|value| {
                 serde_json::from_value(value).map_err(|e| {

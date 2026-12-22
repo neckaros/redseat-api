@@ -156,18 +156,29 @@ pub struct SyncState {
 }
 
 /// Items to write in one library, in one transaction.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Changes {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub medias: Vec<MediaItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<Tag>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub people: Vec<Person>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub series: Vec<ItemWithRelations<Serie>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub movies: Vec<ItemWithRelations<Movie>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub episodes: Vec<Episode>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub books: Vec<ItemWithRelations<Book>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ratings: Vec<TitleRating>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub channels: Vec<Channel>,
-    /// Items to remove.
+    /// Items to remove (not kept in JSON).
+    #[serde(skip)]
     pub removed: Vec<Removal>,
 }
 

@@ -616,7 +616,7 @@ fn a_book_is_changed_by_an_admin_and_added_with_the_write_role() {
 
 #[test]
 fn a_book_s_form_changes_only_what_differs() {
-    use super::{BookForm, book_type_choices};
+    use super::{BookChange, BookForm, OtherIds, book_type_choices};
     use crate::types::book::BookType;
     let book = Book {
         id: "b".into(),
@@ -659,6 +659,36 @@ fn a_book_s_form_changes_only_what_differs() {
         ..form.clone()
     };
     assert!(emptied.change(&book).is_empty());
+    // Its publication, its original title, its pages and its ids.
+    let published = BookForm {
+        airdate: Some(457_920_000_000),
+        original: "アキラ".into(),
+        pages: "359".into(),
+        openlibrary_edition_id: "OL1M".into(),
+        openlibrary_work_id: "OL1W".into(),
+        google_books_volume_id: "g1".into(),
+        asin: "B0".into(),
+        otherids: vec!["guide:1".into(), " ".into()],
+        ..form.clone()
+    };
+    let expected = BookChange {
+        airdate: Some(457_920_000_000),
+        original: Some("アキラ".into()),
+        pages: Some(359),
+        openlibrary_edition_id: Some("OL1M".into()),
+        openlibrary_work_id: Some("OL1W".into()),
+        google_books_volume_id: Some("g1".into()),
+        asin: Some("B0".into()),
+        otherids: Some(OtherIds(vec!["guide:1".into()])),
+        ..Default::default()
+    };
+    assert_eq!(published.change(&book), expected);
+    let wrong = BookForm {
+        pages: "many".into(),
+        ..form.clone()
+    };
+    assert_eq!(wrong.problem(), Some("The pages are a number, like 310."));
+
     let wrong = BookForm {
         year: "84a".into(),
         ..form

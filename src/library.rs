@@ -1072,6 +1072,11 @@ impl LibraryApi {
         self.client.run(calls::get_tags(self.id(), query)?).await
     }
 
+    /// One tag, `None` when the library has no tag with this id.
+    pub async fn get_tag(&self, tag_id: &str) -> Result<Option<Tag>> {
+        self.client.run(calls::get_tag(self.id(), tag_id)).await
+    }
+
     /// Adds a tag to the library and returns it as created. The server chooses its
     /// `id`; `parent` puts it under another tag.
     pub async fn create_tag(&self, tag: &TagForAdd) -> Result<Tag> {
@@ -1502,6 +1507,13 @@ impl LibraryApi {
     pub async fn get_channels(&self, query: &ChannelQuery) -> Result<Vec<Channel>> {
         self.client
             .run(calls::get_channels(self.id(), query)?)
+            .await
+    }
+
+    /// One channel, with its tags and its variants.
+    pub async fn get_channel(&self, channel_id: &str) -> Result<Channel> {
+        self.client
+            .run(calls::get_channel(self.id(), channel_id))
             .await
     }
 
@@ -1956,6 +1968,15 @@ impl LibraryApi {
     ) -> Result<Vec<RsMediaRating>> {
         self.client
             .run(calls::get_ratings(self.id(), after, kind)?)
+            .await
+    }
+
+    /// How far the user is in the medias of the library, the oldest change first: with
+    /// `after`, those changed strictly after it (Unix milliseconds). The server sends
+    /// them all at once.
+    pub async fn get_progresses(&self, after: Option<i64>) -> Result<Vec<RsMediaProgress>> {
+        self.client
+            .run(calls::get_progresses(self.id(), after)?)
             .await
     }
 
@@ -2650,6 +2671,11 @@ pub mod calls {
         list(library, "/tags", query)
     }
 
+    /// [`super::LibraryApi::get_tag`].
+    pub fn get_tag(library: &str, tag_id: &str) -> Call<Option<Tag>> {
+        Call::json(Request::get(item_path(library, "tags", tag_id, "")))
+    }
+
     /// [`super::LibraryApi::create_tag`].
     pub fn create_tag(library: &str, tag: &TagForAdd) -> Result<Call<Tag>> {
         Ok(Call::json(with_json(
@@ -3065,6 +3091,11 @@ pub mod calls {
         list(library, "/channels", query)
     }
 
+    /// [`super::LibraryApi::get_channel`].
+    pub fn get_channel(library: &str, channel_id: &str) -> Call<Channel> {
+        Call::json(Request::get(item_path(library, "channels", channel_id, "")))
+    }
+
     /// [`super::LibraryApi::get_channel_image`].
     pub fn get_channel_image(
         library: &str,
@@ -3168,6 +3199,16 @@ pub mod calls {
             kind: Option<ElementType>,
         }
         list(library, "/ratings", &Query { after, kind })
+    }
+
+    /// [`super::LibraryApi::get_progresses`].
+    pub fn get_progresses(library: &str, after: Option<i64>) -> Result<Call<Vec<RsMediaProgress>>> {
+        #[derive(serde::Serialize)]
+        struct Query {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            after: Option<i64>,
+        }
+        list(library, "/progresses", &Query { after })
     }
 
     /// [`super::LibraryApi::set_rating`].
