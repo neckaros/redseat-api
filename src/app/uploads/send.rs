@@ -279,6 +279,11 @@ pub struct SentFile {
     /// Its type: read from the name's extension by default ([`mime_of`]).
     pub mimetype: Option<String>,
     pub infos: FileInfos,
+    /// A picture for its thumbnail, an image file's bytes (JPEG, PNG...) scaled down
+    /// here (feature `photos`): a book's cover. Only an encrypted library's: elsewhere
+    /// the server makes the thumbnail from the file. It replaces the one read here of a
+    /// photo or a video.
+    pub thumbnail: Option<Vec<u8>>,
 }
 
 impl SentFile {
@@ -825,18 +830,27 @@ async fn link_there(
     if links.is_empty() {
         return Ok(());
     }
-    // Without its relations in the answer, it is asked.
-    let relations = match media.and_then(|media| media.relations) {
-        Some(relations) => Some(relations),
-        None => (api.get_media_metadata(id).await?).and_then(|media| media.relations),
-    };
+    let relations = relations_of(api, id, media).await?;
     let queued = copy.actions(Some(&target.library));
-    let linked = relations.is_some_and(|relations| has_title(&relations))
-        || queued.iter().any(|queued| gives_title(&queued.action, id));
+    let linked =
+        has_title(&relations) || queued.iter().any(|queued| gives_title(&queued.action, id));
     if linked {
         return Ok(());
     }
     copy.queue(&target.library, links).await
+}
+
+/// What the media `id` is linked to: as `media` says, else asked of the server.
+pub(crate) async fn relations_of(
+    api: &LibraryApi,
+    id: &str,
+    media: Option<MediaItem>,
+) -> Result<Relations> {
+    if let Some(relations) = media.and_then(|media| media.relations) {
+        return Ok(relations);
+    }
+    let media = api.get_media_metadata(id).await?;
+    Ok(media.and_then(|media| media.relations).unwrap_or_default())
 }
 
 /// Whether a media with `relations` is of a title: a movie, a book or an episode. An
@@ -942,7 +956,12 @@ impl FileSender {
         let text_key = self.text_key.ok_or(Error::PassphraseRequired)?;
         let kind = kind_of(mime);
         let reader = self.reader.clone();
-        let read = read_here(runtime.clone(), path.to_owned(), kind.clone(), reader).await;
+        let mut read = read_here(runtime.clone(), path.to_owned(), kind.clone(), reader).await;
+        if let Some(picture) = file.thumbnail.clone() {
+            let scaled = blocking(runtime.as_ref(), move || thumbnail(&picture)).await;
+            let scaled = scaled.ok().flatten().map(|(_, jpeg)| jpeg);
+            read.thumb = scaled.or(read.thumb);
+        }
         info.kind = Some(kind);
         file.infos.fill_encrypted(&mut info, &read);
         let iv = redseat_crypto::random_iv()?;
@@ -1198,7 +1217,7 @@ fn link_name(url: &str) -> String {
 }
 
 /// A new add's id: random, as the server's.
-fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     let random = redseat_crypto::random_iv().unwrap_or_default();
     let hex: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
     format!("device-{hex}")
@@ -1226,4 +1245,4 @@ fn io_error(error: std::io::Error) -> Error {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

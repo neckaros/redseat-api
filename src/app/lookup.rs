@@ -2,8 +2,9 @@
 //! to add one to the library: "Add book", and a person's page.
 //!
 //! [`Lookup`] searches what the user types ([`Lookup::search`]), or a person's titles
-//! ([`Lookup::search_person`]: a person's page), and holds what it found, grouped by
-//! source in the order they answer, the exact matches of each source first
+//! ([`Lookup::search_person`]: a person's page), or a book by what is known of it
+//! ([`Lookup::search_book`]: suggestions for an EPUB imported), and holds what it
+//! found, grouped by source in the order they answer, the exact matches of each source first
 //! (`match_type`), and more results of a source on demand ([`Lookup::more`]). Each
 //! result has its title, its authors (a book), a meta line and a poster
 //! ([`Lookup::poster`]); one the library has already is marked with its id
@@ -16,7 +17,7 @@
 //! it again when the listener is called.
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -103,6 +104,52 @@ pub struct LookupResult {
     item: Found,
 }
 
+impl LookupResult {
+    /// The book found, as its source gave it; `None` for a movie or a show.
+    pub fn book(&self) -> Option<&ItemWithRelations<Book>> {
+        match &self.item {
+            Found::Book(book) => Some(book),
+            _ => None,
+        }
+    }
+}
+
+/// What is known of a book, to find it online ([`Lookup::search_book`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct BookSearch {
+    pub title: String,
+    pub author: String,
+    pub isbn13: String,
+}
+
+impl BookSearch {
+    /// Its values, those filled in: `None` when blank.
+    fn value(value: &str) -> Option<String> {
+        Some(value.trim().to_owned()).filter(|value| !value.is_empty())
+    }
+
+    /// What is shown as searched: "The Book · 9781402894626 · Ada Author".
+    pub fn query(&self) -> String {
+        let values = [&self.title, &self.isbn13, &self.author];
+        let values: Vec<String> = (values.into_iter())
+            .filter_map(|value| Self::value(value))
+            .collect();
+        values.join(" · ")
+    }
+}
+
+/// The most suggestions shown for a book ([`LookupView::suggestions`]).
+pub const SUGGESTIONS: usize = 6;
+
+/// A book found that may be the one searched.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BookSuggestion {
+    pub result: LookupResult,
+    /// The name of the source that found it: "Open Library".
+    pub source: String,
+}
+
 /// The title a result found, as its source gave it.
 #[derive(Debug, Clone, PartialEq)]
 enum Found {
@@ -156,6 +203,22 @@ impl LookupView {
             .find(|result| result.key == key)
     }
 
+    /// The [`SUGGESTIONS`] books found shown first: the exact ones, then the others, in
+    /// the sources' order.
+    pub fn suggestions(&self) -> Vec<BookSuggestion> {
+        let found = |exact: bool| {
+            (self.groups.iter()).flat_map(move |group| {
+                (group.results.iter())
+                    .filter(move |result| result.exact == exact && result.book().is_some())
+                    .map(|result| BookSuggestion {
+                        result: result.clone(),
+                        source: group.name.clone(),
+                    })
+            })
+        };
+        found(true).chain(found(false)).take(SUGGESTIONS).collect()
+    }
+
     /// The results naming one of `ids`: the library's title `title`.
     fn mark_existing(&mut self, title: &str, ids: &HashSet<String>) {
         let results = (self.groups.iter_mut()).flat_map(|group| group.results.iter_mut());
@@ -194,13 +257,26 @@ struct State {
     tasks: Vec<Task>,
     /// Bumped by each new search: an older one's results do not land.
     generation: u64,
-    /// A person's search: the person the sources search titles of, in place of
-    /// `view.query`.
-    person: Option<RsLookupPersonFilter>,
+    /// What the sources are asked.
+    asked: Asked,
     /// The external ids of the library's titles, by id, read at each search.
     owned: Vec<(String, HashSet<String>)>,
     /// The external ids of the titles being added.
     adding: Vec<HashSet<String>>,
+}
+
+/// What a search asks the sources.
+#[derive(Debug, Clone, Default)]
+enum Asked {
+    /// Nothing.
+    #[default]
+    Nothing,
+    /// The titles of this name.
+    Name(String),
+    /// The titles of this person.
+    Person(Box<RsLookupPersonFilter>),
+    /// This book.
+    Book(BookSearch),
 }
 
 impl Shared {
@@ -240,6 +316,11 @@ fn not_connected() -> Error {
     }
 }
 
+/// Why an encrypted library searches and adds no title found online.
+fn not_encrypted() -> Error {
+    Error::transport("Titles found online can't be added to an encrypted library yet.")
+}
+
 impl Lookup {
     /// A search of new titles of `kind` for `library`, nothing searched yet.
     /// `listener` is called on each change, on the copy's runtime.
@@ -269,7 +350,8 @@ impl Lookup {
     /// Searches `typed` (spaces around left out) from scratch, stopping the search
     /// under way. Nothing typed: back to nothing searched.
     pub fn search(&self, typed: &str) {
-        self.start(typed.trim().to_owned(), None);
+        let typed = typed.trim().to_owned();
+        self.start(typed.clone(), Asked::Name(typed));
     }
 
     /// Searches the titles of `person` from scratch, stopping the search under way:
@@ -284,13 +366,21 @@ impl Lookup {
             ids: (!ids.is_empty()).then_some(ids),
             role: None,
         };
-        self.start(person.name.trim().to_owned(), Some(filter));
+        let asked = Asked::Person(Box::new(filter));
+        self.start(person.name.trim().to_owned(), asked);
     }
 
-    fn start(&self, query: String, person: Option<RsLookupPersonFilter>) {
+    /// Searches a book by its title, author and ISBN from scratch, those filled in,
+    /// stopping the search under way: [`LookupView::suggestions`] are the books it may
+    /// be. For books only ([`LookupKind::Book`]).
+    pub fn search_book(&self, book: &BookSearch) {
+        self.start(book.query(), Asked::Book(book.clone()));
+    }
+
+    fn start(&self, query: String, asked: Asked) {
         let generation = {
             let mut state = lock(&self.shared.state);
-            state.person = person;
+            state.asked = asked;
             for task in state.tasks.drain(..) {
                 task.abort();
             }
@@ -335,13 +425,14 @@ impl Lookup {
         let copy = shared.copy.clone();
         let library = shared.library.clone();
         let kind = shared.kind;
-        let (query, person) = {
-            let state = lock(&shared.state);
-            (state.view.query.clone(), state.person.clone())
-        };
+        let asked = lock(&shared.state).asked.clone();
         let future = async move {
             let result = async {
                 let api = api?;
+                // What is searched would reach the server in clear.
+                if api.is_encrypted() {
+                    return Err(not_encrypted());
+                }
                 if source.is_none() {
                     // What the library has, to mark it.
                     let owned = owned_titles(&copy, &library, kind).await;
@@ -354,13 +445,29 @@ impl Lookup {
                     }
                     state.owned = owned;
                 }
-                let name = person.is_none().then_some(query);
-                let people = person.map(|person| vec![person]);
+                let (mut name, mut people) = (None, None);
+                let mut book = BookSearch::default();
+                match asked {
+                    Asked::Nothing => {}
+                    Asked::Name(typed) => name = Some(typed),
+                    Asked::Person(person) => people = Some(vec![*person]),
+                    Asked::Book(asked) => {
+                        name = BookSearch::value(&asked.title);
+                        book = asked;
+                    }
+                }
                 let sources: Vec<String> = source.iter().cloned().collect();
                 let mut stream = match kind {
                     LookupKind::Book => {
+                        let ids = BookSearch::value(&book.isbn13).map(|isbn13| {
+                            let mut ids = RsIds::default();
+                            ids.set("isbn13", isbn13);
+                            ids
+                        });
                         let lookup = RsLookupBook {
                             name,
+                            author: BookSearch::value(&book.author),
+                            ids,
                             people,
                             page_key,
                             ..Default::default()
@@ -500,9 +607,7 @@ impl Lookup {
             // Its names would go in clear, and the server matches people and tags by
             // name: not in an encrypted library ([`super::books::BookAccess::lookup`]).
             if api.is_encrypted() {
-                return Err(Error::transport(
-                    "Titles found online can't be added to an encrypted library yet.",
-                ));
+                return Err(not_encrypted());
             }
             let (id, created_ids) = match &item {
                 Found::Book(item) => {
@@ -539,7 +644,13 @@ impl Lookup {
             // source, on this page or the next ones, opens it instead of adding it
             // again, even if this add is given up on while it waits for the copy.
             self.owns(&ids, &id, created_ids);
-            self.in_copy(&id).await;
+            in_copy(
+                &self.shared.copy,
+                &self.shared.library,
+                self.shared.kind,
+                &id,
+            )
+            .await;
             Ok::<_, Error>(id)
         }
         .await;
@@ -592,25 +703,24 @@ impl Lookup {
         };
         Ok(found_page(book))
     }
+}
 
-    /// Waits until the copy has a title just created (the server's event, or the sync
-    /// asked here, brings it), [`IN_COPY_WAIT`] at most: its page reads it there.
-    async fn in_copy(&self, id: &str) {
-        let (copy, library) = (&self.shared.copy, &self.shared.library);
-        copy.mirror().sync_library(library);
-        let runtime = copy.runtime();
-        let tries = IN_COPY_WAIT.as_millis() / IN_COPY_STEP.as_millis();
-        for _ in 0..tries {
-            let there = match self.shared.kind {
-                LookupKind::Book => copy.book(library, id).await.ok().flatten().is_some(),
-                LookupKind::Movie => copy.movie(library, id).await.ok().flatten().is_some(),
-                LookupKind::Show => copy.serie(library, id).await.ok().flatten().is_some(),
-            };
-            if there {
-                return;
-            }
-            runtime.sleep(IN_COPY_STEP).await;
+/// Waits until the copy has a title just created (the server's event, or the sync asked
+/// here, brings it), [`IN_COPY_WAIT`] at most: its page reads it there.
+pub(super) async fn in_copy(copy: &ServerCopy, library: &str, kind: LookupKind, id: &str) {
+    copy.mirror().sync_library(library);
+    let runtime = copy.runtime();
+    let tries = IN_COPY_WAIT.as_millis() / IN_COPY_STEP.as_millis();
+    for _ in 0..tries {
+        let there = match kind {
+            LookupKind::Book => copy.book(library, id).await.ok().flatten().is_some(),
+            LookupKind::Movie => copy.movie(library, id).await.ok().flatten().is_some(),
+            LookupKind::Show => copy.serie(library, id).await.ok().flatten().is_some(),
+        };
+        if there {
+            return;
         }
+        runtime.sleep(IN_COPY_STEP).await;
     }
 }
 
@@ -736,7 +846,7 @@ async fn owned_titles(
 }
 
 /// A movie's or a show's ids in its sources ("imdb:…", "tmdb:…").
-fn title_ids(ids: RsIds) -> HashSet<String> {
+pub(super) fn title_ids(ids: RsIds) -> HashSet<String> {
     ids.as_all_external_ids().into_iter().collect()
 }
 

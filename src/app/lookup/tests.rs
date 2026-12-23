@@ -16,6 +16,15 @@ use crate::types::person::Person;
 use crate::types::tag::Tag;
 use crate::types::{ItemWithRelations, Relations};
 
+/// A book that `source` found, as its answer says it.
+pub(crate) fn suggestion(answer: Value, source: &str) -> super::BookSuggestion {
+    let found = serde_json::from_value(answer).unwrap();
+    super::BookSuggestion {
+        result: super::lookup_result(source, &[], found).unwrap(),
+        source: source.to_owned(),
+    }
+}
+
 /// A book found by a source.
 fn found(id: &str, name: &str, exact: bool, isbn13: Option<&str>) -> Value {
     let book = Book {

@@ -178,7 +178,7 @@ fn a_file_is_read_outside_a_tokio_runtime() {
 }
 
 #[cfg(feature = "sqlite")]
-mod live {
+pub(crate) mod live {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
@@ -278,7 +278,7 @@ mod live {
 
     /// The parts of a multipart body, read with the parser the server uses: name, headers
     /// and bytes.
-    async fn parts(body: &Body) -> Vec<(String, Vec<(String, String)>, Vec<u8>)> {
+    pub(crate) async fn parts(body: &Body) -> Vec<(String, Vec<(String, String)>, Vec<u8>)> {
         let Body::Bytes { content_type, data } = body else {
             panic!("not a bytes body");
         };
