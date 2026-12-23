@@ -273,4 +273,12 @@ pub trait Transport: MaybeSend {
     fn http_base_url(&self) -> Option<String> {
         None
     }
+
+    /// The `https://host:port` base of the server for links opened away from this
+    /// device's network ([`crate::LibraryApi::media_public_url`]): never an address of
+    /// the home network, even when [`Self::http_base_url`] is one. `None` (the default)
+    /// when no such address is known.
+    fn public_base_url(&self) -> Option<String> {
+        None
+    }
 }

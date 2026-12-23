@@ -1309,14 +1309,20 @@ fn media_where(library: &str, query: &MediaQuery, with_page_key: bool) -> (Strin
         clause.push(')');
         clauses.push(clause);
     }
-    // One of the media's codecs, whole and whatever its case, as the server's.
+    // One of the media's codecs, whole and whatever its case, as the server's. The server
+    // takes one spelling; here the others of the same codec are found with it.
     if let Some(codec) = &query.vcodec {
-        clauses.push(
+        let one = [codec.trim()];
+        let spellings = crate::library::video_codec(codec).map_or(&one[..], |(_, all)| *all);
+        let either =
+            vec!["instr(',' || lower(v.vcodecs) || ',', ',' || ? || ',') > 0"; spellings.len()];
+        clauses.push(format!(
             "m.id IN (SELECT v.id FROM medias v WHERE v.library = ? AND v.vcodecs IS NOT NULL \
-             AND ',' || v.vcodecs || ',' LIKE '%,' || ? || ',%')"
-                .to_owned(),
-        );
-        values.extend([text(library), text(codec)]);
+             AND ({}))",
+            either.join(" OR ")
+        ));
+        values.push(text(library));
+        values.extend((spellings.iter()).map(|spelling| text(&spelling.to_ascii_lowercase())));
     }
     // `[west, south, east, north]`; a west past east crosses the 180th meridian. An area
     // with a value that is not a finite number holds nothing (the server refuses it).
@@ -2174,6 +2180,15 @@ impl MirrorStore for SqliteStore {
     async fn clear_thumbs(&self) -> Result<()> {
         self.write(|tx| tx.execute("DELETE FROM thumbs", []).map(|_| ()))
             .await
+    }
+
+    async fn clear_library_thumbs(&self, library: &str) -> Result<()> {
+        let library = library.to_owned();
+        self.write(move |tx| {
+            tx.execute("DELETE FROM thumbs WHERE library = ?1", [library])
+                .map(|_| ())
+        })
+        .await
     }
 
     async fn thumbs_size(&self) -> Result<u64> {
@@ -3089,6 +3104,13 @@ mod tests {
         assert_eq!(found(&conn, "HEVC"), ["one"]);
         // The whole codec, as on the server: not a part of one.
         assert!(found(&conn, "264").is_empty() && found(&conn, "h264,mjpeg").len() == 1);
+        // A codec is a word, never a pattern.
+        assert!(found(&conn, "h26_").is_empty() && found(&conn, "%").is_empty());
+        // Any spelling of a codec finds the medias of the others.
+        assert_eq!(
+            (found(&conn, "AVC1"), found(&conn, "h265")),
+            (vec!["two".to_owned()], vec!["one".to_owned()])
+        );
         let codecs = |conn: &Connection| -> Vec<String> {
             read_video_codecs(conn, LIB).unwrap().into_iter().collect()
         };
@@ -3186,7 +3208,7 @@ mod tests {
             ("alone", None),
             ("unused", None),
         ];
-        const CODECS: [&str; 3] = ["h264", "HEVC", "h26"];
+        const CODECS: [&str; 4] = ["h264", "HEVC", "h26", "hvc1"];
         const PEOPLE: [(&str, &[&str]); 3] =
             [("alice", &["low"]), ("bob", &["alone"]), ("carol", &[])];
         struct Plain {
@@ -3203,7 +3225,7 @@ mod tests {
                 let mut some = |count: usize, one_in: u64| -> Vec<usize> {
                     (0..count).filter(|_| numbers.next(one_in) == 0).collect()
                 };
-                let (tags, people, codecs) = (some(4, 5), some(3, 5), some(3, 3));
+                let (tags, people, codecs) = (some(4, 5), some(3, 5), some(4, 3));
                 let mut value = |below: u64| Some(numbers.next(below) as i64).filter(|v| *v > 0);
                 Plain {
                     created: value(20),
@@ -3303,7 +3325,10 @@ mod tests {
                                     .filter(|m| !left_out.iter().any(|t| has(m, t, conf)))
                                     .filter(|m| {
                                         codec.is_none_or(|codec| {
-                                            m.codecs.iter().any(|c| c.eq_ignore_ascii_case(codec))
+                                            m.codecs.iter().any(|c| {
+                                                c.eq_ignore_ascii_case(codec)
+                                                    || codec == "hevc" && *c == "hvc1"
+                                            })
                                         })
                                     })
                                     .collect();

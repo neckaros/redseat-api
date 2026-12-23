@@ -548,7 +548,7 @@ struct Shared {
     held: Arc<Mutex<HashMap<String, Held>>>,
     names: Arc<Mutex<NamesCache>>,
     /// The catalogs read, by library ([`ServerCopy::catalog`]).
-    catalogs: Mutex<super::catalog::CatalogCache>,
+    catalogs: Arc<Mutex<super::catalog::CatalogCache>>,
 }
 
 impl std::fmt::Debug for ServerCopy {
@@ -608,6 +608,7 @@ impl ServerCopy {
         };
         let woken = Arc::new(Notify::new());
         let names = Arc::new(Mutex::new(NamesCache::default()));
+        let catalogs = Arc::new(Mutex::new(super::catalog::CatalogCache::default()));
         let held = Arc::new(Mutex::new(HashMap::new()));
         // Stopped with the copy: an app may keep a clone of the mirror, whose events
         // would otherwise keep it running.
@@ -620,6 +621,7 @@ impl ServerCopy {
                 Arc::clone(&woken),
                 Arc::clone(&held),
                 Arc::clone(&names),
+                Arc::clone(&catalogs),
             )),
         );
         ServerCopy {
@@ -639,7 +641,7 @@ impl ServerCopy {
                 revision: Mutex::new(0),
                 held,
                 names,
-                catalogs: Mutex::default(),
+                catalogs,
             }),
         }
     }
@@ -1279,11 +1281,18 @@ impl ServerCopy {
 
     /// The video codecs a library's medias have, as [`MediaFilter::video_codec`] takes
     /// them, by name, from the copy: "av1", "h264"...
-    /// ([`text::video_codec`](super::text::video_codec) names them).
+    /// ([`text::video_codec`](super::text::video_codec) names them). One for each name
+    /// shown: "h264" stands for "avc1" too, there or not, and finds both.
     ///
     /// [`MediaFilter::video_codec`]: super::filter::MediaFilter::video_codec
     pub async fn video_codecs(&self, library: &str) -> Result<Vec<String>> {
-        self.shared.mirror.video_codecs(library).await
+        let codecs = self.shared.mirror.video_codecs(library).await?;
+        let first = |codec: String| {
+            let known = crate::library::video_codec(&codec).and_then(|(_, all)| all.first());
+            known.map_or(codec, |first| (*first).to_owned())
+        };
+        let shown: std::collections::BTreeSet<String> = codecs.into_iter().map(first).collect();
+        Ok(shown.into_iter().collect())
     }
 
     /// What a media is linked to (people, tags, series and episode, movies, books),
@@ -1441,6 +1450,33 @@ impl ServerCopy {
     /// Discards the failed changes: of one library, or of all.
     pub async fn discard_failed(&self, library: Option<&str>) -> Result<()> {
         self.shared.mirror.discard_failed(library).await
+    }
+
+    /// Removes the cached images of one library, which come back as they are shown
+    /// ([`Mirror::clear_library_images`]): "Clear cache" in its settings. The changes
+    /// waiting, the files kept offline and the photo backup are not touched. The
+    /// full-size photos are the app's own cache, to clear with it
+    /// (`FullPhotos::clear_library`).
+    pub async fn clear_library_images(&self, library: &str) -> Result<()> {
+        self.shared.mirror.clear_library_images(library).await
+    }
+
+    /// Reads a library again from scratch, for a copy the user finds wrong
+    /// ([`Mirror::reread_library`]): it stays readable, with the changes waiting. Its
+    /// progress is told as any sync's. An error when not connected.
+    pub fn reread_library(&self, library: &str) -> Result<()> {
+        self.shared.mirror.reread_library(library)
+    }
+
+    /// Locks an encrypted library again: its passphrase is forgotten
+    /// ([`Mirror::forget_passphrase`], which says what happens to what is under way),
+    /// the names and titles kept in memory too. Told as a [`Change::Library`] of every
+    /// kind ([`Ids::Many`]): what a screen shows of it is decrypted, it reads it again
+    /// or leaves. An app that saved the passphrase forgets it itself.
+    pub fn forget_passphrase(&self, library: &str) {
+        self.shared.mirror.forget_passphrase(library);
+        lock(&self.shared.names).forget(Some(library));
+        self.catalogs().forget(Some(library));
     }
 
     /// The names of a library's people, tags, series, movies and books, from the copy,
@@ -1743,6 +1779,7 @@ async fn follow(
     woken: Arc<Notify>,
     held: Arc<Mutex<HashMap<String, Held>>>,
     names: Arc<Mutex<NamesCache>>,
+    catalogs: Arc<Mutex<super::catalog::CatalogCache>>,
 ) {
     let (mut server, mut all) = (false, false);
     let mut libraries = BTreeMap::<String, BTreeMap<SyncKind, Ids>>::new();
@@ -1795,6 +1832,16 @@ async fn follow(
                         .merge(ids);
                 }
             }
+            // Decrypted: gone from memory, and every item to read again.
+            Ok(MirrorEvent::Locked { library }) => {
+                lock(&names).forget(Some(&library));
+                lock(&catalogs).forget(Some(&library));
+                if let Some(shown) = lock(&held).get_mut(&library) {
+                    shown.mark();
+                }
+                let items = libraries.entry(library).or_default();
+                items.extend(SyncKind::ALL.map(|kind| (kind, Ids::Many)));
+            }
             Ok(MirrorEvent::Sync { library, state }) => {
                 if matches!(
                     state,
@@ -1829,7 +1876,9 @@ async fn follow(
                 | MirrorEvent::Photos { .. },
             ) => continue,
             Err(broadcast::error::RecvError::Lagged(_)) => {
+                // A lock may have been missed: nothing decrypted stays in memory.
                 lock(&names).forget(None);
+                lock(&catalogs).forget(None);
                 // A sync may have been missed: every library brings a new revision.
                 lock(&held).values_mut().for_each(Held::mark);
                 all = true;

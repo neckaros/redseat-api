@@ -820,7 +820,7 @@ impl Inner {
         let state = self.lock();
         let api = state.connection.as_ref()?.apis.get(library)?.clone();
         let crypt = state.libraries.iter().find(|l| l.id == library)?.crypt == Some(true);
-        (!crypt || state.text_keys.contains_key(library)).then_some(api)
+        (!crypt || api.has_passphrase()).then_some(api)
     }
 
     /// The next actions to send, marked as being sent: the first pending one not
@@ -1157,14 +1157,15 @@ impl Inner {
         if !api.is_encrypted() || name.is_empty() {
             return Ok(name);
         }
-        let key =
-            (self.lock().text_keys.get(api.id()).copied()).ok_or(Error::PassphraseRequired)?;
+        let key = self
+            .text_key_of(api.id())
+            .ok_or(Error::PassphraseRequired)?;
         Ok(redseat_crypto::encrypt_text(&key, &name)?)
     }
 
     /// The text key of `library`, when it is encrypted and its passphrase set.
     pub(super) fn text_key_of(&self, library: &str) -> Option<Key> {
-        self.lock().text_keys.get(library).copied()
+        self.lock().keys.get(library)?.text().ok()
     }
 
     /// A person's update as the server takes it. In an encrypted library the server

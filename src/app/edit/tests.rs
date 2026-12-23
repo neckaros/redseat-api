@@ -1,7 +1,8 @@
 use serde_json::json;
 
 use super::{
-    MovieForm, SerieForm, TagForm, movie_status_choices, serie_status_choices, tag_parent_choices,
+    MovieForm, SerieForm, TagForm, movie_status_choices, serie_status_choices, serie_type_choices,
+    tag_parent_choices,
 };
 use crate::types::movie::{Movie, MovieStatus};
 use crate::types::other_ids::OtherIds;
@@ -205,4 +206,25 @@ fn the_statuses_are_those_the_server_knows() {
     assert_eq!(series.len(), 10);
     assert_eq!(series[0].label, "Returning series");
     assert_eq!(series[9].label, "Unknown");
+}
+
+#[test]
+fn a_show_s_types_are_the_server_s_and_its_own() {
+    let types = serie_type_choices(None);
+    assert_eq!(types.len(), 20);
+    assert_eq!(types[0].label, "TV");
+    for choice in &types {
+        let read = SerieType::from_string(&choice.value.to_string());
+        assert_eq!(read, choice.value, "one the server knows");
+        assert!(!matches!(read, SerieType::Custom(_)));
+    }
+    assert_eq!(serie_type_choices(Some(&SerieType::Ova)), types);
+    // A plugin's own is kept, as it wrote it.
+    let own = SerieType::Custom("Web series".into());
+    let types = serie_type_choices(Some(&own));
+    assert_eq!(types.len(), 21);
+    assert_eq!(
+        (&types[20].value, types[20].label.as_str()),
+        (&own, "Web series")
+    );
 }

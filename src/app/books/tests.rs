@@ -260,10 +260,12 @@ fn books_filter_by_read_and_search_by_name_author_and_series() {
     read.watched = Some(1);
     let mut in_series = book("serie", 2);
     in_series.serie_ref = Some("cinder".into());
+    let mut other = book("other", 3);
+    other.original = Some("Der Andere".into());
     let books = vec![
         by(read, &["butcher"], &["crime"]),
         plain(in_series),
-        by(book("other", 3), &["sanderson"], &[]),
+        by(other, &["sanderson"], &[]),
     ];
     let shelf = shelf(books, &FileLinks::default());
     assert_eq!(
@@ -290,6 +292,11 @@ fn books_filter_by_read_and_search_by_name_author_and_series() {
     };
     assert_eq!(found(search("butch", vec![])), ["read"], "an author's name");
     assert_eq!(found(search("book oth", vec![])), ["other"]);
+    assert_eq!(
+        found(search("andere", vec![])),
+        ["other"],
+        "its original name"
+    );
     assert!(found(search("nothing", vec![])).is_empty());
     assert_eq!(
         found(search("", vec![Relation::Serie("cinder".into())])),

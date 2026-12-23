@@ -2,7 +2,8 @@
 //! to add one to the library: "Add book", and a person's page.
 //!
 //! [`Lookup`] searches what the user types ([`Lookup::search`]), or a person's titles
-//! ([`Lookup::search_person`]: a person's page), or a book by what is known of it
+//! ([`Lookup::search_person`]: a person's page), a genre's or a series'
+//! ([`Lookup::search_related`]), or a book by what is known of it
 //! ([`Lookup::search_book`]: suggestions for an EPUB imported), and holds what it
 //! found, grouped by source in the order they answer, the exact matches of each source first
 //! (`match_type`), and more results of a source on demand ([`Lookup::more`]). Each
@@ -12,8 +13,10 @@
 //! tags, people and series, made when the library lacks them) and gives its id once
 //! the local copy has it.
 //!
-//! Books, movies or shows ([`LookupKind`]); a found title's page
-//! ([`Lookup::found_page`]) is a book's only. The app reads [`Lookup::view`] and reads
+//! Books, movies, shows or people ([`LookupKind`]). A found title is read whole before adding
+//! it: [`Lookup::found_page`] for a book, [`Lookup::found_title`] for a movie or a
+//! show. What is found can also fill in a form, field by field ([`super::suggest`]).
+//! The app reads [`Lookup::view`] and reads
 //! it again when the listener is called.
 
 #[cfg(test)]
@@ -28,24 +31,31 @@ use tokio::sync::Notify;
 
 use super::ServerCopy;
 use super::books::{BookPage, book_page, book_type_label};
-use super::catalog::status_label;
+use super::catalog::{
+    Fact, facts, imdb, meta_line, movie_facts, ranked_credits, show_facts, status_label,
+};
+use super::edit::{movie_status_label, serie_type_label};
 use super::sources::source_label;
 use super::text;
 use crate::error::{Error, Result};
 use crate::library::LibraryApi;
 use crate::mirror::FileLinks;
 use crate::mirror::runtime::{Task, spawn};
-use crate::types::ItemWithRelations;
 use crate::types::book::Book;
+use crate::types::external_images::{ExternalImage, ImageType};
 use crate::types::library::{LibraryType, ServerLibraryForRead};
 use crate::types::media::MediaItemReference;
 use crate::types::movie::Movie;
-use crate::types::person::Person;
+use crate::types::other_ids::OtherIds;
+use crate::types::person::{Person, PersonForAdd};
 use crate::types::rs_ids::RsIds;
 use crate::types::serie::Serie;
+use crate::types::tag::Tag;
+use crate::types::{ItemWithRelations, Relations};
 use rs_plugin_common_interfaces::lookup::{
     RsLookupBook, RsLookupMatchType, RsLookupMetadataResult, RsLookupMetadataResultWrapper,
-    RsLookupMovie, RsLookupPersonFilter, RsLookupSerie, SearchResultGroup,
+    RsLookupMovie, RsLookupPerson, RsLookupPersonFilter, RsLookupSerie, RsLookupSerieFilter,
+    RsLookupTagFilter, SearchResultGroup,
 };
 use rs_plugin_common_interfaces::request::RsRequest;
 
@@ -55,6 +65,9 @@ pub enum LookupKind {
     Book,
     Movie,
     Show,
+    /// People, by their name: in any library whose user may add books
+    /// ([`super::books::BookAccess::lookup`]'s rule, whatever it holds).
+    Person,
 }
 
 /// What a library's user may search online and add: its kind of titles, with the
@@ -105,13 +118,162 @@ pub struct LookupResult {
 }
 
 impl LookupResult {
-    /// The book found, as its source gave it; `None` for a movie or a show.
+    /// The book found, as its source gave it; `None` for another kind.
     pub fn book(&self) -> Option<&ItemWithRelations<Book>> {
         match &self.item {
             Found::Book(book) => Some(book),
             _ => None,
         }
     }
+
+    /// The movie found, as its source gave it: what
+    /// [`MovieForm::changes`](super::edit::MovieForm::changes) reads.
+    pub fn movie(&self) -> Option<&Movie> {
+        match &self.item {
+            Found::Movie(movie) => Some(&movie.item),
+            _ => None,
+        }
+    }
+
+    /// The show found, as its source gave it.
+    pub fn serie(&self) -> Option<&Serie> {
+        match &self.item {
+            Found::Show(serie) => Some(&serie.item),
+            _ => None,
+        }
+    }
+
+    /// The person found, as their source gave them.
+    pub fn person(&self) -> Option<&Person> {
+        match &self.item {
+            Found::Person(person) => Some(person),
+            _ => None,
+        }
+    }
+}
+
+/// What titles found online have in common ([`LookupRelation`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum LookupRelationKind {
+    /// Someone in them, in any role.
+    Person,
+    /// A genre, or any other tag.
+    Genre,
+    /// A series: a book's, a movie's collection.
+    Serie,
+}
+
+/// Someone, a genre or a series to find the titles of online
+/// ([`Lookup::search_related`]): the library's own (`From` a person, a tag or a
+/// series), or a found title's ([`FoundTitle`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct LookupRelation {
+    pub kind: LookupRelationKind,
+    pub name: String,
+    /// Its ids in the sources, when known: "imdb:nm0000001".
+    pub ids: Vec<String>,
+}
+
+impl LookupRelation {
+    /// Its ids for the sources: the library's own means nothing to them.
+    fn new(kind: LookupRelationKind, name: &str, ids: RsIds) -> LookupRelation {
+        let mut ids = ids.as_all_external_ids();
+        ids.sort();
+        LookupRelation {
+            kind,
+            name: name.trim().to_owned(),
+            ids,
+        }
+    }
+
+    fn rs_ids(&self) -> Option<RsIds> {
+        let mut ids = RsIds::default();
+        for id in &self.ids {
+            // One that does not read is left out: the name finds it.
+            let _ = ids.try_add(id.clone());
+        }
+        (!ids.is_empty()).then_some(ids)
+    }
+}
+
+impl From<&Person> for LookupRelation {
+    fn from(person: &Person) -> LookupRelation {
+        LookupRelation::new(
+            LookupRelationKind::Person,
+            &person.name,
+            person.clone().into(),
+        )
+    }
+}
+
+impl From<&Tag> for LookupRelation {
+    fn from(tag: &Tag) -> LookupRelation {
+        let mut ids = RsIds::default();
+        let others = tag.otherids.clone().map(|ids| ids.into_vec());
+        // Its own id too when a source's: a found genre's. The library's does not read.
+        for id in (others.into_iter().flatten()).chain([tag.id.clone()]) {
+            let _ = ids.try_add(id);
+        }
+        LookupRelation::new(LookupRelationKind::Genre, &tag.name, ids)
+    }
+}
+
+impl From<&Serie> for LookupRelation {
+    fn from(serie: &Serie) -> LookupRelation {
+        LookupRelation::new(LookupRelationKind::Serie, &serie.name, serie.clone().into())
+    }
+}
+
+/// A movie or a show found, before it is added ([`Lookup::found_title`]): what its
+/// source's answer says, as a library title's page shows it. Whether the library has it
+/// and where adding it stands are its result's ([`LookupResult::existing`],
+/// [`LookupResult::add`]).
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct FoundTitle {
+    /// Its result's ([`LookupResult::key`]).
+    pub key: String,
+    pub title: String,
+    /// "2019 · Drama, Crime · 2h 5m", "2008 · Drama · Ended".
+    pub meta: String,
+    pub overview: Option<String>,
+    /// Its IMDb rating, "7.8", for a chip beside the meta line.
+    pub imdb: Option<String>,
+    pub genres: Vec<LookupRelation>,
+    /// Its cast and crew, by their rank in it.
+    pub cast: Vec<FoundCredit>,
+    /// The series it is part of: a movie's collections.
+    pub series: Vec<LookupRelation>,
+    /// Status, released, original title, country, language, ratings...
+    pub facts: Vec<Fact>,
+    /// Its images, read with [`Lookup::image`] by their place here.
+    pub images: Vec<FoundImage>,
+    /// The place in `images` of its poster.
+    pub poster: Option<u32>,
+    /// The place in `images` of a background.
+    pub background: Option<u32>,
+}
+
+/// Someone in a title found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct FoundCredit {
+    /// Their name, and what finds their other titles.
+    pub person: LookupRelation,
+    /// "Actor · as Tyler Durden"; `None` when the source does not say.
+    pub role: Option<String>,
+}
+
+/// An image of a title found.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct FoundImage {
+    /// Which image it is, when the source says it.
+    pub kind: Option<ImageType>,
+    /// Its width over its height, when the source says it.
+    pub aspect_ratio: Option<f64>,
 }
 
 /// What is known of a book, to find it online ([`Lookup::search_book`]).
@@ -154,8 +316,9 @@ pub struct BookSuggestion {
 #[derive(Debug, Clone, PartialEq)]
 enum Found {
     Book(ItemWithRelations<Book>),
-    Movie(Movie),
-    Show(Serie),
+    Movie(ItemWithRelations<Movie>),
+    Show(ItemWithRelations<Serie>),
+    Person(Box<Person>),
 }
 
 impl Found {
@@ -163,9 +326,26 @@ impl Found {
     fn ids(&self) -> HashSet<String> {
         match self {
             Found::Book(book) => external_ids(&book.item),
-            Found::Movie(movie) => title_ids(movie.clone().into()),
-            Found::Show(serie) => title_ids(serie.clone().into()),
+            Found::Movie(movie) => title_ids(movie.item.clone().into()),
+            Found::Show(serie) => title_ids(serie.item.clone().into()),
+            Found::Person(person) => title_ids(Person::clone(person).into()),
         }
+    }
+
+    fn relations(&self) -> Option<&Relations> {
+        match self {
+            Found::Book(book) => book.relations.as_ref(),
+            Found::Movie(movie) => movie.relations.as_ref(),
+            Found::Show(serie) => serie.relations.as_ref(),
+            Found::Person(_) => None,
+        }
+    }
+
+    /// Its images, in the order its source gives them.
+    fn images(&self) -> &[ExternalImage] {
+        (self.relations())
+            .and_then(|relations| relations.ext_images.as_deref())
+            .unwrap_or_default()
     }
 }
 
@@ -273,8 +453,8 @@ enum Asked {
     Nothing,
     /// The titles of this name.
     Name(String),
-    /// The titles of this person.
-    Person(Box<RsLookupPersonFilter>),
+    /// The titles of this person, genre or series.
+    Related(LookupRelation),
     /// This book.
     Book(BookSearch),
 }
@@ -358,16 +538,15 @@ impl Lookup {
     /// the sources search by a person filter (their name and ids, any role) instead
     /// of a name. [`LookupView::query`] is their name.
     pub fn search_person(&self, person: &Person) {
-        // Their ids in the sources: the library's own means nothing to them.
-        let mut ids: RsIds = person.clone().into();
-        ids.remove("redseat");
-        let filter = RsLookupPersonFilter {
-            name: Some(person.name.clone()),
-            ids: (!ids.is_empty()).then_some(ids),
-            role: None,
-        };
-        let asked = Asked::Person(Box::new(filter));
-        self.start(person.name.trim().to_owned(), asked);
+        self.search_related(&person.into());
+    }
+
+    /// Searches the titles of a person, a genre or a series from scratch, stopping the
+    /// search under way: the sources search by a filter (its name and ids) instead of a
+    /// name. [`LookupView::query`] is its name.
+    pub fn search_related(&self, relation: &LookupRelation) {
+        let query = relation.name.trim().to_owned();
+        self.start(query, Asked::Related(relation.clone()));
     }
 
     /// Searches a book by its title, author and ISBN from scratch, those filled in,
@@ -445,12 +624,28 @@ impl Lookup {
                     }
                     state.owned = owned;
                 }
-                let (mut name, mut people) = (None, None);
+                let mut name = None;
+                let (mut people, mut tags, mut series) = (None, None, None);
                 let mut book = BookSearch::default();
                 match asked {
                     Asked::Nothing => {}
                     Asked::Name(typed) => name = Some(typed),
-                    Asked::Person(person) => people = Some(vec![*person]),
+                    Asked::Related(relation) => {
+                        let ids = relation.rs_ids();
+                        let name = Some(relation.name);
+                        match relation.kind {
+                            LookupRelationKind::Person => {
+                                let role = None;
+                                people = Some(vec![RsLookupPersonFilter { name, ids, role }]);
+                            }
+                            LookupRelationKind::Genre => {
+                                tags = Some(vec![RsLookupTagFilter { name, ids }]);
+                            }
+                            LookupRelationKind::Serie => {
+                                series = Some(vec![RsLookupSerieFilter { name, ids }]);
+                            }
+                        }
+                    }
                     Asked::Book(asked) => {
                         name = BookSearch::value(&asked.title);
                         book = asked;
@@ -469,8 +664,9 @@ impl Lookup {
                             author: BookSearch::value(&book.author),
                             ids,
                             people,
+                            tags,
+                            series,
                             page_key,
-                            ..Default::default()
                         };
                         api.search_books_stream(&lookup, &sources).await?
                     }
@@ -478,6 +674,8 @@ impl Lookup {
                         let lookup = RsLookupMovie {
                             name,
                             people,
+                            tags,
+                            series,
                             page_key,
                             ..Default::default()
                         };
@@ -487,10 +685,21 @@ impl Lookup {
                         let lookup = RsLookupSerie {
                             name,
                             people,
+                            tags,
+                            series,
                             page_key,
                             ..Default::default()
                         };
                         api.search_series_stream(&lookup, &sources).await?
+                    }
+                    LookupKind::Person => {
+                        let lookup = RsLookupPerson {
+                            // By name only: the server searches people by nothing else.
+                            name: name.or_else(|| people.and_then(|p| p.into_iter().next()?.name)),
+                            page_key,
+                            ..Default::default()
+                        };
+                        api.search_people_stream(&lookup, &sources).await?
                     }
                 };
                 while let Some(event) = stream.next().await {
@@ -552,6 +761,16 @@ impl Lookup {
         let request = (lock(&self.shared.state).view.result(key))
             .and_then(|result| result.poster.clone())
             .ok_or_else(|| Error::malformed("this result has no poster", None))?;
+        self.shared.api()?.process_request_bytes(&request).await
+    }
+
+    /// The bytes of an image of a result, by its place in [`FoundTitle::images`],
+    /// through the server's plugins.
+    pub async fn image(&self, key: &str, index: u32) -> Result<Vec<u8>> {
+        let request = (lock(&self.shared.state).view.result(key))
+            .and_then(|result| result.item.images().get(index as usize))
+            .map(|image| image.url.clone())
+            .ok_or_else(|| Error::malformed("this result has no such image", None))?;
         self.shared.api()?.process_request_bytes(&request).await
     }
 
@@ -625,7 +844,7 @@ impl Lookup {
                 }
                 Found::Movie(movie) => {
                     let movie = ItemWithRelations {
-                        item: movie.clone(),
+                        item: movie.item.clone(),
                         relations: None,
                     };
                     let created = api.create_movie(&movie).await?.item;
@@ -633,10 +852,14 @@ impl Lookup {
                 }
                 Found::Show(serie) => {
                     let serie = ItemWithRelations {
-                        item: serie.clone(),
+                        item: serie.item.clone(),
                         relations: None,
                     };
                     let created = api.create_serie(&serie).await?.item;
+                    (created.id.clone(), title_ids(created.into()))
+                }
+                Found::Person(person) => {
+                    let created = api.create_person(&person_to_add(person)).await?;
                     (created.id.clone(), title_ids(created.into()))
                 }
             };
@@ -685,7 +908,7 @@ impl Lookup {
     /// authors, series, tags, facts; no files): what its source gives of it, the one
     /// [`Self::add`] adds. Its book's id is the source's (`ol:2`): the server searches
     /// its files by it, which can be previewed, not added (they join a book). A book's
-    /// only: a movie or a show found has no page.
+    /// only: [`Self::found_title`] for a movie or a show.
     pub async fn found_page(&self, key: &str) -> Result<BookPage> {
         let item = {
             let state = lock(&self.shared.state);
@@ -703,6 +926,85 @@ impl Lookup {
         };
         Ok(found_page(book))
     }
+
+    /// A movie or a show found, to show before adding it: all its source's answer says,
+    /// nothing more is asked. Not a book's: [`Self::found_page`].
+    pub fn found_title(&self, key: &str) -> Result<FoundTitle> {
+        let state = lock(&self.shared.state);
+        let result = (state.view.result(key))
+            .ok_or_else(|| Error::malformed("this result is gone", None))?;
+        found_title(result)
+            .ok_or_else(|| Error::malformed("only a movie or a show found has this page", None))
+    }
+}
+
+/// The page of a movie or a show found; `None` for another kind.
+fn found_title(result: &LookupResult) -> Option<FoundTitle> {
+    let relations = result.item.relations();
+    let named = |relation: &LookupRelation| !relation.name.is_empty();
+    let genres: Vec<LookupRelation> = (relations.iter())
+        .flat_map(|r| r.tags_details.iter().flatten().map(LookupRelation::from))
+        .filter(named)
+        .collect();
+    let series = (relations.iter())
+        .flat_map(|r| r.series_details.iter().flatten().map(LookupRelation::from))
+        .filter(named)
+        .collect();
+    let cast = (ranked_credits(relations).iter())
+        .map(|credit| FoundCredit {
+            person: LookupRelation::from(&credit.person),
+            role: super::person::credit_role(credit),
+        })
+        .filter(|credit| named(&credit.person))
+        .collect();
+    let (year, last, rating, first, others) = match &result.item {
+        Found::Book(_) | Found::Person(_) => return None,
+        Found::Movie(ItemWithRelations { item: movie, .. }) => (
+            movie.year,
+            (movie.duration.filter(|d| *d > 0)).map(|d| text::runtime(u64::from(d))),
+            movie.imdb_rating,
+            ("Status", movie.status.as_ref().and_then(movie_status_label)),
+            movie_facts(movie),
+        ),
+        Found::Show(ItemWithRelations { item: serie, .. }) => (
+            serie.year,
+            serie.status.as_ref().and_then(status_label),
+            serie.imdb_rating,
+            ("Type", serie.kind.as_ref().map(serie_type_label)),
+            show_facts(serie),
+        ),
+    };
+    let names: Vec<String> = genres.iter().take(2).map(|g| g.name.clone()).collect();
+    let images = result.item.images();
+    let place = |at: Option<usize>| at.and_then(|at| u32::try_from(at).ok());
+    let background = |image: &ExternalImage| image.kind == Some(ImageType::Background);
+    Some(FoundTitle {
+        key: result.key.clone(),
+        title: result.title.clone(),
+        meta: meta_line(year, &names, last),
+        overview: result.overview.clone(),
+        imdb: imdb(rating.filter(|rating| *rating > 0.)),
+        genres,
+        cast,
+        series,
+        facts: (facts([first]).into_iter()).chain(others).collect(),
+        poster: place(poster(images)),
+        background: place(images.iter().position(background)),
+        images: (images.iter())
+            .map(|image| FoundImage {
+                kind: image.kind.clone(),
+                aspect_ratio: image.aspect_ratio,
+            })
+            .collect(),
+    })
+}
+
+/// The place of a title's poster among its images: the first one said to be, else the
+/// first of all.
+fn poster(images: &[ExternalImage]) -> Option<usize> {
+    (images.iter())
+        .position(|image| image.kind == Some(ImageType::Poster))
+        .or((!images.is_empty()).then_some(0))
 }
 
 /// Waits until the copy has a title just created (the server's event, or the sync asked
@@ -716,6 +1018,7 @@ pub(super) async fn in_copy(copy: &ServerCopy, library: &str, kind: LookupKind, 
             LookupKind::Book => copy.book(library, id).await.ok().flatten().is_some(),
             LookupKind::Movie => copy.movie(library, id).await.ok().flatten().is_some(),
             LookupKind::Show => copy.serie(library, id).await.ok().flatten().is_some(),
+            LookupKind::Person => copy.person(library, id).await.ok().flatten().is_some(),
         };
         if there {
             return;
@@ -817,6 +1120,36 @@ fn completed(
     full
 }
 
+/// A person found, as the server creates them: with their id in their source among
+/// their other ids, without the address of their portrait (the phone app sends none).
+fn person_to_add(person: &Person) -> PersonForAdd {
+    let mut ids = person
+        .otherids
+        .clone()
+        .map_or_else(Vec::new, |ids| ids.into_vec());
+    if RsIds::is_id(&person.id) && !ids.contains(&person.id) {
+        ids.push(person.id.clone());
+    }
+    PersonForAdd {
+        name: person.name.clone(),
+        socials: person.socials.clone(),
+        kind: person.kind.clone(),
+        alt: person.alt.clone(),
+        params: person.params.clone(),
+        birthday: person.birthday,
+        imdb: person.imdb.clone(),
+        slug: person.slug.clone(),
+        tmdb: person.tmdb,
+        trakt: person.trakt,
+        death: person.death,
+        gender: person.gender.clone(),
+        country: person.country.clone(),
+        bio: person.bio.clone(),
+        otherids: (!ids.is_empty()).then_some(OtherIds(ids)),
+        ..Default::default()
+    }
+}
+
 /// How long [`Lookup::add`] waits for the copy to have the title it created, and how
 /// often it looks.
 const IN_COPY_WAIT: Duration = Duration::from_secs(5);
@@ -838,6 +1171,9 @@ async fn owned_titles(
             .collect(),
         LookupKind::Show => (copy.series(library).await.unwrap_or_default().into_iter())
             .map(|serie| (serie.item.id.clone(), title_ids(serie.item.into())))
+            .collect(),
+        LookupKind::Person => (copy.people(library).await.unwrap_or_default().into_iter())
+            .map(|person| (person.id.clone(), title_ids(person.into())))
             .collect(),
     };
     (owned.into_iter())
@@ -912,7 +1248,7 @@ fn lookup_result(
             }));
             let item = Found::Book(ItemWithRelations {
                 item: book.clone(),
-                relations: Some(relations.clone()),
+                relations: Some(relations),
             });
             let year = book.year.map(|year| year.to_string());
             (book.id, book.name, year, book.overview, item)
@@ -923,7 +1259,11 @@ fn lookup_result(
             let year = movie.year.map(|year| year.to_string());
             let (id, name, overview) =
                 (movie.id.clone(), movie.name.clone(), movie.overview.clone());
-            (id, name, year, overview, Found::Movie(movie))
+            let item = Found::Movie(ItemWithRelations {
+                item: movie,
+                relations: Some(relations),
+            });
+            (id, name, year, overview, item)
         }
         RsLookupMetadataResult::Serie(serie) => {
             meta.extend(serie.year.map(|year| year.to_string()));
@@ -931,7 +1271,17 @@ fn lookup_result(
             let year = serie.year.map(|year| year.to_string());
             let (id, name, overview) =
                 (serie.id.clone(), serie.name.clone(), serie.overview.clone());
-            (id, name, year, overview, Found::Show(serie))
+            let item = Found::Show(ItemWithRelations {
+                item: serie,
+                relations: Some(relations),
+            });
+            (id, name, year, overview, item)
+        }
+        RsLookupMetadataResult::Person(person) => {
+            meta.extend(person.kind.as_ref().and_then(super::person::kind_label));
+            meta.extend(person.country.clone().filter(|c| !c.trim().is_empty()));
+            let (id, name, bio) = (person.id.clone(), person.name.clone(), person.bio.clone());
+            (id, name, None, bio, Found::Person(Box::new(person)))
         }
         _ => return None,
     };
@@ -939,9 +1289,8 @@ fn lookup_result(
     let existing = (owned.iter())
         .find(|(_, owned)| !owned.is_disjoint(&ids))
         .map(|(id, _)| id.clone());
-    let poster = (relations.ext_images.iter().flatten())
-        .next()
-        .map(|image| image.url.clone());
+    let images = item.images();
+    let poster = (poster(images).and_then(|at| images.get(at))).map(|image| image.url.clone());
     // The source's id, else its name: the same title again on a later page is one.
     let key = match id.is_empty() {
         true => format!("{source}|{title}|{year:?}"),
@@ -968,6 +1317,7 @@ fn summary(view: &LookupView, kind: LookupKind) -> String {
         LookupKind::Book => "books",
         LookupKind::Movie => "movies",
         LookupKind::Show => "shows",
+        LookupKind::Person => "people",
     };
     let count: usize = view.groups.iter().map(|g| g.results.len()).sum();
     let sources = view.groups.len();

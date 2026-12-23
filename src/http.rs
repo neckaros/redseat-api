@@ -9,7 +9,9 @@ use std::time::Duration;
 use futures_util::StreamExt;
 
 use crate::cloud::CloudServer;
-use crate::direct::{ProbeOptions, probe_candidates_with, server_candidates};
+use crate::direct::{
+    ProbeOptions, domain_candidate, probe_candidates_with, public_server_url, server_candidates,
+};
 use crate::error::{Error, Result};
 use crate::sse::decode_event_stream;
 #[cfg(not(target_arch = "wasm32"))]
@@ -43,6 +45,8 @@ impl Default for ConnectOptions {
 pub struct HttpTransport {
     client: reqwest::Client,
     base_url: RwLock<String>,
+    /// See [`Transport::public_base_url`].
+    public_url: RwLock<Option<String>>,
     timeout: Duration,
     closed: AtomicBool,
 }
@@ -135,8 +139,7 @@ pub async fn resolve_server_url(server: &CloudServer, options: &ConnectOptions) 
         }
     }
     if !server.url.is_empty() {
-        let port = server.port.map(|p| format!(":{p}")).unwrap_or_default();
-        return Ok(format!("https://{}{port}", server.url));
+        return Ok(domain_candidate(&server.url, server.port).url);
     }
     Err(Error::Network {
         message: format!(
@@ -157,15 +160,33 @@ impl HttpTransport {
         Ok(HttpTransport {
             client: http_client()?,
             base_url: RwLock::new(normalize_base(base_url)?),
+            public_url: RwLock::default(),
             timeout,
             closed: AtomicBool::new(false),
         })
     }
 
-    /// A transport to `server`, at the address [`resolve_server_url`] picks.
+    /// A transport to `server`, at the address [`resolve_server_url`] picks. Its links
+    /// to share use the server's public address ([`public_server_url`]), if any.
     pub async fn connect(server: &CloudServer, options: ConnectOptions) -> Result<Self> {
         let base_url = resolve_server_url(server, &options).await?;
-        Self::with_timeout(&base_url, options.timeout)
+        let transport = Self::with_timeout(&base_url, options.timeout)?;
+        // One that does not read is none: the server is reached without it.
+        let public_url = public_server_url(server).filter(|url| normalize_base(url).is_ok());
+        transport.set_public_url(public_url.as_deref())?;
+        Ok(transport)
+    }
+
+    /// Sets the server's address for links to share, for a transport made without
+    /// [`Self::connect`]: none is guessed from the base URL, which may be the home
+    /// network's.
+    pub fn set_public_url(&self, public_url: Option<&str>) -> Result<()> {
+        let public_url = public_url.map(normalize_base).transpose()?;
+        *self
+            .public_url
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = public_url;
+        Ok(())
     }
 
     pub fn base_url(&self) -> String {
@@ -350,12 +371,76 @@ impl Transport for HttpTransport {
     fn http_base_url(&self) -> Option<String> {
         Some(self.base_url())
     }
+
+    fn public_base_url(&self) -> Option<String> {
+        self.public_url
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::serve_http as serve;
+
+    /// At home (the LAN address answers), links to share use the public address.
+    #[tokio::test]
+    async fn a_connection_keeps_the_servers_public_address() {
+        let server = |domain: Option<&str>| CloudServer {
+            id: "srv".into(),
+            name: None,
+            url: String::new(),
+            port: None,
+            local: None,
+            direct: None,
+            domain: domain.map(str::to_owned),
+            member: None,
+            uid: None,
+        };
+        let (address, _requests) = serve(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
+        let home = format!("http://{address}");
+        let transport = HttpTransport::new(&home).unwrap();
+        // Never guessed from the address used.
+        assert_eq!(transport.public_base_url(), None);
+        transport
+            .set_public_url(Some("https://media.example.org/"))
+            .unwrap();
+        assert_eq!(transport.http_base_url(), Some(home));
+        let public = transport.public_base_url();
+        assert_eq!(public.as_deref(), Some("https://media.example.org"));
+
+        // No candidate answers here: a short wait.
+        let options = || ConnectOptions {
+            probe: ProbeOptions {
+                timeout: Duration::from_millis(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut own = server(Some("media.example.org"));
+        own.url = "media.example.org".into();
+        let transport = HttpTransport::connect(&own, options()).await.unwrap();
+        let public = transport.public_base_url();
+        assert_eq!(public.as_deref(), Some("https://media.example.org"));
+        // An address as typed never keeps the server from being reached.
+        for (domain, url) in [
+            ("2a01:e0a::1", "https://[2a01:e0a::1]"),
+            ("media.example.org:9000", "https://media.example.org:9000"),
+        ] {
+            let mut typed = server(Some(domain));
+            typed.url = domain.into();
+            let transport = HttpTransport::connect(&typed, options()).await.unwrap();
+            assert_eq!(transport.base_url(), url);
+            assert_eq!(transport.public_base_url().as_deref(), Some(url));
+        }
+        let mut nas = server(Some("nas.local"));
+        nas.url = "nas.local".into();
+        let transport = HttpTransport::connect(&nas, options()).await.unwrap();
+        assert_eq!(transport.base_url(), "https://nas.local");
+        assert_eq!(transport.public_base_url(), None);
+    }
 
     #[tokio::test]
     async fn a_network_error_says_its_cause() {

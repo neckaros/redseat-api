@@ -231,7 +231,7 @@ fn cleaning_says_what_it_moved() {
         "Nothing to clean: every file belongs to a media."
     );
     let files = [("/a".to_owned(), 1024), ("/b".to_owned(), 1024)];
-    assert_eq!(cleaned(&files), "Moved 2 files (2.0 KB) to the trash.");
+    assert_eq!(cleaned(&files), "Moved 2 files (2 KB) to the trash.");
 }
 
 #[test]
@@ -260,12 +260,9 @@ fn stats_read_as_lines() {
     };
     assert_eq!(
         line("Medias").unwrap(),
-        "3 medias · 2.0 KB (2 photos, 1 video)"
+        "3 medias · 2 KB (2 photos, 1 video)"
     );
-    assert_eq!(
-        line("Storage").unwrap(),
-        "2.0 KB used · 1.0 KB free of 4.0 KB"
-    );
+    assert_eq!(line("Storage").unwrap(), "2 KB used · 1 KB free of 4 KB");
     assert_eq!(line("Content").unwrap(), "1 person · 2 tags");
     assert_eq!(
         line("Faces").unwrap(),

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::{Lookup, LookupAdd, LookupKind};
+use super::{Lookup, LookupAdd, LookupKind, LookupRelation};
 use crate::Error;
 use crate::app::ServerCopy;
 use crate::mirror::MirrorOptions;
@@ -483,8 +483,10 @@ async fn a_person_s_movies_found_are_marked_owned_and_added() {
     assert!(new.poster.is_some());
     assert!(
         lookup.found_page(&new.key).await.is_err(),
-        "a movie found has no page"
+        "a movie found has no book page"
     );
+    let page = lookup.found_title(&new.key).unwrap();
+    assert_eq!((page.title.as_str(), page.poster), ("New Film", Some(0)));
 
     // Added as its source gave it: the server completes it.
     assert_eq!(lookup.add(&new.key).await.unwrap(), "new-film");
@@ -504,6 +506,197 @@ async fn a_person_s_movies_found_are_marked_owned_and_added() {
     assert!(sent.get("relations").is_none());
     // Again: its id, not added twice.
     assert_eq!(lookup.add(&new.key).await.unwrap(), "new-film");
+}
+
+/// A copy of a library of `kind` whose searches answer `results`, connected.
+async fn searching(kind: &str, results: Vec<Value>) -> (TempDir, Arc<FakeServer>, ServerCopy) {
+    let dir = TempDir::new();
+    let mut library = sample_library("lib");
+    library.info["type"] = json!(kind);
+    let fake = FakeServer::new(vec![library]);
+    *fake.search_events.lock().unwrap() = vec![source("tmdb", "tmdb", results, None)];
+    let copy = ServerCopy::open(MirrorOptions::new(dir.0.join("mirror.db")), |_: &_| {})
+        .await
+        .unwrap();
+    let server = Arc::clone(&fake);
+    copy.connect(async move { Ok::<_, Error>(server_api(server)) });
+    until("connected", async || {
+        copy.mirror().library_api("lib").is_some()
+    })
+    .await;
+    (dir, fake, copy)
+}
+
+#[tokio::test]
+async fn a_genre_s_and_a_series_titles_are_searched_by_a_filter() {
+    use crate::types::serie::Serie;
+    for (library, kind) in [
+        ("books", LookupKind::Book),
+        ("movies", LookupKind::Movie),
+        ("shows", LookupKind::Show),
+    ] {
+        let (_dir, fake, copy) = searching(library, Vec::new()).await;
+        let lookup = Lookup::new(copy, "lib", kind, || {});
+        let drama: Tag = serde_json::from_value(json!({
+            "id": "local-drama", "name": "Drama", "otherids": ["tmdb:18"],
+            "modified": 1, "added": 1, "generated": false, "path": "/",
+        }))
+        .unwrap();
+        lookup.search_related(&LookupRelation::from(&drama));
+        assert_eq!(lookup.view().query, "Drama");
+        until("searched", async || !lookup.view().searching).await;
+        lookup.search_related(&LookupRelation::from(&Serie {
+            id: "local-saga".into(),
+            name: "Saga".into(),
+            ..Default::default()
+        }));
+        until("searched", async || !lookup.view().searching).await;
+        let asked = fake.searches_asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2);
+        let filters = |at: usize| -> Value {
+            let query = &asked[at].query;
+            assert!(!query.iter().any(|(k, _)| k == "name"), "the filter only");
+            let filters = query.iter().find(|(k, _)| k == "filters").unwrap();
+            serde_json::from_str(&filters.1).unwrap()
+        };
+        assert_eq!(
+            filters(0)["tags"],
+            json!([{"name": "Drama", "ids": {"tmdb": 18}}])
+        );
+        assert_eq!(
+            filters(1)["series"],
+            json!([{"name": "Saga"}]),
+            "not the library's own id"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_movie_found_is_shown_whole_before_it_is_added() {
+    let found = json!({
+        "metadata": {"movie": {
+            "id": "tmdb:1", "name": "Film", "original": "Le Film", "year": 2019,
+            "duration": 125, "overview": "A story.", "status": "released", "country": "fr",
+            "imdb": "tt1", "imdbRating": 7.84, "modified": 0, "added": 0, "posterv": 0,
+        }},
+        "relations": {
+            "peopleDetails": [
+                {"id": "tmdb:7", "name": "Second", "rank": 2, "roles": ["Actor"],
+                 "characters": ["The Baker"], "modified": 0, "added": 0, "posterv": 0},
+                {"id": "tmdb:8", "name": "First", "rank": 1, "modified": 0, "added": 0, "posterv": 0},
+            ],
+            "tagsDetails": [{"id": "x", "name": "Drama", "modified": 1, "added": 1,
+                "generated": false, "path": "/"}],
+            "extImages": [
+                {"type": "background", "url": {"url": "https://images.test/back.jpg"}, "aspectRatio": 1.78},
+                {"type": "poster", "url": {"url": "https://images.test/poster.jpg"}},
+            ],
+        },
+    });
+    let (_dir, fake, copy) = searching("movies", vec![found]).await;
+    copy.mirror().wait_idle().await;
+    let lookup = Lookup::new(copy, "lib", LookupKind::Movie, || {});
+    lookup.search("film");
+    until("searched", async || !lookup.view().searching).await;
+    let key = lookup.view().groups[0].results[0].key.clone();
+    let before = fake.requests().len();
+    let page = lookup.found_title(&key).unwrap();
+    assert_eq!(fake.requests().len(), before, "nothing more is asked");
+    assert_eq!(page.meta, "2019 · Drama · 2h 5m");
+    assert_eq!(page.overview.as_deref(), Some("A story."));
+    assert_eq!(page.imdb.as_deref(), Some("7.8"));
+    let cast: Vec<(&str, Option<&str>)> = (page.cast.iter())
+        .map(|c| (c.person.name.as_str(), c.role.as_deref()))
+        .collect();
+    assert_eq!(
+        cast,
+        [("First", None), ("Second", Some("Actor · as The Baker"))]
+    );
+    assert_eq!(page.cast[0].person.ids, ["tmdb:8"]);
+    assert_eq!(page.genres[0].name, "Drama");
+    let fact = |label: &str| {
+        (page.facts.iter())
+            .find(|f| f.label == label)
+            .map(|f| f.value.as_str())
+    };
+    assert_eq!(fact("Status"), Some("Released"));
+    assert_eq!(fact("Original title"), Some("Le Film"));
+    // Its images are told apart, and its poster is the one said to be.
+    assert_eq!((page.poster, page.background), (Some(1), Some(0)));
+    assert_eq!(page.images.len(), 2);
+    let poster = lookup.view().result(&key).unwrap().poster.clone().unwrap();
+    assert_eq!(poster.url, "https://images.test/poster.jpg");
+    assert!(
+        lookup.image(&key, 2).await.is_err(),
+        "it has no third image"
+    );
+    assert!(lookup.found_title("gone").is_err());
+}
+
+#[tokio::test]
+async fn a_person_found_is_suggested_and_added() {
+    let found = json!({"metadata": {"person": {
+        "id": "wiki:7", "name": "Ada", "type": "Author", "country": "GB",
+        "modified": 0, "added": 0, "posterv": 0,
+    }}});
+    let (_dir, fake, copy) = searching("photos", vec![found]).await;
+    let server = Arc::downgrade(&fake);
+    *fake.plugins.lock().unwrap() = Some(Arc::new(move |request: &crate::transport::Request| {
+        if request.method != Method::Post || request.path != "/libraries/lib/people" {
+            return None;
+        }
+        let Some(Body::Json(sent)) = &request.body else {
+            return None;
+        };
+        let mut created = sent.clone();
+        created["id"] = json!("new-person");
+        created["modified"] = json!(10_000);
+        created["added"] = json!(10_000);
+        created["posterv"] = json!(0);
+        server
+            .upgrade()?
+            .edit("lib", |library| library.people.push(created.clone()));
+        Some(Ok(Response {
+            status: 200,
+            headers: Vec::new(),
+            body: created.to_string().into_bytes(),
+        }))
+    }));
+    let lookup = Lookup::new(copy.clone(), "lib", LookupKind::Person, || {});
+    lookup.search("ada");
+    until("searched", async || !lookup.view().searching).await;
+    let asked = fake.searches_asked.lock().unwrap().clone();
+    assert_eq!(asked[0].path, "/libraries/lib/people/searchstream");
+    let result = lookup.view().groups[0].results[0].clone();
+    assert_eq!(result.meta, "Author · GB");
+    let form = crate::app::person::PersonForm::default();
+    assert_eq!(form.changes(result.person().unwrap()).len(), 4);
+    assert!(lookup.found_title(&result.key).is_err());
+
+    assert_eq!(lookup.add(&result.key).await.unwrap(), "new-person");
+    let person = copy.person("lib", "new-person").await.unwrap().unwrap();
+    let ids = person.otherids.unwrap();
+    assert_eq!(ids.as_slice(), ["wiki:7"], "its source's id is kept");
+}
+
+#[tokio::test]
+async fn a_show_found_is_shown_whole_before_it_is_added() {
+    let found = json!({
+        "metadata": {"serie": {
+            "id": "tmdb:2", "name": "Show", "type": "tv_short", "year": 2008,
+            "status": "ended", "modified": 0, "added": 0, "posterv": 0,
+        }},
+    });
+    let (_dir, _fake, copy) = searching("shows", vec![found]).await;
+    let lookup = Lookup::new(copy, "lib", LookupKind::Show, || {});
+    lookup.search("show");
+    until("searched", async || !lookup.view().searching).await;
+    let key = lookup.view().groups[0].results[0].key.clone();
+    let page = lookup.found_title(&key).unwrap();
+    assert_eq!(page.meta, "2008 · Ended");
+    assert_eq!(page.facts[0].value, "TV short");
+    assert_eq!((page.poster, page.images.len()), (None, 0));
+    assert!(page.cast.is_empty() && page.genres.is_empty());
 }
 
 #[test]
@@ -533,4 +726,25 @@ fn a_library_s_kind_and_the_user_s_role_say_what_it_searches_online() {
         None
     );
     assert_eq!(lookup_kind(&library("movies", true, json!(null))), None);
+}
+
+/// A genre is known by its own id when it is a source's, never by the library's; an id
+/// that does not read leaves the others.
+#[test]
+fn a_genre_keeps_the_id_of_its_source() {
+    let ids = |id: &str, others: &[&str]| {
+        let tag: Tag = serde_json::from_value(json!({
+            "id": id, "name": "Drama", "otherids": others,
+            "modified": 1, "added": 1, "generated": false, "path": "/",
+        }))
+        .unwrap();
+        LookupRelation::from(&tag).ids
+    };
+    assert_eq!(ids("tmdb:18", &[]), ["tmdb:18"]);
+    assert_eq!(
+        ids("tmdb:18", &["odd", "trakt:drama"]),
+        ["tmdb:18", "trakt:drama"]
+    );
+    assert_eq!(ids("local-drama", &["tmdb:18"]), ["tmdb:18"]);
+    assert!(ids("local-drama", &[]).is_empty());
 }

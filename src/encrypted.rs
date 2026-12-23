@@ -15,7 +15,7 @@
 
 use crate::crypto::{Iv, Key};
 use crate::error::{Error, Result};
-use crate::library::LibraryApi;
+use crate::library::{KeyCell, LibraryApi};
 use crate::transport::{Request, Response};
 
 /// AES block size.
@@ -24,10 +24,13 @@ const BLOCK: u64 = 16;
 /// Reads the plaintext of an encrypted media by ranges. Get one with
 /// [`LibraryApi::open_encrypted_media`], or for a file kept on this device with
 /// [`Downloads::source`](crate::app::downloads::Downloads::source). Cheap to clone.
+/// Once the library's passphrase is forgotten, its reads fail with
+/// [`Error::PassphraseRequired`], those under way too.
 #[derive(Clone)]
 pub struct EncryptedMediaReader {
     source: DataSource,
-    key: Key,
+    /// Read at each decryption: the library may have been locked since.
+    keys: KeyCell,
     iv: Iv,
     /// Bytes of encrypted data, a multiple of 16.
     data_len: u64,
@@ -46,7 +49,7 @@ enum DataSource {
         media_id: String,
     },
     /// Read on `runtime`'s blocking threads, so any executor can await the reader.
-    #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "app", feature = "mirror", not(target_arch = "wasm32")))]
     File {
         path: std::path::PathBuf,
         runtime: tokio::runtime::Handle,
@@ -58,7 +61,7 @@ impl std::fmt::Debug for EncryptedMediaReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let source = match &self.source {
             DataSource::Server { media_id, .. } => media_id.clone(),
-            #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "app", feature = "mirror", not(target_arch = "wasm32")))]
             DataSource::File { path, .. } => path.display().to_string(),
         };
         f.debug_struct("EncryptedMediaReader")
@@ -145,30 +148,35 @@ impl EncryptedMediaReader {
     pub(crate) async fn open(
         library: LibraryApi,
         media_id: String,
-        key: Key,
+        keys: KeyCell,
         iv: Iv,
         size: Option<u64>,
     ) -> Result<Self> {
         let source = DataSource::Server { library, media_id };
-        Self::open_source(source, key, iv, size).await
+        Self::open_source(source, keys, iv, size).await
     }
 
     /// The data part of an encrypted media in a file of this device, as the server
     /// serves it by ranges, read on `runtime`.
-    #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "app", feature = "mirror", not(target_arch = "wasm32")))]
     pub(crate) async fn open_file(
         path: std::path::PathBuf,
         runtime: tokio::runtime::Handle,
-        key: Key,
+        keys: KeyCell,
         iv: Iv,
     ) -> Result<Self> {
-        Self::open_source(DataSource::File { path, runtime }, key, iv, None).await
+        Self::open_source(DataSource::File { path, runtime }, keys, iv, None).await
     }
 
-    async fn open_source(source: DataSource, key: Key, iv: Iv, size: Option<u64>) -> Result<Self> {
+    async fn open_source(
+        source: DataSource,
+        keys: KeyCell,
+        iv: Iv,
+        size: Option<u64>,
+    ) -> Result<Self> {
         let mut reader = EncryptedMediaReader {
             source,
-            key,
+            keys,
             iv,
             data_len: 0,
             len: 0,
@@ -189,7 +197,7 @@ impl EncryptedMediaReader {
             32 => (to_block(&tail[..16])?, &tail[16..]),
             _ => (reader.iv, &tail[tail.len() - 16..]),
         };
-        let last_plain = decrypt_blocks(&reader.key, &prev, last, true)?;
+        let last_plain = decrypt_blocks(&reader.keys.file()?, &prev, last, true)?;
         reader.data_len = data_len;
         reader.len = data_len - BLOCK + last_plain.len() as u64;
         Ok(reader)
@@ -230,7 +238,7 @@ impl EncryptedMediaReader {
             (to_block(&fetched[..16])?, &fetched[16..])
         };
         let last_of_data = span.last == self.data_len / BLOCK - 1;
-        let plain = decrypt_blocks(&self.key, &prev, blocks, last_of_data)?;
+        let plain = decrypt_blocks(&self.keys.file()?, &prev, blocks, last_of_data)?;
         let skip = (offset - span.first * BLOCK) as usize;
         let take = (end - offset) as usize;
         plain
@@ -243,7 +251,7 @@ impl EncryptedMediaReader {
     async fn fetch(&self, range: DataRange) -> Result<(Vec<u8>, u64)> {
         let (library, media_id) = match &self.source {
             DataSource::Server { library, media_id } => (library, media_id),
-            #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "app", feature = "mirror", not(target_arch = "wasm32")))]
             DataSource::File { path, runtime } => {
                 let path = path.clone();
                 return (runtime.spawn_blocking(move || read_file_range(&path, range)))
@@ -270,7 +278,7 @@ impl EncryptedMediaReader {
 }
 
 /// A range of a file holding encrypted data, and the file's size.
-#[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "app", feature = "mirror", not(target_arch = "wasm32")))]
 fn read_file_range(path: &std::path::Path, range: DataRange) -> Result<(Vec<u8>, u64)> {
     use std::io::{Read as _, Seek as _};
     let storage = |error: std::io::Error| Error::Storage {
@@ -349,7 +357,7 @@ mod tests {
         }
     }
 
-    fn library(fake: Arc<FakeTransport>, key: [u8; 32]) -> LibraryApi {
+    fn library(fake: Arc<FakeTransport>) -> LibraryApi {
         let client = RedseatClient::new(ClientOptions::new(fake));
         client.set_token(ServerToken {
             token: "t".into(),
@@ -360,7 +368,7 @@ mod tests {
         }))
         .unwrap();
         let api = LibraryApi::new(client, library);
-        api.set_key(key);
+        api.set_unchecked("secret");
         api
     }
 
@@ -396,7 +404,7 @@ mod tests {
                 assert_eq!(request.path, "/libraries/lib/medias/m1");
                 Ok(serve_ranges(&served, request))
             });
-            let api = library(fake.clone(), key);
+            let api = library(fake.clone());
             let reader = api
                 .open_encrypted_media(&media(&iv, data.len() as u64))
                 .await
@@ -432,10 +440,12 @@ mod tests {
     }
 
     /// A download kept offline holds the data part as the server serves it.
-    #[cfg(feature = "mirror")]
+    #[cfg(all(feature = "app", feature = "mirror"))]
     #[tokio::test]
     async fn reads_a_downloaded_file_by_ranges() {
         let key = redseat_crypto::derive_key("secret");
+        let keys = crate::library::KeyCell::default();
+        (keys.unlock("secret", |_| std::future::ready(Ok(()))).await).unwrap();
         let iv = redseat_crypto::random_iv().unwrap();
         let path = std::env::temp_dir().join(format!(
             "redseat-encrypted-file-{}-{}",
@@ -448,7 +458,7 @@ mod tests {
             let reader = super::EncryptedMediaReader::open_file(
                 path.clone(),
                 tokio::runtime::Handle::current(),
-                key,
+                keys.clone(),
                 iv,
             )
             .await
@@ -458,6 +468,11 @@ mod tests {
             let middle = reader.read_at(size as u64 / 2, 20).await.unwrap();
             let end = (size / 2 + 20).min(size);
             assert_eq!(middle, plain[size / 2..end]);
+            // Locked, an open reader gives nothing more.
+            keys.forget();
+            let error = reader.read_at(0, size).await.unwrap_err();
+            assert_eq!(error.kind(), crate::ErrorKind::PassphraseRequired);
+            (keys.unlock("secret", |_| std::future::ready(Ok(()))).await).unwrap();
         }
         std::fs::remove_file(&path).unwrap();
     }
@@ -465,8 +480,7 @@ mod tests {
     #[tokio::test]
     async fn an_empty_file_needs_no_request() {
         let fake = FakeTransport::new(|_| panic!("no request"));
-        let key = redseat_crypto::derive_key("secret");
-        let reader = library(fake, key)
+        let reader = library(fake)
             .open_encrypted_media(&media(&[0; 16], 0))
             .await
             .unwrap();
@@ -481,7 +495,7 @@ mod tests {
         let data = encrypted_data(&key, &iv, b"a video");
         // An older server ignores the range: 200 with the whole data.
         let fake = FakeTransport::new(move |_| Ok(FakeTransport::bytes(data.clone())));
-        let error = library(fake, key)
+        let error = library(fake)
             .open_encrypted_media(&media(&iv, 16))
             .await
             .unwrap_err();
@@ -491,9 +505,9 @@ mod tests {
     #[tokio::test]
     async fn a_wrong_key_fails_on_open() {
         let iv = [5u8; 16];
-        let data = encrypted_data(&redseat_crypto::derive_key("secret"), &iv, &[1u8; 100]);
+        let data = encrypted_data(&redseat_crypto::derive_key("other"), &iv, &[1u8; 100]);
         let fake = FakeTransport::new(move |request| Ok(serve_ranges(&data, request)));
-        let error = library(fake, redseat_crypto::derive_key("wrong"))
+        let error = library(fake)
             .open_encrypted_media(&media(&iv, 112))
             .await
             .unwrap_err();

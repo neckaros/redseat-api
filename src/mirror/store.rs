@@ -583,6 +583,16 @@ pub trait MirrorStore: crate::transport::MaybeSend {
     async fn remove_thumbs(&self, library: &str, medias: Vec<String>) -> Result<()>;
     /// Removes the record of every cached thumbnail.
     async fn clear_thumbs(&self) -> Result<()>;
+    /// Removes the record of every cached thumbnail of a library. By default, of those
+    /// with an image: one saying an item has none stays.
+    async fn clear_library_thumbs(&self, library: &str) -> Result<()> {
+        let all = self.thumbs_over(0).await?;
+        let keys = (all.into_iter())
+            .filter(|record| record.library == library)
+            .map(|record| record.media)
+            .collect();
+        self.remove_thumbs(library, keys).await
+    }
     /// The total size of the cached thumbnails.
     async fn thumbs_size(&self) -> Result<u64>;
     /// The least recently used thumbnails to remove so the total fits in `limit`.

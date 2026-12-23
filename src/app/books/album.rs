@@ -7,12 +7,13 @@
 //! last page shown) and whether the book is now read: reaching the last page from an
 //! earlier one marks it read, reopening on it or going back from it does not.
 //!
-//! The server gives a page's image ([`ServerCopy::album_page`]); the page reached goes
+//! The server gives a page's image, kept in the copy's image cache once read
+//! ([`ServerCopy::album_page`]); the page reached goes
 //! to the copy's action queue ([`ServerCopy::set_album_page`]), offline too.
 
 use crate::error::Result;
 use crate::mirror::Action;
-use crate::types::media::{FileType, Media, MediaFileQuery};
+use crate::types::media::{FileType, Media};
 
 use super::{ReadingDirection, ServerCopy};
 
@@ -193,14 +194,12 @@ impl AlbumReader {
 
 impl ServerCopy {
     /// Page `page` (1-based) of an album: its image, decrypted in an encrypted
-    /// library. Needs the server: pages are not kept in the copy.
+    /// library. A page read once is read again offline, while the copy's image cache
+    /// keeps it ([`Mirror::album_page`](crate::Mirror::album_page)): encrypted there in
+    /// an encrypted library.
     pub async fn album_page(&self, library: &str, media: &Media, page: usize) -> Result<Vec<u8>> {
-        let api = (self.mirror().library_api(library)).ok_or_else(not_connected)?;
-        let query = MediaFileQuery {
-            page: Some(u32::try_from(page).unwrap_or(u32::MAX)),
-            ..Default::default()
-        };
-        api.get_media(media, &query).await
+        let page = u32::try_from(page).unwrap_or(u32::MAX);
+        self.mirror().album_page(library, media, page).await
     }
 
     /// Saves the page the user reached in an album as its file's progress: in the
@@ -211,13 +210,6 @@ impl ServerCopy {
             progress: page as u64,
         };
         self.queue(library, vec![action]).await
-    }
-}
-
-fn not_connected() -> crate::Error {
-    crate::Error::Network {
-        message: "Not connected to the server.".to_owned(),
-        path: None,
     }
 }
 

@@ -396,15 +396,20 @@ impl Inner {
     /// full (those without a watermark).
     pub(super) async fn sync_library(&self, api: &LibraryApi) -> Result<Vec<SyncKind>> {
         let library = api.id();
+        let reread = self.lock().reread.contains(library);
         let mut state = match self.store.sync_state(library).await? {
-            Some(state) => state,
-            None => {
-                // First sync, or a lost state: one full repair.
+            Some(state) if !reread => state,
+            before => {
+                // First sync, a lost state, or asked by the user: one full repair.
+                let before = before.map_or(0, |state| state.generation);
                 let state = SyncState {
-                    generation: now_ms(),
+                    generation: now_ms().max(before + 1),
                     ..Default::default()
                 };
                 self.store.set_sync_state(library, state.clone()).await?;
+                if reread {
+                    self.lock().reread.remove(library);
+                }
                 state
             }
         };

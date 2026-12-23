@@ -34,7 +34,6 @@ use super::{Shared, Upload, UploadStatus, Uploads, forget_ended, lock};
 use crate::app::ServerCopy;
 use crate::app::filter::{MediaFilter, Relation};
 use crate::app::hash::file_hash;
-use crate::crypto::Key;
 use crate::error::{Error, Result};
 use crate::library::{LibraryApi, MediaItem, UploadFile};
 use crate::mirror::Action;
@@ -882,7 +881,6 @@ fn gives_title(action: &Action, media: &str) -> bool {
 /// What the files of one library are read and sent with.
 pub(crate) struct FileSender {
     pub(crate) api: LibraryApi,
-    text_key: Option<Key>,
     reader: Option<Arc<dyn VideoReader>>,
     /// The tokio runtime files are read on; without one, on the calling thread.
     runtime: Option<tokio::runtime::Handle>,
@@ -907,7 +905,6 @@ impl FileSender {
     ) -> Result<FileSender> {
         Ok(FileSender {
             api: api(copy, library)?,
-            text_key: copy.mirror().text_key(library),
             reader,
             runtime,
         })
@@ -958,8 +955,8 @@ impl FileSender {
             };
             return Ok(FileRead::New(Box::new(info), body));
         }
-        let key = api.key().ok_or(Error::PassphraseRequired)?;
-        let text_key = self.text_key.ok_or(Error::PassphraseRequired)?;
+        // Both now: a library locked while the file is read still gets it, encrypted.
+        let (key, text_key) = (api.keys().file()?, api.keys().text()?);
         let kind = kind_of(mime);
         let reader = self.reader.clone();
         let mut read = read_here(runtime.clone(), path.to_owned(), kind.clone(), reader).await;

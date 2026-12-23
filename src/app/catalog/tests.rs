@@ -269,6 +269,65 @@ fn with_cast(movie: Movie, tags: &[&str], cast: &[(&str, &str)]) -> ItemWithRela
 }
 
 #[test]
+fn a_title_is_found_by_its_original_and_other_names() {
+    let find = |catalog: &Catalog, text: &str| -> usize {
+        let search = TitleSearch {
+            text: text.into(),
+            ..Default::default()
+        };
+        (catalog.search(TitleSort::Name, WatchedFilter::All, &search)).len()
+    };
+    let show = Serie {
+        id: "show".into(),
+        name: "Money Heist".into(),
+        original: Some("La casa de papel".into()),
+        alt: Some(vec!["Haus des Geldes".into(), "Le Château".into()]),
+        ..Default::default()
+    };
+    let shows = Catalog::shows(
+        vec![plain(show)],
+        Vec::new(),
+        &[],
+        FileLinks::default(),
+        NOW,
+    );
+    for text in ["heist", "CASA", "geldes", "chateau", ""] {
+        assert_eq!(find(&shows, text), 1, "{text}");
+    }
+    assert_eq!(find(&shows, "breaking"), 0);
+    let mut film = movie("film", 1);
+    film.original = Some("Le Fabuleux Destin".into());
+    let movies = Catalog::movies(vec![plain(film)], &[], FileLinks::default(), NOW);
+    assert_eq!(find(&movies, "destin"), 1);
+}
+
+#[test]
+fn a_page_s_genres_have_their_ids() {
+    let tags = [tag("d", "Drama"), tag("c", "Crime")];
+    // One with no name in the library is left out of both.
+    let page = movie_page(
+        with_tags(movie("heat", 1), &["c", "gone", "d"]),
+        &tags,
+        Vec::new(),
+        &[],
+        NOW,
+    );
+    assert_eq!(page.genres, ["Crime", "Drama"]);
+    assert_eq!(page.genre_ids, ["c", "d"]);
+    let mut show = plain(Serie {
+        id: "show".into(),
+        name: "Show".into(),
+        ..Default::default()
+    });
+    show.relations = with_tags(movie("x", 1), &["d"]).relations;
+    let page = show_page(show, Vec::new(), &tags, FileLinks::default(), NOW);
+    assert_eq!(
+        (page.genres, page.genre_ids),
+        (vec!["Drama".into()], vec!["d".into()])
+    );
+}
+
+#[test]
 fn a_search_finds_titles_by_name_genre_and_person() {
     let mut heat = movie("heat", 1);
     heat.name = "Heat".into();
@@ -580,7 +639,7 @@ fn a_movie_page_resumes_or_starts_over() {
     );
     let over = page.start_over.unwrap();
     assert_eq!((over.label.as_str(), over.start), ("Start Over", 0));
-    assert_eq!(page.files[0].details, "2160p · 2.0 GB · 2:05:00");
+    assert_eq!(page.files[0].details, "2160p · 2 GB · 2:05:00");
     assert_eq!(page.files[0].id, "m1");
 }
 

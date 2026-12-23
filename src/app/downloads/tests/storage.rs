@@ -3,7 +3,9 @@
 use base64::Engine as _;
 
 use super::*;
-use crate::app::downloads::{DownloadSettings, DownloadStorage, ExistingFile, TakeOver};
+use crate::app::downloads::{
+    DownloadSettings, DownloadStorage, ExistingFile, OfflineFile, TakeOver,
+};
 use crate::mirror::tests::{library_info, media};
 
 /// The sample library's medias, their size as the library says it.
@@ -96,6 +98,43 @@ async fn a_file_past_the_storage_limit_is_refused() {
         .await
         .unwrap();
     keep(&setup, &downloads, "m3").await.unwrap();
+}
+
+/// The files of a library the app hides are left out of what it shows, not of the limit;
+/// and a file in line says the size the library gives it.
+#[tokio::test]
+async fn the_space_is_counted_without_the_hidden_libraries() {
+    let setup = sized([("m1", Some(1000)), ("m2", Some(2000)), ("m3", None)]).await;
+    setup.copy.disconnect();
+    let downloads = setup.downloads().await;
+    for id in ["m1", "m3"] {
+        keep(&setup, &downloads, id).await.unwrap();
+    }
+    limit(&downloads, Some(4000));
+    let secret = Media {
+        id: "s1".into(),
+        size: Some(2000),
+        ..Default::default()
+    };
+    downloads.keep_offline("secret", &secret, &film()).unwrap();
+
+    let all = downloads.storage();
+    assert_eq!((all.reserved, all.left()), (3000, Some(1000)));
+    let shown = downloads.storage_without(&["secret".to_owned()]);
+    assert_eq!((shown.reserved, shown.limit), (1000, Some(4000)));
+    assert_eq!(downloads.storage_without(&[]), all);
+
+    let file = |library, id| downloads.offline_file(library, id).unwrap();
+    let sizes = |file: OfflineFile| (file.total, file.expected);
+    assert_eq!(sizes(file("photos", "m1")), (None, Some(1000)));
+    assert_eq!(sizes(file("photos", "m3")), (None, None));
+
+    // Downloaded: the server's size.
+    setup.connect();
+    available(&downloads, &OfflineId::new("photos", "m3")).await;
+    assert_eq!(sizes(file("photos", "m3")), (Some(500), Some(500)));
+    let shown = downloads.storage_without(&["photos".to_owned()]);
+    assert_eq!(shown.used, 0);
 }
 
 /// A file that failed or went missing holds no room: to go on, it needs it again.

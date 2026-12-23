@@ -10,6 +10,7 @@ use crate::Error;
 use crate::app::ServerCopy;
 use crate::app::photos::{DecodeOptions, decode, sniff_extension, version_key};
 use crate::mirror::MirrorOptions;
+use crate::mirror::tests::lock::{PLAIN, serve_vault_file, vault};
 use crate::mirror::tests::{FakeServer, TempDir, sample_library, server_api, until};
 use crate::types::media::Media;
 
@@ -523,4 +524,144 @@ async fn a_file_that_cannot_be_shown_fails_in_displayable() {
     };
     assert!(reason.starts_with("This photo cannot be shown"), "{reason}");
     until("told", async || !setup.told.lock().unwrap().is_empty()).await;
+}
+
+/// The photos of an encrypted library are kept decrypted only while it is unlocked.
+#[tokio::test]
+async fn the_photos_of_an_encrypted_library_go_when_it_is_locked() {
+    let setup = Setup::new(vec![]).await;
+    let fake = FakeServer::new(vec![vault("photos")]);
+    serve_vault_file(&fake, "photos");
+    let path = setup.dir.0.join("vault.db");
+    let open = || async {
+        let copy = (ServerCopy::open(MirrorOptions::new(&path), |_: &_| {}).await).unwrap();
+        let api = Arc::clone(&fake);
+        copy.connect(async move { Ok::<_, Error>(server_api(api)) });
+        until("synced", async || {
+            copy.media("photos", "e1").await.unwrap().is_some()
+                && copy.mirror().library_api("photos").is_some()
+        })
+        .await;
+        (copy.mirror().set_passphrase("photos", "secret").await).unwrap();
+        copy
+    };
+    let copy = open().await;
+    let e1 = copy.media("photos", "e1").await.unwrap().unwrap().item;
+    let photos = setup.photos(FullPhotosOptions::default()).await;
+    let want = |copy: &ServerCopy| {
+        photos.want("s", copy, "photos", std::slice::from_ref(&e1), true);
+    };
+    want(&copy);
+    let (kept, _) = present(&photos, &e1).await;
+    assert_eq!(std::fs::read(&kept).unwrap(), PLAIN);
+
+    copy.forget_passphrase("photos");
+    until("removed", async || files_under(&setup.folder()).is_empty()).await;
+    assert_eq!(photos.lookup("s", "photos", &e1), FullPhoto::Missing);
+    assert_eq!(photos.usage(), (0, 0));
+
+    // One under way when the library is locked is not kept.
+    (copy.mirror().set_passphrase("photos", "secret").await).unwrap();
+    fake.gate_files.store(true, Ordering::SeqCst);
+    let gate = fake.gate.lock().await;
+    want(&copy);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    copy.forget_passphrase("photos");
+    drop(gate);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(files_under(&setup.folder()).is_empty());
+
+    // Unlocked again: kept again, and removed at the next opening.
+    (copy.mirror().set_passphrase("photos", "secret").await).unwrap();
+    photos.clear_failed();
+    want(&copy);
+    present(&photos, &e1).await;
+    drop(photos);
+    let photos = setup.photos(FullPhotosOptions::default()).await;
+    assert!(files_under(&setup.folder()).is_empty());
+    assert_eq!(photos.lookup("s", "photos", &e1), FullPhoto::Missing);
+}
+
+/// A library's cache cleared: its files only, and what downloads keeps nothing.
+#[tokio::test]
+async fn clears_the_photos_of_one_library() {
+    let setup = Setup::new(vec![
+        ("m1", jpeg(40, 30, 1, 500)),
+        ("m2", jpeg(4, 3, 1, 500)),
+    ])
+    .await;
+    let photos = setup.photos(FullPhotosOptions::default()).await;
+    let (m1, m2) = (setup.media("m1").await, setup.media("m2").await);
+    photos.want("s", &setup.copy, "photos", std::slice::from_ref(&m1), true);
+    present(&photos, &m1).await;
+    photos.clear_library("s", "other").await;
+    photos.clear_library("other", "photos").await;
+    assert_eq!(photos.usage().1, 1);
+
+    setup.fake.gate_files.store(true, Ordering::SeqCst);
+    let gate = setup.fake.gate.lock().await;
+    photos.want("s", &setup.copy, "photos", std::slice::from_ref(&m2), true);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    photos.clear_library("s", "photos").await;
+    drop(gate);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(files_under(&setup.folder()).is_empty());
+    assert_eq!(photos.usage(), (0, 0));
+    // Asked again, it comes.
+    photos.want("s", &setup.copy, "photos", std::slice::from_ref(&m2), true);
+    present(&photos, &m2).await;
+}
+
+/// A download forgotten by a clear ends after its replacement started: it neither fails
+/// it nor takes its place.
+#[tokio::test]
+async fn a_download_cleared_does_not_end_the_one_that_replaces_it() {
+    /// Its first fetch fails, the next gives a photo, each once its gate opens.
+    struct TwoFetches {
+        gates: [tokio::sync::Semaphore; 2],
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Fetch for TwoFetches {
+        async fn fetch(&self, _: &str, _: &Media) -> Fetched {
+            let ix = self.asked.fetch_add(1, Ordering::SeqCst);
+            let _open = self.gates[ix].acquire().await;
+            match ix {
+                0 => Fetched::Failed("cleared".into()),
+                _ => Fetched::Bytes(jpeg(4, 3, 1, 500)),
+            }
+        }
+    }
+
+    let setup = Setup::new(vec![]).await;
+    let photos = setup.photos(FullPhotosOptions::default()).await;
+    let m1 = setup.media("m1").await;
+    let fetches = Arc::new(TwoFetches {
+        gates: [const { tokio::sync::Semaphore::const_new(0) }; 2],
+        asked: Default::default(),
+    });
+    let want = || {
+        let medias = std::slice::from_ref(&m1);
+        photos.want_from("s", Arc::clone(&fetches) as _, "photos", medias, true);
+    };
+    let asked = |count: usize| {
+        let fetches = Arc::clone(&fetches);
+        async move {
+            until("asked", async || {
+                fetches.asked.load(Ordering::SeqCst) == count
+            })
+            .await
+        }
+    };
+    want();
+    asked(1).await;
+    photos.clear_library("s", "photos").await;
+    want();
+    asked(2).await;
+    fetches.gates[0].add_permits(1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(photos.lookup("s", "photos", &m1), FullPhoto::Missing);
+    fetches.gates[1].add_permits(1);
+    present(&photos, &m1).await;
 }

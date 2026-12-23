@@ -7,8 +7,10 @@ use std::time::Duration;
 use base64::Engine;
 use serde_json::{Value, json};
 
+mod cache;
 mod edits;
 mod elsewhere;
+pub(crate) mod lock;
 
 use super::*;
 use crate::client::{ClientOptions, RedseatClient};

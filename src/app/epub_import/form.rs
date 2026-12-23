@@ -10,6 +10,7 @@ use crate::app::books::BookForm;
 use crate::app::edit;
 use crate::app::epub::EpubInfos;
 use crate::app::lookup::{BookSearch, BookSuggestion};
+use crate::app::suggest::{self, FieldEffect};
 use crate::types::ItemWithRelations;
 use crate::types::book::{Book, BookType};
 use crate::types::serie::Serie;
@@ -106,16 +107,6 @@ impl BookField {
             BookField::SourceMetadata => "Provider metadata",
         }
     }
-}
-
-/// What a suggestion does to a field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
-pub enum FieldEffect {
-    /// Fills in an empty one.
-    Add,
-    /// Replaces its value.
-    Modify,
 }
 
 /// A field a suggestion would change.
@@ -290,7 +281,7 @@ impl EpubForm {
     }
 
     /// The fields a book found online would change, in order: those it says something
-    /// of that differ from the form's.
+    /// of that differ from the form's (the rule of [`crate::app::suggest`]).
     pub fn changes(&self, suggestion: &BookSuggestion) -> Vec<BookFieldChange> {
         let Some(found) = Suggested::new(suggestion) else {
             return Vec::new();
@@ -314,21 +305,14 @@ impl EpubForm {
         (BookField::ALL.into_iter())
             .filter_map(|field| {
                 let (current, suggested) = (self.value(field), found.value(field));
-                if suggested.is_empty() || same(field, &current, &suggested) {
-                    return None;
-                }
+                let same = same(field, &current, &suggested);
+                let (effect, current) = suggest::effect(&current, &suggested, same)?;
                 Some(BookFieldChange {
                     field,
                     label: field.label().to_owned(),
-                    effect: match current.is_empty() {
-                        true => FieldEffect::Add,
-                        false => FieldEffect::Modify,
-                    },
-                    current: match current.is_empty() {
-                        true => "Not set".to_owned(),
-                        false => current,
-                    },
+                    current,
                     suggested,
+                    effect,
                 })
             })
             .collect()

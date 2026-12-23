@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use std::time::Duration;
 
-use crate::client::{AuthorizedUrl, RedseatClient};
+use crate::client::{AuthorizedUrl, RedseatClient, url_at};
 use crate::crypto::{Iv, Key};
 use crate::encrypted::EncryptedMediaReader;
 use crate::error::{Error, Result};
@@ -92,6 +92,29 @@ pub fn media_geo_cell(cell: f64) -> Result<f64> {
     Ok(cell.clamp(MEDIA_GEO_MIN_CELL, 180.0))
 }
 
+/// The video codecs with several spellings or a name of their own: the name to show, then
+/// the spellings, ffprobe's (what the server writes) first. One list for what names a
+/// codec and for what finds it, so two spellings shown alike are always found together.
+#[cfg(any(feature = "app", feature = "sqlite"))]
+pub(crate) const VIDEO_CODECS: [(&str, &[&str]); 8] = [
+    ("H.264", &["h264", "avc", "avc1", "h.264"]),
+    ("HEVC", &["hevc", "h265", "hvc1", "hev1", "h.265"]),
+    ("AV1", &["av1", "av01"]),
+    ("VP8", &["vp8", "vp08"]),
+    ("VP9", &["vp9", "vp09"]),
+    ("MPEG-4", &["mpeg4", "mpeg-4"]),
+    ("MPEG-2", &["mpeg2video", "mpeg-2"]),
+    ("ProRes", &["prores"]),
+];
+
+/// The name and the spellings of a video codec, from any of them and in any case. `None`
+/// for one that has a single spelling and is shown as it is.
+#[cfg(any(feature = "app", feature = "sqlite"))]
+pub(crate) fn video_codec(codec: &str) -> Option<&'static (&'static str, &'static [&'static str])> {
+    let codec = codec.trim();
+    (VIDEO_CODECS.iter()).find(|(_, all)| all.iter().any(|one| one.eq_ignore_ascii_case(codec)))
+}
+
 /// One page of medias.
 #[derive(Debug, Clone)]
 pub struct MediaPage {
@@ -100,12 +123,108 @@ pub struct MediaPage {
     pub next_page_key: Option<String>,
 }
 
-/// Calls on one library. Cheap to clone; clones share the passphrase.
+/// Where a request URL streams from, in its library's path.
+const REQUEST_STREAM: &str = "/plugins/requests/url/stream";
+
+/// The keys a passphrase gives: a file's (and its thumbnail's), and the names'.
+#[derive(Clone, Copy)]
+struct LibraryKeys {
+    file: Key,
+    // Read by the copy only.
+    #[cfg_attr(not(feature = "mirror"), allow(dead_code))]
+    text: Key,
+}
+
+impl LibraryKeys {
+    fn derive(passphrase: &str) -> Self {
+        LibraryKeys {
+            file: redseat_crypto::derive_key(passphrase),
+            text: redseat_crypto::derive_text_key(passphrase),
+        }
+    }
+}
+
+/// Where the keys of an encrypted library are: one place shared by every handle that
+/// reads the library (the clones of a [`LibraryApi`], the copy and each connection it
+/// makes, the readers of its files), so forgetting them locks them all at once. A
+/// reader takes the key as it decrypts, after what it fetched arrived, never before.
+#[derive(Clone, Default)]
+pub(crate) struct KeyCell(Arc<Mutex<HeldKeys>>);
+
+#[derive(Default)]
+struct HeldKeys {
+    keys: Option<LibraryKeys>,
+    /// How many times they were forgotten: a passphrase whose check began before is
+    /// not kept.
+    forgotten: u64,
+}
+
+impl std::fmt::Debug for KeyCell {
+    // Never print the keys.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyCell")
+            .field("set", &self.is_set())
+            .finish_non_exhaustive()
+    }
+}
+
+impl KeyCell {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HeldKeys> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn is_set(&self) -> bool {
+        self.lock().keys.is_some()
+    }
+
+    /// The files' key ([`Error::PassphraseRequired`] while locked).
+    pub(crate) fn file(&self) -> Result<Key> {
+        (self.lock().keys)
+            .map(|keys| keys.file)
+            .ok_or(Error::PassphraseRequired)
+    }
+
+    /// The names' key ([`Error::PassphraseRequired`] while locked).
+    #[cfg(feature = "mirror")]
+    pub(crate) fn text(&self) -> Result<Key> {
+        (self.lock().keys)
+            .map(|keys| keys.text)
+            .ok_or(Error::PassphraseRequired)
+    }
+
+    /// Keeps the keys of `passphrase` once `check` accepts the files' one.
+    /// [`Error::PassphraseRequired`] when they were forgotten during the check.
+    pub(crate) async fn unlock<F: Future<Output = Result<()>>>(
+        &self,
+        passphrase: &str,
+        check: impl FnOnce(Key) -> F,
+    ) -> Result<()> {
+        let forgotten = self.lock().forgotten;
+        let keys = LibraryKeys::derive(passphrase);
+        check(keys.file).await?;
+        let mut held = self.lock();
+        if held.forgotten != forgotten {
+            return Err(Error::PassphraseRequired);
+        }
+        held.keys = Some(keys);
+        Ok(())
+    }
+
+    /// Forgets the keys. False when there were none.
+    pub(crate) fn forget(&self) -> bool {
+        let mut held = self.lock();
+        held.forgotten += 1;
+        held.keys.take().is_some()
+    }
+}
+
+/// Calls on one library. Cheap to clone; clones share the passphrase, set
+/// ([`Self::set_passphrase`]) and forgotten ([`Self::clear_passphrase`]) for all.
 #[derive(Debug, Clone)]
 pub struct LibraryApi {
     client: RedseatClient,
     library: ServerLibraryForRead,
-    key: Arc<Mutex<Option<Key>>>,
+    keys: KeyCell,
 }
 
 /// The query parameters of a list request: each field of `query` as the server reads
@@ -379,8 +498,15 @@ impl LibraryApi {
         LibraryApi {
             client,
             library,
-            key: Arc::new(Mutex::new(None)),
+            keys: KeyCell::default(),
         }
+    }
+
+    /// The same library with the keys held in `keys`, shared with others.
+    #[cfg(feature = "mirror")]
+    pub(crate) fn sharing(mut self, keys: KeyCell) -> Self {
+        self.keys = keys;
+        self
     }
 
     pub fn id(&self) -> &str {
@@ -403,7 +529,7 @@ impl LibraryApi {
 
     /// Whether the passphrase is set.
     pub fn has_passphrase(&self) -> bool {
-        self.lock_key().is_some()
+        self.keys.is_set()
     }
 
     fn path(&self, rest: &str) -> String {
@@ -458,21 +584,17 @@ impl LibraryApi {
         })))
     }
 
-    /// Sets the key of the passphrase, already checked.
-    #[cfg(any(test, feature = "mirror"))]
-    pub(crate) fn set_key(&self, key: Key) {
-        *self.lock_key() = Some(key);
+    /// The keys of the passphrase, once set: files sent to the library are encrypted
+    /// with them ([`crate::app::uploads::Uploads::send_files`]).
+    #[cfg(all(feature = "app", feature = "mirror", not(target_arch = "wasm32")))]
+    pub(crate) fn keys(&self) -> &KeyCell {
+        &self.keys
     }
 
-    /// The key of the passphrase, once set: files sent to the library are encrypted
-    /// with it ([`crate::app::uploads::Uploads::send_files`]).
-    #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
-    pub(crate) fn key(&self) -> Option<Key> {
-        *self.lock_key()
-    }
-
-    fn lock_key(&self) -> std::sync::MutexGuard<'_, Option<Key>> {
-        self.key.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Sets the passphrase without a check.
+    #[cfg(test)]
+    pub(crate) fn set_unchecked(&self, passphrase: &str) {
+        self.keys.lock().keys = Some(LibraryKeys::derive(passphrase));
     }
 
     /// Medias matching `query`. Timestamps are Unix milliseconds.
@@ -512,7 +634,7 @@ impl LibraryApi {
         if !self.is_encrypted() {
             return Ok(data.to_vec());
         }
-        let key = (*self.lock_key()).ok_or(Error::PassphraseRequired)?;
+        let key = self.keys.file()?;
         decrypt_media_data(&key, media, data)
     }
 
@@ -532,6 +654,18 @@ impl LibraryApi {
         } else {
             Ok(data)
         }
+    }
+
+    /// The file of a media as the server sends it, encrypted in an encrypted library:
+    /// to be kept on disk.
+    #[cfg(feature = "mirror")]
+    pub(crate) async fn get_media_stored(
+        &self,
+        media: &str,
+        query: &MediaFileQuery,
+    ) -> Result<Vec<u8>> {
+        let call = calls::get_media_file(self.id(), media, query);
+        self.client.run(call).await
     }
 
     /// The URL of a media file and a token to open it, for a player that streams it
@@ -555,7 +689,8 @@ impl LibraryApi {
                 "this library is not encrypted: stream its files with media_url",
             ));
         }
-        let key = (*self.lock_key()).ok_or(Error::PassphraseRequired)?;
+        // Locked, nothing is asked.
+        self.keys.file()?;
         let iv = media
             .iv
             .as_deref()
@@ -563,7 +698,7 @@ impl LibraryApi {
         EncryptedMediaReader::open(
             self.clone(),
             media.id.clone(),
-            key,
+            self.keys.clone(),
             decode_iv(iv)?,
             media.size,
         )
@@ -937,7 +1072,7 @@ impl LibraryApi {
         if !self.is_encrypted() {
             return Ok(data.to_vec());
         }
-        let key = (*self.lock_key()).ok_or(Error::PassphraseRequired)?;
+        let key = self.keys.file()?;
         let iv = (media.iv.as_deref())
             .ok_or_else(|| Error::malformed("encrypted media without IV", None))?;
         Ok(redseat_crypto::encrypt_buffer(&key, &decode_iv(iv)?, data))
@@ -963,14 +1098,44 @@ impl LibraryApi {
             .await
     }
 
-    /// A URL of a media file that anyone can open for 6 hours, without the user's
-    /// token: for a download manager, another app or a cast device. Needs an HTTP
-    /// transport.
+    /// A URL of a media file that opens for 6 hours without the user's token, at the
+    /// address this device reaches the server at, which may be the home network's: for
+    /// a player or a download manager of this device, or a cast device next to it. To
+    /// send to someone, use [`Self::media_public_url`]. Needs an HTTP transport.
     pub async fn media_share_url(&self, media_id: &str) -> Result<String> {
         let path = self.media_path(media_id);
+        let token = self.media_share_token(&path).await?;
+        self.url(&path, &token).await
+    }
+
+    /// A URL of a media file that anyone, anywhere, can open for 6 hours: to share. At
+    /// the server's public address ([`Transport::public_base_url`]), whatever address
+    /// this device uses; [`Error::NoPublicAddress`] when it has none. Refused in an
+    /// encrypted library, whose files open only with its passphrase.
+    ///
+    /// [`Transport::public_base_url`]: crate::Transport::public_base_url
+    pub async fn media_public_url(&self, media_id: &str) -> Result<String> {
+        if self.is_encrypted() {
+            return Err(Error::transport(
+                "The files of an encrypted library can't be shared with a link: they open only with its passphrase.",
+            ));
+        }
+        let base = self.public_base()?;
+        let path = self.media_path(media_id);
+        let token = self.media_share_token(&path).await?;
+        url_at(&base, &path, &token)
+    }
+
+    /// The query that opens the media at `path` without the user's token.
+    async fn media_share_token(&self, path: &str) -> Result<Vec<(String, String)>> {
         let token = calls::share_token(Request::get(format!("{path}/sharetoken")));
         let token = self.client.run(token).await?;
-        self.url(&path, &[("sharetoken".to_owned(), token)]).await
+        Ok(vec![("sharetoken".to_owned(), token)])
+    }
+
+    /// The server's public address.
+    fn public_base(&self) -> Result<String> {
+        (self.client.transport().public_base_url()).ok_or(Error::NoPublicAddress)
     }
 
     /// Adds medias from URLs: the server downloads the requests of `download` (as one
@@ -1931,17 +2096,30 @@ impl LibraryApi {
     }
 
     /// A URL that streams what the request URL `url` gives, through the server and
-    /// its plugins, that anyone can open for 6 hours without the user's token: for a
-    /// player. Needs an HTTP transport.
+    /// its plugins, for 6 hours without the user's token, at the address this device
+    /// reaches the server at: for its player or a cast device next to it. To send to
+    /// someone, use [`Self::request_public_url`]. Needs an HTTP transport.
     pub async fn request_share_url(&self, url: &str) -> Result<String> {
+        let query = self.request_share_token(url).await?;
+        self.url(&self.path(REQUEST_STREAM), &query).await
+    }
+
+    /// [`Self::request_share_url`] at the server's public address, for anyone,
+    /// anywhere, as [`Self::media_public_url`]: [`Error::NoPublicAddress`] without one.
+    pub async fn request_public_url(&self, url: &str) -> Result<String> {
+        let base = self.public_base()?;
+        let query = self.request_share_token(url).await?;
+        url_at(&base, &self.path(REQUEST_STREAM), &query)
+    }
+
+    /// The query that streams the request URL `url` without the user's token.
+    async fn request_share_token(&self, url: &str) -> Result<Vec<(String, String)>> {
         let token = Request::get(self.path("/plugins/requests/url/sharetoken")).query("url", url);
         let token = self.client.run(calls::share_token(token)).await?;
-        let query = [
+        Ok(vec![
             ("sharetoken".to_owned(), token),
             ("url".to_owned(), url.to_owned()),
-        ];
-        self.url(&self.path("/plugins/requests/url/stream"), &query)
-            .await
+        ])
     }
 
     /// A URL that streams `request`, a request the server processed (`finalPrivate`),
@@ -2013,30 +2191,39 @@ impl LibraryApi {
     /// Sets the passphrase of an encrypted library. It is checked on the thumbnail of
     /// one media when there is one: a wrong passphrase gives
     /// [`Error::InvalidPassphrase`], and a failure to fetch that thumbnail its own error.
+    /// [`Error::PassphraseRequired`] when it was cleared during that check.
     pub async fn set_passphrase(&self, passphrase: &str) -> Result<()> {
-        let key = redseat_crypto::derive_key(passphrase);
-        if self.is_encrypted() {
-            let query = MediaQuery {
-                limit: Some(1),
-                ..Default::default()
-            };
-            let medias = self.get_medias(&query).await?;
-            let sample = medias
-                .first()
-                .map(|m| &m.item)
-                .filter(|media| media.thumbsize.unwrap_or(0) > 0 && media.iv.is_some());
-            if let Some(media) = sample {
-                let data = self.get_thumb_raw(&media.id).await?;
-                check_passphrase(&key, media, &data)?;
-            }
+        (self.keys.unlock(passphrase, |key| self.check_key(key))).await
+    }
+
+    /// Checks the files' key of a passphrase on the thumbnail of one media, if any.
+    pub(crate) async fn check_key(&self, key: Key) -> Result<()> {
+        if !self.is_encrypted() {
+            return Ok(());
         }
-        *self.lock_key() = Some(key);
+        let query = MediaQuery {
+            limit: Some(1),
+            ..Default::default()
+        };
+        let medias = self.get_medias(&query).await?;
+        let sample = medias
+            .first()
+            .map(|m| &m.item)
+            .filter(|media| media.thumbsize.unwrap_or(0) > 0 && media.iv.is_some());
+        if let Some(media) = sample {
+            let data = self.get_thumb_raw(&media.id).await?;
+            check_passphrase(&key, media, &data)?;
+        }
         Ok(())
     }
 
-    /// Forgets the passphrase.
+    /// Forgets the passphrase: this handle and its clones read the library as locked at
+    /// once, and what they were fetching to decrypt fails with
+    /// [`Error::PassphraseRequired`], as do the open readers of
+    /// [`Self::open_encrypted_media`]. A library of a copy is locked with
+    /// `Mirror::forget_passphrase`, which also tells the copy's listeners.
     pub fn clear_passphrase(&self) {
-        *self.lock_key() = None;
+        self.keys.forget();
     }
 }
 
@@ -3527,11 +3714,43 @@ mod tests {
         let error = api.get_media(&media, &query).await.unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::PassphraseRequired);
 
-        *api.lock_key() = Some(key);
+        api.set_unchecked("secret");
         assert_eq!(api.get_media(&media, &query).await.unwrap(), content);
         let request = &fake.requests()[0];
         assert!(request.query.is_empty());
         assert_eq!(request.timeout, Some(MEDIA_TIMEOUT));
+
+        // Forgotten for every clone.
+        api.clone().clear_passphrase();
+        assert!(!api.has_passphrase());
+        let error = api.get_media(&media, &query).await.unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::PassphraseRequired);
+    }
+
+    /// The key is read once the file came: cleared meanwhile, nothing is decrypted.
+    #[tokio::test]
+    async fn a_passphrase_cleared_during_a_request_wins() {
+        let cleared: Arc<Mutex<Option<LibraryApi>>> = Arc::default();
+        let clears = cleared.clone();
+        let server = encrypted_server("secret", b"\xff\xd8 a jpeg");
+        let fake = FakeTransport::new(move |request| {
+            if request.path.ends_with("/image")
+                && let Some(api) = &*clears.lock().unwrap()
+            {
+                api.clear_passphrase();
+            }
+            server.answer(request)
+        });
+        let api = LibraryApi::new(client(fake), library(true));
+        api.set_passphrase("secret").await.unwrap();
+        let medias = api.get_medias(&MediaQuery::default()).await.unwrap();
+        *cleared.lock().unwrap() = Some(api.clone());
+        let error = api.get_thumb(&medias[0].item).await.unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::PassphraseRequired);
+        // Its check fetches a thumbnail: the passphrase being set is not kept.
+        let error = api.set_passphrase("secret").await.unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::PassphraseRequired);
+        assert!(!api.has_passphrase());
     }
 
     #[test]
@@ -4188,7 +4407,7 @@ mod tests {
         assert!(fake.requests().is_empty());
 
         // Sent encrypted with the media's IV, as its embedded thumbnail.
-        api.set_key(redseat_crypto::derive_key("secret"));
+        api.set_unchecked("secret");
         api.update_media_image(&media, b"jpeg").await.unwrap();
         let body = fake.requests()[0].body.clone().unwrap();
         let sent = multipart_files(&body).await.remove(0);
@@ -4555,6 +4774,21 @@ mod tests {
             api.media_share_url("m 1").await.unwrap(),
             "https://host:7080/libraries/lib%201/medias/m%201?sharetoken=v4.local.a%2Bb"
         );
+        // Connected at home, a link to share needs a public address: said before any
+        // request.
+        fake.set_base_url("https://192-168-1-10.abc.redseat.direct:7080");
+        let asked = fake.requests().len();
+        let error = api.media_public_url("m 1").await.unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::NoPublicAddress);
+        assert_eq!(fake.requests().len(), asked);
+        fake.set_public_url("https://203-0-113-5.abc.redseat.direct:7080");
+        assert_eq!(
+            api.media_public_url("m 1").await.unwrap(),
+            "https://203-0-113-5.abc.redseat.direct:7080/libraries/lib%201/medias/m%201?sharetoken=v4.local.a%2Bb"
+        );
+        // Its bytes would be encrypted.
+        let vault = LibraryApi::new(client(fake.clone()), library(true));
+        assert!(vault.media_public_url("m 1").await.is_err());
     }
 
     #[tokio::test]
@@ -4788,6 +5022,20 @@ mod tests {
             &format!("{plugins}/url/sharetoken"),
             &[("url", "https://e.com/f?a=1")],
             None,
+        );
+
+        let public = api.request_public_url("https://e.com/f").await;
+        assert_eq!(
+            public.unwrap_err().kind(),
+            crate::ErrorKind::NoPublicAddress
+        );
+        fake.set_public_url("https://media.example.org");
+        assert_eq!(
+            api.request_public_url("https://e.com/f").await.unwrap(),
+            format!(
+                "https://media.example.org{plugins}/url/stream?sharetoken=v4.local.share\
+                 &url=https%3A%2F%2Fe.com%2Ff"
+            )
         );
     }
 

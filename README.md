@@ -27,11 +27,11 @@ The other calls of a library, and of a server (`ping`, `get_history`):
 | Series | `create_serie`, `update_serie`, `remove_serie`, `set_episode_watched`, `set_episode_progress`, `add_searched_episode_media`, `add_searched_episode_media_in_background` |
 | Movies | `create_movie`, `update_movie`, `remove_movie`, `set_movie_watched`, `set_movie_progress`, `add_searched_movie_media`, `add_searched_movie_media_in_background` |
 | Books | `get_book`, `create_book`, `update_book`, `remove_book`, `set_book_watched`, `update_book_poster` |
-| Medias | `get_media_metadata`, `get_media_by_hash`, `update_media`, `set_media_progress`, `remove_medias`, `media_share_url`, `download_medias`, `download_medias_in_background` |
+| Medias | `get_media_metadata`, `get_media_by_hash`, `update_media`, `set_media_progress`, `remove_medias`, `media_share_url`, `media_public_url`, `download_medias`, `download_medias_in_background` |
 | The user's ratings and progress | `get_ratings`, `set_rating`, `get_progresses` |
 | Channels | `get_channels`, `get_channel`, `add_tag_to_channel`, `remove_tag_from_channel`, `channel_stream_url`, `channel_hls_url`, `stop_channel_hls` |
 | Images | `get_serie_image`, `get_episode_image`, `get_movie_image`, `get_book_image`, `get_person_image`, `get_channel_image` (bytes), `channel_image_url` |
-| Requests through plugins | `process_request`, `process_request_bytes`, `check_request_permanent`, `add_request`, `request_share_url`, `request_share_stream_url` (a processed request, as it is); `process_request_answer` tells a source only the server can read (`ProcessedRequest::ServerOnly`) |
+| Requests through plugins | `process_request`, `process_request_bytes`, `check_request_permanent`, `add_request`, `request_share_url`, `request_public_url`, `request_share_stream_url` (a processed request, as it is); `process_request_answer` tells a source only the server can read (`ProcessedRequest::ServerOnly`) |
 | Searches through plugins, as streams | `search_movies_stream`, `search_series_stream`, `search_books_stream`, `search_people_stream` (metadata), `search_movie_medias_stream`, `search_episode_medias_stream`, `search_book_medias_stream` (files) |
 
 A search stream gives what each source (plugin) found as it answers, and ends when all did:
@@ -52,7 +52,7 @@ Coming from the TypeScript client `@redseat/api`, where a call has no method of 
 
 | TypeScript | Rust |
 |---|---|
-| `setKey(passphrase)` | `library.set_passphrase(passphrase)` |
+| `setKey(passphrase)` | `library.set_passphrase(passphrase)`; `clear_passphrase()` forgets it |
 | `decryptMedia(passphrase, data, iv)` | `library.decrypt_thumb(&media, &data)` once the passphrase is set, or `crypto::decrypt_buffer(&crypto::derive_key(passphrase), &iv, &data)` |
 | `encryptText(passphrase, text)` | `crypto::encrypt_text(&crypto::derive_text_key(passphrase), text)` |
 | `decryptText(passphrase, text)` | `crypto::decrypt_text(&crypto::derive_text_key(passphrase), text)` |
@@ -62,7 +62,7 @@ Coming from the TypeScript client `@redseat/api`, where a call has no method of 
 | `uploadGroup(download, { spawn })` | `download_medias`, or `download_medias_in_background` with `spawn` |
 | `uploadMedia(file, options)` | `upload_media(&info, UploadFile, progress)`, the file streamed; an app's queue (hash first, encrypted libraries, links): `app::uploads::Uploads::send_files` and `add_link` |
 | `processRequestBlob` | `process_request_bytes` |
-| `getMediaShareUrl`, `getRequestShareUrl` | `media_share_url`, `request_share_url` |
+| `getMediaShareUrl`, `getRequestShareUrl` | `media_share_url`, `request_share_url`; to send, `media_public_url`, `request_public_url` |
 | `getChannelStreamUrl`, `getChannelHlsUrl`, `getChannelImageUrl` | `channel_stream_url`, `channel_hls_url`, `channel_image_url` (`AuthorizedUrl`: the token is apart from the URL) |
 | `client.get('/libraries/:id/<kind>/:id/image?...')` | `get_serie_image`, `get_movie_image`... with `ImageRequestOptions` |
 | `client.getFullUrl(path)` with `getValidAuthToken()` | `client.authorized_url(path, &[])` |
@@ -117,7 +117,8 @@ mirror.disconnect();                             // sign-out: stop syncing, keep
 
 - Everything per library: medias, tags, people, series, movies, episodes and books, with their relations, and the library list. One file per server, at the path the app gives; thumbnails go in a `thumbs` folder next to it.
 - The first sync is full; later ones fetch what changed since the last one (with a 1 ms overlap) and apply the deletions. Live events are applied as they come, and a reconnection catches up. A lost sync state means one full repair.
-- Encrypted libraries are stored as the server sends them; `set_passphrase` then decrypts thumbnails on read. They stay encrypted on disk.
+- Encrypted libraries are stored as the server sends them; `set_passphrase` then decrypts thumbnails on read. They stay encrypted on disk. `forget_passphrase` locks a library again, at once for every handle and open reader.
+- `album_page` keeps the album pages read in the thumbnail cache, to read them again offline. `clear_library_images` empties the cache of one library; `reread_library` reads a library again from the server at the next sync, and keeps the user's changes not sent yet.
 - Hidden libraries (a per-user preference on the server) are kept with `hidden` set; `set_library_hidden` hides or shows one again, on the server then in the local copy.
 - `Mirror::open` is for native targets: SQLite, thumbnail files and tokio. `Mirror::with_parts` takes the app's own `MirrorStore` (items), `ThumbStore` (thumbnail bytes) and `Runtime` (background tasks and timers), for another runtime or for `wasm32-unknown-unknown`. This crate has no web implementation of them yet.
 
@@ -150,6 +151,8 @@ match copy.reach() { Reach::Offline { retry: true, .. } => { /* Retry: connect a
 - `tracks`: a video's audio and subtitle tracks, from what a player engine says of them (`TrackDetails`): their labels ("English · Dolby Digital Plus 5.1", "French (Forced)") and the ones to play first (`choose_audio`, `choose_subtitle`: the original language's audio, subtitles in the viewer's language, forced only when the audio is in it), following the viewer's earlier picks (`TrackChoice`).
 - `downloads` (native): movie and episode files kept offline (`Downloads::open`, or `Downloads::open_native` on mobile to hand byte transfers to iOS `URLSession` / Android `WorkManager` while keeping the queue, progress, pause/resume, retries, page and on-the-fly encrypted playback shared; a long queue is all given to the system, and goes on with the app closed) and saved copies (`save_copy`). A storage limit and Wi-Fi only (`set_settings`, `storage`), and files another version of the app downloaded moved in without downloading them again (`take_over`).
 - `photo_backup` (native): the device's photos and videos sent to the photo libraries the user turns on (`PhotoBackup::open`, or `open_native` to hand the transfers to the system), with a queue kept across restarts, retries, which photo is which media, and the photos whose media was deleted, to ask about. The app gives the photos (`DevicePhotos`).
+- `edit`, `books` and `person`: the forms of a movie, a show, a book, a person and a tag, and `suggest`: what an item found online would change in one of them, field by field (`changes`), and the fields the user picks taken over (`apply`). `edit::serie_type_choices` lists a show's types; `details::title_access` tells who may edit or delete a title.
+- `lookup`: new movies, shows, books and people found online by the server's plugins (`Lookup`), by name or from a person, a genre or a series (`search_related`); `found_title` gives a movie or a show found, whole, before it is added.
 - `sources`: a movie's or an episode's files found online by the server's plugins (`Sources`), grouped by source and ranked best first (the viewer's order of quality classes, some turned off: `set_quality`), each one played at once or added to the library (a source only the server can read, or a link a player cannot open such as a magnet link, is added: the server downloads it); or Play Best and Add Best (`play_best`, `add_best`, `cancel_best`), which wait for every source to answer and try them from best to worst until one streams or is added (`SourcesView::best_run`). A person's medias found online too, kept by the server for a while (`SourceGroup::checked`, `refresh`).
 - `epub` (feature `epub`, native only): what an EPUB says of its book (`read_epub`: title, authors, series and place, ISBN, cover...) and, with `mirror`, `epub_import`: that file imported as a new book. `EpubForm` is what the user corrects, with suggestions from the library's metadata sources; `EpubImport::import` sends the file, finds or creates its authors and series, creates the book and links it all, and goes on from what was done when it is tried again.
 - `photos` (feature `photos`, native only; `heic` and `avif` add those formats): a photo decoder the apps share (`decode`: bytes to RGBA or BGRA pixels, EXIF orientation applied, Display P3 turned to sRGB, huge photos scaled down; `encode_jpeg`, `resize`, header helpers) and, with `mirror`, `FullPhotos`: the viewers' full-size photos kept on disk across servers, bounded by size, the shown one downloaded first, kept as sent (`StoreMode::Original`) or turned into a JPEG any image view reads (`StoreMode::Displayable`).

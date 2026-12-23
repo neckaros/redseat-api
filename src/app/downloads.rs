@@ -226,6 +226,9 @@ pub struct OfflineFile {
     pub received: u64,
     /// The file's size, once the server gave it.
     pub total: Option<u64>,
+    /// The size it should have, before the server gives [`Self::total`] too: the one the
+    /// library says until then. `None` when neither does.
+    pub expected: Option<u64>,
     /// When it was asked for, Unix milliseconds.
     pub added: i64,
 }
@@ -525,6 +528,7 @@ impl Kept {
             state,
             received,
             total: self.record.total,
+            expected: self.size(),
             added: self.record.added,
         }
     }
@@ -1134,11 +1138,9 @@ impl Downloads {
         let Some(iv) = record.iv else {
             return Ok(Some(OfflineSource::File(path)));
         };
-        let key = (self.shared.copy.mirror())
-            .library_key(library)
-            .ok_or(Error::PassphraseRequired)?;
+        let keys = self.shared.copy.mirror().library_keys(library);
         let runtime = self.shared.runtime.clone();
-        let reader = EncryptedMediaReader::open_file(path, runtime, key, decode_iv(&iv)?).await?;
+        let reader = EncryptedMediaReader::open_file(path, runtime, keys, decode_iv(&iv)?).await?;
         Ok(Some(OfflineSource::Encrypted(reader)))
     }
 

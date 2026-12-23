@@ -53,8 +53,8 @@
 //!   plugins: grouped, ranked, played or added to the library, or the best one that
 //!   works played or added (Play Best, Add Best); and a person's media (what they
 //!   posted), added tagged with them.
-//! - [`lookup`]: new titles found online by the library's metadata sources (books
-//!   for now), by source, and adding one with its tags, people and series.
+//! - [`lookup`]: new titles and people found online by the library's metadata sources,
+//!   by source, and adding one with its tags, people and series.
 //! - [`convert`]: video conversions: the editor's fields, their checks and the
 //!   request they make, the grid's one-click qualities, saved presets, and (with
 //!   `mirror`) the server's conversions as they go.
@@ -70,6 +70,7 @@
 //!   what the metadata sources suggest for it, and the import, which goes on from what
 //!   was done when it is tried again.
 //! - [`edit`]: the edit forms of a movie, a show and a tag, and deleting a title.
+//! - [`suggest`]: what an item found online would change in a form, field by field.
 //! - [`photos`] (feature `photos`, native): a photo decoder (HEIC and AVIF with their
 //!   features, orientation, Display P3 to sRGB, scaling, JPEG encoding) and, with
 //!   `mirror`, the viewers' full-size photos kept on disk ([`photos::FullPhotos`]).
@@ -132,6 +133,8 @@ mod server;
 pub mod sites;
 #[cfg(feature = "mirror")]
 pub mod sources;
+#[cfg(feature = "mirror")]
+pub mod suggest;
 pub mod text;
 pub mod timeline;
 mod tokens;

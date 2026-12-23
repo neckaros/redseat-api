@@ -102,6 +102,17 @@ impl Title {
         }
     }
 
+    /// The names it is found by: its own, its original one, a show's other names.
+    fn names(&self) -> impl Iterator<Item = &str> {
+        let (original, alt) = match self {
+            Title::Movie(movie) => (&movie.original, None),
+            Title::Show(serie) => (&serie.original, serie.alt.as_ref()),
+        };
+        std::iter::once(self.name())
+            .chain(original.as_deref())
+            .chain(alt.into_iter().flatten().map(String::as_str))
+    }
+
     pub fn year(&self) -> Option<u16> {
         match self {
             Title::Movie(movie) => movie.year,
@@ -462,7 +473,8 @@ impl WatchedFilter {
 /// people each title must have. The default finds every title.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TitleSearch {
-    /// Searched in the titles' names, without case or accents ([`filter::fold`]).
+    /// Searched in the titles' names, their original and other names, without case or
+    /// accents ([`filter::fold`]).
     pub text: String,
     /// Each must match: a genre ([`Relation::Tag`]) or someone in the cast or crew
     /// ([`Relation::Person`]).
@@ -693,7 +705,7 @@ impl Catalog {
                 WatchedFilter::Unwatched => !self.finished(entry),
                 WatchedFilter::Watched => self.finished(entry),
             })
-            .filter(|entry| text.is_empty() || filter::fold(entry.title.name()).contains(&text))
+            .filter(|entry| filter::found_by(&text, entry.title.names()))
             .filter(|entry| {
                 (search.relations.iter()).all(|named| match &named.relation {
                     Relation::Tag(id) => entry.genres.contains(id),
@@ -1100,6 +1112,8 @@ pub struct MoviePage {
     /// The user's rating, 1 to 10 ([`ServerCopy::title_rating`]).
     pub rating: Option<u8>,
     pub genres: Vec<String>,
+    /// The tags' ids of [`Self::genres`], in the same order.
+    pub genre_ids: Vec<String>,
     pub watched: bool,
     pub progress: Option<f32>,
     /// "1h 12m left" while started.
@@ -1169,8 +1183,7 @@ impl CastMember {
 /// A title's cast and crew, by their rank in it (the unranked last, in the order
 /// given), then the people of `tagged` it does not credit, by name.
 fn cast_members(relations: Option<&crate::types::Relations>, tagged: &[Person]) -> Vec<CastMember> {
-    let mut credits = credits(relations);
-    credits.sort_by_key(|credit| credit.rank.unwrap_or(u32::MAX));
+    let credits = ranked_credits(relations);
     let credited: HashSet<&str> = (credits.iter()).map(|c| c.person.id.as_str()).collect();
     let mut tagged: Vec<&Person> = (tagged.iter())
         .filter(|person| !credited.contains(person.id.as_str()))
@@ -1203,6 +1216,8 @@ pub struct ShowPage {
     /// The user's rating, 1 to 10 ([`ServerCopy::title_rating`]).
     pub rating: Option<u8>,
     pub genres: Vec<String>,
+    /// The tags' ids of [`Self::genres`], in the same order.
+    pub genre_ids: Vec<String>,
     /// Its seasons in order, specials last.
     pub seasons: Vec<Season>,
     /// The season to open on: the next episode's, else the first regular one.
@@ -1308,8 +1323,8 @@ pub fn movie_page(
 ) -> MoviePage {
     let cast = cast_members(movie.relations.as_ref(), tagged);
     let catalog = Catalog::movies(vec![movie.clone()], tags, FileLinks::default(), now);
-    let genres = (catalog.entries.first())
-        .map(|entry| catalog.genre_names_all(entry))
+    let (genre_ids, genres) = (catalog.entries.first())
+        .map(|entry| catalog.named_genres(entry))
         .unwrap_or_default();
     let meta = (catalog.entries.first())
         .map(|entry| catalog.meta(entry))
@@ -1326,7 +1341,36 @@ pub fn movie_page(
         label: "Start Over".to_owned(),
         ..p.clone()
     });
-    let facts = facts([
+    let facts = movie_facts(&movie);
+    let watched = is_watched(movie.watched);
+    let left = progress.and(minutes_left(movie.progress, movie.duration.map(u64::from)));
+    let lang = movie.lang.clone();
+    let runtime = movie.duration.filter(|m| *m > 0);
+    let title = Title::Movie(movie);
+    MoviePage {
+        title: TitleSummary::from(&title),
+        overview: title.overview().map(str::to_owned),
+        meta,
+        rating: None,
+        imdb: imdb(title.imdb_rating()),
+        runtime,
+        genres,
+        genre_ids,
+        watched,
+        progress,
+        left,
+        play,
+        start_over,
+        files,
+        facts,
+        cast,
+        lang,
+    }
+}
+
+/// The facts of a movie's page: released, runtime, original title, country...
+pub(super) fn movie_facts(movie: &Movie) -> Vec<Fact> {
+    facts([
         ("Released", movie.airdate.map(text::day)),
         ("Digital release", movie.digitalairdate.map(text::day)),
         (
@@ -1344,30 +1388,21 @@ pub fn movie_page(
             "Trakt",
             rating(movie.trakt_rating, movie.trakt_votes.map(u64::from)),
         ),
-    ]);
-    let watched = is_watched(movie.watched);
-    let left = progress.and(minutes_left(movie.progress, movie.duration.map(u64::from)));
-    let lang = movie.lang.clone();
-    let runtime = movie.duration.filter(|m| *m > 0);
-    let title = Title::Movie(movie);
-    MoviePage {
-        title: TitleSummary::from(&title),
-        overview: title.overview().map(str::to_owned),
-        meta,
-        rating: None,
-        imdb: imdb(title.imdb_rating()),
-        runtime,
-        genres,
-        watched,
-        progress,
-        left,
-        play,
-        start_over,
-        files,
-        facts,
-        cast,
-        lang,
-    }
+    ])
+}
+
+/// The facts of a show's page: status, original title, language, ratings.
+pub(super) fn show_facts(serie: &Serie) -> Vec<Fact> {
+    facts([
+        ("Status", serie.status.as_ref().and_then(status_label)),
+        (
+            "Original title",
+            serie.original.clone().filter(|o| *o != serie.name),
+        ),
+        ("Language", serie.lang.clone()),
+        ("IMDb", rating(serie.imdb_rating, serie.imdb_votes)),
+        ("Trakt", rating(serie.trakt_rating, serie.trakt_votes)),
+    ])
 }
 
 /// A show's page from its copy, its episodes (any order), its tags and what has a
@@ -1383,6 +1418,7 @@ pub fn show_page(
     let entry = show_entry(serie, episodes, &links);
     let catalog = Catalog::new(CatalogKind::Shows, Vec::new(), tags, links, now);
     let entry = &entry;
+    let (genre_ids, genres) = catalog.named_genres(entry);
     let regular: Vec<&Episode> = (entry.episodes.iter()).filter(|e| e.season > 0).collect();
     let next = next_episode(&regular).map(Episode::id);
     let mut seasons: Vec<Season> = Vec::new();
@@ -1437,16 +1473,7 @@ pub fn show_page(
         Title::Movie(movie) => movie.lang.clone(),
     };
     let facts = match &entry.title {
-        Title::Show(serie) => facts([
-            ("Status", serie.status.as_ref().and_then(status_label)),
-            (
-                "Original title",
-                serie.original.clone().filter(|o| *o != serie.name),
-            ),
-            ("Language", serie.lang.clone()),
-            ("IMDb", rating(serie.imdb_rating, serie.imdb_votes)),
-            ("Trakt", rating(serie.trakt_rating, serie.trakt_votes)),
-        ]),
+        Title::Show(serie) => show_facts(serie),
         Title::Movie(_) => Vec::new(),
     };
     ShowPage {
@@ -1455,7 +1482,8 @@ pub fn show_page(
         meta: catalog.meta(entry),
         rating: None,
         imdb: imdb(entry.title.imdb_rating()),
-        genres: catalog.genre_names_all(entry),
+        genres,
+        genre_ids,
         play: catalog.show_play(entry),
         current_season,
         seasons,
@@ -1496,11 +1524,11 @@ fn show_entry(
 }
 
 impl Catalog {
-    /// Every genre's name of an entry.
-    fn genre_names_all(&self, entry: &Entry) -> Vec<String> {
+    /// Every genre of an entry that has a name: their ids and their names.
+    fn named_genres(&self, entry: &Entry) -> (Vec<String>, Vec<String>) {
         (entry.genres.iter())
-            .filter_map(|id| self.genres.get(id).cloned())
-            .collect()
+            .filter_map(|id| Some((id.clone(), self.genres.get(id)?.clone())))
+            .unzip()
     }
 }
 
@@ -1540,6 +1568,13 @@ fn person_ids(relations: Option<&crate::types::Relations>) -> Vec<String> {
     ids.sort();
     ids.dedup();
     ids
+}
+
+/// A title's cast and crew by their rank in it, the unranked last in the order given.
+pub(super) fn ranked_credits(relations: Option<&crate::types::Relations>) -> Vec<PersonWithRoles> {
+    let mut credits = credits(relations);
+    credits.sort_by_key(|credit| credit.rank.unwrap_or(u32::MAX));
+    credits
 }
 
 /// A title's cast and crew with their roles, as its details give them.
@@ -1732,7 +1767,7 @@ fn seasons_label(episodes: &[Episode]) -> Option<String> {
 }
 
 /// "2019 · Drama, Crime · 2h 5m", what is known of it.
-fn meta_line(year: Option<u16>, genres: &[String], length: Option<String>) -> String {
+pub(super) fn meta_line(year: Option<u16>, genres: &[String], length: Option<String>) -> String {
     let mut parts = Vec::new();
     if let Some(year) = year {
         parts.push(year.to_string());
@@ -1745,7 +1780,7 @@ fn meta_line(year: Option<u16>, genres: &[String], length: Option<String>) -> St
 }
 
 /// "7.8".
-fn imdb(rating: Option<f32>) -> Option<String> {
+pub(super) fn imdb(rating: Option<f32>) -> Option<String> {
     rating.map(|rating| format!("{rating:.1}"))
 }
 
@@ -1880,8 +1915,13 @@ impl CatalogCache {
     }
 
     /// Forgets a library's catalog (a library gone, or no longer of movies or shows).
-    pub(crate) fn forget(&mut self, library: &str) {
-        self.libraries.remove(library);
+    pub(crate) fn forget(&mut self, library: Option<&str>) {
+        match library {
+            Some(library) => {
+                self.libraries.remove(library);
+            }
+            None => self.libraries.clear(),
+        }
     }
 }
 
@@ -1903,7 +1943,7 @@ impl ServerCopy {
             Some(LibraryType::Movies) => CatalogKind::Movies,
             Some(LibraryType::Shows) => CatalogKind::Shows,
             _ => {
-                self.catalogs().forget(library);
+                self.catalogs().forget(Some(library));
                 return Ok(None);
             }
         };
