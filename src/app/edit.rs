@@ -55,6 +55,18 @@ pub fn movie_status_choices() -> Vec<Choice<MovieStatus>> {
     .collect()
 }
 
+/// A movie's status as its form offers it, a plugin's own as it wrote it; `None` when
+/// unknown.
+pub(super) fn movie_status_label(status: &MovieStatus) -> Option<String> {
+    match status {
+        MovieStatus::Unknown => None,
+        MovieStatus::Other(other) => Some(other.clone()),
+        status => (movie_status_choices().into_iter())
+            .find(|choice| choice.value == *status)
+            .map(|choice| choice.label),
+    }
+}
+
 /// The types a show or a book's series can be given: the ones the server knows, those
 /// of shows first. A type a plugin gave that is not among them stays allowed: the item's
 /// own, `current`, is then the last choice.

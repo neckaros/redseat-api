@@ -634,6 +634,52 @@ async fn a_movie_found_is_shown_whole_before_it_is_added() {
 }
 
 #[tokio::test]
+async fn a_person_found_is_suggested_and_added() {
+    let found = json!({"metadata": {"person": {
+        "id": "wiki:7", "name": "Ada", "type": "Author", "country": "GB",
+        "modified": 0, "added": 0, "posterv": 0,
+    }}});
+    let (_dir, fake, copy) = searching("photos", vec![found]).await;
+    let server = Arc::downgrade(&fake);
+    *fake.plugins.lock().unwrap() = Some(Arc::new(move |request: &crate::transport::Request| {
+        if request.method != Method::Post || request.path != "/libraries/lib/people" {
+            return None;
+        }
+        let Some(Body::Json(sent)) = &request.body else {
+            return None;
+        };
+        let mut created = sent.clone();
+        created["id"] = json!("new-person");
+        created["modified"] = json!(10_000);
+        created["added"] = json!(10_000);
+        created["posterv"] = json!(0);
+        server
+            .upgrade()?
+            .edit("lib", |library| library.people.push(created.clone()));
+        Some(Ok(Response {
+            status: 200,
+            headers: Vec::new(),
+            body: created.to_string().into_bytes(),
+        }))
+    }));
+    let lookup = Lookup::new(copy.clone(), "lib", LookupKind::Person, || {});
+    lookup.search("ada");
+    until("searched", async || !lookup.view().searching).await;
+    let asked = fake.searches_asked.lock().unwrap().clone();
+    assert_eq!(asked[0].path, "/libraries/lib/people/searchstream");
+    let result = lookup.view().groups[0].results[0].clone();
+    assert_eq!(result.meta, "Author · GB");
+    let form = crate::app::person::PersonForm::default();
+    assert_eq!(form.changes(result.person().unwrap()).len(), 4);
+    assert!(lookup.found_title(&result.key).is_err());
+
+    assert_eq!(lookup.add(&result.key).await.unwrap(), "new-person");
+    let person = copy.person("lib", "new-person").await.unwrap().unwrap();
+    let ids = person.otherids.unwrap();
+    assert_eq!(ids.as_slice(), ["wiki:7"], "its source's id is kept");
+}
+
+#[tokio::test]
 async fn a_show_found_is_shown_whole_before_it_is_added() {
     let found = json!({
         "metadata": {"serie": {

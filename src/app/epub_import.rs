@@ -40,7 +40,8 @@ mod form;
 #[cfg(all(test, feature = "sqlite"))]
 mod tests;
 
-pub use form::{BookField, BookFieldChange, EpubForm, FieldEffect, SourceMetadata};
+pub use super::suggest::FieldEffect;
+pub use form::{BookField, BookFieldChange, EpubForm, SourceMetadata};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
