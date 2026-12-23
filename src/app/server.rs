@@ -13,6 +13,7 @@ use tokio::sync::{Notify, broadcast};
 use super::details::{Names, RelationKind, sort_by_name};
 use super::reveal::Reveal;
 use super::text;
+use super::timeline::Timeline;
 use crate::client::AuthorizedUrl;
 use crate::error::{Error, Result};
 use crate::library::MediaItem;
@@ -1249,6 +1250,40 @@ impl ServerCopy {
         cell: f64,
     ) -> Result<Vec<MediaGeoCell>> {
         self.shared.mirror.media_geo(library, query, cell).await
+    }
+
+    /// The months of a library's medias matching `query`, in its order, for the fast
+    /// scroller of its grid, from the copy (offline too). `day_start` as for
+    /// [`MediaFilter::query`](super::filter::MediaFilter::query). A grid sorted by
+    /// anything but a date has its number of medias and no month. Read again with the
+    /// grid's medias.
+    pub async fn timeline(
+        &self,
+        library: &str,
+        query: &MediaQuery,
+        day_start: impl Fn(time::Date) -> Option<i64>,
+    ) -> Result<Timeline> {
+        let by_date = matches!(
+            query.sort,
+            RsSort::Created | RsSort::Added | RsSort::Modified
+        );
+        if !by_date {
+            return Ok(Timeline {
+                total: self.count(library, query).await?,
+                years: Vec::new(),
+            });
+        }
+        let dates = self.shared.mirror.media_dates(library, query).await?;
+        Ok(Timeline::new(&dates, day_start))
+    }
+
+    /// The video codecs a library's medias have, as [`MediaFilter::video_codec`] takes
+    /// them, by name, from the copy: "av1", "h264"...
+    /// ([`text::video_codec`](super::text::video_codec) names them).
+    ///
+    /// [`MediaFilter::video_codec`]: super::filter::MediaFilter::video_codec
+    pub async fn video_codecs(&self, library: &str) -> Result<Vec<String>> {
+        self.shared.mirror.video_codecs(library).await
     }
 
     /// What a media is linked to (people, tags, series and episode, movies, books),

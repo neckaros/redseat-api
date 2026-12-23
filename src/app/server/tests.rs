@@ -95,6 +95,94 @@ async fn a_first_sync_shows_its_progress_then_the_medias() {
     .await;
 }
 
+/// The fast scroller's positions are the grid's own, whatever its order and filters,
+/// and the codecs offered are those that find something.
+#[tokio::test]
+async fn a_grids_timeline_and_codecs_come_from_the_copy() {
+    use crate::app::filter::{MediaFilter, SortKey, Sorting, utc_day_start};
+
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![sample_library("photos")]);
+    let day = 86_400_000;
+    fake.edit("photos", |library| {
+        library.medias = (0..60)
+            .map(|n| {
+                let mut item = media(&format!("m{n:02}"), 1_000 + n, json!({}));
+                // Every fifth without a date, the others eleven days apart.
+                item["created"] = if n % 5 == 0 {
+                    json!(null)
+                } else {
+                    json!(n * 11 * day)
+                };
+                if n % 2 == 0 {
+                    item["relations"] = json!({"tags": [{"id": "cats"}]});
+                    item["vcodecs"] = json!(["hevc", "MJPEG"]);
+                }
+                item
+            })
+            .collect();
+    });
+    let (copy, _) = open(&dir).await;
+    connect(&copy, &fake);
+    synced(&copy, "photos").await;
+    assert_eq!(
+        copy.video_codecs("photos").await.unwrap(),
+        ["hevc", "mjpeg"]
+    );
+
+    let mut without_cats = MediaFilter::default();
+    without_cats.leave_out(crate::app::filter::NamedTag {
+        // The tag above theirs.
+        id: "animals".into(),
+        name: "Animals".into(),
+    });
+    let hevc = MediaFilter {
+        video_codec: "HEVC".into(),
+        ..Default::default()
+    };
+    for (filter, total) in [(MediaFilter::default(), 60), (without_cats, 30), (hevc, 30)] {
+        for key in [SortKey::Taken, SortKey::Added] {
+            for descending in [true, false] {
+                let query = filter.query(Sorting { key, descending }, utc_day_start);
+                let timeline = (copy.timeline("photos", &query, utc_day_start).await).unwrap();
+                assert_eq!(copy.count("photos", &query).await.unwrap(), total);
+                assert_eq!(timeline.total, total);
+                let medias = copy.medias("photos", &query, 0, 100).await.unwrap();
+                let mut dated = 0;
+                for year in &timeline.years {
+                    let months: u64 = year.months.iter().map(|m| m.count).sum();
+                    assert_eq!(months, year.count);
+                    for month in &year.months {
+                        dated += month.count;
+                        for at in month.first..month.first + month.count {
+                            let media = &medias[at as usize].item;
+                            let date = match key {
+                                SortKey::Taken => media.created,
+                                _ => media.added,
+                            };
+                            let date = date.expect("a date") / 1000;
+                            let date = time::OffsetDateTime::from_unix_timestamp(date).unwrap();
+                            assert_eq!(
+                                (date.year(), u8::from(date.month())),
+                                (year.year, month.month)
+                            );
+                        }
+                    }
+                }
+                let undated = match key {
+                    SortKey::Taken => total / 5,
+                    _ => 0,
+                };
+                assert_eq!(dated + undated, total, "{key:?}");
+            }
+        }
+    }
+    // Sorted by anything else: the medias alone.
+    let by_name = MediaFilter::default().query(Sorting::by(SortKey::Name), utc_day_start);
+    let timeline = (copy.timeline("photos", &by_name, utc_day_start).await).unwrap();
+    assert_eq!((timeline.total, timeline.years.len()), (60, 0));
+}
+
 #[tokio::test]
 async fn a_library_holds_still_while_it_syncs_again() {
     let dir = TempDir::new();
@@ -102,6 +190,8 @@ async fn a_library_holds_still_while_it_syncs_again() {
     let (copy, _) = open(&dir).await;
     connect(&copy, &fake);
     let before = synced(&copy, "photos").await;
+    // As in `an_empty_library_syncing_again_shows_its_grid`.
+    copy.mirror().wait_idle().await;
 
     *fake.gated.lock().unwrap() = Some("photos".into());
     let gate = fake.gate.lock().await;
@@ -365,6 +455,9 @@ async fn an_empty_library_syncing_again_shows_its_grid() {
     let (copy, _) = open(&dir).await;
     connect(&copy, &fake);
     synced(&copy, "movies").await;
+    // Synced, it still reads what was watched elsewhere: held there, it would never
+    // start again.
+    copy.mirror().wait_idle().await;
 
     *fake.gated.lock().unwrap() = Some("movies".into());
     let gate = fake.gate.lock().await;

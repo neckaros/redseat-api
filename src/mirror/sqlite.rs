@@ -6,7 +6,7 @@
 //! does. Media relations (tags, people, series, movies, books) also go in link tables
 //! for the filters. The schema version is SQLite's `user_version`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
@@ -342,12 +342,28 @@ const MIGRATIONS: &[&str] = &[
         WHERE json_type(data, '$.origin.id') = 'text';
     CREATE INDEX medias_origin ON medias(library, origin_id) WHERE origin_id IS NOT NULL;
     ",
+    // 12: the duration as a sort, one without a duration as 0 (`sort_column`): an index
+    // of every media with that value, then the id and the type as the other sorts' (2).
+    // The video codecs become a column, separated by commas as the server
+    // keeps them, copied from `data` here, then written with the media (`write_media`),
+    // with an index holding the media's id for the filter and the list of codecs.
+    "
+    CREATE INDEX medias_duration_sort ON medias(library, IFNULL(duration, 0), id, type);
+    ALTER TABLE medias ADD COLUMN vcodecs TEXT;
+    UPDATE medias SET vcodecs =
+        (SELECT group_concat(value, ',') FROM json_each(medias.data, '$.vcodecs') WHERE type = 'text')
+        WHERE json_type(data, '$.vcodecs') = 'array';
+    CREATE INDEX medias_vcodecs ON medias(library, vcodecs, id) WHERE vcodecs IS NOT NULL;
+    ",
 ];
 
-/// Takes migrations 6 to 11 back, for tests that make a copy of an older version from
+/// Takes migrations 6 to 12 back, for tests that make a copy of an older version from
 /// a new one (then `user_version` set back).
 #[cfg(test)]
-pub(crate) const UNDO_MIGRATIONS_6_TO_11: &str = "
+pub(crate) const UNDO_MIGRATIONS_6_TO_12: &str = "
+    DROP INDEX medias_vcodecs;
+    ALTER TABLE medias DROP COLUMN vcodecs;
+    DROP INDEX medias_duration_sort;
     DROP TABLE photo_backups;
     DROP TABLE backup_photos;
     DROP INDEX medias_origin;
@@ -801,6 +817,11 @@ fn write_media(
                 ),
                 ("duration", u64_value(item.duration.map(|d| d as u64))),
                 (
+                    "vcodecs",
+                    (item.vcodecs.as_ref().filter(|codecs| !codecs.is_empty()))
+                        .map_or(SqlValue::Null, |codecs| SqlValue::Text(codecs.join(","))),
+                ),
+                (
                     "origin_id",
                     (item.origin.as_ref())
                         .map_or(SqlValue::Null, |origin| SqlValue::Text(origin.id.clone())),
@@ -1139,6 +1160,9 @@ fn sort_column(sort: &RsSort) -> &'static str {
         RsSort::Rating => "m.rating",
         RsSort::Name => "m.name",
         RsSort::Size => "m.size",
+        // As on the server: a media without a duration is as one of 0, so a page key
+        // goes past both. Its index is on this very expression (migration 12).
+        RsSort::Duration => "IFNULL(m.duration, 0)",
     }
 }
 
@@ -1155,7 +1179,10 @@ fn media_where(library: &str, query: &MediaQuery, with_page_key: bool) -> (Strin
         clauses.push(format!("m.type IN ({marks})"));
         values.extend(query.types.iter().map(|t| SqlValue::Text(t.to_string())));
     }
-    for tag in &query.tags {
+    // A tag left out leaves out exactly what it would find asked.
+    let asked = query.tags.iter().map(|tag| (tag, "IN"));
+    let left_out = query.excluded_tags.iter().map(|tag| (tag, "NOT IN"));
+    for (tag, is_in) in asked.chain(left_out) {
         // A person's tags have no confidence: the filter's is for the medias' own.
         let conf = if query.tags_confidence.is_some() {
             " AND IFNULL(conf, 100) >= ?"
@@ -1163,7 +1190,7 @@ fn media_where(library: &str, query: &MediaQuery, with_page_key: bool) -> (Strin
             ""
         };
         clauses.push(format!(
-            "m.id IN (WITH RECURSIVE sub(id) AS (SELECT ? UNION SELECT t.id FROM tags t JOIN sub \
+            "m.id {is_in} (WITH RECURSIVE sub(id) AS (SELECT ? UNION SELECT t.id FROM tags t JOIN sub \
              ON t.parent = sub.id WHERE t.library = ?) \
              SELECT media FROM media_tags WHERE library = ? AND tag IN (SELECT id FROM sub){conf} \
              UNION ALL \
@@ -1281,6 +1308,15 @@ fn media_where(library: &str, query: &MediaQuery, with_page_key: bool) -> (Strin
         }
         clause.push(')');
         clauses.push(clause);
+    }
+    // One of the media's codecs, whole and whatever its case, as the server's.
+    if let Some(codec) = &query.vcodec {
+        clauses.push(
+            "m.id IN (SELECT v.id FROM medias v WHERE v.library = ? AND v.vcodecs IS NOT NULL \
+             AND ',' || v.vcodecs || ',' LIKE '%,' || ? || ',%')"
+                .to_owned(),
+        );
+        values.extend([text(library), text(codec)]);
     }
     // `[west, south, east, north]`; a west past east crosses the 180th meridian. An area
     // with a value that is not a finite number holds nothing (the server refuses it).
@@ -1423,6 +1459,43 @@ fn read_media_geo(
         })
     })?;
     rows.collect()
+}
+
+/// [`MirrorStore::media_dates`] on a connection.
+fn read_media_dates(
+    conn: &Connection,
+    library: &str,
+    query: &MediaQuery,
+) -> rusqlite::Result<Vec<Option<i64>>> {
+    let (sql, values) = media_dates_sql(library, query);
+    let mut statement = conn.prepare_cached(&sql)?;
+    let rows = statement.query_map(params_from_iter(values), |row| row.get(0))?;
+    rows.collect()
+}
+
+fn media_dates_sql(library: &str, query: &MediaQuery) -> (String, Vec<SqlValue>) {
+    let (filter, values) = media_where(library, query, false);
+    let sql = format!(
+        "SELECT {} FROM medias m {filter} {}",
+        sort_column(&query.sort),
+        media_order(query)
+    );
+    (sql, values)
+}
+
+/// The lists of codecs a library's medias have, each once, from the index alone.
+const VIDEO_CODECS: &str =
+    "SELECT DISTINCT vcodecs FROM medias WHERE library = ?1 AND vcodecs IS NOT NULL";
+
+/// [`MirrorStore::video_codecs`] on a connection.
+fn read_video_codecs(conn: &Connection, library: &str) -> rusqlite::Result<BTreeSet<String>> {
+    let mut statement = conn.prepare_cached(VIDEO_CODECS)?;
+    let rows = statement.query_map([library], |row| row.get::<_, String>(0))?;
+    let mut codecs = BTreeSet::new();
+    for list in rows {
+        codecs.extend(super::store::codecs_of(list?.split(',')));
+    }
+    Ok(codecs)
 }
 
 /// An action's status as stored: one being sent is pending again after a restart.
@@ -1623,6 +1696,18 @@ impl MirrorStore for SqliteStore {
         let cell = crate::library::media_geo_cell(cell)?;
         let library = library.to_owned();
         self.read(move |conn| read_media_geo(conn, &library, &query, cell))
+            .await
+    }
+
+    async fn media_dates(&self, library: &str, query: MediaQuery) -> Result<Vec<Option<i64>>> {
+        let library = library.to_owned();
+        self.read(move |conn| read_media_dates(conn, &library, &query))
+            .await
+    }
+
+    async fn video_codecs(&self, library: &str) -> Result<BTreeSet<String>> {
+        let library = library.to_owned();
+        self.read(move |conn| read_video_codecs(conn, &library))
             .await
     }
 
@@ -2279,13 +2364,14 @@ mod tests {
     use crate::types::media::FileType;
 
     const LIB: &str = "f2b3c4d5-6e7f-4a8b-9c0d-1e2f3a4b5c6d";
-    const SORTS: [RsSort; 6] = [
+    const SORTS: [RsSort; 7] = [
         RsSort::Modified,
         RsSort::Added,
         RsSort::Created,
         RsSort::Rating,
         RsSort::Name,
         RsSort::Size,
+        RsSort::Duration,
     ];
     const ORDERS: [SqlOrder; 2] = [SqlOrder::ASC, SqlOrder::DESC];
 
@@ -2298,6 +2384,7 @@ mod tests {
         modified: i64,
         rating: Option<f32>,
         size: Option<i64>,
+        duration: Option<i64>,
     }
 
     /// Small pseudo-random numbers (xorshift), the same on every run.
@@ -2333,6 +2420,7 @@ mod tests {
                     modified: pick(&mut numbers, 4),
                     rating: [None, Some(1.0), Some(2.5), Some(5.0)][pick(&mut numbers, 4) as usize],
                     size: Some(pick(&mut numbers, 3) * 10).filter(|v| *v > 0),
+                    duration: Some(pick(&mut numbers, 4) - 1).filter(|v| *v >= 0),
                 }
             })
             .collect()
@@ -2349,7 +2437,7 @@ mod tests {
             let data = json!({"id": m.id, "name": m.name, "type": m.kind,
                 "mimetype": "image/jpeg", "created": m.created, "added": m.added,
                 "modified": m.modified, "rating": m.rating, "size": m.size,
-                "width": 4032, "height": 3024, "thumbsize": 18000,
+                "duration": m.duration, "width": 4032, "height": 3024, "thumbsize": 18000,
                 "description": "x".repeat(description)});
             statement
                 .execute(params![
@@ -2365,6 +2453,14 @@ mod tests {
                     data.to_string()
                 ])
                 .unwrap();
+        }
+        // What `write_media` writes, from schema 9.
+        if conn.prepare("SELECT duration FROM medias").is_ok() {
+            conn.execute(
+                "UPDATE medias SET duration = json_extract(data, '$.duration')",
+                [],
+            )
+            .unwrap();
         }
     }
 
@@ -2422,6 +2518,7 @@ mod tests {
                 RsSort::Added => nulls_first(&a.added, &b.added),
                 RsSort::Created => nulls_first(&a.created, &b.created),
                 RsSort::Size => nulls_first(&a.size, &b.size),
+                RsSort::Duration => a.duration.unwrap_or(0).cmp(&b.duration.unwrap_or(0)),
                 RsSort::Rating => nulls_first(&a.rating, &b.rating),
                 RsSort::Name => a
                     .name
@@ -2956,6 +3053,309 @@ mod tests {
         assert!(found(&conn, None, Some(60), None).is_empty());
     }
 
+    /// Migration 12: the codecs of the medias there, then of those written, and the
+    /// duration as a sort.
+    #[test]
+    fn a_copy_of_the_previous_version_gets_its_codecs_and_its_duration_sort() {
+        let mut conn = database(11);
+        for (id, codecs, duration) in [
+            ("two", json!(["h264", "MJPEG"]), Some(30)),
+            ("one", json!(["hevc"]), Some(90)),
+            ("none", json!([]), None),
+            ("photo", json!(null), None),
+            ("odd", json!("h264"), Some(0)),
+        ] {
+            let data = json!({"id": id, "name": id, "type": "video", "mimetype": "video/mp4",
+                "vcodecs": codecs, "duration": duration});
+            conn.execute(
+                "INSERT INTO medias (library, id, type, name, added, modified, duration, gen, data) \
+                 VALUES (?1, ?2, 'video', ?2, 0, 0, ?3, 1, ?4)",
+                params![LIB, id, duration, data.to_string()],
+            )
+            .unwrap();
+        }
+        migrate(&mut conn).unwrap();
+        // The odd one's JSON is no media: only its columns are read here.
+        let found = |conn: &Connection, codec: &str| -> Vec<String> {
+            let query = MediaQuery {
+                vcodec: Some(codec.to_owned()),
+                sort: RsSort::Duration,
+                ..Default::default()
+            };
+            ids(&read_medias(conn, LIB, &query, 0).unwrap())
+        };
+        assert_eq!(found(&conn, "h264"), ["two"]);
+        assert_eq!(found(&conn, "mjpeg"), ["two"]);
+        assert_eq!(found(&conn, "HEVC"), ["one"]);
+        // The whole codec, as on the server: not a part of one.
+        assert!(found(&conn, "264").is_empty() && found(&conn, "h264,mjpeg").len() == 1);
+        let codecs = |conn: &Connection| -> Vec<String> {
+            read_video_codecs(conn, LIB).unwrap().into_iter().collect()
+        };
+        assert_eq!(codecs(&conn), ["h264", "hevc", "mjpeg"]);
+
+        let write = |conn: &mut Connection, id: &str, codecs: serde_json::Value| {
+            let media = json!({"id": id, "name": id, "type": "video", "mimetype": "video/mp4",
+                "modified": 9, "vcodecs": codecs, "duration": 10});
+            let changes = Changes {
+                medias: vec![serde_json::from_value(media).unwrap()],
+                ..Default::default()
+            };
+            let tx = conn.transaction().unwrap();
+            apply_changes(&tx, LIB, 2, changes).unwrap();
+            tx.commit().unwrap();
+        };
+        write(&mut conn, "photo", json!(["av1", "h264"]));
+        write(&mut conn, "one", json!(null));
+        assert_eq!(found(&conn, "h264"), ["two", "photo"]);
+        assert!(found(&conn, "hevc").is_empty());
+        assert_eq!(codecs(&conn), ["av1", "h264", "mjpeg"]);
+
+        let steps = |sql: &str, values: Vec<SqlValue>| -> Vec<String> {
+            let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let rows = statement.query_map(params_from_iter(values), |row| row.get(3));
+            rows.unwrap().map(Result::unwrap).collect()
+        };
+        let plan = steps(VIDEO_CODECS, vec![SqlValue::Text(LIB.to_owned())]);
+        let index = "COVERING INDEX medias_vcodecs";
+        assert!(plan.iter().any(|s| s.contains(index)), "{plan:?}");
+        assert!(!plan.iter().any(|s| s.contains("TEMP")), "{plan:?}");
+        let query = MediaQuery {
+            vcodec: Some("h264".to_owned()),
+            ..Default::default()
+        };
+        let (sql, values) = medias_sql(LIB, &query, 0);
+        let plan = steps(&sql, values);
+        assert!(plan.iter().any(|s| s.contains(index)), "{plan:?}");
+    }
+
+    /// Page after page with the server's keys, each media once: also those without a
+    /// duration and those of 0, the shortest, mixed by their ids.
+    #[test]
+    fn the_servers_keys_page_by_duration() {
+        let mut conn = database(MIGRATIONS.len());
+        let durations = [
+            ("a", None),
+            ("b", Some(90)),
+            ("c", Some(5)),
+            ("d", None),
+            ("e", Some(0)),
+            ("f", None),
+        ];
+        let medias = durations.iter().map(|(id, duration)| {
+            let media = json!({"id": id, "name": id, "type": "video", "mimetype": "video/mp4",
+                "modified": 1, "duration": duration});
+            serde_json::from_value(media).unwrap()
+        });
+        let changes = Changes {
+            medias: medias.collect(),
+            ..Default::default()
+        };
+        let tx = conn.transaction().unwrap();
+        apply_changes(&tx, LIB, 1, changes).unwrap();
+        tx.commit().unwrap();
+        for (order, expected) in [
+            (SqlOrder::DESC, ["b", "c", "f", "e", "d", "a"]),
+            (SqlOrder::ASC, ["a", "d", "e", "f", "c", "b"]),
+        ] {
+            let mut query = MediaQuery {
+                sort: RsSort::Duration,
+                order,
+                limit: Some(1),
+                ..Default::default()
+            };
+            let mut found = Vec::new();
+            while let Some(media) = read_medias(&conn, LIB, &query, 0).unwrap().pop() {
+                query.page_key = crate::library::next_page_key(&query.sort, &media.item);
+                found.push(media.item.id);
+                assert!(found.len() <= expected.len(), "{found:?}");
+            }
+            assert_eq!(found, expected);
+        }
+    }
+
+    /// The filters of the grid, alone and together, against the same rules written out:
+    /// the medias and their order, their number, those matching, and their dates.
+    #[test]
+    fn the_filters_match_a_plain_reading_of_their_rules() {
+        // A tag under another, itself under a third; one of a person; one alone.
+        const TAGS: [(&str, Option<&str>); 5] = [
+            ("top", None),
+            ("middle", Some("top")),
+            ("low", Some("middle")),
+            ("alone", None),
+            ("unused", None),
+        ];
+        const CODECS: [&str; 3] = ["h264", "HEVC", "h26"];
+        const PEOPLE: [(&str, &[&str]); 3] =
+            [("alice", &["low"]), ("bob", &["alone"]), ("carol", &[])];
+        struct Plain {
+            id: String,
+            created: Option<i64>,
+            duration: Option<i64>,
+            tags: Vec<(&'static str, Option<u16>)>,
+            people: Vec<usize>,
+            codecs: Vec<&'static str>,
+        }
+        let mut numbers = Numbers(0x51_7c_c1_b7_27_22_0a_95);
+        let medias: Vec<Plain> = (0..400)
+            .map(|_| {
+                let mut some = |count: usize, one_in: u64| -> Vec<usize> {
+                    (0..count).filter(|_| numbers.next(one_in) == 0).collect()
+                };
+                let (tags, people, codecs) = (some(4, 5), some(3, 5), some(3, 3));
+                let mut value = |below: u64| Some(numbers.next(below) as i64).filter(|v| *v > 0);
+                Plain {
+                    created: value(20),
+                    duration: value(6).map(|v| v - 1),
+                    tags: (tags.into_iter())
+                        .map(|t| (TAGS[t].0, value(4).map(|v| v as u16 * 30)))
+                        .collect(),
+                    people,
+                    codecs: codecs.into_iter().map(|c| CODECS[c]).collect(),
+                    id: numbers.id(),
+                }
+            })
+            .collect();
+
+        let mut conn = database(SCHEMA_VERSION);
+        let library = json!({"id": LIB, "name": "Photos", "type": "photos", "roles": ["admin"]});
+        conn.execute(
+            "INSERT INTO libraries (id, position, data) VALUES (?1, 0, ?2)",
+            [LIB.to_owned(), library.to_string()],
+        )
+        .unwrap();
+        let changes = Changes {
+            tags: (TAGS.iter())
+                .map(|(id, parent)| {
+                    serde_json::from_value(json!({"id": id, "name": id, "parent": parent,
+                        "alt": null, "modified": 1, "added": 1, "generated": false, "path": "/"}))
+                    .unwrap()
+                })
+                .collect(),
+            people: (PEOPLE.iter())
+                .map(|(id, tags)| crate::types::person::Person {
+                    id: (*id).into(),
+                    name: (*id).into(),
+                    tags: Some(tags.iter().map(|t| (*t).to_owned()).collect()),
+                    ..Default::default()
+                })
+                .collect(),
+            medias: (medias.iter())
+                .map(|m| {
+                    let tags = m
+                        .tags
+                        .iter()
+                        .map(|(id, conf)| json!({"id": id, "conf": conf}));
+                    let people = m.people.iter().map(|p| json!({"id": PEOPLE[*p].0}));
+                    serde_json::from_value(json!({"id": m.id, "name": m.id, "type": "video",
+                        "mimetype": "video/mp4", "created": m.created, "modified": 1,
+                        "duration": m.duration, "vcodecs": m.codecs, "relations":
+                        {"tags": tags.collect::<Vec<_>>(), "people": people.collect::<Vec<_>>()}}))
+                    .unwrap()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let tx = conn.transaction().unwrap();
+        apply_changes(&tx, LIB, 1, changes).unwrap();
+        tx.commit().unwrap();
+
+        // Whether `tag` is `wanted` or under it.
+        fn under(tag: &str, wanted: &str) -> bool {
+            tag == wanted
+                || (TAGS.iter().find(|(id, _)| *id == tag))
+                    .and_then(|(_, parent)| *parent)
+                    .is_some_and(|parent| under(parent, wanted))
+        }
+        let has = |media: &Plain, wanted: &str, conf: Option<u16>| {
+            let on_it = (media.tags.iter()).any(|(tag, tag_conf)| {
+                under(tag, wanted) && conf.is_none_or(|conf| tag_conf.unwrap_or(100) >= conf)
+            });
+            let on_people = (media.people.iter())
+                .any(|person| PEOPLE[*person].1.iter().any(|tag| under(tag, wanted)));
+            on_it || on_people
+        };
+        let lists: [&[&str]; 5] = [&[], &["top"], &["low"], &["alone", "middle"], &["unused"]];
+        let mut checked = 0;
+        for asked in lists {
+            for left_out in lists {
+                for conf in [None, Some(50), Some(90)] {
+                    for codec in [None, Some("hevc"), Some("h26"), Some("none")] {
+                        for sort in [RsSort::Duration, RsSort::Created] {
+                            for order in &ORDERS {
+                                let owned = |list: &[&str]| -> Vec<String> {
+                                    list.iter().map(|t| (*t).to_owned()).collect()
+                                };
+                                let query = MediaQuery {
+                                    tags: owned(asked),
+                                    excluded_tags: owned(left_out),
+                                    tags_confidence: conf,
+                                    vcodec: codec.map(str::to_owned),
+                                    ..self::query(&sort, order, &[])
+                                };
+                                let value = |m: &Plain| match sort {
+                                    RsSort::Duration => Some(m.duration.unwrap_or(0)),
+                                    _ => m.created,
+                                };
+                                let mut expected: Vec<&Plain> = (medias.iter())
+                                    .filter(|m| asked.iter().all(|t| has(m, t, conf)))
+                                    .filter(|m| !left_out.iter().any(|t| has(m, t, conf)))
+                                    .filter(|m| {
+                                        codec.is_none_or(|codec| {
+                                            m.codecs.iter().any(|c| c.eq_ignore_ascii_case(codec))
+                                        })
+                                    })
+                                    .collect();
+                                expected.sort_by(|a, b| {
+                                    nulls_first(&value(a), &value(b)).then(a.id.cmp(&b.id))
+                                });
+                                if *order == SqlOrder::DESC {
+                                    expected.reverse();
+                                }
+                                let wanted: Vec<&str> =
+                                    expected.iter().map(|m| m.id.as_str()).collect();
+                                let found = ids(&read_medias(&conn, LIB, &query, 0).unwrap());
+                                assert_eq!(found, wanted, "{query:?}");
+                                if sort == RsSort::Created {
+                                    let dates = read_media_dates(&conn, LIB, &query).unwrap();
+                                    let wanted: Vec<_> =
+                                        expected.iter().map(|m| m.created).collect();
+                                    assert_eq!(dates, wanted, "{query:?}");
+                                }
+                                checked += found.len();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 10_000, "the filters keep medias: {checked}");
+    }
+
+    /// The dates of the grid come from an index alone.
+    #[test]
+    fn dates_read_their_index_alone() {
+        let conn = database(SCHEMA_VERSION);
+        insert_positions(&conn);
+        let steps = |(sql, values): (String, Vec<SqlValue>)| -> Vec<String> {
+            let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let rows = statement.query_map(params_from_iter(values), |row| row.get(3));
+            rows.unwrap().map(Result::unwrap).collect()
+        };
+        for (sort, index) in [
+            (RsSort::Created, "medias_created"),
+            (RsSort::Added, "medias_added"),
+        ] {
+            for order in &ORDERS {
+                let query = query(&sort, order, &[FileType::Photo]);
+                let plan = steps(media_dates_sql(LIB, &query));
+                let index = format!("SEARCH m USING COVERING INDEX {index} (library=?)");
+                assert_eq!(plan, [index]);
+            }
+        }
+    }
+
     /// A read takes a free connection: it never waits behind a slow read while another
     /// connection is free.
     #[test]
@@ -3029,7 +3429,11 @@ mod tests {
         let medias = tied_medias(200);
         insert(&conn, &medias, 10);
         let queries = all_queries();
-        let before: Vec<_> = queries.iter().map(|q| read_all(&conn, q)).collect();
+        // The duration is no column yet.
+        let read = |conn: &Connection, query: &MediaQuery| {
+            (query.sort != RsSort::Duration).then(|| read_all(conn, query))
+        };
+        let before: Vec<_> = queries.iter().map(|q| read(&conn, q)).collect();
         // The old indexes miss the tie-break: SQLite sorts.
         let default = query(&RsSort::Created, &SqlOrder::DESC, &[]);
         assert!(
@@ -3046,7 +3450,9 @@ mod tests {
         assert_eq!(version as usize, SCHEMA_VERSION);
         for (query, before) in queries.iter().zip(before) {
             let after = read_all(&conn, query);
-            assert_eq!(after, before, "{:?} {:?}", query.sort, query.order);
+            if let Some(before) = before {
+                assert_eq!(after, before, "{:?} {:?}", query.sort, query.order);
+            }
             assert_eq!(after.0, expected(&medias, query));
         }
         assert!(
@@ -3117,6 +3523,7 @@ mod tests {
                     modified: created + 7_200_000,
                     rating: [None, None, Some(3.0), Some(5.0)][numbers.next(4) as usize],
                     size: Some(numbers.next(20_000_000) as i64),
+                    duration: None,
                 }
             })
             .collect();
