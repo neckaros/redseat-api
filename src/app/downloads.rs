@@ -868,9 +868,12 @@ impl Downloads {
                 if !state.offline[ix].stopped_short() {
                     return Ok(());
                 }
-                state.check_room(media.size, state.offline[ix].on_disk())?;
+                // The server's size, once known, is what counts, as for `resume`.
                 let kept = &mut state.offline[ix];
-                kept.record.expected = media.size;
+                kept.record.expected = media.size.or(kept.record.expected);
+                let (size, on_disk) = (kept.size(), kept.on_disk());
+                state.check_room(size, on_disk)?;
+                let kept = &mut state.offline[ix];
                 kept.record.status = Stored::Queued;
                 kept.wait_until = None;
             } else {
@@ -1580,8 +1583,10 @@ impl Downloads {
             .ok_or_else(offline_error)?;
         let refused = match refused {
             Some(refused) => refused,
+            // Without a token yet, the first one asked for is new to them all: "" is no
+            // one's.
             None => {
-                let current = api.client().valid_token().await?.token;
+                let current = (api.client().current_token()).map_or_else(String::new, |t| t.token);
                 (lock(&self.shared.state).refused.get_or_insert(current)).clone()
             }
         };

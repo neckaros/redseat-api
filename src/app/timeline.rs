@@ -151,11 +151,15 @@ impl Timeline {
     }
 
     /// Where the thumb goes, 0 to 1, when the grid shows the media at `position` first. A
-    /// media without a date is at the end of the track it is the nearest to.
+    /// media without a date is at the end of the track it is the nearest to, and the last
+    /// media at the bottom, also when it is the only one of its year.
     pub fn progress_of(&self, position: u64) -> f64 {
         let fraction = |part: u64, of: u64| (part as f64 / of.max(1) as f64).min(1.);
         if self.years.is_empty() {
             return fraction(position, self.total.saturating_sub(1));
+        }
+        if position > 0 && position >= self.total.saturating_sub(1) {
+            return 1.;
         }
         // The last year started, the first one before them all.
         let started = self.years.partition_point(|year| year.first <= position);
@@ -234,6 +238,16 @@ mod tests {
             let back = timeline.media_at(timeline.progress_of(position));
             assert!(back == position || back == position + 1, "{position}");
         }
+    }
+
+    /// The only media of the last year has no way to go in its part of the track: it is
+    /// the bottom all the same.
+    #[test]
+    fn the_last_media_alone_in_its_year_is_at_the_bottom() {
+        let two = timeline(&[(2026, 1, 20), (2023, 1, 1)]);
+        assert_eq!((two.media_at(1.), two.progress_of(20)), (20, 1.));
+        close(two.progress_of(19), 0.5);
+        assert_eq!(timeline(&[(2026, 1, 1)]).progress_of(0), 0.);
     }
 
     #[test]

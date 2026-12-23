@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use super::{Downloads, Kept, OfflineId, OfflineRecord, Stored, Target, file_name, lock};
+use super::{
+    Downloads, Kept, OfflineId, OfflineRecord, Stored, Target, file_name, lock, remove_file,
+};
 use crate::app::catalog::Playable;
 use crate::client::now_ms;
 use crate::library::decode_iv;
@@ -100,8 +102,7 @@ impl Downloads {
             ..Default::default()
         };
         let name = file_name(&file.library, &media, file.iv.is_some());
-        // Nothing else writes there meanwhile: a download of the same media asked now
-        // finds the whole file, once this is done.
+        // Nothing else writes there meanwhile.
         let _writing = self.writer(&name).lock_owned().await;
         let is_kept = || (lock(&self.shared.state).offline.iter()).any(|k| k.record.id() == id);
         if is_kept() {
@@ -119,34 +120,67 @@ impl Downloads {
             Ok(Err(error)) => return failed(format!("cannot move the file: {error}")),
             Err(error) => return failed(format!("cannot move the file: {error}")),
         }
-        {
+        self.record_whole(OfflineRecord {
+            library: id.library,
+            media: id.media,
+            target: Target::of(&file.target),
+            file: name,
+            iv: file.iv,
+            total: Some(size),
+            expected: Some(size),
+            transfer_run: None,
+            last_run: 0,
+            status: Stored::Completed,
+            added: now_ms(),
+        })
+        .await;
+        TakeOver::Taken
+    }
+
+    /// Records a whole file moved to the folder. Its media asked for while it was moved
+    /// ([`Self::keep_offline`]) needs no download any more: this file takes its place, and
+    /// what the download began under another name is deleted.
+    pub(super) async fn record_whole(&self, mut record: OfflineRecord) {
+        let id = record.id();
+        let name = record.file.clone();
+        let begun = {
             let mut state = lock(&self.shared.state);
-            // Asked for meanwhile: that download finds it whole.
-            if !state.offline.iter().any(|k| k.record.id() == id) {
-                state.offline.push(Kept {
-                    record: OfflineRecord {
-                        library: id.library,
-                        media: id.media,
-                        target: Target::of(&file.target),
-                        file: name,
-                        iv: file.iv,
-                        total: Some(size),
-                        expected: Some(size),
-                        transfer_run: None,
-                        last_run: 0,
-                        status: Stored::Completed,
-                        added: now_ms(),
-                    },
-                    received: Arc::new(AtomicU64::new(size)),
-                    active: None,
-                    run: 0,
-                    wait_until: None,
-                });
+            let asked = state.offline.iter().position(|k| k.record.id() == id);
+            let whole = |record: OfflineRecord| Kept {
+                received: Arc::new(AtomicU64::new(record.total.unwrap_or(0))),
+                run: record.last_run,
+                record,
+                active: None,
+                wait_until: None,
+            };
+            match asked {
+                Some(ix) => {
+                    let kept = &mut state.offline[ix];
+                    if let Some(run) = kept.stop() {
+                        self.cancel_transfer(id, run);
+                    }
+                    record.last_run = kept.record.last_run;
+                    let begun = std::mem::replace(kept, whole(record)).record.file;
+                    Some(begun).filter(|begun| *begun != name)
+                }
+                None => {
+                    state.offline.push(whole(record));
+                    None
+                }
             }
-        }
+        };
         self.save_offline();
         self.changed();
-        TakeOver::Taken
+        self.pump();
+        if let Some(begun) = begun {
+            // Once its writer stopped, as for a removal.
+            self.flush_transfers().await;
+            let _writing = self.writer(&begun).lock_owned().await;
+            let path = self.files_dir().join(&begun);
+            let _ = (self.shared.runtime)
+                .spawn_blocking(move || remove_file(&path))
+                .await;
+        }
     }
 }
 

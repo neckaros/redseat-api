@@ -446,7 +446,7 @@ impl RedseatClient {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn current_token(&self) -> Option<ServerToken> {
+    pub(crate) fn current_token(&self) -> Option<ServerToken> {
         self.lock_token().clone()
     }
 

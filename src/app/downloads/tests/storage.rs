@@ -124,8 +124,18 @@ async fn a_file_tried_again_must_fit_again() {
         downloads.offline_file("photos", "m1").unwrap().state,
         OfflineState::Missing
     );
+    // Asked again by a media that says another size, or none: the server's counts.
+    let media = |size| Media {
+        id: "m1".into(),
+        size,
+        ..Default::default()
+    };
+    let again = |size| downloads.keep_offline("photos", &media(size), &film());
+    assert!(again(Some(10)).is_err());
     limit(&downloads, Some(1000));
-    downloads.resume(&m1).unwrap();
+    again(None).unwrap();
+    let storage = downloads.storage();
+    assert_eq!((storage.used, storage.reserved), (400, 600));
     let storage = downloads.storage();
     assert_eq!((storage.used, storage.reserved), (400, 600));
 
@@ -260,6 +270,46 @@ async fn a_media_in_line_keeps_its_download() {
     assert!(file.path.exists());
     setup.connect();
     available(&downloads, &OfflineId::new("photos", "m3")).await;
+}
+
+/// Asked for while its file was being moved: the file is there, so nothing is downloaded,
+/// and what that download began under another name is deleted.
+#[tokio::test]
+async fn a_media_asked_during_its_take_over_is_available() {
+    let setup = Setup::new(bytes(3000)).await;
+    let mut media = setup.media().await;
+    media.name = "film.mkv".into();
+    setup.copy.disconnect();
+    let downloads = setup.downloads().await;
+    downloads.keep_offline("photos", &media, &film()).unwrap();
+    let files = setup.folder().join("files");
+    let begun = files.join(file_name("photos", &media, false));
+    std::fs::write(&begun, b"part").unwrap();
+
+    let moved = files.join("photos.m3.mp4");
+    assert_ne!(begun, moved);
+    std::fs::write(&moved, bytes(3000)).unwrap();
+    let mut record = crate::app::downloads::lock(&downloads.shared.state).offline[0]
+        .record
+        .clone();
+    record.file = "photos.m3.mp4".into();
+    record.total = Some(3000);
+    record.status = crate::app::downloads::Stored::Completed;
+    downloads.record_whole(record).await;
+
+    let kept = downloads.offline_files();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        (&kept[0].state, kept[0].received),
+        (&OfflineState::Available, 3000)
+    );
+    let source = downloads.source("photos", "m3").await.unwrap();
+    assert!(matches!(source, Some(OfflineSource::File(path)) if path == moved));
+    assert!(!begun.exists());
+    // The server back, nothing more is asked of it.
+    setup.connect();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(setup.fake.ranges.lock().unwrap().is_empty());
 }
 
 /// The phone keeps an encrypted library's file as the server serves it, its data alone:
