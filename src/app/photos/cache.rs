@@ -13,6 +13,12 @@
 //! library arrived or failed. The files are bounded by their total size
 //! ([`FullPhotosOptions::max_bytes`]): past it the least recently shown go, never the
 //! ones the viewer wants now. Sign-out drops everything ([`FullPhotos::clear_all`]).
+//!
+//! An image view reads a file as it is, so the photos of an encrypted library are kept
+//! decrypted, for as long as they are shown: in a folder of their own
+//! (`<library>~`), removed when the library is locked
+//! ([`Mirror::forget_passphrase`](crate::Mirror::forget_passphrase)) and at the next
+//! [`FullPhotos::open`].
 
 #[cfg(test)]
 mod tests;
@@ -22,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 
 use super::{
@@ -31,6 +38,7 @@ use super::{
 use crate::ErrorKind;
 use crate::app::ServerCopy;
 use crate::error::{Error, Result};
+use crate::mirror::{Mirror, MirrorEvent, WeakMirror};
 use crate::types::media::Media;
 
 /// Default bound of the files' total size: about a hundred camera photos.
@@ -42,6 +50,8 @@ pub const CONCURRENT: usize = 2;
 pub const DISPLAYABLE_MAX_PIXELS: u64 = 24_000_000;
 /// JPEG quality of a photo converted for [`StoreMode::Displayable`].
 pub const DISPLAYABLE_QUALITY: u8 = 90;
+/// What ends the folder of an encrypted library's files, kept decrypted.
+const DECRYPTED: &str = "~";
 /// Bytes read from a file kept to know its size: enough for its header.
 const HEAD: usize = 256 * 1024;
 
@@ -150,6 +160,13 @@ fn file_name(text: &str) -> String {
         .collect()
 }
 
+/// The folder of a library's files: an encrypted one's apart, so that they are found
+/// whatever is known of the library ([`DECRYPTED`] is in no [`file_name`]).
+fn folder(server: &str, library: &str, encrypted: bool) -> (String, String) {
+    let mark = if encrypted { DECRYPTED } else { "" };
+    (file_name(server), format!("{}{mark}", file_name(library)))
+}
+
 /// A file's place: `<server>/<library>`, the media and its version, as named on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Key {
@@ -159,10 +176,11 @@ struct Key {
 }
 
 impl Key {
-    fn new(server: &str, library: &str, media: &str, version: String) -> Key {
+    fn new(server: &str, library: &str, media: &Media, version: String) -> Key {
         Key {
-            folder: (file_name(server), file_name(library)),
-            media: file_name(media),
+            // Only an encrypted library's medias have an IV.
+            folder: folder(server, library, media.iv.is_some()),
+            media: file_name(&media.id),
             version,
         }
     }
@@ -251,6 +269,8 @@ struct State {
     failed: HashMap<Key, String>,
     /// What the viewer wants now: never evicted.
     wanted: HashSet<Key>,
+    /// The copies whose encrypted libraries' photos are kept: their locks are followed.
+    followed: Vec<(String, WeakMirror)>,
     clock: u64,
     /// Bumped by [`FullPhotos::clear_all`]: a download under way then keeps nothing.
     session: u64,
@@ -446,6 +466,9 @@ impl FullPhotos {
         medias: &[Media],
         can_download: bool,
     ) {
+        if medias.iter().any(|media| media.iv.is_some()) {
+            self.follow_locks(server, copy.mirror());
+        }
         let fetcher = Arc::new(FromCopy(copy.clone()));
         self.want_from(server, fetcher, library, medias, can_download);
     }
@@ -465,7 +488,20 @@ impl FullPhotos {
             let mut state = lock(&self.shared.state);
             state.wanted = keys.iter().cloned().collect();
             // Files kept over the bound while they were wanted go once they are not.
-            let evicted = state.evict(self.shared.options.max_bytes);
+            let mut evicted = state.evict(self.shared.options.max_bytes);
+            // Decrypted photos an older version of this crate kept with the others.
+            if medias.iter().any(|media| media.iv.is_some()) {
+                let before = folder(server, library, false);
+                let old: Vec<Key> = (state.files.keys())
+                    .filter(|key| key.folder == before)
+                    .cloned()
+                    .collect();
+                evicted.extend(
+                    (old.iter())
+                        .filter_map(|key| state.remove(key))
+                        .map(|e| e.path),
+                );
+            }
             remove_evicted(&self.shared, evicted);
             let State { queue, wanted, .. } = &mut *state;
             queue.retain(|job| wanted.contains(&job.key));
@@ -495,6 +531,49 @@ impl FullPhotos {
         pump(&self.shared);
     }
 
+    /// Removes the photos of `mirror`'s encrypted libraries as they are locked, until
+    /// it is closed.
+    fn follow_locks(&self, server: &str, mirror: &Mirror) {
+        {
+            let mut state = lock(&self.shared.state);
+            state.followed.retain(|(_, followed)| !followed.is_gone());
+            if (state.followed.iter()).any(|(of, followed)| of == server && followed.is_of(mirror))
+            {
+                return;
+            }
+            (state.followed).push((server.to_owned(), mirror.downgrade()));
+        }
+        // Subscribed before anything is asked: no lock is missed after a photo came.
+        let mut events = mirror.subscribe();
+        let shared = Arc::downgrade(&self.shared);
+        let server = server.to_owned();
+        self.shared.runtime.spawn(async move {
+            loop {
+                let library = match events.recv().await {
+                    Ok(MirrorEvent::Locked { library }) => Some(library),
+                    Ok(_) => continue,
+                    // A lock may have been missed: the photos still wanted come again.
+                    Err(RecvError::Lagged(_)) => None,
+                    Err(RecvError::Closed) => return,
+                };
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
+                let photos = FullPhotos { shared };
+                match library {
+                    Some(library) => photos.clear_library(&server, &library).await,
+                    None => {
+                        let of = file_name(&server);
+                        (photos.clear(|(server, library)| {
+                            *server == of && library.ends_with(DECRYPTED)
+                        }))
+                        .await;
+                    }
+                }
+            }
+        });
+    }
+
     /// Forgets every failure (the viewer opened again, the server reconnected, the
     /// library unlocked): the next [`Self::want`] downloads them again.
     pub fn clear_failed(&self) {
@@ -513,6 +592,7 @@ impl FullPhotos {
             *state = State {
                 session,
                 clock: state.clock,
+                followed: std::mem::take(&mut state.followed),
                 ..State::default()
             };
         }
@@ -527,6 +607,35 @@ impl FullPhotos {
         let _ = removed.await;
     }
 
+    /// Removes the files of one library of `server` (its cache cleared, or locked), and
+    /// drops its downloads. What a viewer shows comes again at its next [`Self::want`].
+    pub async fn clear_library(&self, server: &str, library: &str) {
+        let folders = [false, true].map(|encrypted| folder(server, library, encrypted));
+        self.clear(|folder| folders.contains(folder)).await;
+    }
+
+    /// Removes the files of the folders `of` picks; a download under way there keeps
+    /// nothing.
+    async fn clear(&self, of: impl Fn(&(String, String)) -> bool) {
+        let _publish = self.shared.publish.lock().await;
+        let mut removed = Vec::new();
+        {
+            let mut state = lock(&self.shared.state);
+            state.queue.retain(|job| !of(&job.key.folder));
+            state.in_flight.retain(|key, _| !of(&key.folder));
+            state.failed.retain(|key, _| !of(&key.folder));
+            let gone: Vec<Key> = (state.files.keys())
+                .filter(|key| of(&key.folder))
+                .cloned()
+                .collect();
+            removed.extend(gone.iter().filter_map(|key| state.remove(key)));
+        }
+        for entry in removed {
+            let _ = tokio::fs::remove_file(entry.path).await;
+        }
+        pump(&self.shared);
+    }
+
     /// The total size of the files kept, in bytes, and how many.
     pub fn usage(&self) -> (u64, usize) {
         let state = lock(&self.shared.state);
@@ -535,7 +644,7 @@ impl FullPhotos {
 
     fn key(&self, server: &str, library: &str, media: &Media) -> Key {
         let version = version_key(media, self.shared.options.mode);
-        Key::new(server, library, &media.id, version)
+        Key::new(server, library, media, version)
     }
 }
 
@@ -564,8 +673,8 @@ async fn download(shared: Arc<Shared>, job: Job) {
         }
         Some(Err(reason)) => {
             let mut state = lock(&shared.state);
+            let current = state.in_flight.get(&job.key) == Some(&job.session);
             done(&mut state, &job);
-            let current = state.session == job.session;
             if current {
                 state.failed.insert(job.key.clone(), reason);
             }
@@ -579,7 +688,7 @@ async fn download(shared: Arc<Shared>, job: Job) {
     pump(&shared);
 }
 
-/// A download ended: its slot is free, unless [`FullPhotos::clear_all`] forgot it.
+/// A download ended: its slot is free, unless a clear forgot it.
 fn done(state: &mut State, job: &Job) {
     if state.in_flight.get(&job.key) == Some(&job.session) {
         state.in_flight.remove(&job.key);
@@ -612,7 +721,8 @@ async fn prepare(
     }
 }
 
-/// Writes a file and records it, unless [`FullPhotos::clear_all`] came meanwhile.
+/// Writes a file and records it, unless its library (or everything) was cleared
+/// meanwhile.
 /// Whether to tell the listener.
 async fn keep(shared: &Shared, job: &Job, bytes: Vec<u8>, ext: &str) -> bool {
     // Until the evicted files are gone too: a file asked again meanwhile would be
@@ -621,7 +731,8 @@ async fn keep(shared: &Shared, job: &Job, bytes: Vec<u8>, ext: &str) -> bool {
     let path = job.key.path(&shared.dir, ext);
     let current = {
         let state = lock(&shared.state);
-        state.session == job.session && !state.superseded(&job.key)
+        // Forgotten when its library was cleared.
+        state.in_flight.get(&job.key) == Some(&job.session) && !state.superseded(&job.key)
     };
     let written = if current {
         write_atomic(&path, &bytes).await
@@ -650,8 +761,8 @@ async fn keep(shared: &Shared, job: &Job, bytes: Vec<u8>, ext: &str) -> bool {
                 let recorded = state.files.values().any(|entry| entry.path == path);
                 (if recorded { Vec::new() } else { vec![path] }, false)
             }
-            // Cleared before the write (the publish lock keeps the session from
-            // changing after it) or superseded: nothing was written.
+            // Cleared before the write (the publish lock keeps a clear from coming
+            // after it) or superseded: nothing was written.
             Ok(()) => (Vec::new(), false),
             Err(error) => {
                 (state.failed).insert(
@@ -717,12 +828,16 @@ fn remove_evicted(shared: &Arc<Shared>, paths: Vec<PathBuf>) {
 type Found = (Key, PathBuf, u64, Option<(u32, u32)>);
 
 /// The files of the folder, the least recently written first. Partial files and empty
-/// ones are removed.
+/// ones are removed, and the folders of encrypted libraries: their photos are decrypted.
 fn scan(dir: &Path) -> Vec<Found> {
     let entries = |path: &Path| std::fs::read_dir(path).into_iter().flatten().flatten();
     let mut found = Vec::new();
     for server in entries(dir) {
         for library in entries(&server.path()) {
+            if library.file_name().to_string_lossy().ends_with(DECRYPTED) {
+                let _ = std::fs::remove_dir_all(library.path());
+                continue;
+            }
             for file in entries(&library.path()) {
                 let path = file.path();
                 let name = file.file_name().to_string_lossy().into_owned();

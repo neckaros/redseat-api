@@ -52,7 +52,7 @@ Coming from the TypeScript client `@redseat/api`, where a call has no method of 
 
 | TypeScript | Rust |
 |---|---|
-| `setKey(passphrase)` | `library.set_passphrase(passphrase)` |
+| `setKey(passphrase)` | `library.set_passphrase(passphrase)`; `clear_passphrase()` forgets it |
 | `decryptMedia(passphrase, data, iv)` | `library.decrypt_thumb(&media, &data)` once the passphrase is set, or `crypto::decrypt_buffer(&crypto::derive_key(passphrase), &iv, &data)` |
 | `encryptText(passphrase, text)` | `crypto::encrypt_text(&crypto::derive_text_key(passphrase), text)` |
 | `decryptText(passphrase, text)` | `crypto::decrypt_text(&crypto::derive_text_key(passphrase), text)` |
@@ -117,7 +117,7 @@ mirror.disconnect();                             // sign-out: stop syncing, keep
 
 - Everything per library: medias, tags, people, series, movies, episodes and books, with their relations, and the library list. One file per server, at the path the app gives; thumbnails go in a `thumbs` folder next to it.
 - The first sync is full; later ones fetch what changed since the last one (with a 1 ms overlap) and apply the deletions. Live events are applied as they come, and a reconnection catches up. A lost sync state means one full repair.
-- Encrypted libraries are stored as the server sends them; `set_passphrase` then decrypts thumbnails on read. They stay encrypted on disk.
+- Encrypted libraries are stored as the server sends them; `set_passphrase` then decrypts thumbnails on read. They stay encrypted on disk. `forget_passphrase` locks a library again, at once for every handle and open reader.
 - Hidden libraries (a per-user preference on the server) are kept with `hidden` set; `set_library_hidden` hides or shows one again, on the server then in the local copy.
 - `Mirror::open` is for native targets: SQLite, thumbnail files and tokio. `Mirror::with_parts` takes the app's own `MirrorStore` (items), `ThumbStore` (thumbnail bytes) and `Runtime` (background tasks and timers), for another runtime or for `wasm32-unknown-unknown`. This crate has no web implementation of them yet.
 

@@ -86,7 +86,7 @@ use crate::client::EventOptions;
 use crate::crypto::Key;
 use crate::error::{Error, Result};
 use crate::events::ServerEvent;
-use crate::library::{LibraryApi, MediaItem, MediaPage, check_passphrase, decrypt_media_data};
+use crate::library::{KeyCell, LibraryApi, MediaItem, MediaPage, check_passphrase, decrypt_media_data};
 use crate::server::ServerApi;
 use crate::types::ItemWithRelations;
 use crate::types::backup::{BackupFileProgress, BackupMessage};
@@ -288,6 +288,12 @@ pub enum MirrorEvent {
         library: String,
         changes: Written,
     },
+    /// The passphrase of an encrypted library was forgotten
+    /// ([`Mirror::forget_passphrase`]): nothing of it reads decrypted anymore, its
+    /// items are to read again.
+    Locked {
+        library: String,
+    },
     /// A library's sync state changed.
     Sync {
         library: String,
@@ -376,6 +382,22 @@ pub struct Mirror {
     _owner: Arc<Owner>,
 }
 
+/// Which [`Mirror`] a cache follows, without keeping it open.
+#[cfg(all(feature = "photos", not(target_arch = "wasm32")))]
+#[derive(Clone)]
+pub(crate) struct WeakMirror(std::sync::Weak<Inner>);
+
+#[cfg(all(feature = "photos", not(target_arch = "wasm32")))]
+impl WeakMirror {
+    pub(crate) fn is_of(&self, mirror: &Mirror) -> bool {
+        self.0.as_ptr() == Arc::as_ptr(&mirror.inner)
+    }
+
+    pub(crate) fn is_gone(&self) -> bool {
+        self.0.strong_count() == 0
+    }
+}
+
 /// Held by every [`Mirror`] clone, never by the background tasks (they hold `Inner`):
 /// when the last clone goes, the tasks are stopped instead of running on unowned.
 struct Owner(Arc<Inner>);
@@ -426,9 +448,8 @@ struct State {
     /// [`Mirror::close`] was called: it never connects again.
     closed: bool,
     libraries: Vec<ServerLibraryForRead>,
-    keys: HashMap<String, Key>,
-    /// The text keys of the same libraries: their names (see `app::reveal`).
-    text_keys: HashMap<String, Key>,
+    /// The keys of the encrypted libraries, shared with every handle that reads them.
+    keys: HashMap<String, KeyCell>,
     pending: VecDeque<String>,
     running: HashSet<String>,
     /// Asked again while running: synced once more after.
@@ -441,6 +462,25 @@ struct State {
     priority: Option<String>,
     statuses: BTreeMap<String, LibrarySyncState>,
     prefetch: Option<(String, Task)>,
+}
+
+impl State {
+    /// Where the keys of `library` are, set or not.
+    fn keys_of(&mut self, library: &str) -> KeyCell {
+        if let Some(keys) = self.keys.get(library) {
+            return keys.clone();
+        }
+        let keys = KeyCell::default();
+        self.keys.insert(library.to_owned(), keys.clone());
+        keys
+    }
+
+    /// Forgets the keys of a library that is gone, for its handles too.
+    fn forget_keys(&mut self, library: &str) {
+        if let Some(keys) = self.keys.remove(library) {
+            keys.forget();
+        }
+    }
 }
 
 struct Connection {
@@ -603,15 +643,12 @@ impl Mirror {
         state.epoch += 1;
         let epoch = state.epoch;
         {
-            let apis = state
-                .libraries
-                .iter()
+            let libraries = state.libraries.clone();
+            let apis = (libraries.into_iter())
                 .map(|library| {
-                    let api = server.library(library.clone());
-                    if let Some(key) = state.keys.get(&library.id) {
-                        api.set_key(*key);
-                    }
-                    (library.id.clone(), api)
+                    let id = library.id.clone();
+                    let api = server.library(library).sharing(state.keys_of(&id));
+                    (id, api)
                 })
                 .collect();
             let runtime = inner.runtime.as_ref();
@@ -751,33 +788,46 @@ impl Mirror {
 
     /// Sets the passphrase of an encrypted library. It is checked on a cached
     /// thumbnail, or else with the server when connected; offline without a cached
-    /// thumbnail it is kept unchecked.
+    /// thumbnail it is kept unchecked. [`Error::PassphraseRequired`] when it was
+    /// forgotten during that check ([`Self::forget_passphrase`]).
     pub async fn set_passphrase(&self, library: &str, passphrase: &str) -> Result<()> {
-        let key = redseat_crypto::derive_key(passphrase);
-        match self.inner.cached_sample(library).await? {
-            Some((media, data)) => {
-                check_passphrase(&key, &media, &data)?;
-            }
-            None => {
-                if let Some(api) = self.inner.api(library) {
-                    api.set_passphrase(passphrase).await?;
-                }
-            }
-        }
-        if let Some(api) = self.inner.api(library) {
-            api.set_key(key);
-        }
-        {
-            let mut state = self.inner.lock();
-            state.keys.insert(library.to_owned(), key);
-            state.text_keys.insert(
-                library.to_owned(),
-                redseat_crypto::derive_text_key(passphrase),
-            );
-        }
+        let keys = self.inner.lock().keys_of(library);
+        let check = async |key: Key| match self.inner.cached_sample(library).await? {
+            Some((media, data)) => check_passphrase(&key, &media, &data),
+            None => match self.inner.api(library) {
+                Some(api) => api.check_key(key).await,
+                None => Ok(()),
+            },
+        };
+        keys.unlock(passphrase, check).await?;
         // Its actions wait for the key: their names are encrypted when sent.
         self.inner.replay();
         Ok(())
+    }
+
+    /// Forgets the passphrase of an encrypted library, set with
+    /// [`Self::set_passphrase`]: it reads as locked at once, for every clone, every
+    /// [`LibraryApi`] of it and every open
+    /// [`EncryptedMediaReader`](crate::EncryptedMediaReader), until the passphrase is
+    /// set again (a reconnection does not bring it back). Told as
+    /// [`MirrorEvent::Locked`]; nothing when it was not set.
+    ///
+    /// What was under way:
+    /// - a sync goes on: the copy keeps what the server sends, encrypted;
+    /// - what decrypts (a thumbnail, a file, a copy being saved) fails with
+    ///   [`Error::PassphraseRequired`];
+    /// - the user's changes wait for the passphrase, as when it was never set. One
+    ///   being sent goes on: its names left encrypted;
+    /// - a file being sent goes on, encrypted; one not read yet fails with
+    ///   [`Error::PassphraseRequired`];
+    /// - a file downloaded to be kept offline goes on: it is kept encrypted.
+    pub fn forget_passphrase(&self, library: &str) {
+        let keys = self.inner.lock().keys_of(library);
+        if keys.forget() {
+            self.inner.emit(MirrorEvent::Locked {
+                library: library.to_owned(),
+            });
+        }
     }
 
     /// Hides `library` from the user's lists (`hidden`), or shows it again, on the
@@ -810,15 +860,21 @@ impl Mirror {
         Ok(())
     }
 
-    /// The key of an encrypted library, once its passphrase is set.
+    /// This mirror, not kept open.
+    #[cfg(all(feature = "photos", not(target_arch = "wasm32")))]
+    pub(crate) fn downgrade(&self) -> WeakMirror {
+        WeakMirror(Arc::downgrade(&self.inner))
+    }
+
+    /// The keys of an encrypted library, set or not.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn library_key(&self, library: &str) -> Option<Key> {
-        self.inner.lock().keys.get(library).copied()
+    pub(crate) fn library_keys(&self, library: &str) -> KeyCell {
+        self.inner.lock().keys_of(library)
     }
 
     /// Whether the passphrase of a library is set.
     pub fn has_passphrase(&self, library: &str) -> bool {
-        self.inner.lock().keys.contains_key(library)
+        self.inner.lock().keys.get(library).is_some_and(KeyCell::is_set)
     }
 
     // --- Reads
@@ -1059,21 +1115,21 @@ impl Mirror {
     /// its names (see `app::reveal`).
     #[cfg(feature = "app")]
     pub(crate) fn text_key(&self, library: &str) -> Option<Key> {
-        self.inner.lock().text_keys.get(library).copied()
+        self.inner.text_key_of(library)
     }
 
     /// The thumbnail of a media: from the disk cache, or fetched and cached. Decrypted
     /// in an encrypted library (set its passphrase first); it stays encrypted on disk.
     pub async fn thumb(&self, library: &str, media: &Media) -> Result<Vec<u8>> {
         let encrypted = self.inner.library(library).is_some_and(|l| l.is_crypted());
-        let key = self.inner.lock().keys.get(library).copied();
-        if encrypted && key.is_none() {
-            return Err(Error::PassphraseRequired);
-        }
+        let keys = encrypted.then(|| self.inner.lock().keys_of(library));
+        // Locked, nothing is fetched.
+        keys.as_ref().map(KeyCell::file).transpose()?;
         let data = self.inner.thumb_raw(library, media).await?;
-        match key {
-            Some(key) if encrypted => decrypt_media_data(&key, media, &data),
-            _ => Ok(data),
+        match keys {
+            // Read again: the library may have been locked meanwhile.
+            Some(keys) => decrypt_media_data(&keys.file()?, media, &data),
+            None => Ok(data),
         }
     }
 
@@ -1495,15 +1551,23 @@ impl Inner {
     }
 
     fn emit(&self, event: MirrorEvent) {
-        if let MirrorEvent::Changed { library, changes } = &event {
-            let mut writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
-            let counts = writes.entry(library.clone()).or_default();
-            for kind in changes.keys() {
-                *counts.entry(*kind).or_default() += 1;
-            }
+        match &event {
+            MirrorEvent::Changed { library, changes } => self.count(library, changes.keys()),
+            // What was read of it is decrypted, or partly: not to keep.
+            MirrorEvent::Locked { library } => self.count(library, &SyncKind::ALL),
+            _ => {}
         }
         // No receiver is not an error.
         let _ = self.events.send(event);
+    }
+
+    /// Counts a write of `kinds` ([`Mirror::write_count`]).
+    fn count<'a>(&self, library: &str, kinds: impl IntoIterator<Item = &'a SyncKind>) {
+        let mut writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        let counts = writes.entry(library.to_owned()).or_default();
+        for kind in kinds {
+            *counts.entry(*kind).or_default() += 1;
+        }
     }
 
     fn set_status(&self, library: &str, status: LibrarySyncState) {
@@ -1769,16 +1833,14 @@ impl Inner {
             if state.epoch != epoch {
                 return Ok(());
             }
-            let keys = state.keys.clone();
+            let apis = (libraries.iter())
+                .map(|library| {
+                    let keys = state.keys_of(&library.id);
+                    let api = server.library(library.clone()).sharing(keys);
+                    (library.id.clone(), api)
+                })
+                .collect();
             if let Some(connection) = state.connection.as_mut() {
-                let mut apis = HashMap::new();
-                for library in &libraries {
-                    let api = server.library(library.clone());
-                    if let Some(key) = keys.get(&library.id) {
-                        api.set_key(*key);
-                    }
-                    apis.insert(library.id.clone(), api);
-                }
                 connection.apis = apis;
             }
             for library in &libraries {
@@ -1790,8 +1852,7 @@ impl Inner {
             for id in &removed {
                 self.queue.forget(id);
                 state.statuses.remove(id);
-                state.keys.remove(id);
-                state.text_keys.remove(id);
+                state.forget_keys(id);
                 state.pending.retain(|l| l != id);
             }
             state.libraries = libraries;
@@ -1820,12 +1881,9 @@ impl Inner {
         self.store.put_library(library.clone()).await?;
         let added = {
             let mut state = self.lock();
-            let keys = state.keys.get(&library.id).copied();
+            let keys = state.keys_of(&library.id);
             if let Some(connection) = state.connection.as_mut() {
-                let api = connection.server.library(library.clone());
-                if let Some(key) = keys {
-                    api.set_key(key);
-                }
+                let api = connection.server.library(library.clone()).sharing(keys);
                 connection.apis.insert(library.id.clone(), api);
             }
             match state.libraries.iter_mut().find(|l| l.id == library.id) {
@@ -1857,8 +1915,7 @@ impl Inner {
             let mut state = self.lock();
             state.libraries.retain(|l| l.id != library);
             state.statuses.remove(library);
-            state.keys.remove(library);
-            state.text_keys.remove(library);
+            state.forget_keys(library);
             state.pending.retain(|l| l != library);
             if let Some(connection) = state.connection.as_mut() {
                 connection.apis.remove(library);

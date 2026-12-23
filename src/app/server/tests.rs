@@ -6,6 +6,7 @@ use serde_json::json;
 
 use super::*;
 use crate::mirror::MirrorOptions;
+use crate::mirror::tests::lock::vault;
 use crate::mirror::tests::{
     FakeServer, TempDir, catalog_library, media, sample_library, server_api, until,
 };
@@ -1033,6 +1034,49 @@ async fn an_encrypted_library_s_people_and_tags_come_by_their_names() {
     let list = shelf.list("", PeopleGrouping::None);
     let shown = (list.groups[0].people.iter()).map(|place| &shelf.people()[*place].name);
     assert_eq!(shown.collect::<Vec<_>>(), names);
+}
+
+/// Locked again, the names kept go, the screens are told, and a list read meanwhile
+/// is not served once unlocked.
+#[tokio::test]
+async fn a_library_locked_again_reads_encrypted_and_tells_its_screens() {
+    let dir = TempDir::new();
+    let fake = FakeServer::new(vec![vault("vault")]);
+    let (copy, changes) = open(&dir).await;
+    connect(&copy, &fake);
+    synced(&copy, "vault").await;
+    (copy.mirror().set_passphrase("vault", "secret").await).unwrap();
+    let name = async || copy.media("vault", "e1").await.unwrap().unwrap().item.name;
+    assert_eq!(name().await, "Holidays.jpg");
+    let names = copy.names("vault").await.unwrap();
+    assert_eq!(names.person("alice"), Some("Alice"));
+    let revision = copy.library("vault").await.unwrap().revision;
+
+    until("quiet", async || {
+        changes.lock().unwrap().clear();
+        tokio::time::sleep(BURST_WINDOW * 2).await;
+        changes.lock().unwrap().is_empty()
+    })
+    .await;
+    copy.forget_passphrase("vault");
+    assert_ne!(name().await, "Holidays.jpg");
+    assert!(lock(&copy.shared.names).libraries.is_empty());
+    let locked = copy.names("vault").await.unwrap();
+    assert_ne!(locked.person("alice"), Some("Alice"));
+    until("told", async || {
+        let changes = changes.lock().unwrap();
+        (changes.iter()).any(|change| {
+            change.library() == Some("vault")
+                && change.ids(SyncKind::Medias) == Some(Ids::Many)
+                && change.ids(SyncKind::People) == Some(Ids::Many)
+        })
+    })
+    .await;
+    assert!(copy.library("vault").await.unwrap().revision > revision);
+
+    (copy.mirror().set_passphrase("vault", "secret").await).unwrap();
+    let names = copy.names("vault").await.unwrap();
+    assert_eq!(names.person("alice"), Some("Alice"));
 }
 
 #[tokio::test]

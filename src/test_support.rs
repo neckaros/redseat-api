@@ -47,6 +47,11 @@ impl FakeTransport {
 
     pub fn requests(&self) -> Vec<Request> {
         self.requests.lock().map(|r| r.clone()).unwrap_or_default()
+    /// What it answers to `request`, not recorded: for a transport over this one.
+    pub fn answer(&self, request: &Request) -> Result<Response> {
+        (self.handler)(request)
+    }
+
     }
 
     pub fn subscriptions(&self) -> Vec<EventRequest> {

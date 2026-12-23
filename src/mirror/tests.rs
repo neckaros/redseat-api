@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 mod edits;
 mod elsewhere;
+pub(crate) mod lock;
 
 use super::*;
 use crate::client::{ClientOptions, RedseatClient};

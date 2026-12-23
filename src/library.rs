@@ -100,12 +100,105 @@ pub struct MediaPage {
     pub next_page_key: Option<String>,
 }
 
-/// Calls on one library. Cheap to clone; clones share the passphrase.
+/// The keys a passphrase gives: a file's (and its thumbnail's), and the names'.
+#[derive(Clone, Copy)]
+struct LibraryKeys {
+    file: Key,
+    // Read by the copy only.
+    #[cfg_attr(not(feature = "mirror"), allow(dead_code))]
+    text: Key,
+}
+
+impl LibraryKeys {
+    fn derive(passphrase: &str) -> Self {
+        LibraryKeys {
+            file: redseat_crypto::derive_key(passphrase),
+            text: redseat_crypto::derive_text_key(passphrase),
+        }
+    }
+}
+
+/// Where the keys of an encrypted library are: one place shared by every handle that
+/// reads the library (the clones of a [`LibraryApi`], the copy and each connection it
+/// makes, the readers of its files), so forgetting them locks them all at once. A
+/// reader takes the key as it decrypts, after what it fetched arrived, never before.
+#[derive(Clone, Default)]
+pub(crate) struct KeyCell(Arc<Mutex<HeldKeys>>);
+
+#[derive(Default)]
+struct HeldKeys {
+    keys: Option<LibraryKeys>,
+    /// How many times they were forgotten: a passphrase whose check began before is
+    /// not kept.
+    forgotten: u64,
+}
+
+impl std::fmt::Debug for KeyCell {
+    // Never print the keys.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyCell")
+            .field("set", &self.is_set())
+            .finish_non_exhaustive()
+    }
+}
+
+impl KeyCell {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HeldKeys> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn is_set(&self) -> bool {
+        self.lock().keys.is_some()
+    }
+
+    /// The files' key ([`Error::PassphraseRequired`] while locked).
+    pub(crate) fn file(&self) -> Result<Key> {
+        (self.lock().keys)
+            .map(|keys| keys.file)
+            .ok_or(Error::PassphraseRequired)
+    }
+
+    /// The names' key ([`Error::PassphraseRequired`] while locked).
+    #[cfg(feature = "mirror")]
+    pub(crate) fn text(&self) -> Result<Key> {
+        (self.lock().keys)
+            .map(|keys| keys.text)
+            .ok_or(Error::PassphraseRequired)
+    }
+
+    /// Keeps the keys of `passphrase` once `check` accepts the files' one.
+    /// [`Error::PassphraseRequired`] when they were forgotten during the check.
+    pub(crate) async fn unlock<F: Future<Output = Result<()>>>(
+        &self,
+        passphrase: &str,
+        check: impl FnOnce(Key) -> F,
+    ) -> Result<()> {
+        let forgotten = self.lock().forgotten;
+        let keys = LibraryKeys::derive(passphrase);
+        check(keys.file).await?;
+        let mut held = self.lock();
+        if held.forgotten != forgotten {
+            return Err(Error::PassphraseRequired);
+        }
+        held.keys = Some(keys);
+        Ok(())
+    }
+
+    /// Forgets the keys. False when there were none.
+    pub(crate) fn forget(&self) -> bool {
+        let mut held = self.lock();
+        held.forgotten += 1;
+        held.keys.take().is_some()
+    }
+}
+
+/// Calls on one library. Cheap to clone; clones share the passphrase, set
+/// ([`Self::set_passphrase`]) and forgotten ([`Self::clear_passphrase`]) for all.
 #[derive(Debug, Clone)]
 pub struct LibraryApi {
     client: RedseatClient,
     library: ServerLibraryForRead,
-    key: Arc<Mutex<Option<Key>>>,
+    keys: KeyCell,
 }
 
 /// The query parameters of a list request: each field of `query` as the server reads
@@ -379,8 +472,15 @@ impl LibraryApi {
         LibraryApi {
             client,
             library,
-            key: Arc::new(Mutex::new(None)),
+            keys: KeyCell::default(),
         }
+    }
+
+    /// The same library with the keys held in `keys`, shared with others.
+    #[cfg(feature = "mirror")]
+    pub(crate) fn sharing(mut self, keys: KeyCell) -> Self {
+        self.keys = keys;
+        self
     }
 
     pub fn id(&self) -> &str {
@@ -403,7 +503,7 @@ impl LibraryApi {
 
     /// Whether the passphrase is set.
     pub fn has_passphrase(&self) -> bool {
-        self.lock_key().is_some()
+        self.keys.is_set()
     }
 
     fn path(&self, rest: &str) -> String {
@@ -458,21 +558,17 @@ impl LibraryApi {
         })))
     }
 
-    /// Sets the key of the passphrase, already checked.
-    #[cfg(any(test, feature = "mirror"))]
-    pub(crate) fn set_key(&self, key: Key) {
-        *self.lock_key() = Some(key);
-    }
-
-    /// The key of the passphrase, once set: files sent to the library are encrypted
-    /// with it ([`crate::app::uploads::Uploads::send_files`]).
+    /// The keys of the passphrase, once set: files sent to the library are encrypted
+    /// with them ([`crate::app::uploads::Uploads::send_files`]).
     #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
-    pub(crate) fn key(&self) -> Option<Key> {
-        *self.lock_key()
+    pub(crate) fn keys(&self) -> &KeyCell {
+        &self.keys
     }
 
-    fn lock_key(&self) -> std::sync::MutexGuard<'_, Option<Key>> {
-        self.key.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Sets the passphrase without a check.
+    #[cfg(test)]
+    pub(crate) fn set_unchecked(&self, passphrase: &str) {
+        self.keys.lock().keys = Some(LibraryKeys::derive(passphrase));
     }
 
     /// Medias matching `query`. Timestamps are Unix milliseconds.
@@ -512,7 +608,7 @@ impl LibraryApi {
         if !self.is_encrypted() {
             return Ok(data.to_vec());
         }
-        let key = (*self.lock_key()).ok_or(Error::PassphraseRequired)?;
+        let key = self.keys.file()?;
         decrypt_media_data(&key, media, data)
     }
 
@@ -555,7 +651,8 @@ impl LibraryApi {
                 "this library is not encrypted: stream its files with media_url",
             ));
         }
-        let key = (*self.lock_key()).ok_or(Error::PassphraseRequired)?;
+        // Locked, nothing is asked.
+        self.keys.file()?;
         let iv = media
             .iv
             .as_deref()
@@ -563,7 +660,7 @@ impl LibraryApi {
         EncryptedMediaReader::open(
             self.clone(),
             media.id.clone(),
-            key,
+            self.keys.clone(),
             decode_iv(iv)?,
             media.size,
         )
@@ -937,7 +1034,7 @@ impl LibraryApi {
         if !self.is_encrypted() {
             return Ok(data.to_vec());
         }
-        let key = (*self.lock_key()).ok_or(Error::PassphraseRequired)?;
+        let key = self.keys.file()?;
         let iv = (media.iv.as_deref())
             .ok_or_else(|| Error::malformed("encrypted media without IV", None))?;
         Ok(redseat_crypto::encrypt_buffer(&key, &decode_iv(iv)?, data))
@@ -2013,30 +2110,39 @@ impl LibraryApi {
     /// Sets the passphrase of an encrypted library. It is checked on the thumbnail of
     /// one media when there is one: a wrong passphrase gives
     /// [`Error::InvalidPassphrase`], and a failure to fetch that thumbnail its own error.
+    /// [`Error::PassphraseRequired`] when it was cleared during that check.
     pub async fn set_passphrase(&self, passphrase: &str) -> Result<()> {
-        let key = redseat_crypto::derive_key(passphrase);
-        if self.is_encrypted() {
-            let query = MediaQuery {
-                limit: Some(1),
-                ..Default::default()
-            };
-            let medias = self.get_medias(&query).await?;
-            let sample = medias
-                .first()
-                .map(|m| &m.item)
-                .filter(|media| media.thumbsize.unwrap_or(0) > 0 && media.iv.is_some());
-            if let Some(media) = sample {
-                let data = self.get_thumb_raw(&media.id).await?;
-                check_passphrase(&key, media, &data)?;
-            }
+        (self.keys.unlock(passphrase, |key| self.check_key(key))).await
+    }
+
+    /// Checks the files' key of a passphrase on the thumbnail of one media, if any.
+    pub(crate) async fn check_key(&self, key: Key) -> Result<()> {
+        if !self.is_encrypted() {
+            return Ok(());
         }
-        *self.lock_key() = Some(key);
+        let query = MediaQuery {
+            limit: Some(1),
+            ..Default::default()
+        };
+        let medias = self.get_medias(&query).await?;
+        let sample = medias
+            .first()
+            .map(|m| &m.item)
+            .filter(|media| media.thumbsize.unwrap_or(0) > 0 && media.iv.is_some());
+        if let Some(media) = sample {
+            let data = self.get_thumb_raw(&media.id).await?;
+            check_passphrase(&key, media, &data)?;
+        }
         Ok(())
     }
 
-    /// Forgets the passphrase.
+    /// Forgets the passphrase: this handle and its clones read the library as locked at
+    /// once, and what they were fetching to decrypt fails with
+    /// [`Error::PassphraseRequired`], as do the open readers of
+    /// [`Self::open_encrypted_media`]. A library of a copy is locked with
+    /// `Mirror::forget_passphrase`, which also tells the copy's listeners.
     pub fn clear_passphrase(&self) {
-        *self.lock_key() = None;
+        self.keys.forget();
     }
 }
 
@@ -3527,11 +3633,43 @@ mod tests {
         let error = api.get_media(&media, &query).await.unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::PassphraseRequired);
 
-        *api.lock_key() = Some(key);
+        api.set_unchecked("secret");
         assert_eq!(api.get_media(&media, &query).await.unwrap(), content);
         let request = &fake.requests()[0];
         assert!(request.query.is_empty());
         assert_eq!(request.timeout, Some(MEDIA_TIMEOUT));
+
+        // Forgotten for every clone.
+        api.clone().clear_passphrase();
+        assert!(!api.has_passphrase());
+        let error = api.get_media(&media, &query).await.unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::PassphraseRequired);
+    }
+
+    /// The key is read once the file came: cleared meanwhile, nothing is decrypted.
+    #[tokio::test]
+    async fn a_passphrase_cleared_during_a_request_wins() {
+        let cleared: Arc<Mutex<Option<LibraryApi>>> = Arc::default();
+        let clears = cleared.clone();
+        let server = encrypted_server("secret", b"\xff\xd8 a jpeg");
+        let fake = FakeTransport::new(move |request| {
+            if request.path.ends_with("/image")
+                && let Some(api) = &*clears.lock().unwrap()
+            {
+                api.clear_passphrase();
+            }
+            server.answer(request)
+        });
+        let api = LibraryApi::new(client(fake), library(true));
+        api.set_passphrase("secret").await.unwrap();
+        let medias = api.get_medias(&MediaQuery::default()).await.unwrap();
+        *cleared.lock().unwrap() = Some(api.clone());
+        let error = api.get_thumb(&medias[0].item).await.unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::PassphraseRequired);
+        // Its check fetches a thumbnail: the passphrase being set is not kept.
+        let error = api.set_passphrase("secret").await.unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::PassphraseRequired);
+        assert!(!api.has_passphrase());
     }
 
     #[test]
@@ -4188,7 +4326,7 @@ mod tests {
         assert!(fake.requests().is_empty());
 
         // Sent encrypted with the media's IV, as its embedded thumbnail.
-        api.set_key(redseat_crypto::derive_key("secret"));
+        api.set_unchecked("secret");
         api.update_media_image(&media, b"jpeg").await.unwrap();
         let body = fake.requests()[0].body.clone().unwrap();
         let sent = multipart_files(&body).await.remove(0);

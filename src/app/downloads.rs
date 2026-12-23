@@ -1134,11 +1134,9 @@ impl Downloads {
         let Some(iv) = record.iv else {
             return Ok(Some(OfflineSource::File(path)));
         };
-        let key = (self.shared.copy.mirror())
-            .library_key(library)
-            .ok_or(Error::PassphraseRequired)?;
+        let keys = self.shared.copy.mirror().library_keys(library);
         let runtime = self.shared.runtime.clone();
-        let reader = EncryptedMediaReader::open_file(path, runtime, key, decode_iv(&iv)?).await?;
+        let reader = EncryptedMediaReader::open_file(path, runtime, keys, decode_iv(&iv)?).await?;
         Ok(Some(OfflineSource::Encrypted(reader)))
     }
 

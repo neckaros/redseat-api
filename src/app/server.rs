@@ -548,7 +548,7 @@ struct Shared {
     held: Arc<Mutex<HashMap<String, Held>>>,
     names: Arc<Mutex<NamesCache>>,
     /// The catalogs read, by library ([`ServerCopy::catalog`]).
-    catalogs: Mutex<super::catalog::CatalogCache>,
+    catalogs: Arc<Mutex<super::catalog::CatalogCache>>,
 }
 
 impl std::fmt::Debug for ServerCopy {
@@ -608,6 +608,7 @@ impl ServerCopy {
         };
         let woken = Arc::new(Notify::new());
         let names = Arc::new(Mutex::new(NamesCache::default()));
+        let catalogs = Arc::new(Mutex::new(super::catalog::CatalogCache::default()));
         let held = Arc::new(Mutex::new(HashMap::new()));
         // Stopped with the copy: an app may keep a clone of the mirror, whose events
         // would otherwise keep it running.
@@ -620,6 +621,7 @@ impl ServerCopy {
                 Arc::clone(&woken),
                 Arc::clone(&held),
                 Arc::clone(&names),
+                Arc::clone(&catalogs),
             )),
         );
         ServerCopy {
@@ -639,7 +641,7 @@ impl ServerCopy {
                 revision: Mutex::new(0),
                 held,
                 names,
-                catalogs: Mutex::default(),
+                catalogs,
             }),
         }
     }
@@ -1443,6 +1445,17 @@ impl ServerCopy {
         self.shared.mirror.discard_failed(library).await
     }
 
+    /// Locks an encrypted library again: its passphrase is forgotten
+    /// ([`Mirror::forget_passphrase`], which says what happens to what is under way),
+    /// the names and titles kept in memory too. Told as a [`Change::Library`] of every
+    /// kind ([`Ids::Many`]): what a screen shows of it is decrypted, it reads it again
+    /// or leaves. An app that saved the passphrase forgets it itself.
+    pub fn forget_passphrase(&self, library: &str) {
+        self.shared.mirror.forget_passphrase(library);
+        lock(&self.shared.names).forget(Some(library));
+        self.catalogs().forget(library);
+    }
+
     /// The names of a library's people, tags, series, movies and books, from the copy,
     /// kept until one of them changes or the library is unlocked (its passphrase set:
     /// they come decrypted). A failure is not kept: the next call reads them again.
@@ -1743,6 +1756,7 @@ async fn follow(
     woken: Arc<Notify>,
     held: Arc<Mutex<HashMap<String, Held>>>,
     names: Arc<Mutex<NamesCache>>,
+    catalogs: Arc<Mutex<super::catalog::CatalogCache>>,
 ) {
     let (mut server, mut all) = (false, false);
     let mut libraries = BTreeMap::<String, BTreeMap<SyncKind, Ids>>::new();
@@ -1794,6 +1808,16 @@ async fn follow(
                         .or_insert_with(|| Ids::Listed(ItemIds::default()))
                         .merge(ids);
                 }
+            }
+            // Decrypted: gone from memory, and every item to read again.
+            Ok(MirrorEvent::Locked { library }) => {
+                lock(&names).forget(Some(&library));
+                lock(&catalogs).forget(&library);
+                if let Some(shown) = lock(&held).get_mut(&library) {
+                    shown.mark();
+                }
+                let items = libraries.entry(library).or_default();
+                items.extend(SyncKind::ALL.map(|kind| (kind, Ids::Many)));
             }
             Ok(MirrorEvent::Sync { library, state }) => {
                 if matches!(

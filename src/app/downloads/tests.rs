@@ -1489,3 +1489,43 @@ async fn native_superseded_refresh_does_not_truncate_resumed_file() {
     // The superseded refresh must NOT have truncated the resumed file.
     assert_eq!(std::fs::read(&job2.path).unwrap(), b"new-resumed-data");
 }
+
+/// Locked again: a copy being saved stops and leaves nothing, a file being downloaded
+/// goes on (it is kept encrypted) and is read once unlocked.
+#[tokio::test]
+async fn a_library_locked_again_stops_what_decrypts_only() {
+    use crate::mirror::tests::lock::{PLAIN, serve_vault_file, vault};
+    let setup = Setup::of(vault("photos"), HashMap::new()).await;
+    serve_vault_file(&setup.fake, "photos");
+    let mirror = setup.copy.mirror();
+    until("connected", async || mirror.library_api("photos").is_some()).await;
+    mirror.set_passphrase("photos", "secret").await.unwrap();
+    let e1 = (mirror.media("photos", "e1").await.unwrap().unwrap()).item;
+    let downloads = setup.downloads().await;
+    let target = setup.dir.0.join("saved.jpg");
+
+    setup.fake.gate_files.store(true, Ordering::SeqCst);
+    let gate = setup.fake.gate.lock().await;
+    downloads.keep_offline("photos", &e1, &film()).unwrap();
+    downloads.save_copy("photos", &e1, target.clone()).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    setup.copy.forget_passphrase("photos");
+    drop(gate);
+    until("the copy ended", async || !downloads.is_saving("e1")).await;
+    let copy = downloads.copies()[0].clone();
+    assert!(matches!(copy.state, CopyState::Failed(_)), "{copy:?}");
+    assert!(!target.exists());
+    available(&downloads, &OfflineId::new("photos", "e1")).await;
+
+    let error = downloads.source("photos", "e1").await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::PassphraseRequired);
+    mirror.set_passphrase("photos", "secret").await.unwrap();
+    let Some(OfflineSource::Encrypted(reader)) = downloads.source("photos", "e1").await.unwrap()
+    else {
+        panic!("kept offline");
+    };
+    assert_eq!(reader.read_at(0, 100).await.unwrap(), PLAIN);
+    setup.copy.forget_passphrase("photos");
+    let error = reader.read_at(0, 100).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::PassphraseRequired);
+}
