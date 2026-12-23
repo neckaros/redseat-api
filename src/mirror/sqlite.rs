@@ -1347,7 +1347,11 @@ fn media_where(library: &str, query: &MediaQuery, with_page_key: bool) -> (Strin
         } else {
             ">"
         };
-        let column = sort_column(&query.sort);
+        // A key of 0 goes on among the medias without a duration, as on the server.
+        let column = match query.sort {
+            RsSort::Duration => "IFNULL(m.duration, 0)",
+            _ => sort_column(&query.sort),
+        };
         clauses.push(format!(
             "({column} {op} ? OR ({column} = ? AND m.id {op} ?))"
         ));
@@ -3130,6 +3134,44 @@ mod tests {
 
     /// The filters of the grid, alone and together, against the same rules written out:
     /// the medias and their order, their number, those matching, and their dates.
+    /// Page after page with the server's keys, each media once: also those without a
+    /// duration, the shortest.
+    #[test]
+    fn the_servers_keys_page_by_duration() {
+        let mut conn = database(MIGRATIONS.len());
+        let durations = [("a", None), ("b", Some(90)), ("c", Some(5)), ("d", None)];
+        let medias = durations.iter().map(|(id, duration)| {
+            let media = json!({"id": id, "name": id, "type": "video", "mimetype": "video/mp4",
+                "modified": 1, "duration": duration});
+            serde_json::from_value(media).unwrap()
+        });
+        let changes = Changes {
+            medias: medias.collect(),
+            ..Default::default()
+        };
+        let tx = conn.transaction().unwrap();
+        apply_changes(&tx, LIB, 1, changes).unwrap();
+        tx.commit().unwrap();
+        for (order, expected) in [
+            (SqlOrder::DESC, ["b", "c", "d", "a"]),
+            (SqlOrder::ASC, ["a", "d", "c", "b"]),
+        ] {
+            let mut query = MediaQuery {
+                sort: RsSort::Duration,
+                order,
+                limit: Some(1),
+                ..Default::default()
+            };
+            let mut found = Vec::new();
+            while let Some(media) = read_medias(&conn, LIB, &query, 0).unwrap().pop() {
+                query.page_key = crate::library::next_page_key(&query.sort, &media.item);
+                found.push(media.item.id);
+                assert!(found.len() <= expected.len(), "{found:?}");
+            }
+            assert_eq!(found, expected);
+        }
+    }
+
     #[test]
     fn the_filters_match_a_plain_reading_of_their_rules() {
         // A tag under another, itself under a third; one of a person; one alone.
