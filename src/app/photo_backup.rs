@@ -1208,7 +1208,7 @@ impl PhotoBackup {
         let (info, body) = match read.await {
             Ok(FileRead::New(info, body)) => (info, body),
             Ok(FileRead::There(media)) => {
-                self.done_as(row, media, true).await?;
+                self.done_as(row, media.item.id, true).await?;
                 return Ok(Step::Next);
             }
             Err(error) => return self.not_sent(row, &error).await,
