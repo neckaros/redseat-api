@@ -6,8 +6,9 @@
 //!
 //! The fields are those the web app decrypts: a media's name (older clients appended
 //! `.bin`) and description; a person's, tag's or series' name and other names, and a
-//! tag's path (each name in it); a movie's or book's name. A text that does not decrypt (stored in clear) stays as it
-//! is.
+//! tag's path (each name in it); a movie's or book's name; and a book's description, which
+//! the web app leaves as it is. A text that does not decrypt (stored in clear) stays as
+//! it is.
 
 use crate::crypto::Key;
 use crate::mirror::{Related, RelatedEpisode};
@@ -114,6 +115,9 @@ impl Reveal for crate::mirror::TitleRow {
 impl Reveal for Book {
     fn reveal(&mut self, key: &Key) {
         text(key, &mut self.name);
+        if let Some(overview) = &mut self.overview {
+            text(key, overview);
+        }
     }
 }
 

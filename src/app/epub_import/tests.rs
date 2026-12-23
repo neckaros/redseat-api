@@ -295,6 +295,8 @@ enum Fault {
     Refused(u16),
     /// Done, its answer lost.
     AnswerLost,
+    /// The hash of a file another device is still sending: not there.
+    NotYet,
 }
 
 /// The server's side of an import: it keeps what it is sent as the real one does.
@@ -345,6 +347,9 @@ impl Online {
         };
         if method == "POST" {
             self.changes.lock().unwrap().push(asked.clone());
+        }
+        if fault == Some(Fault::NotYet) {
+            return Some(answer(200, &json!({"exist": false})));
         }
         if let Some(Fault::Refused(status)) = fault {
             return Some(answer(status, &json!({"message": "refused"})));
@@ -407,11 +412,14 @@ impl Online {
                         "/series" => &library.series,
                         _ => &library.books,
                     };
-                    // As the server's LIKE.
+                    // As the server: LIKE for books, equal for the others.
                     let found = (items.iter())
                         .filter(|item| {
                             let own = item["name"].as_str().unwrap().to_lowercase();
-                            own.contains(&name)
+                            match path {
+                                "/books" => own.contains(&name),
+                                _ => own == name,
+                            }
                         })
                         .cloned()
                         .collect();
@@ -423,7 +431,10 @@ impl Online {
                     let info: Value = serde_json::from_slice(&parts[0].2).unwrap();
                     let same = |media: &&Value| media["md5"] == info["md5"];
                     if let Some(media) = library.medias.iter().find(same) {
-                        return answered = Some(duplicate(&media["id"]));
+                        // The server answers it as if it were added, without its relations.
+                        let mut media = media.clone();
+                        media.as_object_mut().unwrap().remove("relations");
+                        return answered = Some(answer(200, &media));
                     }
                     let n = next();
                     let media = json!({
@@ -956,6 +967,28 @@ async fn an_encrypted_library_is_asked_what_the_copy_lacks() {
 }
 
 #[tokio::test]
+async fn a_file_another_device_imported_meanwhile_stays_with_its_book() {
+    let mut library = books_library(false);
+    library.books.push(json!({
+        "id": "theirs", "name": "Another name", "modified": 1, "added": 1,
+    }));
+    let setup = Setup::of(library).await;
+    let hash = crate::app::hash::file_hash(&setup.file.0).unwrap();
+    setup.fake.edit("books", |library| {
+        library.medias.push(json!({
+            "id": "there", "name": "x.epub", "type": "book", "mimetype": EPUB_MIME,
+            "md5": hash, "added": 1, "created": 1, "modified": 1,
+            "relations": {"books": ["theirs"]},
+        }));
+    });
+    setup.fail("GET /medias/exist", Fault::NotYet);
+    let imported = setup.open().await.import(&form()).await.unwrap();
+    assert_eq!(imported.outcome, EpubOutcome::AlreadyThere);
+    assert_eq!(imported.book, "theirs");
+    assert_eq!(setup.changes(), ["POST /medias"]);
+}
+
+#[tokio::test]
 async fn a_file_of_no_book_is_used_and_a_book_there_joined() {
     let mut library = books_library(false);
     library.books.push(json!({
@@ -1126,6 +1159,9 @@ async fn an_encrypted_library_gets_nothing_that_names_the_book() {
         }
         assert!(!request.path.ends_with("/image"), "no poster");
     }
+    let shown = setup.copy.book("books", &imported.book).await.unwrap();
+    let shown = shown.unwrap().item;
+    assert_eq!(shown.overview.as_deref(), Some("A useful synopsis."));
     let key = derive_text_key("secret");
     let reveal = |value: &Value| decrypt_text(&key, value.as_str().unwrap()).unwrap();
     setup.stored(|library| {

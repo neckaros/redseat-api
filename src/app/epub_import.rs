@@ -22,8 +22,8 @@
 //!
 //! **Trying again** goes on from what was done: nothing is sent or created twice, even
 //! when an answer was lost. Once the app was closed too: the file is found by its hash,
-//! and a book left without its file by its name and its EPUB's infos. Two calls at once
-//! are one import: the second waits, and gets the first one's result.
+//! and a book left without its file by its name and its EPUB's infos. A call made
+//! while another runs waits for it, and gives its result, or tries again when it failed.
 //!
 //! **Cancelling** ([`EpubImport::cancel`], or the call dropped) stops it before the book
 //! is created: at most a file of no book is left, which the next import takes. Past
@@ -64,7 +64,7 @@ use crate::mirror::runtime::blocking;
 use crate::types::ItemWithRelations;
 use crate::types::book::{Book, BookQuery};
 use crate::types::library::{LibraryType, ServerLibraryForRead};
-use crate::types::media::{FileEpisode, MediaForUpdate, MediaItemReference, MediaQuery};
+use crate::types::media::{FileEpisode, Media, MediaForUpdate, MediaItemReference, MediaQuery};
 use crate::types::person::{PeopleQuery, Person};
 use crate::types::serie::{Serie, SerieQuery};
 
@@ -312,7 +312,7 @@ impl EpubImport {
 
     /// Imports the EPUB as `form` says. After an error, call it again: it goes on from
     /// what was done. Called while it runs, it waits for that import and gives its
-    /// result; once done, it gives the same result again. Dropping the call cancels it,
+    /// result, or tries again when it failed; once done, it gives the same result again. Dropping the call cancels it,
     /// as [`Self::cancel`].
     pub async fn import(&self, form: &EpubForm) -> Result<EpubImported> {
         let (_waiting, given_up) = oneshot::channel::<()>();
@@ -510,9 +510,9 @@ impl Shared {
             }
         });
         match sent.await {
-            Ok(media) => Ok((media.id, None)),
-            // Added by another device since its hash was asked.
-            Err(Error::Duplicate { id, .. }) => {
+            // The server answers a file another device added since its hash was asked as
+            // if it were this one: it may be of a book.
+            Ok(Media { id, .. }) | Err(Error::Duplicate { id, .. }) => {
                 let book = self.book_of(library, &id, None).await?;
                 Ok((id, book))
             }

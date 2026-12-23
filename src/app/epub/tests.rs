@@ -227,6 +227,7 @@ fn dates_descriptions_and_places_read_as_they_are_written() {
         ("NaN", None),
         ("inf", None),
         ("one", None),
+        ("-1", None),
     ] {
         let read = infos(&format!(
             r#"<meta name="calibre:series_index" content="{place}"/>"#
@@ -252,6 +253,8 @@ fn the_cover_is_found_by_its_property_its_id_or_its_name() {
     // A path is one of the archive: nothing outside is read.
     let up = r#"<item href="../../../OEBPS/./images\cover.jpg" properties="nav cover-image"/>"#;
     assert_eq!(cover("", up), Some(vec![7]));
+    let windows = r#"<item href="..\OEBPS\images\cover.jpg" properties="cover-image"/>"#;
+    assert_eq!(cover("", windows), Some(vec![7]));
     let absolute = r#"<item href="/OEBPS/images/cover.jpg" properties="cover-image"/>"#;
     assert_eq!(cover("", absolute), Some(vec![7]));
     let missing = r#"<item href="../../../../etc/passwd" properties="cover-image"/>"#;
@@ -294,6 +297,22 @@ fn a_file_that_is_not_an_epub_is_refused() {
 }
 
 #[test]
+fn the_package_is_found_as_its_container_writes_it() {
+    for path in [
+        "./OEBPS/content.opf",
+        "/OEBPS/content.opf",
+        r"OEBPS\content.opf",
+    ] {
+        let container = CONTAINER.replace("OEBPS/content.opf", path);
+        let data = zip_of(&[
+            ("META-INF/container.xml", container.as_bytes()),
+            ("OEBPS/content.opf", b"<package><title>T</title></package>"),
+        ]);
+        assert_eq!(read(&data).unwrap().title, "T", "{path}");
+    }
+}
+
+#[test]
 fn a_document_type_is_read_but_not_its_entities() {
     let title = |doctype: &str, title: &str| {
         packaged(&format!(
@@ -307,6 +326,9 @@ fn a_document_type_is_read_but_not_its_entities() {
     assert!(is_invalid(title(laughs, "&b;")));
     // A prefix used and never declared is read past, one or two of them.
     let undeclared = title("", r#"One</title><a:b c:d="e"/><title>Two"#);
+    assert_eq!(undeclared.unwrap().title, "One");
+    let before = r#"<!DOCTYPE package [<!ELEMENT a ANY>]><?of <tool>?><!-- <old>a > b</old> -->"#;
+    let undeclared = title(before, r#"One</title><a:b/><title>Two"#);
     assert_eq!(undeclared.unwrap().title, "One");
     // A megabyte said ten thousand times.
     let blow_up = format!(
@@ -381,5 +403,13 @@ fn a_document_made_to_be_slow_is_read_fast() {
         .collect();
     let infos = packaged(&format!("<package>{many}</package>")).unwrap();
     assert_eq!(infos.authors.len(), 20_000);
+    // Tags that never end.
+    let open = "&lt;".repeat(MAX_XML as usize / 4 - 100);
+    let _ = packaged(&format!("<p><description>{open}</description></p>")).unwrap();
+    let open = "<".repeat(MAX_XML as usize - 100);
+    let _ = packaged(&format!(
+        "<p><description><![CDATA[{open}]]></description></p>"
+    ))
+    .unwrap();
     assert!(started.elapsed() < Duration::from_secs(20));
 }

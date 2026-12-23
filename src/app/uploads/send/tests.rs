@@ -225,6 +225,10 @@ pub(crate) mod live {
                         Some(media("added", 1, json!({})))
                     }
                     "/libraries/photos/medias/exist" => Some(json!({"exist": false})),
+                    // Of the title it was sent to.
+                    "/libraries/photos/medias/added/metadata" => {
+                        Some(media("added", 1, json!({"movies": ["sent-to"]})))
+                    }
                     _ => None,
                 })?;
                 Some(Ok(Response {
@@ -451,7 +455,19 @@ pub(crate) mod live {
     #[tokio::test]
     async fn a_new_file_goes_with_its_title() {
         for (target, expected) in titles() {
-            let setup = Setup::new(false, |_| None).await;
+            // As the server keeps it once added.
+            let relations = match expected.get("book") {
+                Some(book) => json!({"books": [book]}),
+                None => match expected.get("movie") {
+                    Some(movie) => json!({"movies": [movie]}),
+                    None => json!({"series": expected["addSeries"]}),
+                },
+            };
+            let setup = Setup::new(false, move |request| {
+                (request.path == "/libraries/photos/medias/added/metadata")
+                    .then(|| media("added", 1, relations.clone()))
+            })
+            .await;
             let path = setup.file("a.epub", b"file");
             setup.uploads.send_files(target, vec![path]);
             setup.ended(1).await;
@@ -1101,6 +1117,25 @@ pub(crate) mod live {
         assert_eq!(upload.status, UploadStatus::Duplicate("there".into()));
         assert_eq!(upload.media.as_deref(), Some("there"));
         // Of no title yet: a file of the book.
+        until("linked", async || !updates(&setup).is_empty()).await;
+        assert_eq!(updates(&setup), [json!({"book": "tome"})]);
+    }
+
+    #[tokio::test]
+    async fn a_file_another_device_added_meanwhile_joins_the_title() {
+        // The server answers the media there, not a duplicate.
+        let setup = Setup::new(false, |request| match request.path.as_str() {
+            "/libraries/photos/medias" if request.method == Method::Post => {
+                Some(media("there", 1, json!({})))
+            }
+            "/libraries/photos/medias/there/metadata" => Some(media("there", 1, json!({}))),
+            _ => None,
+        })
+        .await;
+        let path = setup.file("a.jpg", b"jpeg");
+        let [_, _, (book, _)] = titles();
+        setup.uploads.send_files(book, vec![path]);
+        setup.ended(1).await;
         until("linked", async || !updates(&setup).is_empty()).await;
         assert_eq!(updates(&setup), [json!({"book": "tome"})]);
     }

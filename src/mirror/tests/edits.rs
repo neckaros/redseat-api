@@ -1073,12 +1073,19 @@ async fn an_encrypted_library_s_tags_and_titles_go_with_encrypted_names() {
             name: Some("The film".into()),
             ..Default::default()
         }),
+        Action::BookUpdate {
+            book: "book".into(),
+            data: Box::new(BookChange {
+                overview: Some("A synopsis".into()),
+                ..Default::default()
+            }),
+        },
     ];
     // Without the passphrase they wait; the copy has what was typed.
     mirror.queue(lib(), edits).await.unwrap();
     let cats = mirror.tag(lib(), "cats").await.unwrap().unwrap();
     assert_eq!(cats.name, "Kittens");
-    assert_eq!(mirror.pending(None).pending, 3);
+    assert_eq!(mirror.pending(None).pending, 4);
     mirror.set_passphrase(lib(), "secret").await.unwrap();
     // Sent again after an answer lost: nothing is added twice.
     setup.fake.action_errors.lock().unwrap().push_back(1);
@@ -1095,6 +1102,8 @@ async fn an_encrypted_library_s_tags_and_titles_go_with_encrypted_names() {
         assert_eq!(decrypt(&show.alt.unwrap()[0]), "Shows");
         let film: Movie = serde_json::from_value(library.movies[0].clone()).unwrap();
         assert_eq!(decrypt(&film.name), "The film");
+        let book: Book = serde_json::from_value(library.books[0].clone()).unwrap();
+        assert_eq!(decrypt(&book.overview.unwrap()), "A synopsis");
     });
 }
 

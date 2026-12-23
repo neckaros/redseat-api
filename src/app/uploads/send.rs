@@ -806,8 +806,14 @@ async fn send_file(
         sent_bytes(&progress_of, &progress_id, current, total);
     });
     match sent.await {
-        Ok(media) => Ok(Sent::Added(media.id)),
-        // Added by another device since its hash was asked.
+        // The server answers a file another device added since its hash was asked as if
+        // it were this one, without its title: linked then. The file is there whatever
+        // comes of it.
+        Ok(media) => {
+            let _ = link_there(&copy, &sender.api, target, &media.id, None).await;
+            Ok(Sent::Added(media.id))
+        }
+        // Said as such by an older server.
         Err(Error::Duplicate { id, .. }) => {
             link_there(&copy, &sender.api, target, &id, None).await?;
             Ok(Sent::Duplicate(id))

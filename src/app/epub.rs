@@ -167,19 +167,33 @@ fn declared(mut text: String) -> Result<String, EpubError> {
             Err(roxmltree::Error::UnknownNamespace(prefix, _)) => prefix,
             _ => break,
         };
-        let root = (text.match_indices('<'))
-            .map(|(at, _)| at + 1)
-            .find(|at| !text[*at..].starts_with(['?', '!']));
-        let end = root.and_then(|at| {
-            let name = text[at..].find(|c: char| c.is_whitespace() || c == '>' || c == '/')?;
-            Some(at + name)
-        });
-        let Some(end) = end else {
+        let Some(at) = root_name_end(&text) else {
             break;
         };
-        text.insert_str(end, &format!(" xmlns:{prefix}=\"{prefix}\""));
+        text.insert_str(at, &format!(" xmlns:{prefix}=\"{prefix}\""));
     }
     Ok(text)
+}
+
+/// Where the name of the root element ends: after the comments, the instructions and the
+/// document type before it.
+fn root_name_end(text: &str) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        at += text[at..].find('<')?;
+        let rest = &text[at..];
+        let end = match rest {
+            _ if rest.starts_with("<!--") => "-->",
+            _ if rest.starts_with("<?") => "?>",
+            // A document type's own declarations each end this way.
+            _ if rest.starts_with("<!") => ">",
+            _ => {
+                let name = rest.find(|c: char| c.is_whitespace() || c == '>' || c == '/')?;
+                return Some(at + name);
+            }
+        };
+        at += rest.find(end)? + end.len();
+    }
 }
 
 /// A document type is allowed (some EPUB 2 packages have one), entities of its own are
@@ -227,8 +241,11 @@ fn percent_decoded(text: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
 }
 
-/// The entry `href` names in a document at `base`: `..` never goes out of the archive.
+/// The entry `href` names in a document at `base`, as [`entry_path`] writes it: `..`
+/// never goes out of the archive.
 fn resolved(base: &str, href: &str) -> String {
+    // Before it is split: some are written `..\images\cover.jpg`.
+    let href = percent_decoded(href).replace('\\', "/");
     let folder = match href.starts_with('/') {
         true => "",
         false => base.rsplit_once('/').map_or("", |(folder, _)| folder),
@@ -241,7 +258,7 @@ fn resolved(base: &str, href: &str) -> String {
             part => parts.push(part),
         }
     }
-    entry_path(&parts.join("/"))
+    parts.join("/")
 }
 
 /// The elements of a document named `name`, whatever their prefix.
@@ -286,7 +303,7 @@ fn package_path(container: &Document<'_>) -> Result<String, EpubError> {
             attribute(*root, "media-type").is_none_or(|t| t == "application/oebps-package+xml")
         })
         .find_map(|root| attribute(root, "full-path"))
-        .map(entry_path)
+        .map(|path| resolved("", path))
         .ok_or_else(|| invalid("the container names no package document"))
 }
 
@@ -418,7 +435,7 @@ fn series(metas: &Metas<'_, '_>) -> (Option<String>, Option<f64>) {
     let position = (collection.and_then(|meta| metas.refined(*meta, "group-position")))
         .or_else(|| metas.named("calibre:series_index"))
         .and_then(|position| position.parse::<f64>().ok())
-        .filter(|position| position.is_finite());
+        .filter(|position| position.is_finite() && *position >= 0.);
     (name, position)
 }
 
@@ -538,11 +555,18 @@ fn is_isbn10(code: &str) -> bool {
 fn plain_text(html: &str) -> Option<String> {
     let mut text = String::with_capacity(html.len());
     let mut rest = html;
+    // Whether a tag may still end: looked for once more after each `<` alone, a megabyte
+    // of them would take minutes.
+    let mut ends = true;
     while let Some(at) = rest.find(['<', '&']) {
         text.push_str(&rest[..at]);
         rest = &rest[at..];
         let (read, end) = match rest.starts_with('<') {
-            true => (Some(' '), rest.find('>')),
+            true => {
+                let end = ends.then(|| rest.find('>')).flatten();
+                ends = end.is_some();
+                (Some(' '), end)
+            }
             // The longest is `&#1114111;`.
             false => match rest.bytes().take(12).position(|b| b == b';') {
                 Some(end) => (character(&rest[1..end]), Some(end)),
