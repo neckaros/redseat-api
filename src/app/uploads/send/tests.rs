@@ -184,7 +184,9 @@ mod live {
 
     use serde_json::{Value, json};
 
-    use super::super::{UploadTarget, VideoInfo, VideoReader};
+    use rs_plugin_common_interfaces::RsLink;
+
+    use super::super::{FileInfos, SentFile, UploadTarget, VideoInfo, VideoReader};
     use crate::Error;
     use crate::app::ServerCopy;
     use crate::app::uploads::{UploadStatus, Uploads};
@@ -736,6 +738,192 @@ mod live {
         );
         // Whole seconds, never milliseconds.
         assert_eq!(infos[1]["duration"], 6);
+    }
+
+    /// All a phone knows of a photo it sends.
+    fn phone_infos() -> FileInfos {
+        FileInfos {
+            created: Some(1_600_000_000_000),
+            modified: Some(1_600_000_100_000),
+            lat: Some(48.85),
+            long: Some(-2.35),
+            origin: Some(RsLink {
+                platform: "ios".into(),
+                id: "A1/L0/001".into(),
+                file: Some("IMG_1.HEIC".into()),
+                ..Default::default()
+            }),
+            width: Some(4000),
+            height: Some(3000),
+            duration: Some(7),
+            orientation: Some(6),
+            model: Some("Maker Phone 9".into()),
+            focal: Some(26),
+            iso: Some(80),
+            f_number: Some(1.8),
+            sspeed: Some("1/250".into()),
+            color_space: Some("RGB".into()),
+            icc: Some("Display P3".into()),
+        }
+    }
+
+    /// The infos of the files sent, in order.
+    async fn sent_infos(setup: &Setup) -> Vec<Value> {
+        let mut infos = Vec::new();
+        for request in setup.sent() {
+            let parts = parts(request.body.as_ref().unwrap()).await;
+            infos.push(serde_json::from_slice(&parts[0].2).unwrap());
+        }
+        infos
+    }
+
+    const ENCRYPTED_ONLY: [&str; 12] = [
+        "width",
+        "height",
+        "mp",
+        "duration",
+        "orientation",
+        "model",
+        "focal",
+        "iso",
+        "fNumber",
+        "sspeed",
+        "colorSpace",
+        "icc",
+    ];
+
+    #[tokio::test]
+    async fn a_file_goes_with_what_the_server_cannot_read_of_it() {
+        let setup = Setup::new(false, |_| None).await;
+        // The exported copy has a temporary name, and is dated today.
+        let path = setup.file("export-83.tmp", b"heic bytes");
+        let file = SentFile {
+            name: Some("IMG_1.HEIC".into()),
+            mimetype: Some("image/heic".into()),
+            infos: phone_infos(),
+            ..SentFile::new(path)
+        };
+        (setup.uploads).send_with(UploadTarget::library("photos"), vec![file]);
+        setup.ended(1).await;
+        assert_eq!(setup.uploads.list()[0].filename, "IMG_1.HEIC");
+        let info = &sent_infos(&setup).await[0];
+        assert_eq!(info["name"], "IMG_1.HEIC");
+        assert_eq!(info["mimetype"], "image/heic");
+        assert_eq!(info["created"], 1_600_000_000_000i64);
+        assert_eq!(info["modified"], 1_600_000_100_000i64);
+        assert_eq!(
+            (&info["lat"], &info["long"]),
+            (&json!(48.85), &json!(-2.35))
+        );
+        assert_eq!(info["origin"]["platform"], "ios");
+        assert_eq!(info["origin"]["id"], "A1/L0/001");
+        assert_eq!(info["origin"]["file"], "IMG_1.HEIC");
+        for field in ENCRYPTED_ONLY {
+            assert_eq!(info[field], Value::Null, "{field}: the server reads it");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_position_not_given_is_not_made_up() {
+        let setup = Setup::new(false, |_| None).await;
+        let half = SentFile {
+            infos: FileInfos {
+                lat: Some(48.85),
+                created: Some(5_000),
+                ..Default::default()
+            },
+            ..SentFile::new(setup.file("a.jpg", b"a"))
+        };
+        (setup.uploads).send_with(UploadTarget::library("photos"), vec![half]);
+        setup.ended(1).await;
+        let info = &sent_infos(&setup).await[0];
+        assert_eq!((&info["lat"], &info["long"]), (&Value::Null, &Value::Null));
+        assert_eq!(info["origin"], Value::Null);
+        // The date given wins, the other one is the file's.
+        assert_eq!(info["created"], 5_000);
+        assert!(info["modified"].as_i64().unwrap() > 1_600_000_000_000);
+    }
+
+    #[tokio::test]
+    async fn an_encrypted_library_gets_all_the_app_knows() {
+        let setup = Setup::new(true, |_| None).await;
+        (setup.copy.mirror().set_passphrase("photos", "secret"))
+            .await
+            .unwrap();
+        // The reader says otherwise: what the app gives wins.
+        let reader = VideoInfo {
+            duration: Some(90.0),
+            width: Some(10),
+            height: Some(20),
+            frame: None,
+        };
+        (setup.uploads).set_video_reader(Arc::new(FakeReader(reader, Mutex::default())));
+        let given = SentFile {
+            name: Some("IMG_1.MOV".into()),
+            infos: phone_infos(),
+            ..SentFile::new(setup.file("export.tmp", b"mov bytes"))
+        };
+        // Half a size is none: both sides are read here.
+        let read = SentFile {
+            name: Some("IMG_2.MOV".into()),
+            infos: FileInfos {
+                width: Some(4000),
+                ..Default::default()
+            },
+            ..SentFile::new(setup.file("export-2.tmp", b"other mov bytes"))
+        };
+        (setup.uploads).send_with(UploadTarget::library("photos"), vec![given]);
+        setup.ended(1).await;
+        (setup.uploads).send_with(UploadTarget::library("photos"), vec![read]);
+        setup.ended(2).await;
+        let infos = sent_infos(&setup).await;
+        let info = &infos[0];
+        assert_eq!(info["kind"], "video");
+        assert_eq!(info["created"], 1_600_000_000_000i64);
+        assert_eq!(
+            (&info["lat"], &info["long"]),
+            (&json!(48.85), &json!(-2.35))
+        );
+        assert_eq!(info["origin"]["id"], "A1/L0/001");
+        let sent: Vec<&Value> = ENCRYPTED_ONLY.iter().map(|field| &info[field]).collect();
+        let expected = json!([
+            4000,
+            3000,
+            12,
+            7,
+            6,
+            "Maker Phone 9",
+            26,
+            80,
+            1.8,
+            "1/250",
+            "RGB",
+            "Display P3"
+        ]);
+        assert_eq!(json!(sent), expected);
+        let info = &infos[1];
+        assert_eq!((&info["width"], &info["height"]), (&json!(10), &json!(20)));
+        assert_eq!(info["duration"], 90);
+        assert_eq!(info["model"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_file_refused_as_a_duplicate_names_the_media_there() {
+        let setup = Setup::new(false, |_| None).await;
+        let served = setup.fake.plugins.lock().unwrap().clone().unwrap();
+        *setup.fake.plugins.lock().unwrap() = Some(Arc::new(move |request: &Request| {
+            if request.method == Method::Post && request.path == "/libraries/photos/medias" {
+                let body = br#"{"error":{"value":{"type":"DUPLICATE","id":"there","element":{}}}}"#;
+                return Some(Err(Error::from_status(409, Some(&request.path), body)));
+            }
+            served(request)
+        }));
+        let path = setup.file("a.jpg", b"jpeg");
+        (setup.uploads).send_files(UploadTarget::library("photos"), vec![path]);
+        setup.ended(1).await;
+        let upload = &setup.uploads.list()[0];
+        assert_eq!(upload.status, UploadStatus::Duplicate("there".into()));
+        assert_eq!(upload.media.as_deref(), Some("there"));
     }
 
     #[tokio::test]

@@ -201,6 +201,28 @@ impl Queue {
             .collect()
     }
 
+    /// The actions of `library`, in order.
+    #[cfg(all(feature = "app", not(target_arch = "wasm32")))]
+    pub(super) fn actions_of(&self, library: &str) -> Vec<QueuedAction> {
+        (self.lock().actions.iter())
+            .filter(|a| a.library == library)
+            .cloned()
+            .collect()
+    }
+
+    /// The medias among what the server removed (`removals`), but one whose deletion
+    /// waits here with a newer version: it came back since.
+    pub(super) fn deleted_medias(&self, library: &str, removals: &[Removal]) -> Vec<String> {
+        (removals.iter())
+            .filter(|removal| removal.kind == SyncKind::Medias)
+            .filter(|removal| {
+                let held = || self.held::<MediaItem>(library, &removal.id);
+                (removal.date).is_none_or(|date| held().is_none_or(|kept| kept.modified() <= date))
+            })
+            .map(|removal| removal.id.clone())
+            .collect()
+    }
+
     /// The items the server removed (`removals`) that the deletion of a title holds are
     /// not put back any more. Returns the deletions changed, to store.
     pub(super) fn forget_held(&self, library: &str, removals: &[Removal]) -> Vec<QueuedAction> {
@@ -407,6 +429,7 @@ fn failure(error: &Error) -> Failure {
         | Error::PassphraseRequired
         | Error::Transport { status: None, .. } => Failure::Offline,
         Error::Forbidden { .. }
+        | Error::Duplicate { .. }
         | Error::Transport {
             status: Some(_), ..
         } => Failure::Refused,

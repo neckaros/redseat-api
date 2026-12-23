@@ -182,13 +182,15 @@ fn a_migrated_copy_reads_as_a_new_one() {
     old.execute_batch(
         "ALTER TABLE medias ADD COLUMN lat REAL; ALTER TABLE medias ADD COLUMN long REAL;
          ALTER TABLE medias ADD COLUMN description TEXT;
-         ALTER TABLE medias ADD COLUMN duration INTEGER;",
+         ALTER TABLE medias ADD COLUMN duration INTEGER;
+         ALTER TABLE medias ADD COLUMN origin_id TEXT;",
     )
     .expect("media columns");
     write(&mut old, changes());
     old.execute_batch(
         "ALTER TABLE medias DROP COLUMN long; ALTER TABLE medias DROP COLUMN lat;
-         ALTER TABLE medias DROP COLUMN description; ALTER TABLE medias DROP COLUMN duration;",
+         ALTER TABLE medias DROP COLUMN description; ALTER TABLE medias DROP COLUMN duration;
+         ALTER TABLE medias DROP COLUMN origin_id;",
     )
     .expect("media columns dropped");
     migrate(&mut old).expect("migrated");
