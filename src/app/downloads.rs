@@ -16,11 +16,20 @@
 //! memory. At most [`CONCURRENT`] files kept offline download at once; the others
 //! wait in line. Those waiting for the server start when it is reached again.
 //!
+//! The user's settings are kept with them ([`DownloadSettings`], `settings.json`): how
+//! much space the files kept offline may take, and whether they come over Wi-Fi only.
+//! Files another version of the app downloaded are taken over without downloading them
+//! again ([`Downloads::take_over`]).
+//!
 //! Mobile apps that cannot move bytes in-process (iOS background `URLSession`,
 //! Android `WorkManager` / `DownloadManager`) open [`Downloads`] with
-//! [`Downloads::open_native`] instead. The queue, concurrency, persistence, pause,
-//! resume, removal, retries, page, and playback ([`Downloads::source`], including
-//! on-the-fly decryption) stay shared; instead of fetching bytes itself, `Downloads`
+//! [`Downloads::open_native`] instead. The queue, persistence, pause, resume, removal,
+//! retries, page, and playback ([`Downloads::source`], including on-the-fly decryption)
+//! stay shared. Every file waiting is given to the system at once, in the order asked:
+//! the system downloads a few at a time and starts the next ones itself, so a long queue
+//! goes on while the app is in the background or closed (set how many at a time there:
+//! `URLSessionConfiguration.httpMaximumConnectionsPerHost`). Instead of fetching bytes
+//! itself, `Downloads`
 //! emits [`TransferEvent::Start`] with a [`TransferJob`] (URL, server token, absolute
 //! destination path, and resume offset) and [`TransferEvent::Cancel`] on pause or
 //! removal (active jobs can also be read with [`Downloads::pending_transfers`]). On
@@ -29,7 +38,8 @@
 //! duplicate starts and dropped ones restart with a higher run number. The app
 //! reports progress with [`Downloads::transferred`], completion or failure with
 //! [`Downloads::transfer_ended`], and asks [`Downloads::refresh_transfer`] for a
-//! fresh job when a token expires or the server answers 401.
+//! fresh job when a token expires or the server answers 401: in a long queue, the
+//! tokens of the last files may expire before their turn.
 //!
 //! The app reads the state ([`Downloads::offline_files`], [`Downloads::page`],
 //! [`Downloads::copies`]) and reads it again when the listener given to
@@ -40,6 +50,8 @@
 //! ids, and the page reads their names from the copy (decrypted once the library is
 //! unlocked).
 
+mod storage;
+mod take_over;
 #[cfg(test)]
 mod tests;
 
@@ -69,9 +81,13 @@ use crate::types::media::{Media, MediaFileQuery};
 use crate::types::movie::Movie;
 use crate::types::serie::Serie;
 
+pub use storage::{DownloadSettings, DownloadStorage};
+pub use take_over::{ExistingFile, TakeOver, TakeOverResult};
+
 /// Bytes asked from the server at once.
 pub const CHUNK: u64 = 8 * 1024 * 1024;
-/// Files kept offline that download at the same time.
+/// Files kept offline that download at the same time in-process. A native downloader
+/// is given them all, and limits them itself.
 pub const CONCURRENT: usize = 2;
 /// The listener is called at most this often for progress alone.
 pub const PROGRESS_EVERY: Duration = Duration::from_millis(250);
@@ -121,6 +137,9 @@ pub struct TransferJob {
     pub path: PathBuf,
     /// Bytes already on disk to resume from (`Range: bytes=<offset>-`).
     pub offset: u64,
+    /// Not over mobile data ([`DownloadSettings::wifi_only`]): iOS
+    /// `URLRequest.allowsCellularAccess = false`, Android `NetworkType.UNMETERED`.
+    pub wifi_only: bool,
 }
 
 impl TransferJob {
@@ -181,8 +200,10 @@ impl OfflineId {
 /// Where a file kept offline is in its life.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OfflineState {
-    /// In line: for a free slot, or for the server.
+    /// In line: for a free slot, for the server, or for the system's downloader to
+    /// start it.
     Queued,
+    /// Its bytes are coming. In native mode, once the first ones came.
     Downloading,
     /// Stopped by the user; [`Downloads::resume`] goes on where it stopped.
     Paused,
@@ -446,9 +467,13 @@ struct State {
     next_copy: u64,
     /// Numbers each download started, so an old one never ends a newer one.
     next_run: u64,
+    settings: DownloadSettings,
+    /// The token that was current when a transfer of a previous session was first
+    /// refused: theirs, never written to disk, are no newer.
+    refused: Option<String>,
 }
 
-/// Active work on a kept file, occupying one [`CONCURRENT`] slot.
+/// Active work on a kept file. In-process, it occupies one [`CONCURRENT`] slot.
 enum Active {
     /// In-process task downloading the file.
     Task(AbortHandle),
@@ -479,8 +504,15 @@ struct Kept {
 
 impl Kept {
     fn file(&self) -> OfflineFile {
+        let received = self.received.load(Ordering::Relaxed);
+        // The system says nothing of a transfer it did not start yet.
+        let moving = match &self.active {
+            Some(Active::Task(_)) => true,
+            Some(_) => received > 0,
+            None => false,
+        };
         let state = match &self.record.status {
-            Stored::Queued if self.active.is_some() => OfflineState::Downloading,
+            Stored::Queued if moving => OfflineState::Downloading,
             Stored::Queued => OfflineState::Queued,
             Stored::Paused => OfflineState::Paused,
             Stored::Completed => OfflineState::Available,
@@ -491,7 +523,7 @@ impl Kept {
             id: self.record.id(),
             target: self.record.target.playable(),
             state,
-            received: self.received.load(Ordering::Relaxed),
+            received,
             total: self.record.total,
             added: self.record.added,
         }
@@ -553,8 +585,12 @@ struct OfflineRecord {
     /// The media's IV, in an encrypted library: the file stays encrypted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     iv: Option<String>,
+    /// Its size on the server, once a download gave it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     total: Option<u64>,
+    /// Its size as the library says it: what it counts for until `total` is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected: Option<u64>,
     /// Run number of the native transfer handed to the OS, kept across restarts
     /// until it ends or [`Downloads::reconcile_transfers`] clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -693,6 +729,7 @@ impl Downloads {
             .map_err(storage("cannot create the downloads folder"))?;
         let records: Vec<OfflineRecord> = read_json(&dir.join("offline.json")).await;
         let copies: Vec<SavedCopy> = read_json(&dir.join("copies.json")).await;
+        let settings: DownloadSettings = read_json(&dir.join("settings.json")).await;
         let native = on_transfer.is_some();
         let mut next_run = 0u64;
         let mut offline = Vec::with_capacity(records.len());
@@ -774,6 +811,8 @@ impl Downloads {
                     copies,
                     next_copy,
                     next_run,
+                    settings,
+                    refused: None,
                 }),
                 last_progress: Mutex::new(None),
                 follow: Mutex::new(None),
@@ -818,18 +857,24 @@ impl Downloads {
     /// Downloads a file of a movie or an episode (`target`) to play it without the
     /// server. Already kept, it is left as it is (a failed or missing one starts
     /// again). It waits in line for a free slot and for the server.
-    pub fn keep_offline(&self, library: &str, media: &Media, target: &Playable) {
+    ///
+    /// With a storage limit ([`DownloadSettings::storage_limit`]), a file that would pass
+    /// it is refused ([`Error::StorageLimit`]), and so is one of unknown size.
+    pub fn keep_offline(&self, library: &str, media: &Media, target: &Playable) -> Result<()> {
         let id = OfflineId::new(library, &media.id);
         {
             let mut state = lock(&self.shared.state);
-            if let Some(kept) = state.offline.iter_mut().find(|k| k.record.id() == id) {
-                if matches!(kept.record.status, Stored::Failed(_) | Stored::Missing) {
-                    kept.record.status = Stored::Queued;
-                    kept.wait_until = None;
-                } else {
-                    return;
+            if let Some(ix) = state.offline.iter().position(|k| k.record.id() == id) {
+                if !state.offline[ix].stopped_short() {
+                    return Ok(());
                 }
+                state.check_room(media.size, state.offline[ix].on_disk())?;
+                let kept = &mut state.offline[ix];
+                kept.record.expected = media.size;
+                kept.record.status = Stored::Queued;
+                kept.wait_until = None;
             } else {
+                state.check_room(media.size, 0)?;
                 let encrypted = media.iv.is_some();
                 state.offline.push(Kept {
                     record: OfflineRecord {
@@ -839,6 +884,7 @@ impl Downloads {
                         file: file_name(library, media, encrypted),
                         iv: media.iv.clone(),
                         total: None,
+                        expected: media.size,
                         transfer_run: None,
                         last_run: 0,
                         status: Stored::Queued,
@@ -854,6 +900,7 @@ impl Downloads {
         self.save_offline();
         self.changed();
         self.pump();
+        Ok(())
     }
 
     /// Stops a download where it is; [`Self::resume`] goes on from there.
@@ -878,26 +925,29 @@ impl Downloads {
         self.pump();
     }
 
-    /// Goes on with a paused download, or tries a failed or missing one again.
-    pub fn resume(&self, id: &OfflineId) {
+    /// Goes on with a paused download, or tries a failed or missing one again. A paused
+    /// one had its room counted all along; the others are refused as
+    /// [`Self::keep_offline`] refuses a file, past the storage limit.
+    pub fn resume(&self, id: &OfflineId) -> Result<()> {
         {
             let mut state = lock(&self.shared.state);
-            let Some(kept) = state.offline.iter_mut().find(|k| &k.record.id() == id) else {
-                return;
+            let Some(ix) = state.offline.iter().position(|k| &k.record.id() == id) else {
+                return Ok(());
             };
-            if matches!(
-                kept.record.status,
-                Stored::Paused | Stored::Failed(_) | Stored::Missing
-            ) {
-                kept.record.status = Stored::Queued;
-                kept.wait_until = None;
-            } else {
-                return;
+            let kept = &state.offline[ix];
+            if kept.stopped_short() {
+                state.check_room(kept.size(), kept.on_disk())?;
+            } else if kept.record.status != Stored::Paused {
+                return Ok(());
             }
+            let kept = &mut state.offline[ix];
+            kept.record.status = Stored::Queued;
+            kept.wait_until = None;
         }
         self.save_offline();
         self.changed();
         self.pump();
+        Ok(())
     }
 
     /// Removes a file kept offline, or stops its download: the file is deleted. The
@@ -1073,7 +1123,9 @@ impl Downloads {
             .map(|metadata| metadata.len())
         };
         if len.is_none() || len != record.total {
-            self.set_status(&id, Stored::Missing, |_| {});
+            self.set_status(&id, Stored::Missing, |kept| {
+                kept.received.store(len.unwrap_or(0), Ordering::Relaxed);
+            });
             return Ok(None);
         }
         let Some(iv) = record.iv else {
@@ -1382,6 +1434,8 @@ impl Downloads {
     /// Reports progress of a running native transfer: `received` bytes are now on
     /// disk, out of `total` once known. Ignored if `id` is not running `run`.
     pub fn transferred(&self, id: &OfflineId, run: u64, received: u64, total: Option<u64>) {
+        // The system started it: it is no longer in line.
+        let started;
         let total_changed = {
             let mut state = lock(&self.shared.state);
             let Some(kept) = state
@@ -1391,7 +1445,7 @@ impl Downloads {
             else {
                 return;
             };
-            kept.received.store(received, Ordering::Relaxed);
+            started = kept.received.swap(received, Ordering::Relaxed) == 0 && received > 0;
             match total {
                 Some(total) if kept.record.total != Some(total) => {
                     kept.record.total = Some(total);
@@ -1403,7 +1457,11 @@ impl Downloads {
         if total_changed {
             self.save_offline();
         }
-        progressed(&Arc::downgrade(&self.shared));
+        if started {
+            self.changed();
+        } else {
+            progressed(&Arc::downgrade(&self.shared));
+        }
     }
 
     /// Reports the end of a running native transfer (`id`, `run`). Ignored if `id`
@@ -1487,6 +1545,10 @@ impl Downloads {
     /// activating the new run so a concurrent [`Self::pause`] or [`Self::remove`]
     /// cannot deliver [`TransferEvent::Cancel`] ahead of it.
     ///
+    /// Transfers refused together get one new token. On an error (the server or the cloud
+    /// was not reached), report [`TransferOutcome::NetworkLost`]: the file goes back in
+    /// line, and is given again with a valid token.
+    ///
     /// Returns `Ok(true)` if a fresh job was emitted, or `Ok(false)` if `id` is no
     /// longer running `run` (for example after a pause, removal, concurrent
     /// refresh, or because the file finished on disk while refreshing and was
@@ -1503,16 +1565,27 @@ impl Downloads {
                         kept.record.file.clone(),
                         kept.record.total,
                         Arc::clone(&kept.received),
+                        match &kept.active {
+                            Some(Active::Native(job)) => Some(job.source.token.clone()),
+                            _ => state.refused.clone(),
+                        },
                     )
                 })
         };
-        let Some((library, media, file, total, received)) = info else {
+        let Some((library, media, file, total, received, refused)) = info else {
             return Ok(false);
         };
         let api = (self.shared.copy.mirror())
             .library_api(&library)
             .ok_or_else(offline_error)?;
-        api.client().renew_token().await?;
+        let refused = match refused {
+            Some(refused) => refused,
+            None => {
+                let current = api.client().valid_token().await?.token;
+                (lock(&self.shared.state).refused.get_or_insert(current)).clone()
+            }
+        };
+        api.client().renew_refused(refused).await?;
         let source = api.media_url(&media, &MediaFileQuery::default()).await?;
         // Stop the previous run before reading the resume offset so the old OS
         // transfer cannot write concurrently with the replacement.
@@ -1656,6 +1729,7 @@ impl Downloads {
                         source,
                         path,
                         offset,
+                        wifi_only: state.settings.wifi_only,
                     };
                     let kept = &mut state.offline[ix];
                     kept.received.store(offset, Ordering::Relaxed);
@@ -1674,15 +1748,23 @@ impl Downloads {
 
     // --- The queue
 
-    /// Starts queued downloads while slots are free and the server is reached.
+    /// Starts queued downloads while the server is reached: in-process, while slots are
+    /// free. In native mode every file goes to the system, each once the one before it is
+    /// prepared: the system gets them in the order asked.
     fn pump(&self) {
         let native = self.shared.transfers.is_some();
         let mut started = false;
         {
             let mut guard = lock(&self.shared.state);
             let state = &mut *guard;
-            let running = state.offline.iter().filter(|k| k.active.is_some()).count();
-            let mut free = CONCURRENT.saturating_sub(running);
+            let takes_a_slot = |kept: &&Kept| match &kept.active {
+                Some(Active::Preparing(_)) => true,
+                Some(_) => !native,
+                None => false,
+            };
+            let running = state.offline.iter().filter(takes_a_slot).count();
+            let slots = if native { 1 } else { CONCURRENT };
+            let mut free = slots.saturating_sub(running);
             for kept in &mut state.offline {
                 if free == 0 {
                     break;
@@ -1698,6 +1780,7 @@ impl Downloads {
                 };
                 let weak = Arc::downgrade(&self.shared);
                 let record = kept.record.clone();
+                let wifi_only = state.settings.wifi_only;
                 let received = kept.received.clone();
                 let path = self.files_dir().join(&record.file);
                 let writer = self.writer(&record.file);
@@ -1731,7 +1814,7 @@ impl Downloads {
                         let result = prepare_transfer(
                             &api,
                             &record,
-                            run,
+                            (run, wifi_only),
                             path,
                             writer,
                             &received,
@@ -1834,6 +1917,8 @@ impl Downloads {
                     self.shared.tell_transfer(TransferEvent::Start(job));
                 }
                 self.changed();
+                // The next one in line.
+                self.pump();
             }
             Err(error) => {
                 let outcome = outcome_from_error(self.shared.copy.api().is_some(), error);
@@ -2115,7 +2200,7 @@ async fn settled_offset(
 async fn prepare_transfer(
     api: &LibraryApi,
     record: &OfflineRecord,
-    run: u64,
+    (run, wifi_only): (u64, bool),
     path: PathBuf,
     writer: Arc<AsyncMutex<()>>,
     received: &AtomicU64,
@@ -2148,6 +2233,7 @@ async fn prepare_transfer(
             source,
             path,
             offset,
+            wifi_only,
         },
         new_total,
     })

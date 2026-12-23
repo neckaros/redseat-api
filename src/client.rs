@@ -290,6 +290,14 @@ impl RedseatClient {
             .await
     }
 
+    /// Like [`Self::renew_token`] for a request made with the token `refused`, unless
+    /// the current token is another one already: several refused together get one new
+    /// token.
+    #[cfg(all(feature = "app", feature = "mirror", not(target_arch = "wasm32")))]
+    pub(crate) async fn renew_refused(&self, refused: String) -> Result<ServerToken> {
+        self.refresh_token(Some(refused)).await
+    }
+
     /// The absolute URL of `path` with `query`, and a valid token to open it. Fails
     /// when the transport is not HTTP (see [`Transport::http_base_url`]).
     pub async fn authorized_url(

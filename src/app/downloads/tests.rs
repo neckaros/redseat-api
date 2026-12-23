@@ -1,5 +1,9 @@
 //! Downloads against the mirror's fake server.
 
+mod queue;
+mod storage;
+
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,7 +18,7 @@ use crate::app::catalog::Playable;
 use crate::client::{ClientOptions, RedseatClient, ServerTokenSource};
 use crate::cloud::ServerToken;
 use crate::mirror::MirrorOptions;
-use crate::mirror::tests::{FakeServer, TempDir, sample_library, server_api, until};
+use crate::mirror::tests::{FakeLibrary, FakeServer, TempDir, sample_library, server_api, until};
 use crate::server::ServerApi;
 use crate::transport::{Request, Transport as _};
 use crate::types::media::Media;
@@ -36,9 +40,17 @@ impl Setup {
     /// A copy of the sample library, synced, its media `m3` (of the movie `film`)
     /// served as `file`.
     async fn new(file: Vec<u8>) -> Setup {
+        Setup::of(sample_library("photos"), [("m3", file)].into()).await
+    }
+
+    /// A copy of `library` ("photos"), synced, its medias' files served.
+    async fn of(library: FakeLibrary, files: HashMap<&str, Vec<u8>>) -> Setup {
         let dir = TempDir::new();
-        let fake = FakeServer::new(vec![sample_library("photos")]);
-        fake.files.lock().unwrap().insert("m3".into(), file);
+        let medias = library.medias.len() as u64;
+        let fake = FakeServer::new(vec![library]);
+        for (media, file) in files {
+            fake.files.lock().unwrap().insert(media.to_owned(), file);
+        }
         let copy = ServerCopy::open(MirrorOptions::new(dir.0.join("mirror.db")), |_: &_| {})
             .await
             .unwrap();
@@ -50,7 +62,8 @@ impl Setup {
         };
         setup.connect();
         until("synced", async || {
-            setup.copy.media("photos", "m3").await.unwrap().is_some()
+            let query = Default::default();
+            setup.copy.count("photos", &query).await.unwrap() == medias
         })
         .await;
         setup
@@ -114,7 +127,7 @@ async fn keeps_a_file_offline_by_ranges_and_plays_it() {
     let setup = Setup::new(file.clone()).await;
     let downloads = setup.downloads().await;
     let media = setup.media().await;
-    downloads.keep_offline("photos", &media, &film());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
     let id = OfflineId::new("photos", "m3");
     available(&downloads, &id).await;
 
@@ -162,7 +175,7 @@ async fn waits_for_the_server_then_goes_on_where_it_stopped() {
     let media = setup.media().await;
     {
         let downloads = setup.downloads().await;
-        downloads.keep_offline("photos", &media, &film());
+        downloads.keep_offline("photos", &media, &film()).unwrap();
         let kept = downloads.offline_file("photos", "m3").unwrap();
         assert_eq!(kept.state, OfflineState::Queued);
         assert_eq!(kept.status(), "Waiting to download");
@@ -194,7 +207,7 @@ async fn a_paused_download_resumes_and_a_missing_file_says_so() {
     let id = OfflineId::new("photos", "m3");
     setup.copy.disconnect();
     let downloads = setup.downloads().await;
-    downloads.keep_offline("photos", &media, &film());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
     downloads.pause(&id);
     let paused = downloads.offline_file("photos", "m3").unwrap();
     assert_eq!(
@@ -208,7 +221,7 @@ async fn a_paused_download_resumes_and_a_missing_file_says_so() {
         downloads.offline_file("photos", "m3").unwrap().state,
         OfflineState::Paused
     );
-    downloads.resume(&id);
+    downloads.resume(&id).unwrap();
     available(&downloads, &id).await;
 
     // Its file removed behind the app's back: missing, and kept again on demand.
@@ -220,7 +233,7 @@ async fn a_paused_download_resumes_and_a_missing_file_says_so() {
     assert_eq!(missing.status(), "File missing · Download again");
     let page = downloads.page().await.unwrap();
     assert_eq!((page.attention.len(), page.available.len()), (1, 0));
-    downloads.keep_offline("photos", &media, &film());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
     available(&downloads, &id).await;
     assert_eq!(std::fs::read(&path).unwrap(), file);
 }
@@ -282,7 +295,7 @@ async fn plays_and_removes_from_a_thread_outside_tokio() {
     let setup = Setup::new(file.clone()).await;
     let downloads = setup.downloads().await;
     let media = setup.media().await;
-    downloads.keep_offline("photos", &media, &film());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
     let id = OfflineId::new("photos", "m3");
     available(&downloads, &id).await;
     let path = (setup.folder().join("files")).join(file_name("photos", &media, false));
@@ -336,7 +349,7 @@ async fn paused_and_resumed_at_once_the_file_stays_whole() {
     let downloads = setup.downloads().await;
     let media = setup.media().await;
     let id = OfflineId::new("photos", "m3");
-    downloads.keep_offline("photos", &media, &film());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
     // Each time a part lands, while its write may still run.
     let mut seen = 0;
     while let Some(kept) = downloads.offline_file("photos", "m3")
@@ -345,7 +358,7 @@ async fn paused_and_resumed_at_once_the_file_stays_whole() {
         if kept.received != seen {
             seen = kept.received;
             downloads.pause(&id);
-            downloads.resume(&id);
+            downloads.resume(&id).unwrap();
         }
         tokio::task::yield_now().await;
     }
@@ -363,7 +376,7 @@ async fn a_file_that_cannot_be_removed_stays_listed() {
     let downloads = setup.downloads().await;
     let media = setup.media().await;
     let id = OfflineId::new("photos", "m3");
-    downloads.keep_offline("photos", &media, &film());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
     available(&downloads, &id).await;
 
     // A folder in its place cannot be removed as a file.
@@ -391,7 +404,7 @@ async fn a_file_longer_than_the_servers_downloads_again() {
     let path = (setup.folder().join("files")).join(file_name("photos", &media, false));
     {
         let downloads = setup.downloads().await;
-        downloads.keep_offline("photos", &media, &film());
+        downloads.keep_offline("photos", &media, &film()).unwrap();
         available(&downloads, &id).await;
     }
     // Grown behind the app's back: missing once reopened, kept again on demand.
@@ -399,7 +412,7 @@ async fn a_file_longer_than_the_servers_downloads_again() {
     let downloads = setup.downloads().await;
     let missing = downloads.offline_file("photos", "m3").unwrap();
     assert_eq!(missing.state, OfflineState::Missing);
-    downloads.keep_offline("photos", &media, &film());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
     available(&downloads, &id).await;
     assert!(
         std::fs::read(&path).unwrap() == bytes(3000),
@@ -431,9 +444,9 @@ async fn the_listener_hears_on_the_runtime_whoever_calls() {
     // From a thread of the app's, outside tokio.
     let calling = downloads.clone();
     std::thread::spawn(move || {
-        calling.keep_offline("photos", &media, &film());
+        calling.keep_offline("photos", &media, &film()).unwrap();
         calling.pause(&id);
-        calling.resume(&id);
+        calling.resume(&id).unwrap();
     })
     .join()
     .unwrap();
@@ -450,7 +463,7 @@ async fn a_download_cut_by_the_network_goes_on_by_itself() {
     let id = OfflineId::new("photos", "m3");
     // Its first part lost, the copy still connected.
     *setup.fake.failing_files.lock().unwrap() = 1;
-    downloads.keep_offline("photos", &media, &film());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
     available(&downloads, &id).await;
     let path = (setup.folder().join("files")).join(file_name("photos", &media, false));
     assert!(std::fs::read(&path).unwrap() == file, "the file is whole");
@@ -528,7 +541,7 @@ async fn native_transfer_completes_and_becomes_available() {
     let id = OfflineId::new("photos", "m3");
     let mut seen = 0;
 
-    downloads.keep_offline("photos", &media, &film());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
     let job = next_start(&transfers, &mut seen).await;
     assert_eq!(job.id, id);
     assert_eq!(job.offset, 0);
@@ -608,7 +621,7 @@ async fn native_transfer_resumes_from_offset() {
     let media = setup.media().await;
     {
         let (downloads, _) = setup.native_downloads().await;
-        downloads.keep_offline("photos", &media, &film());
+        downloads.keep_offline("photos", &media, &film()).unwrap();
         assert!(downloads.pending_transfers().is_empty());
     }
     // Partial file left on disk from an earlier run.
@@ -649,103 +662,6 @@ async fn native_transfer_resumes_from_offset() {
 }
 
 #[tokio::test]
-async fn native_pause_and_remove_cancel_the_job_and_free_the_slot() {
-    let setup = Setup::new(bytes(1000)).await;
-    setup
-        .fake
-        .files
-        .lock()
-        .unwrap()
-        .insert("m1".into(), bytes(1000));
-    setup
-        .fake
-        .files
-        .lock()
-        .unwrap()
-        .insert("m2".into(), bytes(1000));
-    let (downloads, transfers) = setup.native_downloads().await;
-
-    let m1 = setup
-        .copy
-        .media("photos", "m1")
-        .await
-        .unwrap()
-        .unwrap()
-        .item;
-    let m2 = setup
-        .copy
-        .media("photos", "m2")
-        .await
-        .unwrap()
-        .unwrap()
-        .item;
-    let m3 = setup
-        .copy
-        .media("photos", "m3")
-        .await
-        .unwrap()
-        .unwrap()
-        .item;
-    downloads.keep_offline("photos", &m1, &film());
-    downloads.keep_offline("photos", &m2, &film());
-    downloads.keep_offline("photos", &m3, &film());
-
-    let mut seen = 0;
-    let first = next_start(&transfers, &mut seen).await;
-    let second = next_start(&transfers, &mut seen).await;
-    // Both m1 and m2 start concurrently (CONCURRENT == 2), in either prep order.
-    let (job1, job2) = if first.id == OfflineId::new("photos", "m1") {
-        (first, second)
-    } else {
-        (second, first)
-    };
-    assert_eq!(job1.id, OfflineId::new("photos", "m1"));
-    assert_eq!(job2.id, OfflineId::new("photos", "m2"));
-    assert_eq!(downloads.pending_transfers().len(), 2);
-    assert_eq!(
-        downloads.offline_file("photos", "m3").unwrap().state,
-        OfflineState::Queued
-    );
-
-    // Pausing m1 cancels its job and starts m3 in the freed slot.
-    downloads.pause(&job1.id);
-    until("cancel m1", async || {
-        transfers.lock().unwrap().contains(&TransferEvent::Cancel {
-            id: job1.id.clone(),
-            run: job1.run,
-        })
-    })
-    .await;
-    let job3 = next_start(&transfers, &mut seen).await;
-    assert_eq!(job3.id, OfflineId::new("photos", "m3"));
-    assert!(
-        !downloads
-            .pending_transfers()
-            .iter()
-            .any(|job| job.id == job1.id)
-    );
-
-    // Removing m2 cancels its job and deletes its partial file.
-    std::fs::write(&job2.path, b"partial").unwrap();
-    downloads.remove(&job2.id).await.unwrap();
-    until("cancel m2", async || {
-        transfers.lock().unwrap().contains(&TransferEvent::Cancel {
-            id: job2.id.clone(),
-            run: job2.run,
-        })
-    })
-    .await;
-    assert!(!job2.path.exists());
-    assert!(downloads.offline_file("photos", "m2").is_none());
-    assert!(
-        !downloads
-            .pending_transfers()
-            .iter()
-            .any(|job| job.id == job2.id)
-    );
-}
-
-#[tokio::test]
 async fn native_stale_reports_after_pause_and_resume_are_ignored() {
     let file = bytes(3000);
     let setup = Setup::new(file.clone()).await;
@@ -754,7 +670,7 @@ async fn native_stale_reports_after_pause_and_resume_are_ignored() {
     let id = OfflineId::new("photos", "m3");
     let mut seen = 0;
 
-    downloads.keep_offline("photos", &media, &film());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
     let job1 = next_start(&transfers, &mut seen).await;
 
     downloads.pause(&id);
@@ -786,7 +702,7 @@ async fn native_stale_reports_after_pause_and_resume_are_ignored() {
 
     // Resume starts a newer run; late failure from run 1 does not affect run 2.
     std::fs::remove_file(&job1.path).unwrap();
-    downloads.resume(&id);
+    downloads.resume(&id).unwrap();
     let job2 = next_start(&transfers, &mut seen).await;
     assert!(job2.run > job1.run);
     downloads.transferred(&id, job1.run, 500, Some(3000));
@@ -795,7 +711,7 @@ async fn native_stale_reports_after_pause_and_resume_are_ignored() {
         .await;
     assert_eq!(
         downloads.offline_file("photos", "m3").unwrap().state,
-        OfflineState::Downloading
+        OfflineState::Queued
     );
     assert_eq!(downloads.pending_transfers(), vec![job2.clone()]);
 
@@ -837,7 +753,7 @@ async fn native_401_gives_a_fresh_job_with_new_token_and_offset() {
     let media = setup.media().await;
     let mut seen = 0;
 
-    downloads.keep_offline("photos", &media, &film());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
     let job1 = next_start(&transfers, &mut seen).await;
     assert_eq!(job1.source.token, "srv-t1");
     // Debug must never leak the token.
@@ -907,7 +823,7 @@ async fn native_network_loss_requeues_and_resumes_from_disk() {
     let media = setup.media().await;
     let mut seen = 0;
 
-    downloads.keep_offline("photos", &media, &film());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
     let job1 = next_start(&transfers, &mut seen).await;
     assert_eq!(job1.offset, 0);
 
@@ -947,7 +863,7 @@ async fn native_failure_and_incomplete_file_are_reported() {
     let id = OfflineId::new("photos", "m3");
     let mut seen = 0;
 
-    downloads.keep_offline("photos", &media, &film());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
     let job1 = next_start(&transfers, &mut seen).await;
     downloads
         .transfer_ended(&id, job1.run, TransferOutcome::Failed("disk full".into()))
@@ -958,7 +874,7 @@ async fn native_failure_and_incomplete_file_are_reported() {
     );
 
     // Resuming tries again; claiming completion with a truncated file fails.
-    downloads.resume(&id);
+    downloads.resume(&id).unwrap();
     let job2 = next_start(&transfers, &mut seen).await;
     std::fs::write(&job2.path, &file[..1000]).unwrap();
     downloads.transferred(&id, job2.run, 1000, Some(3000));
@@ -994,7 +910,7 @@ async fn native_listener_runs_on_runtime_and_callbacks_work_outside_tokio() {
         .unwrap()
     };
     let mut seen = 0;
-    downloads.keep_offline("photos", &media, &film());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
     let job = next_start(&heard, &mut seen).await;
     std::fs::write(&job.path, &file).unwrap();
 
@@ -1028,7 +944,7 @@ async fn native_file_finished_while_closed_becomes_available_on_reopen() {
     let path = {
         let (downloads, transfers) = setup.native_downloads().await;
         let mut seen = 0;
-        downloads.keep_offline("photos", &media, &film());
+        downloads.keep_offline("photos", &media, &film()).unwrap();
         let job = next_start(&transfers, &mut seen).await;
         // Progress learned total, then the app closed while the OS kept going.
         std::fs::write(&job.path, &file[..1000]).unwrap();
@@ -1063,7 +979,7 @@ async fn native_reopen_preserves_surviving_transfer_without_duplicate_start() {
     let job1 = {
         let (downloads, transfers) = setup.native_downloads().await;
         let mut seen = 0;
-        downloads.keep_offline("photos", &media, &film());
+        downloads.keep_offline("photos", &media, &film()).unwrap();
         next_start(&transfers, &mut seen).await
     };
 
@@ -1071,7 +987,7 @@ async fn native_reopen_preserves_surviving_transfer_without_duplicate_start() {
     let (downloads, transfers) = setup.native_downloads().await;
     assert_eq!(
         downloads.offline_file("photos", "m3").unwrap().state,
-        OfflineState::Downloading
+        OfflineState::Queued
     );
     downloads.reconcile_transfers(&[(id.clone(), job1.run)]);
     // Yield so any spurious Start/Cancel would have arrived.
@@ -1101,7 +1017,7 @@ async fn native_reconcile_restarts_dropped_transfer_with_higher_run_and_cancels_
     let job1 = {
         let (downloads, transfers) = setup.native_downloads().await;
         let mut seen = 0;
-        downloads.keep_offline("photos", &media, &film());
+        downloads.keep_offline("photos", &media, &film()).unwrap();
         let job = next_start(&transfers, &mut seen).await;
         std::fs::write(&job.path, &file[..1000]).unwrap();
         job
@@ -1153,10 +1069,10 @@ async fn native_concurrent_pause_never_delivers_cancel_before_start() {
     let media = setup.media().await;
     let id = OfflineId::new("photos", "m3");
 
-    downloads.keep_offline("photos", &media, &film());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
     for _ in 0..40 {
         downloads.pause(&id);
-        downloads.resume(&id);
+        downloads.resume(&id).unwrap();
         tokio::task::yield_now().await;
     }
     downloads.pause(&id);
@@ -1195,7 +1111,7 @@ async fn native_file_finished_without_progress_becomes_available_on_reopen() {
     let path = {
         let (downloads, transfers) = setup.native_downloads().await;
         let mut seen = 0;
-        downloads.keep_offline("photos", &media, &film());
+        downloads.keep_offline("photos", &media, &film()).unwrap();
         // App closes before any `transferred` call persisted `total`.
         next_start(&transfers, &mut seen).await.path
     };
@@ -1238,7 +1154,7 @@ async fn native_refresh_and_pause_never_delivers_cancel_before_start() {
     let media = setup.media().await;
     let id = OfflineId::new("photos", "m3");
     let mut seen = 0;
-    downloads.keep_offline("photos", &media, &film());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
     let mut current = next_start(&transfers, &mut seen).await;
 
     for _ in 0..20 {
@@ -1251,7 +1167,7 @@ async fn native_refresh_and_pause_never_delivers_cancel_before_start() {
         let h2 = tokio::spawn(async move { pausing.pause(&id_p) });
         let _ = h1.await.unwrap();
         h2.await.unwrap();
-        downloads.resume(&id);
+        downloads.resume(&id).unwrap();
         current = next_start(&transfers, &mut seen).await;
     }
     downloads.pause(&id);
@@ -1307,7 +1223,7 @@ async fn native_remove_flushes_delayed_listener_before_deleting_file() {
     .await
     .unwrap();
 
-    downloads.keep_offline("photos", &media, &film());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
     // Wait until the job is active (Start queued on the delayed listener).
     until("job queued", async || {
         !downloads.pending_transfers().is_empty()
@@ -1360,14 +1276,14 @@ async fn native_pause_and_resume_flushes_cancel_before_reading_offset() {
     .unwrap();
 
     let mut seen = 0;
-    downloads.keep_offline("photos", &media, &film());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
     let job1 = next_start(&events, &mut seen).await;
     assert_eq!(job1.offset, 0);
 
     // Pause and immediately resume: the resumed job must see the bytes written
     // while Cancel was processed rather than a stale 0 offset.
     downloads.pause(&id);
-    downloads.resume(&id);
+    downloads.resume(&id).unwrap();
     let job2 = next_start(&events, &mut seen).await;
     assert!(job2.run > job1.run);
     assert_eq!(job2.offset, 1500);
@@ -1399,7 +1315,7 @@ async fn native_refresh_detects_file_already_completed_on_disk() {
     let media = setup.media().await;
     let id = OfflineId::new("photos", "m3");
     let mut seen = 0;
-    downloads.keep_offline("photos", &media, &film());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
     let job1 = next_start(&transfers, &mut seen).await;
 
     // The existing transfer finishes writing the whole file while a proactive
@@ -1485,7 +1401,7 @@ async fn native_persists_run_before_publishing_start() {
 
     let media = setup.media().await;
     let mut seen = 0;
-    downloads.keep_offline("photos", &media, &film());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
     let job1 = next_start(&transfers, &mut seen).await;
     assert!(
         downloads
@@ -1526,7 +1442,7 @@ async fn native_superseded_refresh_does_not_truncate_resumed_file() {
     let media = setup.media().await;
     let id = OfflineId::new("photos", "m3");
     let mut seen = 0;
-    downloads.keep_offline("photos", &media, &film());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
     let job1 = next_start(&transfers, &mut seen).await;
 
     // File has 3000 bytes on disk while the server's file shrank to 2000 bytes,
@@ -1562,7 +1478,7 @@ async fn native_superseded_refresh_does_not_truncate_resumed_file() {
     downloads.pause(&id);
     std::fs::write(&job1.path, b"new-resumed-data").unwrap();
     setup.fake.gate_files.store(false, Ordering::SeqCst);
-    downloads.resume(&id);
+    downloads.resume(&id).unwrap();
     let job2 = next_start(&transfers, &mut seen).await;
     assert_eq!(job2.offset, b"new-resumed-data".len() as u64);
 

@@ -30,7 +30,7 @@ pub(crate) struct FakeLibrary {
     pub(crate) episodes: Vec<Value>,
     pub(crate) books: Vec<Value>,
     pub(crate) deleted: Vec<RsDeleted>,
-    thumbs: HashMap<String, Vec<u8>>,
+    pub(crate) thumbs: HashMap<String, Vec<u8>>,
     /// The user's ratings (`RsMediaRating`), as `GET /ratings` lists them.
     pub(crate) ratings: Vec<Value>,
     /// How far the user is in medias (`RsMediaProgress`), as `GET /progresses` lists

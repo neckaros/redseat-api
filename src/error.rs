@@ -40,6 +40,8 @@ pub enum ErrorKind {
     NotReady,
     /// 409 from an add: the library has the item already ([`Error::Duplicate`]).
     Duplicate,
+    /// A file kept offline would pass the storage limit ([`Error::StorageLimit`]).
+    StorageLimit,
 }
 
 /// The error of every fallible call of the crate.
@@ -113,6 +115,16 @@ pub enum Error {
         message: String,
         path: Option<String>,
     },
+    /// A file to keep offline does not fit in the storage limit the user set
+    /// (`app::downloads::DownloadSettings`).
+    #[error("{message}")]
+    StorageLimit {
+        /// Bytes it needs; `None` when its size is unknown.
+        needed: Option<u64>,
+        /// Bytes left under the limit.
+        left: u64,
+        message: String,
+    },
 }
 
 /// Result type of the crate.
@@ -138,6 +150,7 @@ impl Error {
             Error::Storage { .. } => ErrorKind::Storage,
             Error::NotReady(_) => ErrorKind::NotReady,
             Error::Duplicate { .. } => ErrorKind::Duplicate,
+            Error::StorageLimit { .. } => ErrorKind::StorageLimit,
         }
     }
 
