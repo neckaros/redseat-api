@@ -388,6 +388,19 @@ impl Online {
                         .find(|media| path == format!("/medias/{}/metadata", id_of(media)));
                     Some(answer(200, media.unwrap_or(&Value::Null)))
                 }
+                ("GET", "/medias") => {
+                    let filter = request.query.iter().find(|(key, _)| key == "filter");
+                    let filter: Option<Value> =
+                        filter.map(|(_, filter)| serde_json::from_str(filter).unwrap());
+                    let book = filter.and_then(|filter| filter["book"].as_str().map(str::to_owned));
+                    // Else the sync's.
+                    book.map(|book| {
+                        let of = |media: &&Value| {
+                            ids(&media["relations"]["books"]).contains(book.as_str())
+                        };
+                        answer(200, &library.medias.iter().filter(of).cloned().collect())
+                    })
+                }
                 ("GET", "/people" | "/series" | "/books") => query("name").map(|name| {
                     let items = match path {
                         "/people" => &library.people,
@@ -908,6 +921,38 @@ async fn an_encrypted_book_whose_file_is_still_to_link_is_not_taken() {
     let imported = setup.open().await.import(&form).await.unwrap();
     assert_ne!(imported.book, "other");
     assert_eq!(imported.outcome, EpubOutcome::Created);
+}
+
+#[tokio::test]
+async fn an_encrypted_library_is_asked_what_the_copy_lacks() {
+    let key = crate::crypto::derive_text_key("secret");
+    let named = |id: &str, name: &str| {
+        item(json!({
+            "id": id, "name": redseat_crypto::encrypt_text(&key, name).unwrap(),
+            "modified": 1, "added": 1,
+        }))
+    };
+    let setup = Setup::new(true).await;
+    until("a first sync", async || {
+        setup.copy.mirror().synced_once("books").await.unwrap()
+    })
+    .await;
+    // Made by another device, or by an import whose answer was lost: no event came.
+    setup.fake.edit("books", |library| {
+        library.people.push(named("ada", "Ada Author"));
+        library.series.push(named("saga", "Great Saga"));
+        let mut book = named("left", "The Silver Harbour");
+        (book["type"], book["serieRef"], book["volume"]) =
+            (json!("epub"), json!("saga"), json!(2.));
+        library.books.push(book);
+    });
+    let mut form = form();
+    form.authors = "Ada Author".into();
+    let imported = setup.open().await.import(&form).await.unwrap();
+    assert_eq!(imported.book, "left");
+    for created in ["POST /people", "POST /series", "POST /books"] {
+        assert_eq!(setup.asked(created), 0, "{created}");
+    }
 }
 
 #[tokio::test]

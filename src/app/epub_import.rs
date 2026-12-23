@@ -64,7 +64,7 @@ use crate::mirror::runtime::blocking;
 use crate::types::ItemWithRelations;
 use crate::types::book::{Book, BookQuery};
 use crate::types::library::{LibraryType, ServerLibraryForRead};
-use crate::types::media::{FileEpisode, MediaForUpdate, MediaItemReference};
+use crate::types::media::{FileEpisode, MediaForUpdate, MediaItemReference, MediaQuery};
 use crate::types::person::{PeopleQuery, Person};
 use crate::types::serie::{Serie, SerieQuery};
 
@@ -213,11 +213,6 @@ struct Done {
     /// The authors and the series found or created: their ids, by [`folded`] name.
     people: HashMap<String, String>,
     series: HashMap<String, String>,
-    /// A creation was asked and its answer did not come: it may have been made.
-    unsure: bool,
-    /// In an encrypted library, the book's name and how it was sent encrypted: sent the
-    /// same again, a book it named is known by it.
-    name: Option<(String, String)>,
     /// The book, and whether it is new.
     book: Option<(String, EpubOutcome)>,
     linked: bool,
@@ -546,11 +541,10 @@ impl Shared {
             .next_back())
     }
 
-    /// The names an encrypted library's server is asked for are encrypted, each time
-    /// another way: it cannot find one. Its list is read whole instead, and only when it
-    /// may have one the copy lacks: after a creation whose answer was lost.
-    fn asks_server(library: &Library, done: &Done) -> bool {
-        library.key.is_none() || done.unsure
+    /// The name to ask the server for. An encrypted library's names are encrypted, each
+    /// time another way: its server cannot find one, and its list is read whole.
+    fn asked(library: &Library, name: &str) -> Option<String> {
+        library.key.is_none().then(|| name.to_owned())
     }
 
     /// The id of the person named `name`, created when there is none.
@@ -565,9 +559,9 @@ impl Shared {
                 .map(|person| person.id)
         };
         let mut found = named(self.copy.people(&self.library).await?);
-        if found.is_none() && Self::asks_server(library, done) {
+        if found.is_none() {
             let query = PeopleQuery {
-                name: library.key.is_none().then(|| name.to_owned()),
+                name: Self::asked(library, name),
                 ..Default::default()
             };
             let people = library.api.get_people(&query).await?;
@@ -576,13 +570,11 @@ impl Shared {
         let id = match found {
             Some(id) => id,
             None => {
-                done.unsure = true;
                 let kind = RelationKind::Person;
                 let created = self.copy.create_relation(&self.library, kind, name);
                 created.await?
             }
         };
-        done.unsure = false;
         done.people.insert(key, id.clone());
         Ok(id)
     }
@@ -609,9 +601,9 @@ impl Shared {
                 .map(|serie| serie.item.id.clone())
         };
         let mut found = known(self.copy.series(&self.library).await?);
-        if found.is_none() && Self::asks_server(library, done) {
+        if found.is_none() {
             let query = SerieQuery {
-                name: library.key.is_none().then(|| name.to_owned()),
+                name: Self::asked(library, name),
                 ..Default::default()
             };
             let series = library.api.get_series(&query).await?;
@@ -620,7 +612,6 @@ impl Shared {
         let id = match (found, suggested) {
             (Some(id), _) => id,
             (None, Some(suggested)) => {
-                done.unsure = true;
                 let serie = ItemWithRelations {
                     item: Serie {
                         name: name.to_owned(),
@@ -636,13 +627,11 @@ impl Shared {
                 }
             }
             (None, None) => {
-                done.unsure = true;
                 let kind = RelationKind::Serie;
                 let created = self.copy.create_relation(&self.library, kind, name);
                 created.await?
             }
         };
-        done.unsure = false;
         done.series.insert(key, id.clone());
         Ok(id)
     }
@@ -659,7 +648,7 @@ impl Shared {
         let (book, outcome) = match &done.book {
             Some(book) => book.clone(),
             None => {
-                let book = self.book(library, form, &parts, done).await?;
+                let book = self.book(library, form, &parts).await?;
                 done.book.insert(book).clone()
             }
         };
@@ -694,24 +683,20 @@ impl Shared {
         library: &Library,
         form: &EpubForm,
         parts: &Parts,
-        done: &mut Done,
     ) -> Result<(String, EpubOutcome)> {
         let mut book = form.book(&parts.people, parts.serie.as_deref(), self.params(form));
         if let Some(key) = &library.key {
-            book.item = encrypted(book.item, key, done)?;
+            book.item = encrypted(book.item, key)?;
         }
-        if let Some(left) = self.left(library, form, &book.item, done).await? {
+        if let Some(left) = self.left(library, form, &book.item).await? {
             return Ok(left);
         }
-        done.unsure = true;
         let created = library.api.create_book(&book, false, false, false).await;
-        let book = match created {
-            Ok(book) => (book.item.id, EpubOutcome::Created),
-            Err(Error::Duplicate { id, .. }) => (id, EpubOutcome::Joined),
-            Err(error) => return Err(error),
-        };
-        done.unsure = false;
-        Ok(book)
+        match created {
+            Ok(book) => Ok((book.item.id, EpubOutcome::Created)),
+            Err(Error::Duplicate { id, .. }) => Ok((id, EpubOutcome::Joined)),
+            Err(error) => Err(error),
+        }
     }
 
     /// What the EPUB says that a book has no field for, kept in its `params`, where
@@ -732,84 +717,70 @@ impl Shared {
     }
 
     /// The book an import of this EPUB made and could not link, when it was stopped or
-    /// its answer lost. By its name, its place in its series and its EPUB's infos on the
-    /// server; in an encrypted library, a book of that name and place in the copy with no
-    /// file, none waiting to be linked either, or the one this import sent.
+    /// its answer lost: by its name, its place in its series, and its EPUB's infos. An
+    /// encrypted library has no such infos: only a book of no file is taken there.
     async fn left(
         &self,
         library: &Library,
         form: &EpubForm,
         sent: &Book,
-        done: &Done,
     ) -> Result<Option<(String, EpubOutcome)>> {
-        let files = self.copy.mirror().store().file_links(&self.library).await?;
-        let has_file = |id: &str| files.books.get(id).is_some_and(|files| !files.is_empty());
         let name = folded(&form.book.name);
-        // Books of two series may have one name: "Volume 1".
-        let same_place =
-            |book: &Book| book.serie_ref == sent.serie_ref && book.volume == sent.volume;
         // What the file says: the publisher may be typed otherwise since.
         let epub = |book: &Book| {
             let mut epub = (book.params.as_ref()?.get("epub")?.as_object()?).clone();
             epub.remove("publisher");
             Some(epub)
         };
-        if library.key.is_none() {
-            let query = BookQuery {
-                name: Some(sent.name.clone()),
-                ..Default::default()
-            };
-            let books = library.api.get_books(&query).await?;
-            let same = (books.into_iter()).find(|book| {
-                folded(&book.item.name) == name
-                    && same_place(&book.item)
-                    && epub(&book.item) == epub(sent)
-            });
-            return Ok(same.map(|book| {
-                let outcome = match has_file(&book.item.id) {
-                    true => EpubOutcome::Joined,
-                    false => EpubOutcome::Created,
-                };
-                (book.item.id, outcome)
-            }));
-        }
-        // The copy may lack the file of a book just imported.
-        let waiting = self.copy.actions(Some(&self.library));
-        let linked = |id: &str| {
-            (waiting.iter())
-                .any(|q| matches!(&q.action, Action::MediaBook { book, .. } if book == id))
+        let query = BookQuery {
+            name: Self::asked(library, &sent.name),
+            ..Default::default()
         };
-        let mut left = (self.copy.books(&self.library).await?.into_iter())
-            .map(|book| book.item)
-            .find(|book| {
-                folded(&book.name) == name
-                    && book.kind == sent.kind
-                    && same_place(book)
-                    && !has_file(&book.id)
-                    && !linked(&book.id)
-            });
-        if left.is_none() && done.unsure {
-            let books = library.api.get_books(&BookQuery::default()).await?;
-            left = (books.into_iter().map(|book| book.item)).find(|book| book.name == sent.name);
+        // Asked of the server: the copy may lack a book just made.
+        let books = library.api.get_books(&query).await?;
+        let books = self.copy.reveal(&self.library, books).into_iter();
+        let same = books.map(|book| book.item).filter(|book| {
+            folded(&book.name) == name
+                && book.kind == sent.kind
+                // Books of two series may have one name: "Volume 1".
+                && book.serie_ref == sent.serie_ref
+                && book.volume == sent.volume
+                && epub(book) == epub(sent)
+        });
+        for book in same {
+            if !self.has_file(library, &book.id).await? {
+                return Ok(Some((book.id, EpubOutcome::Created)));
+            }
+            if library.key.is_none() {
+                return Ok(Some((book.id, EpubOutcome::Joined)));
+            }
         }
-        Ok(left.map(|book| (book.id, EpubOutcome::Created)))
+        Ok(None)
+    }
+
+    /// Whether a book has a file: on the server, or by a link still to send.
+    async fn has_file(&self, library: &Library, book: &str) -> Result<bool> {
+        let waiting = self.copy.actions(Some(&self.library));
+        let linked = (waiting.iter())
+            .any(|q| matches!(&q.action, Action::MediaBook { book: of, .. } if of == book));
+        if linked {
+            return Ok(true);
+        }
+        let query = MediaQuery {
+            book: Some(book.to_owned()),
+            limit: Some(1),
+            ..Default::default()
+        };
+        Ok(!library.api.get_medias(&query).await?.is_empty())
     }
 }
 
 /// What an encrypted library gets of a book: its texts encrypted, and nothing in clear
-/// that names it. The name is encrypted once: sent again, it is the same.
-fn encrypted(book: Book, key: &Key, done: &mut Done) -> Result<Book> {
+/// that names it.
+fn encrypted(book: Book, key: &Key) -> Result<Book> {
     let encrypt = |text: &str| redseat_crypto::encrypt_text(key, text);
-    let name = match &done.name {
-        Some((clear, sent)) if *clear == book.name => sent.clone(),
-        _ => {
-            let sent = encrypt(&book.name)?;
-            done.name = Some((book.name, sent.clone()));
-            sent
-        }
-    };
     Ok(Book {
-        name,
+        name: encrypt(&book.name)?,
         kind: book.kind,
         serie_ref: book.serie_ref,
         volume: book.volume,
