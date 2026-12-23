@@ -95,7 +95,7 @@ pub fn media_geo_cell(cell: f64) -> Result<f64> {
 /// The video codecs with several spellings or a name of their own: the name to show, then
 /// the spellings, ffprobe's (what the server writes) first. One list for what names a
 /// codec and for what finds it, so two spellings shown alike are always found together.
-#[cfg(any(feature = "app", feature = "mirror"))]
+#[cfg(any(feature = "app", feature = "sqlite"))]
 pub(crate) const VIDEO_CODECS: [(&str, &[&str]); 8] = [
     ("H.264", &["h264", "avc", "avc1", "h.264"]),
     ("HEVC", &["hevc", "h265", "hvc1", "hev1", "h.265"]),
@@ -109,7 +109,7 @@ pub(crate) const VIDEO_CODECS: [(&str, &[&str]); 8] = [
 
 /// The name and the spellings of a video codec, from any of them and in any case. `None`
 /// for one that has a single spelling and is shown as it is.
-#[cfg(any(feature = "app", feature = "mirror"))]
+#[cfg(any(feature = "app", feature = "sqlite"))]
 pub(crate) fn video_codec(codec: &str) -> Option<&'static (&'static str, &'static [&'static str])> {
     let codec = codec.trim();
     (VIDEO_CODECS.iter()).find(|(_, all)| all.iter().any(|one| one.eq_ignore_ascii_case(codec)))
