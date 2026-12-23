@@ -48,7 +48,7 @@ Library code never unwraps (`deny(clippy::unwrap_used...)`). The crate needs Rus
 | `docs/MIRROR.md` | The local copy: schema and migrations, sync, scheduling, connection, thumbnail cache, artwork, what the user watched, ratings, changes made on another device, the action queue, the photo backup's tables |
 | `docs/APP_STATE.md` | `app` in general: its files and parts, what goes there, runtime, account, connection, library view, encrypted names |
 | `docs/CATALOG.md` | Movies and shows: catalog, combined catalog, home queries, edit forms (a tag's too) |
-| `docs/BOOKS.md` | Books, the album reader, lookup of new titles |
+| `docs/BOOKS.md` | Books, the album reader, lookup of new titles, reading and importing an EPUB |
 | `docs/PEOPLE.md` | The people's list and its groups, a person's page, the people import queue |
 | `docs/PLAYBACK.md` | Tracks, player, live TV, readiness before playing |
 | `docs/SOURCES.md` | Files found by plugins: groups, ranking, play, add, preview |
@@ -94,6 +94,7 @@ RUSTFLAGS='--cfg getrandom_backend="custom"' cargo check --target wasm32-unknown
 RUSTFLAGS='--cfg getrandom_backend="custom"' cargo check --target wasm32-unknown-unknown --no-default-features --features app
 cargo tree -i wasm-bindgen --target wasm32-unknown-unknown --no-default-features [--features mirror|app|photos,heic,avif,mirror]   # must find nothing
 cargo check --no-default-features --features photos         # the decoder alone (also photos,heic / photos,avif / photos,mirror)
+cargo check --no-default-features --features epub           # the EPUB reader alone (also epub,mirror: the import)
 cargo test --all-features mirror                         # the mirror against a fake server
 cargo test --all-features app                            # the app state, on the same fake server
 cargo run --example sign_in --features open-browser   # needs REDSEAT_GOOGLE_DESKTOP_CLIENT_ID/_SECRET
