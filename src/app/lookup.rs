@@ -664,7 +664,6 @@ impl Lookup {
                             tags,
                             series,
                             page_key,
-                            ..Default::default()
                         };
                         api.search_books_stream(&lookup, &sources).await?
                     }

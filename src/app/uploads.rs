@@ -453,13 +453,13 @@ mod tests {
         assert_eq!(list[0].progress(), Some(0.25));
         assert_eq!(
             list[0].status_text(),
-            "Downloading · 2.0 MB of 8.0 MB · 0:30 left"
+            "Downloading · 2 MB of 8 MB · 0:30 left"
         );
         // The same as fields, for an app built with UniFFI.
         assert_eq!(list[0].progress, Some(0.25));
         assert_eq!(
             list[0].status_text,
-            "Downloading · 2.0 MB of 8.0 MB · 0:30 left"
+            "Downloading · 2 MB of 8 MB · 0:30 left"
         );
 
         // A later event without a name keeps the one known.

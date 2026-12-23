@@ -872,7 +872,7 @@ impl Mirror {
     }
 
     /// The keys of an encrypted library, set or not.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "app", not(target_arch = "wasm32")))]
     pub(crate) fn library_keys(&self, library: &str) -> KeyCell {
         self.inner.lock().keys_of(library)
     }
@@ -1005,8 +1005,9 @@ impl Mirror {
         self.inner.store.media_dates(library, query).await
     }
 
-    /// The video codecs the medias of a library have, in lower case and by name: what
-    /// [`MediaQuery::vcodec`] can find.
+    /// The video codecs the medias of a library have, as they are written there, in lower
+    /// case and by name. [`MediaQuery::vcodec`] finds each, with the other spellings of the
+    /// same codec ("avc1" with "h264").
     pub async fn video_codecs(&self, library: &str) -> Result<Vec<String>> {
         let codecs = self.inner.store.video_codecs(library).await?;
         Ok(codecs.into_iter().collect())

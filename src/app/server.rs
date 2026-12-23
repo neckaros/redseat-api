@@ -1281,11 +1281,18 @@ impl ServerCopy {
 
     /// The video codecs a library's medias have, as [`MediaFilter::video_codec`] takes
     /// them, by name, from the copy: "av1", "h264"...
-    /// ([`text::video_codec`](super::text::video_codec) names them).
+    /// ([`text::video_codec`](super::text::video_codec) names them). One for each name
+    /// shown: "h264" stands for "avc1" too, there or not, and finds both.
     ///
     /// [`MediaFilter::video_codec`]: super::filter::MediaFilter::video_codec
     pub async fn video_codecs(&self, library: &str) -> Result<Vec<String>> {
-        self.shared.mirror.video_codecs(library).await
+        let codecs = self.shared.mirror.video_codecs(library).await?;
+        let first = |codec: String| {
+            let known = crate::library::video_codec(&codec).and_then(|(_, all)| all.first());
+            known.map_or(codec, |first| (*first).to_owned())
+        };
+        let shown: std::collections::BTreeSet<String> = codecs.into_iter().map(first).collect();
+        Ok(shown.into_iter().collect())
     }
 
     /// What a media is linked to (people, tags, series and episode, movies, books),

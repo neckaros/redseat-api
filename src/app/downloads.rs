@@ -226,6 +226,9 @@ pub struct OfflineFile {
     pub received: u64,
     /// The file's size, once the server gave it.
     pub total: Option<u64>,
+    /// The size it should have, before the server gives [`Self::total`] too: the one the
+    /// library says until then. `None` when neither does.
+    pub expected: Option<u64>,
     /// When it was asked for, Unix milliseconds.
     pub added: i64,
 }
@@ -525,6 +528,7 @@ impl Kept {
             state,
             received,
             total: self.record.total,
+            expected: self.size(),
             added: self.record.added,
         }
     }

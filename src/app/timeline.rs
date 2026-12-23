@@ -172,6 +172,14 @@ impl Timeline {
         (index as f64 + within) / self.years.len() as f64
     }
 
+    /// Where each of [`Self::years`] starts on the track, 0 to 1, in their order: where an
+    /// app writes it. Not [`Self::progress_of`] its first media, which is the bottom for
+    /// the last media of the grid, alone in its year.
+    pub fn year_starts(&self) -> Vec<f64> {
+        let years = self.years.len();
+        (0..years).map(|at| at as f64 / years as f64).collect()
+    }
+
     /// The month of the media at [`Self::media_at`], as the thumb says it: "Aug 2023".
     /// `None` for a media without a date.
     pub fn label_at(&self, progress: f64) -> Option<String> {
@@ -228,6 +236,13 @@ mod tests {
     #[test]
     fn a_media_goes_back_to_its_place() {
         let timeline = timeline(&[(2026, 1, 20), (2023, 1, 60), (1977, 1, 21)]);
+        // Each year's first media is where the year starts.
+        let starts = timeline.year_starts();
+        assert_eq!(starts.len(), 3);
+        for (year, start) in timeline.years.iter().zip(starts) {
+            assert_eq!(timeline.media_at(start), year.first);
+            close(timeline.progress_of(year.first), start);
+        }
         close(timeline.progress_of(0), 0.);
         close(timeline.progress_of(20), 1. / 3.);
         close(timeline.progress_of(50), 0.5028);
@@ -247,6 +262,8 @@ mod tests {
         let two = timeline(&[(2026, 1, 20), (2023, 1, 1)]);
         assert_eq!((two.media_at(1.), two.progress_of(20)), (20, 1.));
         close(two.progress_of(19), 0.5);
+        // The year is still written where its part starts.
+        assert_eq!(two.year_starts(), [0., 0.5]);
         assert_eq!(timeline(&[(2026, 1, 1)]).progress_of(0), 0.);
     }
 
@@ -315,7 +332,7 @@ mod tests {
     #[test]
     fn a_grid_without_dates_follows_its_medias() {
         let none = Timeline::new(&[None; 101], utc_day_start);
-        assert!(none.years.is_empty());
+        assert!(none.years.is_empty() && none.year_starts().is_empty());
         assert_eq!((none.media_at(0.5), none.row_at(0.5, 4)), (50, 48));
         close(none.progress_of(25), 0.25);
         assert_eq!(none.label_at(0.5), None);

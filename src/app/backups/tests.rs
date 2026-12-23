@@ -270,11 +270,11 @@ fn a_card_says_how_it_goes() {
     assert_eq!(view.progress(), Some(0.25));
     assert_eq!(
         view.progress_text().as_deref(),
-        Some("3 of 10 files · 1.0 KB of 4.0 KB · about 5m left")
+        Some("3 of 10 files · 1 KB of 4 KB · about 5m left")
     );
     assert_eq!(view.schedule(), "Every day at 02:00 UTC");
     assert_eq!(view.last(0), "Never");
-    assert_eq!(view.stored(), "2.0 KB");
+    assert_eq!(view.stored(), "2 KB");
     assert_eq!(view.encryption(true), "Library encrypted");
     assert_eq!(view.destination(&[]), "Folder on the server");
 

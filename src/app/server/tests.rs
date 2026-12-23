@@ -117,7 +117,8 @@ async fn a_grids_timeline_and_codecs_come_from_the_copy() {
                 };
                 if n % 2 == 0 {
                     item["relations"] = json!({"tags": [{"id": "cats"}]});
-                    item["vcodecs"] = json!(["hevc", "MJPEG"]);
+                    // The same codec, spelled two ways.
+                    item["vcodecs"] = json!([if n % 4 == 0 { "hevc" } else { "hvc1" }, "MJPEG"]);
                 }
                 item
             })

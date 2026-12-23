@@ -262,6 +262,7 @@ pub fn fold(text: &str) -> String {
 /// Whether a title is found by `text` (folded: [`fold`]): in one of its `names`, the
 /// name it has in the library, its original one, its others. The same for movies, shows
 /// and books; every one is found by nothing typed.
+#[cfg(feature = "mirror")]
 pub(super) fn found_by<'a>(text: &str, names: impl IntoIterator<Item = &'a str>) -> bool {
     text.is_empty() || (names.into_iter()).any(|name| fold(name).contains(text))
 }
@@ -705,7 +706,8 @@ pub struct MediaFilter {
     /// In minutes.
     pub duration_min: Bounds,
     /// A video codec, whole and in any case ("h264"): one of those the library has
-    /// (`ServerCopy::video_codecs`). Blank for any.
+    /// (`ServerCopy::video_codecs`). The copy finds its other spellings too ("avc1"); the
+    /// server, asked the same query, only this one. Blank for any.
     pub video_codec: String,
 }
 

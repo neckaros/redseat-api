@@ -49,7 +49,7 @@ enum DataSource {
         media_id: String,
     },
     /// Read on `runtime`'s blocking threads, so any executor can await the reader.
-    #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "app", feature = "mirror", not(target_arch = "wasm32")))]
     File {
         path: std::path::PathBuf,
         runtime: tokio::runtime::Handle,
@@ -61,7 +61,7 @@ impl std::fmt::Debug for EncryptedMediaReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let source = match &self.source {
             DataSource::Server { media_id, .. } => media_id.clone(),
-            #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "app", feature = "mirror", not(target_arch = "wasm32")))]
             DataSource::File { path, .. } => path.display().to_string(),
         };
         f.debug_struct("EncryptedMediaReader")
@@ -158,7 +158,7 @@ impl EncryptedMediaReader {
 
     /// The data part of an encrypted media in a file of this device, as the server
     /// serves it by ranges, read on `runtime`.
-    #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "app", feature = "mirror", not(target_arch = "wasm32")))]
     pub(crate) async fn open_file(
         path: std::path::PathBuf,
         runtime: tokio::runtime::Handle,
@@ -251,7 +251,7 @@ impl EncryptedMediaReader {
     async fn fetch(&self, range: DataRange) -> Result<(Vec<u8>, u64)> {
         let (library, media_id) = match &self.source {
             DataSource::Server { library, media_id } => (library, media_id),
-            #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "app", feature = "mirror", not(target_arch = "wasm32")))]
             DataSource::File { path, runtime } => {
                 let path = path.clone();
                 return (runtime.spawn_blocking(move || read_file_range(&path, range)))
@@ -278,7 +278,7 @@ impl EncryptedMediaReader {
 }
 
 /// A range of a file holding encrypted data, and the file's size.
-#[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "app", feature = "mirror", not(target_arch = "wasm32")))]
 fn read_file_range(path: &std::path::Path, range: DataRange) -> Result<(Vec<u8>, u64)> {
     use std::io::{Read as _, Seek as _};
     let storage = |error: std::io::Error| Error::Storage {
@@ -440,7 +440,7 @@ mod tests {
     }
 
     /// A download kept offline holds the data part as the server serves it.
-    #[cfg(feature = "mirror")]
+    #[cfg(all(feature = "app", feature = "mirror"))]
     #[tokio::test]
     async fn reads_a_downloaded_file_by_ranges() {
         let key = redseat_crypto::derive_key("secret");

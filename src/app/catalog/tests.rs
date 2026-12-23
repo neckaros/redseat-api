@@ -639,7 +639,7 @@ fn a_movie_page_resumes_or_starts_over() {
     );
     let over = page.start_over.unwrap();
     assert_eq!((over.label.as_str(), over.start), ("Start Over", 0));
-    assert_eq!(page.files[0].details, "2160p · 2.0 GB · 2:05:00");
+    assert_eq!(page.files[0].details, "2160p · 2 GB · 2:05:00");
     assert_eq!(page.files[0].id, "m1");
 }
 

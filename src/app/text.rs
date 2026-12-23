@@ -125,7 +125,7 @@ pub fn thousands(count: u64) -> String {
     out
 }
 
-/// Bytes in KB, MB, GB or TB (1024-based, as Windows shows them).
+/// Bytes in KB, MB, GB or TB (1024-based, as Windows shows them): "3.3 MB", "5 GB".
 pub fn bytes(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     if bytes < 1024 {
@@ -138,7 +138,7 @@ pub fn bytes(bytes: u64) -> String {
         unit += 1;
     }
     if value < 10. {
-        format!("{value:.1} {}", UNITS[unit])
+        format!("{} {}", decimals(value, 1), UNITS[unit])
     } else {
         format!("{value:.0} {}", UNITS[unit])
     }
@@ -175,17 +175,9 @@ pub fn decimals(value: f64, places: usize) -> String {
 
 /// A video codec's name as players show it: "H.264", "HEVC", "AV1"; else upper case.
 pub fn video_codec(codec: &str) -> String {
-    let codec = codec.trim().to_ascii_lowercase();
-    match codec.as_str() {
-        "h264" | "avc" | "avc1" => "H.264".to_owned(),
-        "hevc" | "h265" | "hvc1" | "hev1" => "HEVC".to_owned(),
-        "av1" | "av01" => "AV1".to_owned(),
-        "vp8" => "VP8".to_owned(),
-        "vp9" | "vp09" => "VP9".to_owned(),
-        "mpeg4" => "MPEG-4".to_owned(),
-        "mpeg2video" => "MPEG-2".to_owned(),
-        "prores" => "ProRes".to_owned(),
-        other => other.to_uppercase(),
+    match crate::library::video_codec(codec) {
+        Some((name, _)) => (*name).to_owned(),
+        None => codec.trim().to_uppercase(),
     }
 }
 
@@ -402,6 +394,8 @@ mod tests {
         assert_eq!(bytes(1536), "1.5 KB");
         assert_eq!(bytes(25 * 1024 * 1024), "25 MB");
         assert_eq!(bytes(3_500_000), "3.3 MB");
+        assert_eq!(bytes(5 * 1024 * 1024 * 1024), "5 GB");
+        assert_eq!(bytes(10 * 1024 * 1024 - 1), "10 MB");
     }
 
     #[test]
@@ -413,6 +407,7 @@ mod tests {
         assert_eq!(decimals(29.97002997, 2), "29.97");
         assert_eq!(decimals(25., 2), "25");
         assert_eq!(video_codec("h264"), "H.264");
+        assert_eq!(video_codec(" AVC1 "), "H.264");
         assert_eq!(video_codec("mjpeg"), "MJPEG");
         assert_eq!(
             exposure(Some(26), Some(1.8), Some("1/120"), Some(100)).unwrap(),

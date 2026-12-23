@@ -77,12 +77,16 @@ impl Kept {
 }
 
 impl State {
-    pub(super) fn storage(&self) -> DownloadStorage {
+    /// `concealed`: the libraries whose files do not count.
+    pub(super) fn storage(&self, concealed: &[String]) -> DownloadStorage {
         let mut storage = DownloadStorage {
             limit: self.settings.storage_limit,
             ..Default::default()
         };
         for kept in &self.offline {
+            if concealed.contains(&kept.record.library) {
+                continue;
+            }
             storage.used += kept.on_disk();
             if matches!(kept.record.status, Stored::Queued | Stored::Paused) {
                 let size = kept.size().unwrap_or(0);
@@ -95,7 +99,7 @@ impl State {
     /// Whether a file of `size` bytes, `on_disk` of them there already, fits under the
     /// limit. Checked and added under one lock, so two files never take the same room.
     pub(super) fn check_room(&self, size: Option<u64>, on_disk: u64) -> Result<()> {
-        let storage = self.storage();
+        let storage = self.storage(&[]);
         let (Some(limit), Some(left)) = (storage.limit, storage.left()) else {
             return Ok(());
         };
@@ -156,6 +160,14 @@ impl Downloads {
 
     /// The space the files kept offline take, and what is left under the limit.
     pub fn storage(&self) -> DownloadStorage {
-        lock(&self.shared.state).storage()
+        lock(&self.shared.state).storage(&[])
+    }
+
+    /// [`Self::storage`] without the files of the `concealed` libraries, for an app that
+    /// hides some until the user unlocks them: what to show then. The limit still counts
+    /// every file, so [`DownloadStorage::left`] is more here than what a new file gets:
+    /// read that from [`Self::storage`].
+    pub fn storage_without(&self, concealed: &[String]) -> DownloadStorage {
+        lock(&self.shared.state).storage(concealed)
     }
 }

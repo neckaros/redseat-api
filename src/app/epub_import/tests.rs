@@ -756,11 +756,14 @@ async fn a_failure_at_any_step_then_a_retry_makes_one_book() {
             for fault in [Fault::Refused(503), Fault::AnswerLost] {
                 let setup = Setup::new(crypt).await;
                 // A read of the sync must not take the fault.
-                until("synced", async || {
-                    setup.copy.books("books").await.is_ok() && setup.fake.has_event_stream()
+                let mut asked = 0;
+                until("synced, and nothing more read", async || {
+                    let before = std::mem::replace(&mut asked, setup.fake.requests().len());
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let syncing = setup.copy.library("books").await.unwrap().syncing;
+                    !syncing && setup.fake.has_event_stream() && asked == before
                 })
                 .await;
-                tokio::time::sleep(Duration::from_millis(30)).await;
                 setup.fail(step, fault);
                 let import = setup.open().await;
                 let form = EpubForm::new(import.infos());

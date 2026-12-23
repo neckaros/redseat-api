@@ -92,6 +92,29 @@ pub fn media_geo_cell(cell: f64) -> Result<f64> {
     Ok(cell.clamp(MEDIA_GEO_MIN_CELL, 180.0))
 }
 
+/// The video codecs with several spellings or a name of their own: the name to show, then
+/// the spellings, ffprobe's (what the server writes) first. One list for what names a
+/// codec and for what finds it, so two spellings shown alike are always found together.
+#[cfg(any(feature = "app", feature = "mirror"))]
+pub(crate) const VIDEO_CODECS: [(&str, &[&str]); 8] = [
+    ("H.264", &["h264", "avc", "avc1", "h.264"]),
+    ("HEVC", &["hevc", "h265", "hvc1", "hev1", "h.265"]),
+    ("AV1", &["av1", "av01"]),
+    ("VP8", &["vp8", "vp08"]),
+    ("VP9", &["vp9", "vp09"]),
+    ("MPEG-4", &["mpeg4", "mpeg-4"]),
+    ("MPEG-2", &["mpeg2video", "mpeg-2"]),
+    ("ProRes", &["prores"]),
+];
+
+/// The name and the spellings of a video codec, from any of them and in any case. `None`
+/// for one that has a single spelling and is shown as it is.
+#[cfg(any(feature = "app", feature = "mirror"))]
+pub(crate) fn video_codec(codec: &str) -> Option<&'static (&'static str, &'static [&'static str])> {
+    let codec = codec.trim();
+    (VIDEO_CODECS.iter()).find(|(_, all)| all.iter().any(|one| one.eq_ignore_ascii_case(codec)))
+}
+
 /// One page of medias.
 #[derive(Debug, Clone)]
 pub struct MediaPage {
@@ -563,7 +586,7 @@ impl LibraryApi {
 
     /// The keys of the passphrase, once set: files sent to the library are encrypted
     /// with them ([`crate::app::uploads::Uploads::send_files`]).
-    #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "app", feature = "mirror", not(target_arch = "wasm32")))]
     pub(crate) fn keys(&self) -> &KeyCell {
         &self.keys
     }

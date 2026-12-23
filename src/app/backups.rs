@@ -280,7 +280,7 @@ impl<'a> BackupView<'a> {
         Some((done as f64 / total as f64).clamp(0., 1.))
     }
 
-    /// What the run did: "3 of 10 files · 1.2 GB of 4.0 GB · about 5m left".
+    /// What the run did: "3 of 10 files · 1.2 GB of 4 GB · about 5m left".
     pub fn progress_text(&self) -> Option<String> {
         let status = self.status.filter(|_| self.running())?;
         let mut parts = vec![format!(

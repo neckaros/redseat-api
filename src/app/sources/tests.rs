@@ -387,7 +387,7 @@ fn reads_an_older_servers_results_and_packs() {
     assert!(pack.pack);
     assert_eq!(
         (pack.name.as_str(), pack.details.as_str()),
-        ("Season 1", "2.0 MB · 2 files")
+        ("Season 1", "2 MB · 2 files")
     );
     assert_eq!(pack.pack_files, ["S01E01.mkv", "S01E02.mkv"]);
     assert_eq!(pack.size, Some(2 * 1024 * 1024));
