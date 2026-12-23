@@ -151,13 +151,40 @@ impl Archive {
     fn xml(&mut self, path: &str) -> Result<String, EpubError> {
         let data = self.read(path, MAX_XML)?;
         let data = data.ok_or_else(|| invalid(format!("{path} is missing or too large")))?;
-        Ok(String::from_utf8_lossy(&data).into_owned())
+        declared(String::from_utf8_lossy(&data).into_owned())
     }
+}
+
+/// The most prefixes declared for a document that uses them without: real packages
+/// miss one or two.
+const MAX_DECLARED: usize = 8;
+
+/// `text` with the prefixes it uses and never declares (`opf:role`, a common mistake the
+/// other apps read past) declared on its root: they are not looked at here.
+fn declared(mut text: String) -> Result<String, EpubError> {
+    for _ in 0..MAX_DECLARED {
+        let prefix = match parsed(&text)? {
+            Err(roxmltree::Error::UnknownNamespace(prefix, _)) => prefix,
+            _ => break,
+        };
+        let root = (text.match_indices('<'))
+            .map(|(at, _)| at + 1)
+            .find(|at| !text[*at..].starts_with(['?', '!']));
+        let end = root.and_then(|at| {
+            let name = text[at..].find(|c: char| c.is_whitespace() || c == '>' || c == '/')?;
+            Some(at + name)
+        });
+        let Some(end) = end else {
+            break;
+        };
+        text.insert_str(end, &format!(" xmlns:{prefix}=\"{prefix}\""));
+    }
+    Ok(text)
 }
 
 /// A document type is allowed (some EPUB 2 packages have one), entities of its own are
 /// not: a few lines of them expand to gigabytes. The parser reads nothing outside.
-fn parse(text: &str) -> Result<Document<'_>, EpubError> {
+fn parsed(text: &str) -> Result<Result<Document<'_>, roxmltree::Error>, EpubError> {
     if text.contains("<!ENTITY") {
         return Err(invalid("a document declares entities"));
     }
@@ -165,7 +192,11 @@ fn parse(text: &str) -> Result<Document<'_>, EpubError> {
         allow_dtd: true,
         ..Default::default()
     };
-    Document::parse_with_options(text, options).map_err(|error| invalid(error.to_string()))
+    Ok(Document::parse_with_options(text, options))
+}
+
+fn parse(text: &str) -> Result<Document<'_>, EpubError> {
+    parsed(text)?.map_err(|error| invalid(error.to_string()))
 }
 
 /// The path of an entry, as names are compared: percent signs decoded, `/` between

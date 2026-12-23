@@ -305,6 +305,9 @@ fn a_document_type_is_read_but_not_its_entities() {
     assert_eq!(title(doctype, "Old").unwrap().title, "Old");
     let laughs = r#"<!DOCTYPE package [<!ENTITY a "ha"><!ENTITY b "&a;&a;&a;&a;">]>"#;
     assert!(is_invalid(title(laughs, "&b;")));
+    // A prefix used and never declared is read past, one or two of them.
+    let undeclared = title("", r#"One</title><a:b c:d="e"/><title>Two"#);
+    assert_eq!(undeclared.unwrap().title, "One");
     // A megabyte said ten thousand times.
     let blow_up = format!(
         r#"<!DOCTYPE package [<!ENTITY a "{}">]>"#,

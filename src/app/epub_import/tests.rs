@@ -845,6 +845,72 @@ async fn a_link_still_to_send_counts() {
 }
 
 #[tokio::test]
+async fn books_of_one_name_in_two_series_stay_two() {
+    for crypt in [false, true] {
+        let setup = Setup::new(crypt).await;
+        let volume = |bytes: &[u8]| {
+            let file = TempFile::new("1.epub", &epub_of(METADATA, "", bytes));
+            let copy = setup.copy.clone();
+            async move {
+                let import = EpubImport::open(copy, "books", &file.0, None, || {}).await;
+                (file, import.unwrap())
+            }
+        };
+        let in_serie = |name: &str| {
+            let mut form = form();
+            form.book.name = "Volume 1".into();
+            form.book.isbn13.clear();
+            form.series = name.into();
+            form
+        };
+        let (_first, import) = volume(b"").await;
+        let first = import.import(&in_serie("Great Saga")).await.unwrap();
+        let (_second, import) = volume(b"other").await;
+        let second = import.import(&in_serie("Other Saga")).await.unwrap();
+        assert_eq!(second.outcome, EpubOutcome::Created, "{crypt}");
+        assert_ne!(first.book, second.book, "{crypt}");
+    }
+}
+
+#[tokio::test]
+async fn an_encrypted_book_whose_file_is_still_to_link_is_not_taken() {
+    let key = crate::crypto::derive_text_key("secret");
+    let mut library = books_library(true);
+    library.books.push(json!({
+        "id": "other", "name": redseat_crypto::encrypt_text(&key, "Poems").unwrap(),
+        "type": "epub", "modified": 1, "added": 1,
+    }));
+    let setup = Setup::of(library).await;
+    let hash = crate::app::hash::file_hash(&setup.file.0).unwrap();
+    setup.fake.edit("books", |library| {
+        library.medias.push(json!({
+            "id": "there", "name": "x.epub", "type": "book", "mimetype": EPUB_MIME,
+            "md5": hash, "added": 1, "created": 1, "modified": 1, "relations": {},
+        }));
+    });
+    until("the book in the copy", async || {
+        let books = setup.copy.books("books").await;
+        books.is_ok_and(|books| books.len() == 1)
+    })
+    .await;
+    // Its file was just sent: the copy does not have it yet, and its link waits.
+    *setup.fake.held.lock().unwrap() = Some("/libraries/books/medias".into());
+    let _closed = setup.fake.gate.lock().await;
+    let link = Action::MediaBook {
+        media: "sent".into(),
+        book: "other".into(),
+    };
+    setup.copy.queue("books", vec![link]).await.unwrap();
+    let mut form = form();
+    form.book.name = "Poems".into();
+    form.series.clear();
+    form.book.volume.clear();
+    let imported = setup.open().await.import(&form).await.unwrap();
+    assert_ne!(imported.book, "other");
+    assert_eq!(imported.outcome, EpubOutcome::Created);
+}
+
+#[tokio::test]
 async fn a_file_of_no_book_is_used_and_a_book_there_joined() {
     let mut library = books_library(false);
     library.books.push(json!({

@@ -405,7 +405,11 @@ impl Shared {
             };
             match parts {
                 Ok(parts) => self.create(&library, form, parts, &mut done).await,
-                Err(there) => Ok(there),
+                Err(there) => {
+                    // Its page reads it in the copy.
+                    in_copy(&self.copy, &self.library, LookupKind::Book, &there.book).await;
+                    Ok(there)
+                }
             }
         }
         .await;
@@ -728,8 +732,9 @@ impl Shared {
     }
 
     /// The book an import of this EPUB made and could not link, when it was stopped or
-    /// its answer lost. By its name and its EPUB's infos on the server; in an encrypted
-    /// library, a book of that name in the copy with no file, or the one this import sent.
+    /// its answer lost. By its name, its place in its series and its EPUB's infos on the
+    /// server; in an encrypted library, a book of that name and place in the copy with no
+    /// file, none waiting to be linked either, or the one this import sent.
     async fn left(
         &self,
         library: &Library,
@@ -740,6 +745,9 @@ impl Shared {
         let files = self.copy.mirror().store().file_links(&self.library).await?;
         let has_file = |id: &str| files.books.get(id).is_some_and(|files| !files.is_empty());
         let name = folded(&form.book.name);
+        // Books of two series may have one name: "Volume 1".
+        let same_place =
+            |book: &Book| book.serie_ref == sent.serie_ref && book.volume == sent.volume;
         // What the file says: the publisher may be typed otherwise since.
         let epub = |book: &Book| {
             let mut epub = (book.params.as_ref()?.get("epub")?.as_object()?).clone();
@@ -752,8 +760,11 @@ impl Shared {
                 ..Default::default()
             };
             let books = library.api.get_books(&query).await?;
-            let same = (books.into_iter())
-                .find(|book| folded(&book.item.name) == name && epub(&book.item) == epub(sent));
+            let same = (books.into_iter()).find(|book| {
+                folded(&book.item.name) == name
+                    && same_place(&book.item)
+                    && epub(&book.item) == epub(sent)
+            });
             return Ok(same.map(|book| {
                 let outcome = match has_file(&book.item.id) {
                     true => EpubOutcome::Joined,
@@ -762,10 +773,20 @@ impl Shared {
                 (book.item.id, outcome)
             }));
         }
+        // The copy may lack the file of a book just imported.
+        let waiting = self.copy.actions(Some(&self.library));
+        let linked = |id: &str| {
+            (waiting.iter())
+                .any(|q| matches!(&q.action, Action::MediaBook { book, .. } if book == id))
+        };
         let mut left = (self.copy.books(&self.library).await?.into_iter())
             .map(|book| book.item)
             .find(|book| {
-                folded(&book.name) == name && book.kind == sent.kind && !has_file(&book.id)
+                folded(&book.name) == name
+                    && book.kind == sent.kind
+                    && same_place(book)
+                    && !has_file(&book.id)
+                    && !linked(&book.id)
             });
         if left.is_none() && done.unsure {
             let books = library.api.get_books(&BookQuery::default()).await?;
@@ -825,7 +846,9 @@ fn links(parts: &Parts, book: &str, form: &EpubForm) -> Vec<Action> {
             series: vec![FileEpisode {
                 id: serie.clone(),
                 season: volume
-                    .filter(|volume| volume.fract() == 0. && *volume <= f64::from(u32::MAX))
+                    .filter(|volume| {
+                        volume.fract() == 0. && (0. ..=f64::from(u32::MAX)).contains(volume)
+                    })
                     .map(|volume| volume as u32),
                 episode: None,
                 episode_to: None,
