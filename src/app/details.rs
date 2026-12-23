@@ -542,18 +542,49 @@ pub struct Access {
 /// library without roles is the server admin's view (the server sends no roles to its
 /// admin, who may do everything).
 pub fn access(library: &ServerLibraryForRead, media: &Media, user: Option<&str>) -> Access {
-    let (admin, write) = match &library.roles {
-        None => (true, true),
-        Some(roles) => (
-            roles.contains(&LibraryRole::Admin),
-            (roles.iter()).any(|r| matches!(r, LibraryRole::Admin | LibraryRole::Write)),
-        ),
-    };
+    let (admin, write) = roles(library);
     let uploader = user.is_some_and(|user| media.uploader.as_deref() == Some(user));
     Access {
         edit: write || uploader,
         delete: admin || uploader,
         admin,
+    }
+}
+
+/// Whether the user has the admin role in `library`, and the write role (the admin role
+/// includes it).
+pub(super) fn roles(library: &ServerLibraryForRead) -> (bool, bool) {
+    match &library.roles {
+        None => (true, true),
+        Some(roles) => (
+            roles.contains(&LibraryRole::Admin),
+            (roles.iter()).any(|r| matches!(r, LibraryRole::Admin | LibraryRole::Write)),
+        ),
+    }
+}
+
+/// What the user may do with a title of a library, a movie, a show or a book (the
+/// server's rules, by their role in it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct TitleAccess {
+    /// Change its values, tags and people: the admin role.
+    pub edit: bool,
+    /// Delete it, its files staying in the library: the write role.
+    pub delete: bool,
+    /// Delete it with its files (`delete_medias` of `ServerCopy::remove_title`): the
+    /// admin role.
+    pub delete_files: bool,
+}
+
+/// What the user may do with the titles of `library`. A library without roles is the
+/// server admin's view, as for [`access`].
+pub fn title_access(library: &ServerLibraryForRead) -> TitleAccess {
+    let (admin, write) = roles(library);
+    TitleAccess {
+        edit: admin,
+        delete: write,
+        delete_files: admin,
     }
 }
 

@@ -1100,6 +1100,8 @@ pub struct MoviePage {
     /// The user's rating, 1 to 10 ([`ServerCopy::title_rating`]).
     pub rating: Option<u8>,
     pub genres: Vec<String>,
+    /// The tags' ids of [`Self::genres`], in the same order.
+    pub genre_ids: Vec<String>,
     pub watched: bool,
     pub progress: Option<f32>,
     /// "1h 12m left" while started.
@@ -1203,6 +1205,8 @@ pub struct ShowPage {
     /// The user's rating, 1 to 10 ([`ServerCopy::title_rating`]).
     pub rating: Option<u8>,
     pub genres: Vec<String>,
+    /// The tags' ids of [`Self::genres`], in the same order.
+    pub genre_ids: Vec<String>,
     /// Its seasons in order, specials last.
     pub seasons: Vec<Season>,
     /// The season to open on: the next episode's, else the first regular one.
@@ -1308,8 +1312,8 @@ pub fn movie_page(
 ) -> MoviePage {
     let cast = cast_members(movie.relations.as_ref(), tagged);
     let catalog = Catalog::movies(vec![movie.clone()], tags, FileLinks::default(), now);
-    let genres = (catalog.entries.first())
-        .map(|entry| catalog.genre_names_all(entry))
+    let (genre_ids, genres) = (catalog.entries.first())
+        .map(|entry| catalog.named_genres(entry))
         .unwrap_or_default();
     let meta = (catalog.entries.first())
         .map(|entry| catalog.meta(entry))
@@ -1358,6 +1362,7 @@ pub fn movie_page(
         imdb: imdb(title.imdb_rating()),
         runtime,
         genres,
+        genre_ids,
         watched,
         progress,
         left,
@@ -1383,6 +1388,7 @@ pub fn show_page(
     let entry = show_entry(serie, episodes, &links);
     let catalog = Catalog::new(CatalogKind::Shows, Vec::new(), tags, links, now);
     let entry = &entry;
+    let (genre_ids, genres) = catalog.named_genres(entry);
     let regular: Vec<&Episode> = (entry.episodes.iter()).filter(|e| e.season > 0).collect();
     let next = next_episode(&regular).map(Episode::id);
     let mut seasons: Vec<Season> = Vec::new();
@@ -1455,7 +1461,8 @@ pub fn show_page(
         meta: catalog.meta(entry),
         rating: None,
         imdb: imdb(entry.title.imdb_rating()),
-        genres: catalog.genre_names_all(entry),
+        genres,
+        genre_ids,
         play: catalog.show_play(entry),
         current_season,
         seasons,
@@ -1496,11 +1503,11 @@ fn show_entry(
 }
 
 impl Catalog {
-    /// Every genre's name of an entry.
-    fn genre_names_all(&self, entry: &Entry) -> Vec<String> {
+    /// Every genre of an entry that has a name: their ids and their names.
+    fn named_genres(&self, entry: &Entry) -> (Vec<String>, Vec<String>) {
         (entry.genres.iter())
-            .filter_map(|id| self.genres.get(id).cloned())
-            .collect()
+            .filter_map(|id| Some((id.clone(), self.genres.get(id)?.clone())))
+            .unzip()
     }
 }
 

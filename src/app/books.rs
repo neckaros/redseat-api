@@ -28,7 +28,7 @@ use crate::library::MediaItem;
 use crate::mirror::{Action, BookChange, BookFile, FileLinks};
 use crate::types::book::{Book, BookType};
 use crate::types::element_type::ElementType;
-use crate::types::library::{LibraryRole, LibraryType, ServerLibraryForRead};
+use crate::types::library::{LibraryType, ServerLibraryForRead};
 use crate::types::media::{FileType, MediaQuery, RsSort, SqlOrder};
 use crate::types::other_ids::OtherIds;
 use crate::types::person::{Person, PersonType};
@@ -533,13 +533,7 @@ pub struct BookAccess {
 }
 
 pub fn book_access(library: &ServerLibraryForRead) -> BookAccess {
-    let (edit, add) = match &library.roles {
-        None => (true, true),
-        Some(roles) => (
-            roles.contains(&LibraryRole::Admin),
-            (roles.iter()).any(|r| matches!(r, LibraryRole::Admin | LibraryRole::Write)),
-        ),
-    };
+    let (edit, add) = super::details::roles(library);
     BookAccess {
         edit,
         add,

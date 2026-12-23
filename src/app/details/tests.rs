@@ -814,6 +814,26 @@ fn faces_split_by_whether_they_have_a_person() {
 }
 
 #[test]
+fn a_title_is_edited_by_admins_and_deleted_with_the_write_role() {
+    let access = |roles: serde_json::Value| {
+        let library: ServerLibraryForRead = serde_json::from_value(serde_json::json!({
+            "id": "l", "name": "L", "type": "movies", "roles": roles
+        }))
+        .unwrap();
+        let access = title_access(&library);
+        (access.edit, access.delete, access.delete_files)
+    };
+    assert_eq!(access(serde_json::json!(["read"])), (false, false, false));
+    assert_eq!(access(serde_json::json!(["write"])), (false, true, false));
+    assert_eq!(access(serde_json::json!(["admin"])), (true, true, true));
+    assert_eq!(
+        access(serde_json::Value::Null),
+        (true, true, true),
+        "the server's admin"
+    );
+}
+
+#[test]
 fn access_follows_roles_and_the_uploader() {
     let library = |roles: serde_json::Value| -> ServerLibraryForRead {
         serde_json::from_value(serde_json::json!({

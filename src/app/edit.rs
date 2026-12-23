@@ -55,6 +55,69 @@ pub fn movie_status_choices() -> Vec<Choice<MovieStatus>> {
     .collect()
 }
 
+/// The types a show or a book's series can be given: the ones the server knows, those
+/// of shows first. A type a plugin gave that is not among them stays allowed: the item's
+/// own, `current`, is then the last choice.
+pub fn serie_type_choices(current: Option<&SerieType>) -> Vec<Choice<SerieType>> {
+    let known = [
+        SerieType::Tv,
+        SerieType::TvShort,
+        SerieType::TvSpecial,
+        SerieType::Anime,
+        SerieType::Movie,
+        SerieType::Special,
+        SerieType::Ova,
+        SerieType::Ona,
+        SerieType::Music,
+        SerieType::Cm,
+        SerieType::Pv,
+        SerieType::Book,
+        SerieType::Novel,
+        SerieType::LightNovel,
+        SerieType::Manga,
+        SerieType::Manhwa,
+        SerieType::Manhua,
+        SerieType::OneShot,
+        SerieType::Doujinshi,
+        SerieType::Oel,
+    ];
+    let own = current.filter(|kind| !known.contains(kind)).cloned();
+    (known.into_iter().chain(own))
+        .map(|value| Choice {
+            label: serie_type_label(&value),
+            value,
+        })
+        .collect()
+}
+
+/// A show's type as shown: "TV", "Light novel"; a plugin's own as it wrote it.
+pub fn serie_type_label(kind: &SerieType) -> String {
+    match kind {
+        SerieType::Tv => "TV",
+        SerieType::TvShort => "TV short",
+        SerieType::TvSpecial => "TV special",
+        SerieType::Anime => "Anime",
+        SerieType::Movie => "Movie",
+        SerieType::Special => "Special",
+        SerieType::Ova => "OVA",
+        SerieType::Ona => "ONA",
+        SerieType::Music => "Music",
+        SerieType::Cm => "Commercial",
+        SerieType::Pv => "Promotional video",
+        SerieType::Book => "Book",
+        SerieType::Novel => "Novel",
+        SerieType::LightNovel => "Light novel",
+        SerieType::Manga => "Manga",
+        SerieType::Manhwa => "Manhwa",
+        SerieType::Manhua => "Manhua",
+        SerieType::OneShot => "One shot",
+        SerieType::Doujinshi => "Doujinshi",
+        SerieType::Oel => "OEL manga",
+        SerieType::Custom(value) => value,
+    }
+    .to_owned()
+}
+
 /// The statuses a show can be given, in the form's order. One from a plugin
 /// ([`SerieStatus::Other`]) is not offered.
 pub fn serie_status_choices() -> Vec<Choice<SerieStatus>> {

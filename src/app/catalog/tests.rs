@@ -269,6 +269,32 @@ fn with_cast(movie: Movie, tags: &[&str], cast: &[(&str, &str)]) -> ItemWithRela
 }
 
 #[test]
+fn a_page_s_genres_have_their_ids() {
+    let tags = [tag("d", "Drama"), tag("c", "Crime")];
+    // One with no name in the library is left out of both.
+    let page = movie_page(
+        with_tags(movie("heat", 1), &["c", "gone", "d"]),
+        &tags,
+        Vec::new(),
+        &[],
+        NOW,
+    );
+    assert_eq!(page.genres, ["Crime", "Drama"]);
+    assert_eq!(page.genre_ids, ["c", "d"]);
+    let mut show = plain(Serie {
+        id: "show".into(),
+        name: "Show".into(),
+        ..Default::default()
+    });
+    show.relations = with_tags(movie("x", 1), &["d"]).relations;
+    let page = show_page(show, Vec::new(), &tags, FileLinks::default(), NOW);
+    assert_eq!(
+        (page.genres, page.genre_ids),
+        (vec!["Drama".into()], vec!["d".into()])
+    );
+}
+
+#[test]
 fn a_search_finds_titles_by_name_genre_and_person() {
     let mut heat = movie("heat", 1);
     heat.name = "Heat".into();
