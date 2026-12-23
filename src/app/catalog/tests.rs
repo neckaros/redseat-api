@@ -269,6 +269,39 @@ fn with_cast(movie: Movie, tags: &[&str], cast: &[(&str, &str)]) -> ItemWithRela
 }
 
 #[test]
+fn a_title_is_found_by_its_original_and_other_names() {
+    let find = |catalog: &Catalog, text: &str| -> usize {
+        let search = TitleSearch {
+            text: text.into(),
+            ..Default::default()
+        };
+        (catalog.search(TitleSort::Name, WatchedFilter::All, &search)).len()
+    };
+    let show = Serie {
+        id: "show".into(),
+        name: "Money Heist".into(),
+        original: Some("La casa de papel".into()),
+        alt: Some(vec!["Haus des Geldes".into(), "Le Château".into()]),
+        ..Default::default()
+    };
+    let shows = Catalog::shows(
+        vec![plain(show)],
+        Vec::new(),
+        &[],
+        FileLinks::default(),
+        NOW,
+    );
+    for text in ["heist", "CASA", "geldes", "chateau", ""] {
+        assert_eq!(find(&shows, text), 1, "{text}");
+    }
+    assert_eq!(find(&shows, "breaking"), 0);
+    let mut film = movie("film", 1);
+    film.original = Some("Le Fabuleux Destin".into());
+    let movies = Catalog::movies(vec![plain(film)], &[], FileLinks::default(), NOW);
+    assert_eq!(find(&movies, "destin"), 1);
+}
+
+#[test]
 fn a_page_s_genres_have_their_ids() {
     let tags = [tag("d", "Drama"), tag("c", "Crime")];
     // One with no name in the library is left out of both.

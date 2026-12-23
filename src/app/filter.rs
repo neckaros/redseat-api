@@ -259,6 +259,13 @@ pub fn fold(text: &str) -> String {
         .collect()
 }
 
+/// Whether a title is found by `text` (folded: [`fold`]): in one of its `names`, the
+/// name it has in the library, its original one, its others. The same for movies, shows
+/// and books; every one is found by nothing typed.
+pub(super) fn found_by<'a>(text: &str, names: impl IntoIterator<Item = &'a str>) -> bool {
+    text.is_empty() || (names.into_iter()).any(|name| fold(name).contains(text))
+}
+
 impl NamedRelation {
     fn is_tag(&self, id: &str) -> bool {
         matches!(&self.relation, Relation::Tag(tag) if tag == id)

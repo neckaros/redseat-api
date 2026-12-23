@@ -267,8 +267,8 @@ impl Bookshelf {
         self.search(order, filter, &TitleSearch::default())
     }
 
-    /// The books matching `filter` and `search` (a text in their names or their
-    /// authors' names; genres, authors and series each must have), in `order`.
+    /// The books matching `filter` and `search` (a text in their names, their
+    /// original names or their authors' names; genres, authors and series each must have), in `order`.
     pub fn search(
         &self,
         order: BookSort,
@@ -283,9 +283,10 @@ impl Bookshelf {
                 ReadFilter::Read => e.read(),
             })
             .filter(|e| {
-                text.is_empty()
-                    || filter::fold(&e.book.name).contains(&text)
-                    || (self.author_names(e).iter()).any(|name| filter::fold(name).contains(&text))
+                let authors = self.author_names(e);
+                let names = [Some(e.book.name.as_str()), e.book.original.as_deref()];
+                let names = (names.into_iter().flatten()).chain(authors.iter().map(|a| a.as_ref()));
+                filter::found_by(&text, names)
             })
             .filter(|e| {
                 (search.relations.iter()).all(|named| match &named.relation {

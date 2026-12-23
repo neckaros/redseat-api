@@ -102,6 +102,17 @@ impl Title {
         }
     }
 
+    /// The names it is found by: its own, its original one, a show's other names.
+    fn names(&self) -> impl Iterator<Item = &str> {
+        let (original, alt) = match self {
+            Title::Movie(movie) => (&movie.original, None),
+            Title::Show(serie) => (&serie.original, serie.alt.as_ref()),
+        };
+        std::iter::once(self.name())
+            .chain(original.as_deref())
+            .chain(alt.into_iter().flatten().map(String::as_str))
+    }
+
     pub fn year(&self) -> Option<u16> {
         match self {
             Title::Movie(movie) => movie.year,
@@ -462,7 +473,8 @@ impl WatchedFilter {
 /// people each title must have. The default finds every title.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TitleSearch {
-    /// Searched in the titles' names, without case or accents ([`filter::fold`]).
+    /// Searched in the titles' names, their original and other names, without case or
+    /// accents ([`filter::fold`]).
     pub text: String,
     /// Each must match: a genre ([`Relation::Tag`]) or someone in the cast or crew
     /// ([`Relation::Person`]).
@@ -693,7 +705,7 @@ impl Catalog {
                 WatchedFilter::Unwatched => !self.finished(entry),
                 WatchedFilter::Watched => self.finished(entry),
             })
-            .filter(|entry| text.is_empty() || filter::fold(entry.title.name()).contains(&text))
+            .filter(|entry| filter::found_by(&text, entry.title.names()))
             .filter(|entry| {
                 (search.relations.iter()).all(|named| match &named.relation {
                     Relation::Tag(id) => entry.genres.contains(id),
