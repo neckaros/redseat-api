@@ -633,6 +633,18 @@ impl LibraryApi {
         }
     }
 
+    /// The file of a media as the server sends it, encrypted in an encrypted library:
+    /// to be kept on disk.
+    #[cfg(feature = "mirror")]
+    pub(crate) async fn get_media_stored(
+        &self,
+        media: &str,
+        query: &MediaFileQuery,
+    ) -> Result<Vec<u8>> {
+        let call = calls::get_media_file(self.id(), media, query);
+        self.client.run(call).await
+    }
+
     /// The URL of a media file and a token to open it, for a player that streams it
     /// itself with HTTP range requests. The bytes are the stored ones: in an encrypted
     /// library they are encrypted, and the server does not answer range requests, so

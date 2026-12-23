@@ -2176,6 +2176,15 @@ impl MirrorStore for SqliteStore {
             .await
     }
 
+    async fn clear_library_thumbs(&self, library: &str) -> Result<()> {
+        let library = library.to_owned();
+        self.write(move |tx| {
+            tx.execute("DELETE FROM thumbs WHERE library = ?1", [library])
+                .map(|_| ())
+        })
+        .await
+    }
+
     async fn thumbs_size(&self) -> Result<u64> {
         self.read(|conn| {
             let size: i64 =

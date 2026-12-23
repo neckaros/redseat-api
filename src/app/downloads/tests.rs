@@ -1529,3 +1529,26 @@ async fn a_library_locked_again_stops_what_decrypts_only() {
     let error = reader.read_at(0, 100).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::PassphraseRequired);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_kept_offline_survives_its_library_s_cache_cleared() {
+    use crate::mirror::tests::lock::{PLAIN, serve_vault_file, vault};
+    let setup = Setup::of(vault("photos"), HashMap::new()).await;
+    serve_vault_file(&setup.fake, "photos");
+    let mirror = setup.copy.mirror();
+    until("connected", async || mirror.library_api("photos").is_some()).await;
+    mirror.set_passphrase("photos", "secret").await.unwrap();
+    let e1 = (mirror.media("photos", "e1").await.unwrap().unwrap()).item;
+    let downloads = setup.downloads().await;
+    downloads.keep_offline("photos", &e1, &film()).unwrap();
+    available(&downloads, &OfflineId::new("photos", "e1")).await;
+
+    setup.copy.clear_library_images("photos").await.unwrap();
+    setup.copy.reread_library("photos").unwrap();
+    mirror.wait_idle().await;
+    let source = downloads.source("photos", "e1").await.unwrap();
+    let Some(OfflineSource::Encrypted(reader)) = source else {
+        panic!("kept offline");
+    };
+    assert_eq!(reader.read_at(0, 100).await.unwrap(), PLAIN);
+}

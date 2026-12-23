@@ -1445,6 +1445,22 @@ impl ServerCopy {
         self.shared.mirror.discard_failed(library).await
     }
 
+    /// Removes the cached images of one library, which come back as they are shown
+    /// ([`Mirror::clear_library_images`]): "Clear cache" in its settings. The changes
+    /// waiting, the files kept offline and the photo backup are not touched. The
+    /// full-size photos are the app's own cache, to clear with it
+    /// (`FullPhotos::clear_library`).
+    pub async fn clear_library_images(&self, library: &str) -> Result<()> {
+        self.shared.mirror.clear_library_images(library).await
+    }
+
+    /// Reads a library again from scratch, for a copy the user finds wrong
+    /// ([`Mirror::reread_library`]): it stays readable, with the changes waiting. Its
+    /// progress is told as any sync's. An error when not connected.
+    pub fn reread_library(&self, library: &str) -> Result<()> {
+        self.shared.mirror.reread_library(library)
+    }
+
     /// Locks an encrypted library again: its passphrase is forgotten
     /// ([`Mirror::forget_passphrase`], which says what happens to what is under way),
     /// the names and titles kept in memory too. Told as a [`Change::Library`] of every

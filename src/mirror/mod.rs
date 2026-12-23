@@ -101,7 +101,7 @@ use crate::types::external_images::ImageType;
 use crate::types::image::{ImageRequestOptions, ImageSize};
 use crate::types::library::{LibraryStatusMessage, LibraryType, ServerLibraryForRead};
 use crate::types::media::{
-    ConvertMessage, Media, MediaGeoCell, MediaQuery, RsSort, UploadProgressMessage,
+    ConvertMessage, Media, MediaFileQuery, MediaGeoCell, MediaQuery, RsSort, UploadProgressMessage,
 };
 use crate::types::movie::Movie;
 use crate::types::person::Person;
@@ -452,6 +452,9 @@ struct State {
     libraries: Vec<ServerLibraryForRead>,
     /// The keys of the encrypted libraries, shared with every handle that reads them.
     keys: HashMap<String, KeyCell>,
+    /// The libraries to read again from scratch at their next sync
+    /// ([`Mirror::reread_library`]).
+    reread: HashSet<String>,
     pending: VecDeque<String>,
     running: HashSet<String>,
     /// Asked again while running: synced once more after.
@@ -1171,6 +1174,75 @@ impl Mirror {
             return Ok(vec![None; medias.len()]);
         }
         self.inner.cached_thumb_files(library, medias).await
+    }
+
+    /// A page (1-based) of an album, as an image: from the disk cache, or fetched and
+    /// cached with the thumbnails (their size limit counts it, the least recently used
+    /// go first), so a page read once is read again offline. The cache holds it as the
+    /// server sent it, encrypted in an encrypted library, and follows the album's file:
+    /// another file (its hash or its size) is read again.
+    pub async fn album_page(&self, library: &str, media: &Media, page: u32) -> Result<Vec<u8>> {
+        let encrypted = self.inner.library(library).is_some_and(|l| l.is_crypted());
+        let keys = encrypted.then(|| self.inner.lock().keys_of(library));
+        // Locked, nothing is fetched.
+        keys.as_ref().map(KeyCell::file).transpose()?;
+        let id = media.id.as_str();
+        let version = format!(
+            "{}:{}",
+            media.md5.as_deref().unwrap_or_default(),
+            media.size.unwrap_or(0)
+        );
+        let data = (self.inner)
+            .cached_image(
+                library,
+                &format!("page.{page}.{id}"),
+                version,
+                |api| async move {
+                    let query = MediaFileQuery {
+                        page: Some(page),
+                        ..Default::default()
+                    };
+                    let data = api.get_media_stored(id, &query).await?;
+                    // Never kept: the cache reads an empty entry as an item without image.
+                    match data.is_empty() {
+                        true => Err(Error::malformed("the server sent an empty page", None)),
+                        false => Ok(data),
+                    }
+                },
+            )
+            .await?;
+        match keys {
+            // Read again: the library may have been locked meanwhile.
+            Some(keys) => decrypt_media_data(&keys.file()?, media, &data),
+            None => Ok(data),
+        }
+    }
+
+    /// Removes the cached images of one library (thumbnails, posters, pages of albums),
+    /// files and records, for the user to free their room or to have them fetched
+    /// again: they come back as they are shown. Everything else stays: the library's
+    /// items, the changes waiting, the files kept offline. One being fetched meanwhile
+    /// is stored once it arrives. The full-size photos are another cache
+    /// (`FullPhotos::clear_library`).
+    pub async fn clear_library_images(&self, library: &str) -> Result<()> {
+        let thumbs = &self.inner.thumbs;
+        let _publishing = thumbs.publish_all().await;
+        thumbs.remove_library(library).await;
+        self.inner.store.clear_library_thumbs(library).await
+    }
+
+    /// Reads a library again from scratch: the next sync, asked now, fetches every item
+    /// whatever the copy has, and removes those the server no longer lists. For a copy
+    /// the user finds wrong. It stays readable meanwhile, with the changes waiting,
+    /// which are sent as usual; an interrupted one goes on at the next sync. An error
+    /// when not connected: nothing changes.
+    pub fn reread_library(&self, library: &str) -> Result<()> {
+        if self.library_api(library).is_none() {
+            return Err(not_connected());
+        }
+        self.inner.lock().reread.insert(library.to_owned());
+        self.inner.enqueue(library, true);
+        Ok(())
     }
 
     /// Removes every cached thumbnail and image (files and records) of this open
