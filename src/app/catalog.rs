@@ -1171,8 +1171,7 @@ impl CastMember {
 /// A title's cast and crew, by their rank in it (the unranked last, in the order
 /// given), then the people of `tagged` it does not credit, by name.
 fn cast_members(relations: Option<&crate::types::Relations>, tagged: &[Person]) -> Vec<CastMember> {
-    let mut credits = credits(relations);
-    credits.sort_by_key(|credit| credit.rank.unwrap_or(u32::MAX));
+    let credits = ranked_credits(relations);
     let credited: HashSet<&str> = (credits.iter()).map(|c| c.person.id.as_str()).collect();
     let mut tagged: Vec<&Person> = (tagged.iter())
         .filter(|person| !credited.contains(person.id.as_str()))
@@ -1330,25 +1329,7 @@ pub fn movie_page(
         label: "Start Over".to_owned(),
         ..p.clone()
     });
-    let facts = facts([
-        ("Released", movie.airdate.map(text::day)),
-        ("Digital release", movie.digitalairdate.map(text::day)),
-        (
-            "Runtime",
-            movie.duration.map(|m| text::runtime(u64::from(m))),
-        ),
-        (
-            "Original title",
-            movie.original.clone().filter(|o| *o != movie.name),
-        ),
-        ("Country", movie.country.clone()),
-        ("Language", movie.lang.clone()),
-        ("IMDb", rating(movie.imdb_rating, movie.imdb_votes)),
-        (
-            "Trakt",
-            rating(movie.trakt_rating, movie.trakt_votes.map(u64::from)),
-        ),
-    ]);
+    let facts = movie_facts(&movie);
     let watched = is_watched(movie.watched);
     let left = progress.and(minutes_left(movie.progress, movie.duration.map(u64::from)));
     let lang = movie.lang.clone();
@@ -1373,6 +1354,43 @@ pub fn movie_page(
         cast,
         lang,
     }
+}
+
+/// The facts of a movie's page: released, runtime, original title, country...
+pub(super) fn movie_facts(movie: &Movie) -> Vec<Fact> {
+    facts([
+        ("Released", movie.airdate.map(text::day)),
+        ("Digital release", movie.digitalairdate.map(text::day)),
+        (
+            "Runtime",
+            movie.duration.map(|m| text::runtime(u64::from(m))),
+        ),
+        (
+            "Original title",
+            movie.original.clone().filter(|o| *o != movie.name),
+        ),
+        ("Country", movie.country.clone()),
+        ("Language", movie.lang.clone()),
+        ("IMDb", rating(movie.imdb_rating, movie.imdb_votes)),
+        (
+            "Trakt",
+            rating(movie.trakt_rating, movie.trakt_votes.map(u64::from)),
+        ),
+    ])
+}
+
+/// The facts of a show's page: status, original title, language, ratings.
+pub(super) fn show_facts(serie: &Serie) -> Vec<Fact> {
+    facts([
+        ("Status", serie.status.as_ref().and_then(status_label)),
+        (
+            "Original title",
+            serie.original.clone().filter(|o| *o != serie.name),
+        ),
+        ("Language", serie.lang.clone()),
+        ("IMDb", rating(serie.imdb_rating, serie.imdb_votes)),
+        ("Trakt", rating(serie.trakt_rating, serie.trakt_votes)),
+    ])
 }
 
 /// A show's page from its copy, its episodes (any order), its tags and what has a
@@ -1443,16 +1461,7 @@ pub fn show_page(
         Title::Movie(movie) => movie.lang.clone(),
     };
     let facts = match &entry.title {
-        Title::Show(serie) => facts([
-            ("Status", serie.status.as_ref().and_then(status_label)),
-            (
-                "Original title",
-                serie.original.clone().filter(|o| *o != serie.name),
-            ),
-            ("Language", serie.lang.clone()),
-            ("IMDb", rating(serie.imdb_rating, serie.imdb_votes)),
-            ("Trakt", rating(serie.trakt_rating, serie.trakt_votes)),
-        ]),
+        Title::Show(serie) => show_facts(serie),
         Title::Movie(_) => Vec::new(),
     };
     ShowPage {
@@ -1547,6 +1556,13 @@ fn person_ids(relations: Option<&crate::types::Relations>) -> Vec<String> {
     ids.sort();
     ids.dedup();
     ids
+}
+
+/// A title's cast and crew by their rank in it, the unranked last in the order given.
+pub(super) fn ranked_credits(relations: Option<&crate::types::Relations>) -> Vec<PersonWithRoles> {
+    let mut credits = credits(relations);
+    credits.sort_by_key(|credit| credit.rank.unwrap_or(u32::MAX));
+    credits
 }
 
 /// A title's cast and crew with their roles, as its details give them.
@@ -1739,7 +1755,7 @@ fn seasons_label(episodes: &[Episode]) -> Option<String> {
 }
 
 /// "2019 · Drama, Crime · 2h 5m", what is known of it.
-fn meta_line(year: Option<u16>, genres: &[String], length: Option<String>) -> String {
+pub(super) fn meta_line(year: Option<u16>, genres: &[String], length: Option<String>) -> String {
     let mut parts = Vec::new();
     if let Some(year) = year {
         parts.push(year.to_string());
@@ -1752,7 +1768,7 @@ fn meta_line(year: Option<u16>, genres: &[String], length: Option<String>) -> St
 }
 
 /// "7.8".
-fn imdb(rating: Option<f32>) -> Option<String> {
+pub(super) fn imdb(rating: Option<f32>) -> Option<String> {
     rating.map(|rating| format!("{rating:.1}"))
 }
 
