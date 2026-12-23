@@ -176,21 +176,22 @@ fn read_all(conn: &Connection) -> Vec<String> {
 #[test]
 fn a_migrated_copy_reads_as_a_new_one() {
     let mut old = database(5);
-    // Today's code writes a media's position, text and duration columns (migrations 8
-    // and 9): there for the write, gone again before the migrations, which fill them
+    // Today's code writes a media's position, text, duration... columns (migrations 8
+    // to 12): there for the write, gone again before the migrations, which fill them
     // from the JSON.
     old.execute_batch(
         "ALTER TABLE medias ADD COLUMN lat REAL; ALTER TABLE medias ADD COLUMN long REAL;
          ALTER TABLE medias ADD COLUMN description TEXT;
          ALTER TABLE medias ADD COLUMN duration INTEGER;
-         ALTER TABLE medias ADD COLUMN origin_id TEXT;",
+         ALTER TABLE medias ADD COLUMN origin_id TEXT;
+         ALTER TABLE medias ADD COLUMN vcodecs TEXT;",
     )
     .expect("media columns");
     write(&mut old, changes());
     old.execute_batch(
         "ALTER TABLE medias DROP COLUMN long; ALTER TABLE medias DROP COLUMN lat;
          ALTER TABLE medias DROP COLUMN description; ALTER TABLE medias DROP COLUMN duration;
-         ALTER TABLE medias DROP COLUMN origin_id;",
+         ALTER TABLE medias DROP COLUMN origin_id; ALTER TABLE medias DROP COLUMN vcodecs;",
     )
     .expect("media columns dropped");
     migrate(&mut old).expect("migrated");

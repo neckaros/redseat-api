@@ -154,6 +154,7 @@ pub fn next_page_key(sort: &RsSort, last: &Media) -> Option<String> {
         RsSort::Created => last.created?,
         RsSort::Modified => last.modified?,
         RsSort::Size => i64::try_from(last.size?).ok()?,
+        RsSort::Duration => i64::try_from(last.duration?).ok()?,
         RsSort::Name | RsSort::Rating => return None,
     };
     Some(format!("{value}|{}", last.id))
@@ -3418,12 +3419,14 @@ mod tests {
             created: Some(2),
             modified: Some(3),
             size: Some(4),
+            duration: Some(5),
             ..Default::default()
         };
         assert_eq!(next_page_key(&RsSort::Added, &media).unwrap(), "1|m");
         assert_eq!(next_page_key(&RsSort::Created, &media).unwrap(), "2|m");
         assert_eq!(next_page_key(&RsSort::Modified, &media).unwrap(), "3|m");
         assert_eq!(next_page_key(&RsSort::Size, &media).unwrap(), "4|m");
+        assert_eq!(next_page_key(&RsSort::Duration, &media).unwrap(), "5|m");
         assert_eq!(next_page_key(&RsSort::Name, &media), None);
     }
 

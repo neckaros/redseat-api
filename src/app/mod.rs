@@ -18,6 +18,8 @@
 //!   queue actions of its chips.
 //! - [`filter`]: a grid's order and filters as the user sets them, their tokens'
 //!   wording, and the query they make.
+//! - [`timeline`]: the fast scroller of a grid sorted by a date: its months, and what a
+//!   place of its track shows and says.
 //! - [`overview`]: a server's Overview in its settings: what the user is on it, how
 //!   this device reaches it, the addresses it reports, and leaving or deleting it.
 //! - [`library_settings`]: a library's page in a server's settings: its fields and
@@ -131,6 +133,7 @@ pub mod sites;
 #[cfg(feature = "mirror")]
 pub mod sources;
 pub mod text;
+pub mod timeline;
 mod tokens;
 pub mod tracks;
 #[cfg(feature = "mirror")]

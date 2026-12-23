@@ -37,15 +37,19 @@ pub enum SortKey {
     Name,
     Rating,
     Size,
+    /// How long a video or a sound lasts; a media without a duration counts as the
+    /// shortest.
+    Duration,
 }
 
 impl SortKey {
-    pub const ALL: [SortKey; 5] = [
+    pub const ALL: [SortKey; 6] = [
         SortKey::Taken,
         SortKey::Added,
         SortKey::Name,
         SortKey::Rating,
         SortKey::Size,
+        SortKey::Duration,
     ];
 
     pub fn label(self) -> &'static str {
@@ -55,11 +59,12 @@ impl SortKey {
             SortKey::Name => "Name",
             SortKey::Rating => "Rating",
             SortKey::Size => "Size",
+            SortKey::Duration => "Duration",
         }
     }
 
-    /// The direction a key starts in when chosen: newest, highest and largest first,
-    /// names from A.
+    /// The direction a key starts in when chosen: newest, highest, largest and longest
+    /// first, names from A.
     pub fn natural_descending(self) -> bool {
         self != SortKey::Name
     }
@@ -71,6 +76,7 @@ impl SortKey {
             SortKey::Name => ("Z to A", "A to Z"),
             SortKey::Rating => ("Highest First", "Lowest First"),
             SortKey::Size => ("Largest First", "Smallest First"),
+            SortKey::Duration => ("Longest First", "Shortest First"),
         }
     }
 
@@ -90,6 +96,7 @@ impl SortKey {
             SortKey::Name => !crypt && old.name == new.name,
             SortKey::Rating => old.rating == new.rating && old.added == new.added,
             SortKey::Size => old.size == new.size,
+            SortKey::Duration => old.duration == new.duration,
         }
     }
 
@@ -101,6 +108,7 @@ impl SortKey {
             SortKey::Name => RsSort::Name,
             SortKey::Rating => RsSort::Rating,
             SortKey::Size => RsSort::Size,
+            SortKey::Duration => RsSort::Duration,
         }
     }
 }
@@ -214,6 +222,14 @@ pub struct NamedRelation {
     pub name: String,
 }
 
+/// A tag with its name, as its token reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct NamedTag {
+    pub id: String,
+    pub name: String,
+}
+
 /// Text as searches compare it: lower case, Latin letters without their accents
 /// ("Élodie" reads "elodie"), so typing without accents finds names with them. An
 /// accent written apart from its letter (decomposed Unicode, as macOS file names
@@ -241,6 +257,12 @@ pub fn fold(text: &str) -> String {
             c => c,
         })
         .collect()
+}
+
+impl NamedRelation {
+    fn is_tag(&self, id: &str) -> bool {
+        matches!(&self.relation, Relation::Tag(tag) if tag == id)
+    }
 }
 
 /// How well a name matches what was typed, folded both ([`fold`]): 0 when the name
@@ -417,7 +439,7 @@ impl LibraryRelations {
         self.names.get(relation).map(String::as_str)
     }
 
-    /// Gives the filter's relations their current names: a token reads a renamed
+    /// Gives the filter's relations and tags left out their current names: a token reads a renamed
     /// person's, tag's or series' new name (the query, by id, stays the same). Whether
     /// a name changed.
     pub fn rename(&self, filter: &mut MediaFilter) -> bool {
@@ -427,6 +449,14 @@ impl LibraryRelations {
                 && *name != named.name
             {
                 named.name.clone_from(name);
+                changed = true;
+            }
+        }
+        for tag in &mut filter.excluded_tags {
+            if let Some(name) = self.names.get(&Relation::Tag(tag.id.clone()))
+                && *name != tag.name
+            {
+                tag.name.clone_from(name);
                 changed = true;
             }
         }
@@ -554,7 +584,7 @@ pub fn day_label(day: Date) -> String {
     format!("{} {} {}", day.day(), month_label(day.month()), day.year())
 }
 
-fn month_label(month: Month) -> &'static str {
+pub(super) fn month_label(month: Month) -> &'static str {
     match month {
         Month::January => "Jan",
         Month::February => "Feb",
@@ -597,7 +627,7 @@ pub fn local_utc_offset(at: i64) -> i32 {
 }
 
 #[cfg(feature = "local-time")]
-fn day_start_in(day: Date, zone: jiff::tz::TimeZone) -> Option<i64> {
+pub(super) fn day_start_in(day: Date, zone: jiff::tz::TimeZone) -> Option<i64> {
     let date = jiff::civil::Date::new(
         i16::try_from(day.year()).ok()?,
         i8::try_from(u8::from(day.month())).ok()?,
@@ -648,8 +678,13 @@ pub struct MediaFilter {
     /// Searched in names and descriptions.
     pub text: String,
     /// Each must match (tags include their child tags).
+    /// [`Self::ask`] adds one.
     pub relations: Vec<NamedRelation>,
-    /// Minimum confidence of the tags matched, in percent; `None` for
+    /// Tags left out: no media that one of them would find in [`Self::relations`]. A tag
+    /// is asked or left out, never both: [`Self::leave_out`] and [`Self::ask`] keep the
+    /// last choice, and one in both lists is asked.
+    pub excluded_tags: Vec<NamedTag>,
+    /// Minimum confidence of the tags matched or left out, in percent; `None` for
     /// [`DEFAULT_TAG_CONFIDENCE`].
     /// Applies only with a tag.
     pub tag_confidence: Option<u16>,
@@ -662,6 +697,9 @@ pub struct MediaFilter {
     pub size_mb: Bounds,
     /// In minutes.
     pub duration_min: Bounds,
+    /// A video codec, whole and in any case ("h264"): one of those the library has
+    /// (`ServerCopy::video_codecs`). Blank for any.
+    pub video_codec: String,
 }
 
 /// One filter that is set, as its removable token says it.
@@ -670,12 +708,15 @@ pub enum Token {
     Kind,
     Text,
     Relation(Relation),
+    /// A tag left out, by its id.
+    ExcludedTag(String),
     TagConfidence,
     Rating,
     Taken,
     Added,
     Size,
     Duration,
+    VideoCodec,
 }
 
 impl MediaFilter {
@@ -684,8 +725,32 @@ impl MediaFilter {
         self.tokens().is_empty()
     }
 
+    /// Asks for a person, tag or series; a tag left out until now no longer is.
+    pub fn ask(&mut self, named: NamedRelation) {
+        if let Relation::Tag(id) = &named.relation {
+            self.excluded_tags.retain(|tag| &tag.id != id);
+        }
+        if !(self.relations.iter()).any(|r| r.relation == named.relation) {
+            self.relations.push(named);
+        }
+    }
+
+    /// Leaves out the medias of a tag, no longer asked if it was.
+    pub fn leave_out(&mut self, tag: NamedTag) {
+        self.relations.retain(|r| !r.is_tag(&tag.id));
+        if !self.excluded_tags.iter().any(|t| t.id == tag.id) {
+            self.excluded_tags.push(tag);
+        }
+    }
+
+    /// The tags left out, but for those asked too.
+    fn left_out(&self) -> impl Iterator<Item = &NamedTag> {
+        (self.excluded_tags.iter()).filter(|tag| !self.relations.iter().any(|r| r.is_tag(&tag.id)))
+    }
+
     fn has_tags(&self) -> bool {
-        (self.relations.iter()).any(|r| matches!(r.relation, Relation::Tag(_)))
+        !self.excluded_tags.is_empty()
+            || (self.relations.iter()).any(|r| matches!(r.relation, Relation::Tag(_)))
     }
 
     /// The filters set, each with what its token reads, in the order tokens show.
@@ -700,6 +765,12 @@ impl MediaFilter {
         }
         for named in &self.relations {
             tokens.push((Token::Relation(named.relation.clone()), named.name.clone()));
+        }
+        for tag in self.left_out() {
+            tokens.push((
+                Token::ExcludedTag(tag.id.clone()),
+                format!("Not {}", tag.name),
+            ));
         }
         if let Some(confidence) = self.tag_confidence.filter(|_| self.has_tags()) {
             tokens.push((
@@ -731,6 +802,10 @@ impl MediaFilter {
                 format!("Duration {}", self.duration_min.describe("min")),
             ));
         }
+        if !self.video_codec.trim().is_empty() {
+            let codec = super::text::video_codec(&self.video_codec);
+            tokens.push((Token::VideoCodec, format!("Video codec {codec}")));
+        }
         tokens
     }
 
@@ -740,12 +815,14 @@ impl MediaFilter {
             Token::Kind => self.kind = KindFilter::All,
             Token::Text => self.text.clear(),
             Token::Relation(relation) => self.relations.retain(|r| &r.relation != relation),
+            Token::ExcludedTag(id) => self.excluded_tags.retain(|tag| &tag.id != id),
             Token::TagConfidence => self.tag_confidence = None,
             Token::Rating => self.rating = None,
             Token::Taken => self.taken = DayRange::default(),
             Token::Added => self.added = DayRange::default(),
             Token::Size => self.size_mb = Bounds::default(),
             Token::Duration => self.duration_min = Bounds::default(),
+            Token::VideoCodec => self.video_codec.clear(),
         }
     }
 
@@ -775,6 +852,7 @@ impl MediaFilter {
                 Relation::Serie(id) => query.series.push(id.clone()),
             }
         }
+        query.excluded_tags = self.left_out().map(|tag| tag.id.clone()).collect();
         if self.has_tags() {
             query.tags_confidence = Some(self.tag_confidence.unwrap_or(DEFAULT_TAG_CONFIDENCE));
         }
@@ -796,6 +874,8 @@ impl MediaFilter {
             .filter(|min| *min > 0)
             .map(|min| min.saturating_mul(60).saturating_sub(1));
         query.max_duration = (self.duration_min.max).map(|max| max.saturating_mul(60) + 1);
+        let codec = self.video_codec.trim();
+        query.vcodec = (!codec.is_empty()).then(|| codec.to_owned());
         query
     }
 }
@@ -806,7 +886,7 @@ mod tests {
 
     use super::{
         Bounds, DEFAULT_TAG_CONFIDENCE, DayRange, KindFilter, MAX_RATING, MediaFilter,
-        NamedRelation, Relation, SortKey, Sorting, Suggestible, Token, fold, match_rank,
+        NamedRelation, NamedTag, Relation, SortKey, Sorting, Suggestible, Token, fold, match_rank,
         suggestions, utc_day_start,
     };
     use crate::types::media::{FileType, RsSort, SqlOrder};
@@ -822,6 +902,7 @@ mod tests {
             added: Some(2),
             rating: Some(3.0),
             size: Some(4),
+            duration: Some(5),
             ..Default::default()
         };
         // Watched further, described, tagged: no order reads it.
@@ -880,6 +961,13 @@ mod tests {
                 SortKey::Size,
                 Media {
                     size: Some(9),
+                    ..old.clone()
+                },
+            ),
+            (
+                SortKey::Duration,
+                Media {
+                    duration: None,
                     ..old.clone()
                 },
             ),
@@ -946,9 +1034,14 @@ mod tests {
         // A token reads the current name.
         let mut filter = MediaFilter {
             relations: vec![named(Relation::Person("p1".into()), "Elodie")],
+            excluded_tags: vec![NamedTag {
+                id: "t1".into(),
+                name: "dress".into(),
+            }],
             ..Default::default()
         };
         assert!(relations.rename(&mut filter));
+        assert_eq!(filter.excluded_tags[0].name, "skirt");
         assert_eq!(filter.relations[0].name, "Élodie Martin");
         assert!(!relations.rename(&mut filter));
     }
@@ -1052,6 +1145,72 @@ mod tests {
         assert_eq!(query.tags_confidence, Some(DEFAULT_TAG_CONFIDENCE));
         // The default needs no token.
         assert_eq!(filter.tokens().len(), 1);
+    }
+
+    fn tag(id: &str, name: &str) -> NamedTag {
+        NamedTag {
+            id: id.to_owned(),
+            name: name.to_owned(),
+        }
+    }
+
+    /// A tag is asked or left out: the last choice wins, each has its token, and the
+    /// confidence is for both.
+    #[test]
+    fn a_tag_is_asked_or_left_out() {
+        let mut filter = MediaFilter {
+            tag_confidence: Some(80),
+            ..Default::default()
+        };
+        filter.ask(named(Relation::Tag("t1".into()), "Beach"));
+        filter.leave_out(tag("t2", "Rain"));
+        filter.leave_out(tag("t2", "Rain"));
+        let read = |filter: &MediaFilter| {
+            let query = filter.query(Sorting::default(), utc_day_start);
+            (query.tags, query.excluded_tags, query.tags_confidence)
+        };
+        let ids = |ids: &[&str]| -> Vec<String> { ids.iter().map(|i| (*i).to_owned()).collect() };
+        assert_eq!(read(&filter), (ids(&["t1"]), ids(&["t2"]), Some(80)));
+        let texts: Vec<String> = filter.tokens().into_iter().map(|(_, text)| text).collect();
+        assert_eq!(texts, ["Beach", "Not Rain", "Tag confidence ≥ 80%"]);
+
+        filter.leave_out(tag("t1", "Beach"));
+        assert_eq!(read(&filter), (ids(&[]), ids(&["t2", "t1"]), Some(80)));
+        filter.ask(named(Relation::Tag("t2".into()), "Rain"));
+        assert_eq!(read(&filter), (ids(&["t2"]), ids(&["t1"]), Some(80)));
+
+        // Set by hand in both: asked, with one token.
+        filter.excluded_tags.push(tag("t2", "Rain"));
+        assert_eq!(read(&filter), (ids(&["t2"]), ids(&["t1"]), Some(80)));
+        assert_eq!(filter.tokens().len(), 3);
+
+        filter.remove(&Token::Relation(Relation::Tag("t2".into())));
+        filter.remove(&Token::ExcludedTag("t2".into()));
+        filter.remove(&Token::ExcludedTag("t1".into()));
+        assert!(filter.is_empty());
+        assert_eq!(read(&filter), (ids(&[]), ids(&[]), None));
+        // A person with a tag's id is another thing.
+        filter.leave_out(tag("x", "Rain"));
+        filter.ask(named(Relation::Person("x".into()), "Alice"));
+        assert_eq!(read(&filter).1, ids(&["x"]));
+    }
+
+    #[test]
+    fn a_video_codec_has_its_token() {
+        let mut filter = MediaFilter {
+            video_codec: " h264 ".into(),
+            ..Default::default()
+        };
+        let query = filter.query(Sorting::by(SortKey::Duration), utc_day_start);
+        assert_eq!(query.vcodec.as_deref(), Some("h264"));
+        assert_eq!(
+            (query.sort, query.order),
+            (RsSort::Duration, SqlOrder::DESC)
+        );
+        assert_eq!(filter.tokens()[0].1, "Video codec H.264");
+        filter.remove(&Token::VideoCodec);
+        let query = filter.query(Sorting::default(), utc_day_start);
+        assert!(filter.is_empty() && query.vcodec.is_none());
     }
 
     #[test]

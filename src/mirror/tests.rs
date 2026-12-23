@@ -2635,7 +2635,7 @@ async fn removes_the_unversioned_thumbnails_of_an_older_mirror_at_open() {
     let folder = path.parent().unwrap().join("thumbs").join("lib");
     std::fs::rename(folder.join("m1-0_10"), folder.join("m1")).unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch(super::sqlite::UNDO_MIGRATIONS_6_TO_11)
+    conn.execute_batch(super::sqlite::UNDO_MIGRATIONS_6_TO_12)
         .unwrap();
     conn.pragma_update(None, "user_version", 4).unwrap();
     drop(conn);

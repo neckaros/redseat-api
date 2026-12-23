@@ -67,7 +67,7 @@ pub use runtime::TokioRuntime;
 pub use runtime::{BoxFuture, Runtime};
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 #[cfg(test)]
-pub(crate) use sqlite::UNDO_MIGRATIONS_6_TO_11;
+pub(crate) use sqlite::UNDO_MIGRATIONS_6_TO_12;
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 pub use sqlite::{SCHEMA_VERSION, SqliteStore, needs_update};
 pub use store::{
@@ -98,7 +98,9 @@ use crate::types::episode::Episode;
 use crate::types::external_images::ImageType;
 use crate::types::image::{ImageRequestOptions, ImageSize};
 use crate::types::library::{LibraryStatusMessage, LibraryType, ServerLibraryForRead};
-use crate::types::media::{ConvertMessage, Media, MediaGeoCell, MediaQuery, UploadProgressMessage};
+use crate::types::media::{
+    ConvertMessage, Media, MediaGeoCell, MediaQuery, RsSort, UploadProgressMessage,
+};
 use crate::types::movie::Movie;
 use crate::types::person::Person;
 use crate::types::person_follow::{PersonFollowsMessage, PersonQueueMessage};
@@ -917,6 +919,32 @@ impl Mirror {
             ..query.clone()
         };
         self.inner.store.media_geo(library, query, cell).await
+    }
+
+    /// The date the medias matching `query` are sorted by, one for each, in its order:
+    /// the media [`Self::medias_at`] reads at a position has the date at that position,
+    /// `None` without one. For a sort by a date (taken, added, modified); another one
+    /// gives none at all.
+    pub async fn media_dates(&self, library: &str, query: &MediaQuery) -> Result<Vec<Option<i64>>> {
+        if !matches!(
+            query.sort,
+            RsSort::Created | RsSort::Added | RsSort::Modified
+        ) {
+            return Ok(Vec::new());
+        }
+        let query = MediaQuery {
+            page_key: None,
+            limit: None,
+            ..query.clone()
+        };
+        self.inner.store.media_dates(library, query).await
+    }
+
+    /// The video codecs the medias of a library have, in lower case and by name: what
+    /// [`MediaQuery::vcodec`] can find.
+    pub async fn video_codecs(&self, library: &str) -> Result<Vec<String>> {
+        let codecs = self.inner.store.video_codecs(library).await?;
+        Ok(codecs.into_iter().collect())
     }
 
     /// Where media `id` is among the medias matching `query`, in its order (the position

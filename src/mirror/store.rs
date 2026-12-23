@@ -21,7 +21,7 @@ use crate::types::channel::Channel;
 use crate::types::element_type::ElementType;
 use crate::types::episode::Episode;
 use crate::types::library::ServerLibraryForRead;
-use crate::types::media::{MediaGeoCell, MediaQuery};
+use crate::types::media::{MediaGeoCell, MediaQuery, RsSort};
 use crate::types::media_rating::RsMediaRating;
 use crate::types::movie::Movie;
 use crate::types::person::Person;
@@ -316,6 +316,11 @@ impl ItemIds {
     }
 }
 
+/// Codecs as [`MirrorStore::video_codecs`] gives them: in lower case, no blank one.
+pub(crate) fn codecs_of<'a>(codecs: impl Iterator<Item = &'a str>) -> impl Iterator<Item = String> {
+    (codecs.map(|codec| codec.trim().to_ascii_lowercase())).filter(|codec| !codec.is_empty())
+}
+
 /// What a write changed, by kind: only the kinds it changed. Removals count under their
 /// own kind, never under [`SyncKind::Deleted`].
 pub type Written = BTreeMap<SyncKind, ItemIds>;
@@ -448,6 +453,27 @@ pub trait MirrorStore: crate::transport::MaybeSend {
         query: MediaQuery,
         cell: f64,
     ) -> Result<Vec<MediaGeoCell>>;
+    /// The date the medias matching `query` (without its page key and limit) are sorted
+    /// by, one for each, in its order: those without a date are where the order puts
+    /// them. Asked for the sorts by a date only. By default, every media is read.
+    async fn media_dates(&self, library: &str, query: MediaQuery) -> Result<Vec<Option<i64>>> {
+        let sort = query.sort.clone();
+        let medias = self.medias(library, query, 0).await?;
+        Ok((medias.iter())
+            .map(|media| match sort {
+                RsSort::Added => media.item.added,
+                RsSort::Modified => media.item.modified,
+                _ => media.item.created,
+            })
+            .collect())
+    }
+    /// The video codecs of a library's medias, each once, in lower case. By default,
+    /// every media is read.
+    async fn video_codecs(&self, library: &str) -> Result<BTreeSet<String>> {
+        let medias = self.medias(library, MediaQuery::default(), 0).await?;
+        let lists = medias.iter().filter_map(|m| m.item.vcodecs.as_ref());
+        Ok(codecs_of(lists.flatten().map(String::as_str)).collect())
+    }
     /// Where media `id` is among the medias matching `query` (without its page key and
     /// limit), in its order: `None` when it does not match.
     async fn media_position(
