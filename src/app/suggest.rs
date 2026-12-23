@@ -179,12 +179,15 @@ impl Slot<'_> {
             Slot::MovieStatus(value) => value.as_ref().and_then(movie_status_label),
             Slot::SerieStatus(value) => value.as_ref().and_then(status_label),
             Slot::SerieKind(value) => value.as_ref().map(serie_type_label),
-            Slot::BookKind(value) => (value.as_ref())
-                .map(|kind| book_type_label(kind).unwrap_or_else(|| "Book".to_owned())),
+            Slot::BookKind(value) => value.as_ref().and_then(|kind| match kind {
+                BookType::Book => Some("Book".to_owned()),
+                kind => book_type_label(kind),
+            }),
             Slot::PersonKind(value) => value.as_ref().and_then(kind_label),
             Slot::Gender(value) => value.as_ref().and_then(gender_label),
         };
-        shown.unwrap_or_default()
+        // A source's own word may be blank.
+        shown.unwrap_or_default().trim().to_owned()
     }
 
     /// Puts the value of `found`, the same field of another form.
@@ -270,14 +273,28 @@ fn apply<F: Suggested>(form: &mut F, found: F, fields: &[FormField]) {
     }
 }
 
-/// The ids in other sources of an item found: those it gives, and its own id when it is
-/// a source's no other field of its form holds (`held`).
-fn other_ids(mut ids: Vec<String>, id: &str, held: &[&str]) -> Vec<String> {
-    let source = id.split(':').next().unwrap_or_default();
-    if RsIds::is_id(id) && !held.contains(&source) && !ids.iter().any(|other| other == id) {
+/// Puts the own id of an item found, when it is a source's ("imdb:tt1"), in the field of
+/// its form that holds that source's (`held`, by any name of the source), unless it has
+/// one already. Gives it back when no field does: it goes with the other ids.
+fn own_id<'a>(id: &'a str, held: &mut [(&str, &mut String)]) -> Option<&'a str> {
+    let mut ids = RsIds::default();
+    ids.try_add(id.to_owned()).ok()?;
+    for (source, field) in held {
+        if let Some(value) = ids.get(source) {
+            if field.trim().is_empty() {
+                **field = RsIds::split_details(value).0.to_owned();
+            }
+            return None;
+        }
+    }
+    Some(id)
+}
+
+/// Adds an id to the ids in other sources, once.
+fn add_id(ids: &mut Vec<String>, id: Option<&str>) {
+    if let Some(id) = id.filter(|id| !ids.iter().any(|other| other == id)) {
         ids.push(id.to_owned());
     }
-    ids
 }
 
 impl Suggested for MovieForm {
@@ -310,17 +327,32 @@ impl Suggested for MovieForm {
 }
 
 impl MovieForm {
+    fn found(movie: &Movie) -> MovieForm {
+        let mut form = MovieForm::new(movie);
+        // The form has no other ids.
+        let _ = own_id(
+            &movie.id,
+            &mut [
+                ("imdb", &mut form.imdb),
+                ("slug", &mut form.slug),
+                ("tmdb", &mut form.tmdb),
+                ("trakt", &mut form.trakt),
+            ],
+        );
+        form
+    }
+
     /// The fields a movie found online
     /// ([`LookupResult::movie`](super::lookup::LookupResult::movie)) would change, in
     /// the form's order ([`super::suggest`]).
     pub fn changes(&self, found: &Movie) -> Vec<FieldChange> {
-        changes(self, MovieForm::new(found))
+        changes(self, MovieForm::found(found))
     }
 
     /// Puts the values of a movie found online in `fields`: one of [`Self::changes`]'s,
     /// or all of them. A field it says nothing of stays as it is.
     pub fn apply(&mut self, found: &Movie, fields: &[FormField]) {
-        apply(self, MovieForm::new(found), fields);
+        apply(self, MovieForm::found(found), fields);
     }
 }
 
@@ -350,8 +382,17 @@ impl Suggested for SerieForm {
 impl SerieForm {
     fn found(serie: &Serie) -> SerieForm {
         let mut form = SerieForm::new(serie);
-        let held = ["imdb", "slug", "tmdb", "trakt", "tvdb"];
-        form.otherids = other_ids(form.otherids, &serie.id, &held);
+        let other = own_id(
+            &serie.id,
+            &mut [
+                ("imdb", &mut form.imdb),
+                ("slug", &mut form.slug),
+                ("tmdb", &mut form.tmdb),
+                ("trakt", &mut form.trakt),
+                ("tvdb", &mut form.tvdb),
+            ],
+        );
+        add_id(&mut form.otherids, other);
         form
     }
 
@@ -403,8 +444,17 @@ impl Suggested for BookForm {
 impl BookForm {
     fn found(book: &Book) -> BookForm {
         let mut form = BookForm::new(book);
-        let held = ["isbn13", "oleid", "olwid", "gbvid", "asin"];
-        form.otherids = other_ids(form.otherids, &book.id, &held);
+        let other = own_id(
+            &book.id,
+            &mut [
+                ("isbn13", &mut form.isbn13),
+                ("oleid", &mut form.openlibrary_edition_id),
+                ("olwid", &mut form.openlibrary_work_id),
+                ("gbvid", &mut form.google_books_volume_id),
+                ("asin", &mut form.asin),
+            ],
+        );
+        add_id(&mut form.otherids, other);
         form
     }
 
@@ -444,8 +494,16 @@ impl Suggested for PersonForm {
 impl PersonForm {
     fn found(person: &Person) -> PersonForm {
         let mut form = PersonForm::new(person);
-        let held = ["imdb", "slug", "tmdb", "trakt"];
-        form.otherids = other_ids(form.otherids, &person.id, &held);
+        let other = own_id(
+            &person.id,
+            &mut [
+                ("imdb", &mut form.imdb),
+                ("slug", &mut form.slug),
+                ("tmdb", &mut form.tmdb),
+                ("trakt", &mut form.trakt),
+            ],
+        );
+        add_id(&mut form.otherids, other);
         form
     }
 

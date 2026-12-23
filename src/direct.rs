@@ -8,6 +8,7 @@
 use std::net::{IpAddr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::cloud::{CloudServer, ServerDirect};
 
@@ -129,15 +130,40 @@ pub fn direct_candidates(direct: &ServerDirect) -> Vec<DirectCandidate> {
 
 /// A server's custom domain, served over HTTPS by its own reverse proxy.
 pub fn domain_candidate(domain: &str, port: Option<u16>) -> DirectCandidate {
-    let suffix = match port {
-        None | Some(443) => String::new(),
-        Some(port) => format!(":{port}"),
-    };
     DirectCandidate {
         kind: CandidateKind::Domain,
         address: domain.to_owned(),
-        url: format!("https://{domain}{suffix}"),
+        url: domain_url(domain, port).map_or_else(
+            || format!("https://{domain}"),
+            |url| url.as_str().trim_end_matches('/').to_owned(),
+        ),
     }
+}
+
+/// The URL of a domain as the user typed it: a name or an IP address (an IPv6 one with
+/// or without its brackets), maybe with its scheme or its port. `port` is the one it is
+/// at when it says none. `None` when it does not read.
+fn domain_url(domain: &str, port: Option<u16>) -> Option<Url> {
+    let domain = domain.trim();
+    let mut url = if domain.contains("://") {
+        Url::parse(domain)
+    } else if domain.parse::<Ipv6Addr>().is_ok() {
+        Url::parse(&format!("https://[{domain}]"))
+    } else {
+        Url::parse(&format!("https://{domain}"))
+    }
+    .ok()?;
+    url.host_str()?;
+    // Read in the text: a URL never says the usual port of its scheme.
+    let host = domain.split_once("://").map_or(domain, |(_, rest)| rest);
+    let host = host.split('/').next().unwrap_or_default();
+    let says_port = domain.parse::<Ipv6Addr>().is_err()
+        && (host.rsplit_once(':'))
+            .is_some_and(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    if !says_port && port.is_some() {
+        url.set_port(port).ok()?;
+    }
+    Some(url)
 }
 
 /// URL for links meant to leave this device (share, a player on another machine): a
@@ -145,7 +171,7 @@ pub fn domain_candidate(domain: &str, port: Option<u16>) -> DirectCandidate {
 pub fn public_direct_url(direct: &ServerDirect) -> Option<String> {
     let public: Vec<_> = direct_candidates(direct)
         .into_iter()
-        .filter(|c| c.kind != CandidateKind::Lan)
+        .filter(|c| c.kind != CandidateKind::Lan && !is_local_host(&c.address))
         .collect();
     public
         .iter()
@@ -161,19 +187,27 @@ pub fn public_server_url(server: &CloudServer) -> Option<String> {
     let direct = server.direct.as_ref().and_then(public_direct_url);
     direct.or_else(|| {
         let domain = (server.domain.as_deref()).filter(|domain| !domain.is_empty());
-        let host = domain.unwrap_or(&server.url);
-        (!host.is_empty() && !is_local_host(host)).then(|| domain_candidate(host, server.port).url)
+        let url = domain_url(domain.unwrap_or(&server.url), server.port)?;
+        let public = !is_local_host(url.host_str()?);
+        public.then(|| url.as_str().trim_end_matches('/').to_owned())
     })
 }
 
-/// Whether `host` (a name or an IP address) is only known on the home network: a
-/// private, link-local or loopback address, a name without a dot, or one of the
+/// Whether `host` (a name or an IP address, without a port) is only known on the home
+/// network, or a private one: a private, link-local or loopback address, one shared by a
+/// carrier's or a VPN's users (100.64.0.0/10), a name without a dot, or one of the
 /// suffixes routers and mDNS use.
 pub fn is_local_host(host: &str) -> bool {
     let host = host.trim_matches(['[', ']']).trim_end_matches('.');
-    match host.parse::<IpAddr>() {
+    // An IPv4 address written as an IPv6 one is itself.
+    match host.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
         Ok(IpAddr::V4(ip)) => {
-            ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
+            let shared = ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]);
+            ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || shared
         }
         Ok(IpAddr::V6(ip)) => {
             ip.is_loopback()
@@ -459,7 +493,33 @@ mod tests {
             let url = public(url, domain, Some(lan_only.clone()));
             assert_eq!(url.as_deref(), Some("https://media.example.org:8443"));
         }
-        for local in ["192.168.1.10", "[fe80::1]", "nas", "nas.local", "NAS.lan."] {
+        // As typed: an IPv6 address, a scheme, a port, spaces.
+        for (domain, url) in [
+            ("2a01:e0a::1", "https://[2a01:e0a::1]:8443"),
+            ("[2a01:e0a::1]", "https://[2a01:e0a::1]:8443"),
+            (
+                "https://media.example.org/",
+                "https://media.example.org:8443",
+            ),
+            (" media.example.org ", "https://media.example.org:8443"),
+            ("media.example.org:9000", "https://media.example.org:9000"),
+            ("media.example.org:443", "https://media.example.org"),
+        ] {
+            assert_eq!(public("", Some(domain), None).as_deref(), Some(url));
+            assert_eq!(domain_candidate(domain, Some(8443)).url, url);
+        }
+        assert_eq!(public("", Some("not a host"), None), None);
+        for local in [
+            "192.168.1.10",
+            "192.168.1.10:8443",
+            "[fe80::1]",
+            "[::ffff:192.168.1.10]",
+            "100.64.0.10",
+            "nas",
+            "nas.local",
+            "nas.local:8443",
+            "NAS.lan.",
+        ] {
             assert_eq!(public("", Some(local), None), None, "{local}");
         }
         assert!(!is_local_host("2a01:e0a::1") && !is_local_host("203.0.113.5"));

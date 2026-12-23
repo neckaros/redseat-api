@@ -128,7 +128,7 @@ fn header(title: &str) {
 
 /// What a catalog read whole keeps (the copy's cache holds it until a write).
 async fn kept(copy: &ServerCopy, library: &str) -> Catalog {
-    copy.catalogs().forget(library);
+    copy.catalogs().forget(Some(library));
     let before = LIVE.load(Relaxed);
     let catalog = copy
         .catalog(library)
@@ -150,7 +150,7 @@ async fn compare(copy: &ServerCopy, movies: &str, shows: &str, now: i64) {
         header(&format!("Library `{library}`"));
         // Read whole each time (as after a write), then from the kept catalog.
         let (catalog, cost) = measure(RUNS, || async {
-            copy.catalogs().forget(library);
+            copy.catalogs().forget(Some(library));
             copy.catalog(library)
                 .await
                 .ok()
@@ -205,8 +205,8 @@ async fn compare(copy: &ServerCopy, movies: &str, shows: &str, now: i64) {
     header("Combined home (movies and shows)");
     let sources = [source("s", movies, copy), source("s", shows, copy)];
     let (_, cost) = measure(RUNS, || async {
-        copy.catalogs().forget(movies);
-        copy.catalogs().forget(shows);
+        copy.catalogs().forget(Some(movies));
+        copy.catalogs().forget(Some(shows));
         let mut catalogs = Vec::new();
         for source in &sources {
             let catalog = source.copy.catalog(&source.library).await.ok().flatten();

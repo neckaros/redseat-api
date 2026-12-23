@@ -1312,16 +1312,17 @@ fn media_where(library: &str, query: &MediaQuery, with_page_key: bool) -> (Strin
     // One of the media's codecs, whole and whatever its case, as the server's. The server
     // takes one spelling; here the others of the same codec are found with it.
     if let Some(codec) = &query.vcodec {
-        let one = [codec.as_str()];
+        let one = [codec.trim()];
         let spellings = crate::library::video_codec(codec).map_or(&one[..], |(_, all)| *all);
-        let either = vec!["',' || v.vcodecs || ',' LIKE '%,' || ? || ',%'"; spellings.len()];
+        let either =
+            vec!["instr(',' || lower(v.vcodecs) || ',', ',' || ? || ',') > 0"; spellings.len()];
         clauses.push(format!(
             "m.id IN (SELECT v.id FROM medias v WHERE v.library = ? AND v.vcodecs IS NOT NULL \
              AND ({}))",
             either.join(" OR ")
         ));
         values.push(text(library));
-        values.extend(spellings.iter().map(|spelling| text(spelling)));
+        values.extend((spellings.iter()).map(|spelling| text(&spelling.to_ascii_lowercase())));
     }
     // `[west, south, east, north]`; a west past east crosses the 180th meridian. An area
     // with a value that is not a finite number holds nothing (the server refuses it).
@@ -3103,6 +3104,8 @@ mod tests {
         assert_eq!(found(&conn, "HEVC"), ["one"]);
         // The whole codec, as on the server: not a part of one.
         assert!(found(&conn, "264").is_empty() && found(&conn, "h264,mjpeg").len() == 1);
+        // A codec is a word, never a pattern.
+        assert!(found(&conn, "h26_").is_empty() && found(&conn, "%").is_empty());
         // Any spelling of a codec finds the medias of the others.
         assert_eq!(
             (found(&conn, "AVC1"), found(&conn, "h265")),

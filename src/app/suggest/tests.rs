@@ -197,3 +197,69 @@ fn a_book_and_a_person_follow_the_same_rule() {
     assert_eq!(form.kind, Some(PersonType::Author));
     assert_eq!(form.gender, Some(Gender::Female));
 }
+
+/// A type or a status a source gives blank says nothing: the user's stays.
+#[test]
+fn a_blank_type_changes_nothing() {
+    let book = BookForm {
+        kind: Some(BookType::Manga),
+        ..Default::default()
+    };
+    let serie = SerieForm {
+        kind: Some(SerieType::Anime),
+        status: Some(SerieStatus::Ended),
+        ..Default::default()
+    };
+    for blank in ["", "  "] {
+        let found = Book {
+            kind: Some(BookType::Custom(blank.into())),
+            ..Default::default()
+        };
+        assert_eq!(book.changes(&found), []);
+        let mut applied = book.clone();
+        applied.apply(&found, &[FormField::Kind]);
+        assert_eq!(applied, book);
+        let found = Serie {
+            kind: Some(SerieType::Custom(blank.into())),
+            status: Some(SerieStatus::Other(blank.into())),
+            ..Default::default()
+        };
+        assert_eq!(serie.changes(&found), []);
+    }
+    let found = Book {
+        kind: Some(BookType::Book),
+        ..Default::default()
+    };
+    assert_eq!(book.changes(&found)[0].suggested, "Book");
+}
+
+/// The own id of an item found goes in its source's field, whatever name its source has
+/// there, and with the other ids only when there is none.
+#[test]
+fn the_id_of_an_item_found_goes_in_its_field() {
+    let suggested = |serie: Serie| {
+        let changes = SerieForm::default().changes(&serie);
+        (changes.into_iter())
+            .map(|change| (change.field, change.suggested))
+            .collect::<Vec<_>>()
+    };
+    let serie = |id: &str, imdb: Option<&str>| Serie {
+        id: id.into(),
+        imdb: imdb.map(str::to_owned),
+        ..Default::default()
+    };
+    let imdb = [(FormField::Imdb, "tt1".to_owned())];
+    assert_eq!(suggested(serie("IMDB:tt1", Some("tt1"))), imdb);
+    assert_eq!(suggested(serie("imdb:tt1", None)), imdb);
+    assert_eq!(
+        suggested(serie("tvmaze:7", None)),
+        [(FormField::OtherIds, "tvmaze:7".to_owned())]
+    );
+    assert_eq!(suggested(serie("a1b2", None)), [], "the library's own");
+    let book = Book {
+        id: "openlibrary_work_id:OL1W".into(),
+        ..Default::default()
+    };
+    let changes = BookForm::default().changes(&book);
+    assert_eq!(fields(&changes), [FormField::OpenLibraryWork]);
+}

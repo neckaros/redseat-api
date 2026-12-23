@@ -1476,7 +1476,7 @@ impl ServerCopy {
     pub fn forget_passphrase(&self, library: &str) {
         self.shared.mirror.forget_passphrase(library);
         lock(&self.shared.names).forget(Some(library));
-        self.catalogs().forget(library);
+        self.catalogs().forget(Some(library));
     }
 
     /// The names of a library's people, tags, series, movies and books, from the copy,
@@ -1835,7 +1835,7 @@ async fn follow(
             // Decrypted: gone from memory, and every item to read again.
             Ok(MirrorEvent::Locked { library }) => {
                 lock(&names).forget(Some(&library));
-                lock(&catalogs).forget(&library);
+                lock(&catalogs).forget(Some(&library));
                 if let Some(shown) = lock(&held).get_mut(&library) {
                     shown.mark();
                 }
@@ -1876,7 +1876,9 @@ async fn follow(
                 | MirrorEvent::Photos { .. },
             ) => continue,
             Err(broadcast::error::RecvError::Lagged(_)) => {
+                // A lock may have been missed: nothing decrypted stays in memory.
                 lock(&names).forget(None);
+                lock(&catalogs).forget(None);
                 // A sync may have been missed: every library brings a new revision.
                 lock(&held).values_mut().for_each(Held::mark);
                 all = true;

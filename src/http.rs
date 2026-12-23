@@ -9,7 +9,9 @@ use std::time::Duration;
 use futures_util::StreamExt;
 
 use crate::cloud::CloudServer;
-use crate::direct::{ProbeOptions, probe_candidates_with, public_server_url, server_candidates};
+use crate::direct::{
+    ProbeOptions, domain_candidate, probe_candidates_with, public_server_url, server_candidates,
+};
 use crate::error::{Error, Result};
 use crate::sse::decode_event_stream;
 #[cfg(not(target_arch = "wasm32"))]
@@ -137,8 +139,7 @@ pub async fn resolve_server_url(server: &CloudServer, options: &ConnectOptions) 
         }
     }
     if !server.url.is_empty() {
-        let port = server.port.map(|p| format!(":{p}")).unwrap_or_default();
-        return Ok(format!("https://{}{port}", server.url));
+        return Ok(domain_candidate(&server.url, server.port).url);
     }
     Err(Error::Network {
         message: format!(
@@ -170,7 +171,9 @@ impl HttpTransport {
     pub async fn connect(server: &CloudServer, options: ConnectOptions) -> Result<Self> {
         let base_url = resolve_server_url(server, &options).await?;
         let transport = Self::with_timeout(&base_url, options.timeout)?;
-        transport.set_public_url(public_server_url(server).as_deref())?;
+        // One that does not read is none: the server is reached without it.
+        let public_url = public_server_url(server).filter(|url| normalize_base(url).is_ok());
+        transport.set_public_url(public_url.as_deref())?;
         Ok(transport)
     }
 
@@ -421,6 +424,17 @@ mod tests {
         let transport = HttpTransport::connect(&own, options()).await.unwrap();
         let public = transport.public_base_url();
         assert_eq!(public.as_deref(), Some("https://media.example.org"));
+        // An address as typed never keeps the server from being reached.
+        for (domain, url) in [
+            ("2a01:e0a::1", "https://[2a01:e0a::1]"),
+            ("media.example.org:9000", "https://media.example.org:9000"),
+        ] {
+            let mut typed = server(Some(domain));
+            typed.url = domain.into();
+            let transport = HttpTransport::connect(&typed, options()).await.unwrap();
+            assert_eq!(transport.base_url(), url);
+            assert_eq!(transport.public_base_url().as_deref(), Some(url));
+        }
         let mut nas = server(Some("nas.local"));
         nas.url = "nas.local".into();
         let transport = HttpTransport::connect(&nas, options()).await.unwrap();

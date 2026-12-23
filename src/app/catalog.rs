@@ -1915,8 +1915,13 @@ impl CatalogCache {
     }
 
     /// Forgets a library's catalog (a library gone, or no longer of movies or shows).
-    pub(crate) fn forget(&mut self, library: &str) {
-        self.libraries.remove(library);
+    pub(crate) fn forget(&mut self, library: Option<&str>) {
+        match library {
+            Some(library) => {
+                self.libraries.remove(library);
+            }
+            None => self.libraries.clear(),
+        }
     }
 }
 
@@ -1938,7 +1943,7 @@ impl ServerCopy {
             Some(LibraryType::Movies) => CatalogKind::Movies,
             Some(LibraryType::Shows) => CatalogKind::Shows,
             _ => {
-                self.catalogs().forget(library);
+                self.catalogs().forget(Some(library));
                 return Ok(None);
             }
         };
