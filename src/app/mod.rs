@@ -62,6 +62,11 @@
 //!   passes, what is sent, linked or failed, and the photos whose media was deleted.
 //! - [`person`]: a person's page: their names, life, bio and links, and the photos,
 //!   titles or books of theirs the library holds; changing them.
+//! - [`epub`] (feature `epub`, native): what an EPUB file says of its book: its title,
+//!   authors, series, ids and cover.
+//! - [`epub_import`] (with `mirror` too): that file imported as a new book: its form,
+//!   what the metadata sources suggest for it, and the import, which goes on from what
+//!   was done when it is tried again.
 //! - [`edit`]: the edit forms of a movie, a show and a tag, and deleting a title.
 //! - [`photos`] (feature `photos`, native): a photo decoder (HEIC and AVIF with their
 //!   features, orientation, Display P3 to sRGB, scaling, JPEG encoding) and, with
@@ -89,6 +94,10 @@ pub mod details;
 pub mod downloads;
 #[cfg(feature = "mirror")]
 pub mod edit;
+#[cfg(all(feature = "epub", not(target_arch = "wasm32")))]
+pub mod epub;
+#[cfg(all(feature = "epub", feature = "mirror", not(target_arch = "wasm32")))]
+pub mod epub_import;
 pub mod filter;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod hash;

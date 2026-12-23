@@ -1040,6 +1040,9 @@ impl Inner {
                 if let Some(name) = update.name.take() {
                     update.name = Some(self.text_to_send(api, name)?);
                 }
+                if let Some(overview) = update.overview.take() {
+                    update.overview = Some(self.text_to_send(api, overview)?);
+                }
                 return Ok(Changes {
                     books: vec![api.update_book(book, &update).await?],
                     ..Default::default()

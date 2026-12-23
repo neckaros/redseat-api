@@ -5,7 +5,8 @@
 //!
 //! A file goes in steps: [`UploadStatus::Waiting`] behind the others ([`AT_ONCE`] are
 //! sent at once), [`UploadStatus::Preparing`] while it is read (its hash, asked of the
-//! server: a file the library has is not sent, [`UploadStatus::Duplicate`]), then
+//! server: a file the library has is not sent, [`UploadStatus::Duplicate`], but made a
+//! file of the title it was added on when it is of none), then
 //! [`UploadStatus::Uploading`] as its bytes go, never whole in memory. The server's
 //! events take it on from there with the same id (the `upload_id` sent).
 //!
@@ -35,9 +36,11 @@ use crate::app::filter::{MediaFilter, Relation};
 use crate::app::hash::file_hash;
 use crate::crypto::Key;
 use crate::error::{Error, Result};
-use crate::library::{LibraryApi, UploadFile};
+use crate::library::{LibraryApi, MediaItem, UploadFile};
+use crate::mirror::Action;
 use crate::mirror::runtime::{Task, blocking, spawn};
 use crate::transport::BoxStream;
+use crate::types::Relations;
 use crate::types::media::{
     DEFAULT_MIME, FileEpisode, FileType, MediaForUpdate, MediaItemReference,
 };
@@ -80,6 +83,8 @@ pub struct UploadTarget {
     /// The episode its file is of (an episode's page): the series id, season and
     /// number.
     pub episode: Option<FileEpisode>,
+    /// The book its file is of (a book's page).
+    pub book: Option<String>,
     /// Tags it gets (the grid's filter). A link's are not kept: the server takes only
     /// people and titles from a download.
     pub tags: Vec<String>,
@@ -125,6 +130,7 @@ impl UploadTarget {
         };
         MediaForUpdate {
             movie: self.movie.clone(),
+            book: self.book.clone(),
             add_series: self.episode.clone().map(|episode| vec![episode]),
             add_tags: references(&self.tags),
             add_people: references(&self.people),
@@ -141,10 +147,32 @@ impl UploadTarget {
             albums: (self.episode.as_ref()).map(|episode| vec![episode.id.clone()]),
             season: self.episode.as_ref().and_then(|episode| episode.season),
             episode: self.episode.as_ref().and_then(|episode| episode.episode),
+            // Only its id is read: a book has no season nor episode.
+            book: (self.book.clone()).map(|id| FileEpisode {
+                id,
+                season: None,
+                episode: None,
+                episode_to: None,
+            }),
             tags: (!self.tags.is_empty()).then(|| self.tags.clone()),
             people: (!self.people.is_empty()).then(|| self.people.clone()),
             ..Default::default()
         }
+    }
+
+    /// What makes `media` a file of the title added on: nothing without a title.
+    fn links(&self, media: &str) -> Vec<Action> {
+        let media = media.to_owned();
+        let movie = self.movie.clone().map(|movie| Action::MediaMovie {
+            media: media.clone(),
+            movie,
+        });
+        let episode = (self.episode.clone()).map(|episode| Action::MediaAddSeries {
+            media: media.clone(),
+            series: vec![episode],
+        });
+        let book = (self.book.clone()).map(|book| Action::MediaBook { media, book });
+        movie.into_iter().chain(episode).chain(book).collect()
     }
 }
 
@@ -251,6 +279,11 @@ pub struct SentFile {
     /// Its type: read from the name's extension by default ([`mime_of`]).
     pub mimetype: Option<String>,
     pub infos: FileInfos,
+    /// A picture for its thumbnail, an image file's bytes (JPEG, PNG...) scaled down
+    /// here (feature `photos`): a book's cover. Only an encrypted library's: elsewhere
+    /// the server makes the thumbnail from the file. It replaces the one read here of a
+    /// photo or a video.
+    pub thumbnail: Option<Vec<u8>>,
 }
 
 impl SentFile {
@@ -752,14 +785,19 @@ async fn send_file(
     target: &UploadTarget,
     file: &SentFile,
 ) -> Result<Sent> {
-    let sender = {
+    let (sender, copy) = {
         let shared = shared.upgrade().ok_or_else(gone)?;
         let reader = lock(&shared.sending.reader).clone();
         let runtime = shared.sending.runtime.clone();
-        FileSender::new(&shared.copy, &target.library, reader, runtime)?
+        let sender = FileSender::new(&shared.copy, &target.library, reader, runtime)?;
+        (sender, shared.copy.clone())
     };
     let (info, body) = match sender.read(file, id, target.infos()).await? {
-        FileRead::There(media) => return Ok(Sent::Duplicate(media)),
+        FileRead::There(media) => {
+            let id = media.item.id.clone();
+            link_there(&copy, &sender.api, target, &id, Some(*media)).await?;
+            return Ok(Sent::Duplicate(id));
+        }
         FileRead::New(info, body) => (info, body),
     };
     let progress_of = shared.clone();
@@ -768,10 +806,76 @@ async fn send_file(
         sent_bytes(&progress_of, &progress_id, current, total);
     });
     match sent.await {
-        Ok(media) => Ok(Sent::Added(media.id)),
-        // Added by another device since its hash was asked.
-        Err(Error::Duplicate { id, .. }) => Ok(Sent::Duplicate(id)),
+        // The server answers a file another device added since its hash was asked as if
+        // it were this one, without its title: linked then. When that fails, so does the
+        // add: sent again, the file is found by its hash and linked.
+        Ok(media) => {
+            link_there(&copy, &sender.api, target, &media.id, None).await?;
+            Ok(Sent::Added(media.id))
+        }
+        // Said as such by an older server.
+        Err(Error::Duplicate { id, .. }) => {
+            link_there(&copy, &sender.api, target, &id, None).await?;
+            Ok(Sent::Duplicate(id))
+        }
         Err(error) => Err(error),
+    }
+}
+
+/// Makes a media the library has already, `id`, a file of the title `target` adds to,
+/// when it is of no title yet: else it stays where it is. Queued, so it is sent even
+/// after the app was closed. `media` is what the server answered of it, if it did.
+async fn link_there(
+    copy: &ServerCopy,
+    api: &LibraryApi,
+    target: &UploadTarget,
+    id: &str,
+    media: Option<MediaItem>,
+) -> Result<()> {
+    let links = target.links(id);
+    if links.is_empty() {
+        return Ok(());
+    }
+    let relations = relations_of(api, id, media).await?;
+    let queued = copy.actions(Some(&target.library));
+    let linked =
+        has_title(&relations) || queued.iter().any(|queued| gives_title(&queued.action, id));
+    if linked {
+        return Ok(());
+    }
+    copy.queue(&target.library, links).await
+}
+
+/// What the media `id` is linked to: as `media` says, else asked of the server.
+pub(crate) async fn relations_of(
+    api: &LibraryApi,
+    id: &str,
+    media: Option<MediaItem>,
+) -> Result<Relations> {
+    if let Some(relations) = media.and_then(|media| media.relations) {
+        return Ok(relations);
+    }
+    let media = api.get_media_metadata(id).await?;
+    Ok(media.and_then(|media| media.relations).unwrap_or_default())
+}
+
+/// Whether a media with `relations` is of a title: a movie, a book or an episode. An
+/// album is not one.
+fn has_title(relations: &Relations) -> bool {
+    let some = |ids: &Option<Vec<String>>| ids.as_ref().is_some_and(|ids| !ids.is_empty());
+    some(&relations.movies)
+        || some(&relations.books)
+        || (relations.series.iter().flatten()).any(|serie| serie.episode.is_some())
+}
+
+/// Whether `action`, still to send, makes `media` a file of a title.
+fn gives_title(action: &Action, media: &str) -> bool {
+    match action {
+        Action::MediaMovie { media: of, .. } | Action::MediaBook { media: of, .. } => of == media,
+        Action::MediaAddSeries { media: of, series } => {
+            of == media && series.iter().any(|serie| serie.episode.is_some())
+        }
+        _ => false,
     }
 }
 
@@ -786,8 +890,9 @@ pub(crate) struct FileSender {
 
 /// A file read before it is sent.
 pub(crate) enum FileRead {
-    /// The library has a file with its hash: this media. There is nothing to send.
-    There(String),
+    /// The library has a file with its hash: this media, with its relations. There is
+    /// nothing to send.
+    There(Box<MediaItem>),
     /// What to send: its infos and its bytes, encrypted for an encrypted library.
     New(Box<MediaForUpdate>, UploadFile),
 }
@@ -828,8 +933,8 @@ impl FileSender {
         // Unknown, the server guesses it from the name.
         let known = (mime != DEFAULT_MIME).then_some(mime);
         let hash = on_disk(runtime.as_ref(), path, file_hash).await?;
-        if let Some(media) = api.media_exists(&hash).await? {
-            return Ok(FileRead::There(media.id));
+        if let Some(media) = api.get_media_by_hash(&hash).await? {
+            return Ok(FileRead::There(Box::new(media)));
         }
         let modified = (metadata.modified().ok())
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
@@ -857,7 +962,12 @@ impl FileSender {
         let text_key = self.text_key.ok_or(Error::PassphraseRequired)?;
         let kind = kind_of(mime);
         let reader = self.reader.clone();
-        let read = read_here(runtime.clone(), path.to_owned(), kind.clone(), reader).await;
+        let mut read = read_here(runtime.clone(), path.to_owned(), kind.clone(), reader).await;
+        if let Some(picture) = file.thumbnail.clone() {
+            let scaled = blocking(runtime.as_ref(), move || thumbnail(&picture)).await;
+            let scaled = scaled.ok().flatten().map(|(_, jpeg)| jpeg);
+            read.thumb = scaled.or(read.thumb);
+        }
         info.kind = Some(kind);
         file.infos.fill_encrypted(&mut info, &read);
         let iv = redseat_crypto::random_iv()?;
@@ -1113,7 +1223,7 @@ fn link_name(url: &str) -> String {
 }
 
 /// A new add's id: random, as the server's.
-fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     let random = redseat_crypto::random_iv().unwrap_or_default();
     let hex: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
     format!("device-{hex}")
@@ -1141,4 +1251,4 @@ fn io_error(error: std::io::Error) -> Error {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

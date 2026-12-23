@@ -1,6 +1,6 @@
 [package]
 name = "redseat-api"
-version = "0.86.0"
+version = "0.87.0"
 edition = "2024"
 rust-version = "1.98"
 description = "Rust client for Redseat media servers"
@@ -40,6 +40,9 @@ photos = ["app", "dep:image", "dep:fast_image_resize", "dep:rayon"]
 heic = ["photos", "dep:heic-rs"]
 # AVIF photos in the decoder (pure Rust, on rav1d). `avif-decode` needs Rust 1.98.
 avif = ["photos", "dep:avif-decode", "dep:bytemuck"]
+# Reading an EPUB (`app::epub`, native only: its metadata and cover, nothing of its pages)
+# and, with `mirror`, importing one as a new book. Pure Rust (zip on zlib-rs, roxmltree).
+epub = ["app", "dep:zip", "dep:roxmltree"]
 # The OS credential store as a `TokenStore` (`app::KeyringTokenStore`, native only):
 # Windows Credential Manager, the Keychain. On Linux the app picks `keyring`'s backend.
 keyring = ["app", "dep:keyring"]
@@ -95,6 +98,10 @@ rayon = { version = "1", optional = true }
 heic-rs = { version = "0.1.5", optional = true }
 avif-decode = { version = "3", default-features = false, optional = true }
 bytemuck = { version = "1", optional = true }
+# Feature `epub`: a ZIP of XML files, stored or deflated, nothing else (`deflate` without
+# zopfli, which only writes).
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
+roxmltree = { version = "0.21.3", default-features = false, features = ["std"], optional = true }
 # Feature `keyring`, with the OS's own store below (the version both apps use).
 keyring = { version = "3", optional = true }
 
