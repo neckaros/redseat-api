@@ -611,3 +611,57 @@ async fn clears_the_photos_of_one_library() {
     photos.want("s", &setup.copy, "photos", std::slice::from_ref(&m2), true);
     present(&photos, &m2).await;
 }
+
+/// A download forgotten by a clear ends after its replacement started: it neither fails
+/// it nor takes its place.
+#[tokio::test]
+async fn a_download_cleared_does_not_end_the_one_that_replaces_it() {
+    /// Its first fetch fails, the next gives a photo, each once its gate opens.
+    struct TwoFetches {
+        gates: [tokio::sync::Semaphore; 2],
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Fetch for TwoFetches {
+        async fn fetch(&self, _: &str, _: &Media) -> Fetched {
+            let ix = self.asked.fetch_add(1, Ordering::SeqCst);
+            let _open = self.gates[ix].acquire().await;
+            match ix {
+                0 => Fetched::Failed("cleared".into()),
+                _ => Fetched::Bytes(jpeg(4, 3, 1, 500)),
+            }
+        }
+    }
+
+    let setup = Setup::new(vec![]).await;
+    let photos = setup.photos(FullPhotosOptions::default()).await;
+    let m1 = setup.media("m1").await;
+    let fetches = Arc::new(TwoFetches {
+        gates: [const { tokio::sync::Semaphore::const_new(0) }; 2],
+        asked: Default::default(),
+    });
+    let want = || {
+        let medias = std::slice::from_ref(&m1);
+        photos.want_from("s", Arc::clone(&fetches) as _, "photos", medias, true);
+    };
+    let asked = |count: usize| {
+        let fetches = Arc::clone(&fetches);
+        async move {
+            until("asked", async || {
+                fetches.asked.load(Ordering::SeqCst) == count
+            })
+            .await
+        }
+    };
+    want();
+    asked(1).await;
+    photos.clear_library("s", "photos").await;
+    want();
+    asked(2).await;
+    fetches.gates[0].add_permits(1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(photos.lookup("s", "photos", &m1), FullPhoto::Missing);
+    fetches.gates[1].add_permits(1);
+    present(&photos, &m1).await;
+}

@@ -254,7 +254,9 @@ struct Job {
     library: String,
     media: Media,
     fetcher: Arc<dyn Fetch>,
-    session: u64,
+    /// Its own among the downloads: one forgotten by a clear is told apart from the one
+    /// that takes its place.
+    id: u64,
 }
 
 #[derive(Default)]
@@ -264,16 +266,16 @@ struct State {
     total: u64,
     /// Queued, the first downloaded first.
     queue: Vec<Job>,
-    /// Downloading, with the session they started in.
+    /// Downloading, with the [`Job::id`] of each: one that is not here anymore was
+    /// forgotten by a clear, and keeps nothing.
     in_flight: HashMap<Key, u64>,
     failed: HashMap<Key, String>,
     /// What the viewer wants now: never evicted.
     wanted: HashSet<Key>,
     /// The copies whose encrypted libraries' photos are kept: their locks are followed.
     followed: Vec<(String, WeakMirror)>,
+    /// The last tick given ([`Self::tick`]), never back to an earlier one.
     clock: u64,
-    /// Bumped by [`FullPhotos::clear_all`]: a download under way then keeps nothing.
-    session: u64,
 }
 
 impl State {
@@ -288,14 +290,19 @@ impl State {
         Some(entry)
     }
 
-    /// Records a file, forgetting the media's other versions; gives the files to
-    /// remove.
+    /// Whether a download `job` is the one under way for its file.
+    fn is_current(&self, job: &Job) -> bool {
+        self.in_flight.get(&job.key) == Some(&job.id)
+    }
+
     /// Whether a download of `key` came too late: another version of its media is
     /// wanted, not this one. Recorded, it would replace the file the viewer shows.
     fn superseded(&self, key: &Key) -> bool {
         !self.wanted.contains(key) && self.wanted.iter().any(|other| other.same_media(key))
     }
 
+    /// Records a file, forgetting the media's other versions; gives the files to
+    /// remove.
     fn insert(&mut self, key: Key, entry: Entry) -> Vec<PathBuf> {
         let older: Vec<Key> = (self.files.keys())
             .filter(|other| other.same_media(&key) && **other != key)
@@ -341,8 +348,8 @@ struct Shared {
     events: mpsc::UnboundedSender<(String, String)>,
     state: Mutex<State>,
     /// Held while a file is written and recorded, and while [`FullPhotos::clear_all`]
-    /// starts a session and empties the folder: a download of an older session
-    /// then never writes, nor removes a file of the new one.
+    /// or a library's forgets the downloads under way and removes the files: one
+    /// forgotten then never writes, nor removes a newer one's file.
     publish: tokio::sync::Mutex<()>,
 }
 
@@ -508,20 +515,20 @@ impl FullPhotos {
             if !can_download {
                 return;
             }
-            let session = state.session;
             for (media, key) in medias.iter().zip(&keys) {
                 let known = state.files.contains_key(key)
-                    || state.in_flight.get(key) == Some(&session)
+                    || state.in_flight.contains_key(key)
                     || state.failed.contains_key(key)
                     || state.queue.iter().any(|job| job.key == *key);
                 if !known {
+                    let id = state.tick();
                     state.queue.push(Job {
                         key: key.clone(),
                         server: server.to_owned(),
                         library: library.to_owned(),
                         media: media.clone(),
                         fetcher: Arc::clone(&fetcher),
-                        session,
+                        id,
                     });
                 }
             }
@@ -586,11 +593,9 @@ impl FullPhotos {
         let _publish = self.shared.publish.lock().await;
         {
             let mut state = lock(&self.shared.state);
-            let session = state.session.wrapping_add(1);
             // The downloads under way are forgotten: asked again, a file downloads
-            // anew in this session.
+            // anew.
             *state = State {
-                session,
                 clock: state.clock,
                 followed: std::mem::take(&mut state.followed),
                 ..State::default()
@@ -653,7 +658,7 @@ fn pump(shared: &Arc<Shared>) {
     let mut state = lock(&shared.state);
     while state.in_flight.len() < shared.options.concurrent.max(1) && !state.queue.is_empty() {
         let job = state.queue.remove(0);
-        state.in_flight.insert(job.key.clone(), job.session);
+        state.in_flight.insert(job.key.clone(), job.id);
         shared.runtime.spawn(download(Arc::clone(shared), job));
     }
 }
@@ -673,7 +678,7 @@ async fn download(shared: Arc<Shared>, job: Job) {
         }
         Some(Err(reason)) => {
             let mut state = lock(&shared.state);
-            let current = state.in_flight.get(&job.key) == Some(&job.session);
+            let current = state.is_current(&job);
             done(&mut state, &job);
             if current {
                 state.failed.insert(job.key.clone(), reason);
@@ -690,7 +695,7 @@ async fn download(shared: Arc<Shared>, job: Job) {
 
 /// A download ended: its slot is free, unless a clear forgot it.
 fn done(state: &mut State, job: &Job) {
-    if state.in_flight.get(&job.key) == Some(&job.session) {
+    if state.is_current(job) {
         state.in_flight.remove(&job.key);
     }
 }
@@ -722,8 +727,7 @@ async fn prepare(
 }
 
 /// Writes a file and records it, unless its library (or everything) was cleared
-/// meanwhile.
-/// Whether to tell the listener.
+/// meanwhile. Whether to tell the listener.
 async fn keep(shared: &Shared, job: &Job, bytes: Vec<u8>, ext: &str) -> bool {
     // Until the evicted files are gone too: a file asked again meanwhile would be
     // written at a path about to be removed.
@@ -732,7 +736,7 @@ async fn keep(shared: &Shared, job: &Job, bytes: Vec<u8>, ext: &str) -> bool {
     let current = {
         let state = lock(&shared.state);
         // Forgotten when its library was cleared.
-        state.in_flight.get(&job.key) == Some(&job.session) && !state.superseded(&job.key)
+        state.is_current(job) && !state.superseded(&job.key)
     };
     let written = if current {
         write_atomic(&path, &bytes).await
