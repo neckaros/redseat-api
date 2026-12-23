@@ -180,6 +180,7 @@ fn a_file_is_read_outside_a_tokio_runtime() {
 #[cfg(feature = "sqlite")]
 pub(crate) mod live {
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use serde_json::{Value, json};
@@ -1134,8 +1135,21 @@ pub(crate) mod live {
         .await;
         let path = setup.file("a.jpg", b"jpeg");
         let [_, _, (book, _)] = titles();
-        setup.uploads.send_files(book, vec![path]);
+        // What it is of could not be read: the add fails, to be made again.
+        let served = setup.fake.plugins.lock().unwrap().clone().unwrap();
+        let failed = AtomicBool::new(false);
+        *setup.fake.plugins.lock().unwrap() = Some(Arc::new(move |request: &Request| {
+            if request.path.ends_with("/there/metadata") && !failed.swap(true, Ordering::SeqCst) {
+                return Some(Err(Error::from_status(503, Some(&request.path), b"")));
+            }
+            served(request)
+        }));
+        (setup.uploads).send_files(book.clone(), vec![path.clone()]);
         setup.ended(1).await;
+        let status = &setup.uploads.list()[0].status;
+        assert!(matches!(status, UploadStatus::Failed(_)), "{status:?}");
+        assert!(updates(&setup).is_empty());
+        setup.uploads.send_files(book, vec![path]);
         until("linked", async || !updates(&setup).is_empty()).await;
         assert_eq!(updates(&setup), [json!({"book": "tome"})]);
     }

@@ -807,10 +807,10 @@ async fn send_file(
     });
     match sent.await {
         // The server answers a file another device added since its hash was asked as if
-        // it were this one, without its title: linked then. The file is there whatever
-        // comes of it.
+        // it were this one, without its title: linked then. When that fails, so does the
+        // add: sent again, the file is found by its hash and linked.
         Ok(media) => {
-            let _ = link_there(&copy, &sender.api, target, &media.id, None).await;
+            link_there(&copy, &sender.api, target, &media.id, None).await?;
             Ok(Sent::Added(media.id))
         }
         // Said as such by an older server.
