@@ -210,9 +210,12 @@ impl From<&Person> for LookupRelation {
 
 impl From<&Tag> for LookupRelation {
     fn from(tag: &Tag) -> LookupRelation {
-        let ids = (tag.otherids.clone())
-            .and_then(|ids| RsIds::try_from(ids).ok())
-            .unwrap_or_default();
+        let mut ids = RsIds::default();
+        let others = tag.otherids.clone().map(|ids| ids.into_vec());
+        // Its own id too when a source's: a found genre's. The library's does not read.
+        for id in (others.into_iter().flatten()).chain([tag.id.clone()]) {
+            let _ = ids.try_add(id);
+        }
         LookupRelation::new(LookupRelationKind::Genre, &tag.name, ids)
     }
 }

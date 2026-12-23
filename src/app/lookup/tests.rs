@@ -727,3 +727,24 @@ fn a_library_s_kind_and_the_user_s_role_say_what_it_searches_online() {
     );
     assert_eq!(lookup_kind(&library("movies", true, json!(null))), None);
 }
+
+/// A genre is known by its own id when it is a source's, never by the library's; an id
+/// that does not read leaves the others.
+#[test]
+fn a_genre_keeps_the_id_of_its_source() {
+    let ids = |id: &str, others: &[&str]| {
+        let tag: Tag = serde_json::from_value(json!({
+            "id": id, "name": "Drama", "otherids": others,
+            "modified": 1, "added": 1, "generated": false, "path": "/",
+        }))
+        .unwrap();
+        LookupRelation::from(&tag).ids
+    };
+    assert_eq!(ids("tmdb:18", &[]), ["tmdb:18"]);
+    assert_eq!(
+        ids("tmdb:18", &["odd", "trakt:drama"]),
+        ["tmdb:18", "trakt:drama"]
+    );
+    assert_eq!(ids("local-drama", &["tmdb:18"]), ["tmdb:18"]);
+    assert!(ids("local-drama", &[]).is_empty());
+}
