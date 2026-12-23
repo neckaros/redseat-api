@@ -1539,6 +1539,8 @@ impl Inner {
     /// Queues a library; `first` puts it at the front. A running one syncs again after.
     fn enqueue(&self, library: &str, first: bool) {
         {
+            // Queued and told under one lock: a worker that takes it at once tells what
+            // it does after, so a sync that ended never reads as queued.
             let mut state = self.lock();
             if state.connection.is_none() || !state.libraries.iter().any(|l| l.id == library) {
                 return;
@@ -1553,8 +1555,12 @@ impl Inner {
             } else {
                 state.pending.push_back(library.to_owned());
             }
+            (state.statuses).insert(library.to_owned(), LibrarySyncState::Queued);
+            self.emit(MirrorEvent::Sync {
+                library: library.to_owned(),
+                state: LibrarySyncState::Queued,
+            });
         }
-        self.set_status(library, LibrarySyncState::Queued);
         self.queue_changed.notify_waiters();
     }
 

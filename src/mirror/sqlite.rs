@@ -342,14 +342,13 @@ const MIGRATIONS: &[&str] = &[
         WHERE json_type(data, '$.origin.id') = 'text';
     CREATE INDEX medias_origin ON medias(library, origin_id) WHERE origin_id IS NOT NULL;
     ",
-    // 12: the duration as a sort: its index holds every media, those without one too,
-    // then the id and the type as the other sorts' (2). It still serves the duration
-    // filter. The video codecs become a column, separated by commas as the server
+    // 12: the duration as a sort, one without a duration as 0 (`sort_column`): an index
+    // of every media with that value, then the id and the type as the other sorts' (2).
+    // The video codecs become a column, separated by commas as the server
     // keeps them, copied from `data` here, then written with the media (`write_media`),
     // with an index holding the media's id for the filter and the list of codecs.
     "
-    DROP INDEX medias_duration;
-    CREATE INDEX medias_duration ON medias(library, duration, id, type);
+    CREATE INDEX medias_duration_sort ON medias(library, IFNULL(duration, 0), id, type);
     ALTER TABLE medias ADD COLUMN vcodecs TEXT;
     UPDATE medias SET vcodecs =
         (SELECT group_concat(value, ',') FROM json_each(medias.data, '$.vcodecs') WHERE type = 'text')
@@ -364,6 +363,7 @@ const MIGRATIONS: &[&str] = &[
 pub(crate) const UNDO_MIGRATIONS_6_TO_12: &str = "
     DROP INDEX medias_vcodecs;
     ALTER TABLE medias DROP COLUMN vcodecs;
+    DROP INDEX medias_duration_sort;
     DROP TABLE photo_backups;
     DROP TABLE backup_photos;
     DROP INDEX medias_origin;
@@ -1160,8 +1160,9 @@ fn sort_column(sort: &RsSort) -> &'static str {
         RsSort::Rating => "m.rating",
         RsSort::Name => "m.name",
         RsSort::Size => "m.size",
-        // None is the smallest: a media without a duration counts as the shortest.
-        RsSort::Duration => "m.duration",
+        // As on the server: a media without a duration is as one of 0, so a page key
+        // goes past both. Its index is on this very expression (migration 12).
+        RsSort::Duration => "IFNULL(m.duration, 0)",
     }
 }
 
@@ -1347,11 +1348,7 @@ fn media_where(library: &str, query: &MediaQuery, with_page_key: bool) -> (Strin
         } else {
             ">"
         };
-        // A key of 0 goes on among the medias without a duration, as on the server.
-        let column = match query.sort {
-            RsSort::Duration => "IFNULL(m.duration, 0)",
-            _ => sort_column(&query.sort),
-        };
+        let column = sort_column(&query.sort);
         clauses.push(format!(
             "({column} {op} ? OR ({column} = ? AND m.id {op} ?))"
         ));
@@ -2521,7 +2518,7 @@ mod tests {
                 RsSort::Added => nulls_first(&a.added, &b.added),
                 RsSort::Created => nulls_first(&a.created, &b.created),
                 RsSort::Size => nulls_first(&a.size, &b.size),
-                RsSort::Duration => nulls_first(&a.duration, &b.duration),
+                RsSort::Duration => a.duration.unwrap_or(0).cmp(&b.duration.unwrap_or(0)),
                 RsSort::Rating => nulls_first(&a.rating, &b.rating),
                 RsSort::Name => a
                     .name
@@ -3132,14 +3129,19 @@ mod tests {
         assert!(plan.iter().any(|s| s.contains(index)), "{plan:?}");
     }
 
-    /// The filters of the grid, alone and together, against the same rules written out:
-    /// the medias and their order, their number, those matching, and their dates.
     /// Page after page with the server's keys, each media once: also those without a
-    /// duration, the shortest.
+    /// duration and those of 0, the shortest, mixed by their ids.
     #[test]
     fn the_servers_keys_page_by_duration() {
         let mut conn = database(MIGRATIONS.len());
-        let durations = [("a", None), ("b", Some(90)), ("c", Some(5)), ("d", None)];
+        let durations = [
+            ("a", None),
+            ("b", Some(90)),
+            ("c", Some(5)),
+            ("d", None),
+            ("e", Some(0)),
+            ("f", None),
+        ];
         let medias = durations.iter().map(|(id, duration)| {
             let media = json!({"id": id, "name": id, "type": "video", "mimetype": "video/mp4",
                 "modified": 1, "duration": duration});
@@ -3153,8 +3155,8 @@ mod tests {
         apply_changes(&tx, LIB, 1, changes).unwrap();
         tx.commit().unwrap();
         for (order, expected) in [
-            (SqlOrder::DESC, ["b", "c", "d", "a"]),
-            (SqlOrder::ASC, ["a", "d", "c", "b"]),
+            (SqlOrder::DESC, ["b", "c", "f", "e", "d", "a"]),
+            (SqlOrder::ASC, ["a", "d", "e", "f", "c", "b"]),
         ] {
             let mut query = MediaQuery {
                 sort: RsSort::Duration,
@@ -3172,6 +3174,8 @@ mod tests {
         }
     }
 
+    /// The filters of the grid, alone and together, against the same rules written out:
+    /// the medias and their order, their number, those matching, and their dates.
     #[test]
     fn the_filters_match_a_plain_reading_of_their_rules() {
         // A tag under another, itself under a third; one of a person; one alone.
@@ -3291,7 +3295,7 @@ mod tests {
                                     ..self::query(&sort, order, &[])
                                 };
                                 let value = |m: &Plain| match sort {
-                                    RsSort::Duration => m.duration,
+                                    RsSort::Duration => Some(m.duration.unwrap_or(0)),
                                     _ => m.created,
                                 };
                                 let mut expected: Vec<&Plain> = (medias.iter())

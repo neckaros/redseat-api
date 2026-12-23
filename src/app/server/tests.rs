@@ -190,6 +190,8 @@ async fn a_library_holds_still_while_it_syncs_again() {
     let (copy, _) = open(&dir).await;
     connect(&copy, &fake);
     let before = synced(&copy, "photos").await;
+    // As in `an_empty_library_syncing_again_shows_its_grid`.
+    copy.mirror().wait_idle().await;
 
     *fake.gated.lock().unwrap() = Some("photos".into());
     let gate = fake.gate.lock().await;
@@ -453,6 +455,9 @@ async fn an_empty_library_syncing_again_shows_its_grid() {
     let (copy, _) = open(&dir).await;
     connect(&copy, &fake);
     synced(&copy, "movies").await;
+    // Synced, it still reads what was watched elsewhere: held there, it would never
+    // start again.
+    copy.mirror().wait_idle().await;
 
     *fake.gated.lock().unwrap() = Some("movies".into());
     let gate = fake.gate.lock().await;
