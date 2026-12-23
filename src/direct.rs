@@ -154,18 +154,46 @@ pub fn public_direct_url(direct: &ServerDirect) -> Option<String> {
         .map(|c| c.url.clone())
 }
 
-/// Public URL of a server: its public direct address, else its custom domain.
+/// Public URL of a server: its public direct address, else its custom domain (its
+/// `url` for a server registered with one before `domain`). `None` when it has neither,
+/// or a domain that names a machine of the home network ([`is_local_host`]).
 pub fn public_server_url(server: &CloudServer) -> Option<String> {
-    server
-        .direct
-        .as_ref()
-        .and_then(public_direct_url)
-        .or_else(|| {
-            server
-                .domain
-                .as_deref()
-                .map(|d| domain_candidate(d, server.port).url)
-        })
+    let direct = server.direct.as_ref().and_then(public_direct_url);
+    direct.or_else(|| {
+        let domain = (server.domain.as_deref()).filter(|domain| !domain.is_empty());
+        let host = domain.unwrap_or(&server.url);
+        (!host.is_empty() && !is_local_host(host)).then(|| domain_candidate(host, server.port).url)
+    })
+}
+
+/// Whether `host` (a name or an IP address) is only known on the home network: a
+/// private, link-local or loopback address, a name without a dot, or one of the
+/// suffixes routers and mDNS use.
+pub fn is_local_host(host: &str) -> bool {
+    let host = host.trim_matches(['[', ']']).trim_end_matches('.');
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
+        }
+        Ok(IpAddr::V6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+        }
+        Err(_) => {
+            let host = host.to_ascii_lowercase();
+            let local = [
+                ".local",
+                ".lan",
+                ".home",
+                ".internal",
+                ".home.arpa",
+                ".localhost",
+            ];
+            !host.contains('.') || local.iter().any(|suffix| host.ends_with(suffix))
+        }
+    }
 }
 
 /// Every address of a server, best first: direct HTTPS candidates, then the custom
@@ -399,6 +427,42 @@ mod tests {
             candidate_kind(&on_443, "https://media.example.org:443"),
             Some(CandidateKind::Domain)
         );
+    }
+
+    #[test]
+    fn a_public_url_is_never_of_the_home_network() {
+        let server = |url: &str, domain: Option<&str>, direct: Option<ServerDirect>| CloudServer {
+            id: "srv".into(),
+            name: None,
+            url: url.into(),
+            port: Some(8443),
+            local: None,
+            direct,
+            domain: domain.map(str::to_owned),
+            member: None,
+            uid: None,
+        };
+        let public = |url, domain, direct| public_server_url(&server(url, domain, direct));
+        assert_eq!(
+            public("", None, Some(direct())).as_deref(),
+            Some("https://203-0-113-5.abc.redseat.direct:8443")
+        );
+        let mut lan_only = direct();
+        lan_only.addresses.ipv4 = None;
+        lan_only.addresses.ipv6.clear();
+        assert_eq!(public("", None, Some(lan_only.clone())), None);
+        for (url, domain) in [
+            ("", Some("media.example.org")),
+            ("media.example.org", None),
+            ("media.example.org", Some("")),
+        ] {
+            let url = public(url, domain, Some(lan_only.clone()));
+            assert_eq!(url.as_deref(), Some("https://media.example.org:8443"));
+        }
+        for local in ["192.168.1.10", "[fe80::1]", "nas", "nas.local", "NAS.lan."] {
+            assert_eq!(public("", Some(local), None), None, "{local}");
+        }
+        assert!(!is_local_host("2a01:e0a::1") && !is_local_host("203.0.113.5"));
     }
 
     #[test]

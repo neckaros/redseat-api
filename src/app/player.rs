@@ -277,13 +277,28 @@ impl ServerCopy {
     /// The URL a player streams a media's file from, without the user's token: it
     /// carries its own, good for 6 hours ([`LibraryApi::media_share_url`](crate::LibraryApi::media_share_url)).
     /// Needs the server. The bytes are as stored: an encrypted file
-    /// ([`PlayFile::encrypted`]) does not play from it.
+    /// ([`PlayFile::encrypted`]) does not play from it. At the address the copy is
+    /// connected to: good for a cast device next to this one too, which reaches it as
+    /// this device does, at home without a public address; to send to someone, use
+    /// [`Self::share_url`].
     pub async fn stream_url(&self, library: &str, media: &str) -> Result<String> {
         let api = (self.mirror().library_api(library)).ok_or_else(|| Error::Network {
             message: "Connect to the server to play this file.".to_owned(),
             path: None,
         })?;
         api.media_share_url(media).await
+    }
+
+    /// A URL of a media's file to send to someone: it opens anywhere, for 6 hours
+    /// ([`LibraryApi::media_public_url`](crate::LibraryApi::media_public_url)).
+    /// [`Error::NoPublicAddress`] says why there is none; refused in an encrypted
+    /// library. Needs the server.
+    pub async fn share_url(&self, library: &str, media: &str) -> Result<String> {
+        let api = (self.mirror().library_api(library)).ok_or_else(|| Error::Network {
+            message: "Connect to the server to share this file.".to_owned(),
+            path: None,
+        })?;
+        api.media_public_url(media).await
     }
 }
 

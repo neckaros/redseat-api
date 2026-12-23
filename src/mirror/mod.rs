@@ -86,7 +86,9 @@ use crate::client::EventOptions;
 use crate::crypto::Key;
 use crate::error::{Error, Result};
 use crate::events::ServerEvent;
-use crate::library::{KeyCell, LibraryApi, MediaItem, MediaPage, check_passphrase, decrypt_media_data};
+use crate::library::{
+    KeyCell, LibraryApi, MediaItem, MediaPage, check_passphrase, decrypt_media_data,
+};
 use crate::server::ServerApi;
 use crate::types::ItemWithRelations;
 use crate::types::backup::{BackupFileProgress, BackupMessage};
@@ -874,7 +876,11 @@ impl Mirror {
 
     /// Whether the passphrase of a library is set.
     pub fn has_passphrase(&self, library: &str) -> bool {
-        self.inner.lock().keys.get(library).is_some_and(KeyCell::is_set)
+        self.inner
+            .lock()
+            .keys
+            .get(library)
+            .is_some_and(KeyCell::is_set)
     }
 
     // --- Reads

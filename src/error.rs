@@ -42,6 +42,9 @@ pub enum ErrorKind {
     Duplicate,
     /// A file kept offline would pass the storage limit ([`Error::StorageLimit`]).
     StorageLimit,
+    /// The server has no address that works away from its network
+    /// ([`Error::NoPublicAddress`]).
+    NoPublicAddress,
 }
 
 /// The error of every fallible call of the crate.
@@ -125,6 +128,12 @@ pub enum Error {
         left: u64,
         message: String,
     },
+    /// A link to share was asked of a server known at no public address: one on its
+    /// home network would not open elsewhere.
+    #[error(
+        "This server can't be reached from outside its network, so a link to it would not work. Set up remote access on the server first."
+    )]
+    NoPublicAddress,
 }
 
 /// Result type of the crate.
@@ -151,6 +160,7 @@ impl Error {
             Error::NotReady(_) => ErrorKind::NotReady,
             Error::Duplicate { .. } => ErrorKind::Duplicate,
             Error::StorageLimit { .. } => ErrorKind::StorageLimit,
+            Error::NoPublicAddress => ErrorKind::NoPublicAddress,
         }
     }
 

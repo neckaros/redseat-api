@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use std::time::Duration;
 
-use crate::client::{AuthorizedUrl, RedseatClient};
+use crate::client::{AuthorizedUrl, RedseatClient, url_at};
 use crate::crypto::{Iv, Key};
 use crate::encrypted::EncryptedMediaReader;
 use crate::error::{Error, Result};
@@ -99,6 +99,9 @@ pub struct MediaPage {
     /// Put it in `MediaQuery::page_key` for the next page. `None`: no more pages.
     pub next_page_key: Option<String>,
 }
+
+/// Where a request URL streams from, in its library's path.
+const REQUEST_STREAM: &str = "/plugins/requests/url/stream";
 
 /// The keys a passphrase gives: a file's (and its thumbnail's), and the names'.
 #[derive(Clone, Copy)]
@@ -1060,14 +1063,44 @@ impl LibraryApi {
             .await
     }
 
-    /// A URL of a media file that anyone can open for 6 hours, without the user's
-    /// token: for a download manager, another app or a cast device. Needs an HTTP
-    /// transport.
+    /// A URL of a media file that opens for 6 hours without the user's token, at the
+    /// address this device reaches the server at, which may be the home network's: for
+    /// a player or a download manager of this device, or a cast device next to it. To
+    /// send to someone, use [`Self::media_public_url`]. Needs an HTTP transport.
     pub async fn media_share_url(&self, media_id: &str) -> Result<String> {
         let path = self.media_path(media_id);
+        let token = self.media_share_token(&path).await?;
+        self.url(&path, &token).await
+    }
+
+    /// A URL of a media file that anyone, anywhere, can open for 6 hours: to share. At
+    /// the server's public address ([`Transport::public_base_url`]), whatever address
+    /// this device uses; [`Error::NoPublicAddress`] when it has none. Refused in an
+    /// encrypted library, whose files open only with its passphrase.
+    ///
+    /// [`Transport::public_base_url`]: crate::Transport::public_base_url
+    pub async fn media_public_url(&self, media_id: &str) -> Result<String> {
+        if self.is_encrypted() {
+            return Err(Error::transport(
+                "The files of an encrypted library can't be shared with a link: they open only with its passphrase.",
+            ));
+        }
+        let base = self.public_base()?;
+        let path = self.media_path(media_id);
+        let token = self.media_share_token(&path).await?;
+        url_at(&base, &path, &token)
+    }
+
+    /// The query that opens the media at `path` without the user's token.
+    async fn media_share_token(&self, path: &str) -> Result<Vec<(String, String)>> {
         let token = calls::share_token(Request::get(format!("{path}/sharetoken")));
         let token = self.client.run(token).await?;
-        self.url(&path, &[("sharetoken".to_owned(), token)]).await
+        Ok(vec![("sharetoken".to_owned(), token)])
+    }
+
+    /// The server's public address.
+    fn public_base(&self) -> Result<String> {
+        (self.client.transport().public_base_url()).ok_or(Error::NoPublicAddress)
     }
 
     /// Adds medias from URLs: the server downloads the requests of `download` (as one
@@ -2028,17 +2061,30 @@ impl LibraryApi {
     }
 
     /// A URL that streams what the request URL `url` gives, through the server and
-    /// its plugins, that anyone can open for 6 hours without the user's token: for a
-    /// player. Needs an HTTP transport.
+    /// its plugins, for 6 hours without the user's token, at the address this device
+    /// reaches the server at: for its player or a cast device next to it. To send to
+    /// someone, use [`Self::request_public_url`]. Needs an HTTP transport.
     pub async fn request_share_url(&self, url: &str) -> Result<String> {
+        let query = self.request_share_token(url).await?;
+        self.url(&self.path(REQUEST_STREAM), &query).await
+    }
+
+    /// [`Self::request_share_url`] at the server's public address, for anyone,
+    /// anywhere, as [`Self::media_public_url`]: [`Error::NoPublicAddress`] without one.
+    pub async fn request_public_url(&self, url: &str) -> Result<String> {
+        let base = self.public_base()?;
+        let query = self.request_share_token(url).await?;
+        url_at(&base, &self.path(REQUEST_STREAM), &query)
+    }
+
+    /// The query that streams the request URL `url` without the user's token.
+    async fn request_share_token(&self, url: &str) -> Result<Vec<(String, String)>> {
         let token = Request::get(self.path("/plugins/requests/url/sharetoken")).query("url", url);
         let token = self.client.run(calls::share_token(token)).await?;
-        let query = [
+        Ok(vec![
             ("sharetoken".to_owned(), token),
             ("url".to_owned(), url.to_owned()),
-        ];
-        self.url(&self.path("/plugins/requests/url/stream"), &query)
-            .await
+        ])
     }
 
     /// A URL that streams `request`, a request the server processed (`finalPrivate`),
@@ -4693,6 +4739,21 @@ mod tests {
             api.media_share_url("m 1").await.unwrap(),
             "https://host:7080/libraries/lib%201/medias/m%201?sharetoken=v4.local.a%2Bb"
         );
+        // Connected at home, a link to share needs a public address: said before any
+        // request.
+        fake.set_base_url("https://192-168-1-10.abc.redseat.direct:7080");
+        let asked = fake.requests().len();
+        let error = api.media_public_url("m 1").await.unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::NoPublicAddress);
+        assert_eq!(fake.requests().len(), asked);
+        fake.set_public_url("https://203-0-113-5.abc.redseat.direct:7080");
+        assert_eq!(
+            api.media_public_url("m 1").await.unwrap(),
+            "https://203-0-113-5.abc.redseat.direct:7080/libraries/lib%201/medias/m%201?sharetoken=v4.local.a%2Bb"
+        );
+        // Its bytes would be encrypted.
+        let vault = LibraryApi::new(client(fake.clone()), library(true));
+        assert!(vault.media_public_url("m 1").await.is_err());
     }
 
     #[tokio::test]
@@ -4926,6 +4987,20 @@ mod tests {
             &format!("{plugins}/url/sharetoken"),
             &[("url", "https://e.com/f?a=1")],
             None,
+        );
+
+        let public = api.request_public_url("https://e.com/f").await;
+        assert_eq!(
+            public.unwrap_err().kind(),
+            crate::ErrorKind::NoPublicAddress
+        );
+        fake.set_public_url("https://media.example.org");
+        assert_eq!(
+            api.request_public_url("https://e.com/f").await.unwrap(),
+            format!(
+                "https://media.example.org{plugins}/url/stream?sharetoken=v4.local.share\
+                 &url=https%3A%2F%2Fe.com%2Ff"
+            )
         );
     }
 

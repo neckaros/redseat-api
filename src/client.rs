@@ -308,19 +308,10 @@ impl RedseatClient {
         let base = self.inner.transport.http_base_url().ok_or_else(|| {
             Error::transport("this transport cannot give URLs: the server is not reached over HTTP")
         })?;
-        let slash = if path.starts_with('/') { "" } else { "/" };
-        let absolute = format!("{}{slash}{path}", base.trim_end_matches('/'));
-        let mut url = url::Url::parse(&absolute).map_err(|e| Error::Transport {
-            message: format!("invalid URL {absolute}: {e}"),
-            status: None,
-            path: Some(path.to_owned()),
-        })?;
-        if !query.is_empty() {
-            url.query_pairs_mut().extend_pairs(query);
-        }
+        let url = url_at(&base, path, query)?;
         let token = self.valid_token().await?;
         Ok(AuthorizedUrl {
-            url: url.into(),
+            url,
             token: token.token,
             expires: token.expires,
         })
@@ -500,6 +491,21 @@ impl RedseatClient {
         *self.lock_token() = Some(token.clone());
         Ok(token)
     }
+}
+
+/// The absolute URL of `path` with `query` on the server at `base`.
+pub(crate) fn url_at(base: &str, path: &str, query: &[(String, String)]) -> Result<String> {
+    let slash = if path.starts_with('/') { "" } else { "/" };
+    let absolute = format!("{}{slash}{path}", base.trim_end_matches('/'));
+    let mut url = url::Url::parse(&absolute).map_err(|e| Error::Transport {
+        message: format!("invalid URL {absolute}: {e}"),
+        status: None,
+        path: Some(path.to_owned()),
+    })?;
+    if !query.is_empty() {
+        url.query_pairs_mut().extend_pairs(query);
+    }
+    Ok(url.into())
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ pub struct FakeTransport {
     subscriptions: Mutex<Vec<EventRequest>>,
     events: Mutex<Vec<Result<RawEvent>>>,
     base_url: Mutex<Option<String>>,
+    public_url: Mutex<Option<String>>,
 }
 
 impl FakeTransport {
@@ -26,6 +27,7 @@ impl FakeTransport {
             subscriptions: Mutex::new(Vec::new()),
             events: Mutex::new(Vec::new()),
             base_url: Mutex::new(None),
+            public_url: Mutex::new(None),
         })
     }
 
@@ -45,13 +47,13 @@ impl FakeTransport {
         }
     }
 
-    pub fn requests(&self) -> Vec<Request> {
-        self.requests.lock().map(|r| r.clone()).unwrap_or_default()
     /// What it answers to `request`, not recorded: for a transport over this one.
     pub fn answer(&self, request: &Request) -> Result<Response> {
         (self.handler)(request)
     }
 
+    pub fn requests(&self) -> Vec<Request> {
+        self.requests.lock().map(|r| r.clone()).unwrap_or_default()
     }
 
     pub fn subscriptions(&self) -> Vec<EventRequest> {
@@ -65,6 +67,13 @@ impl FakeTransport {
     pub fn set_base_url(&self, base_url: &str) {
         if let Ok(mut current) = self.base_url.lock() {
             *current = Some(base_url.to_owned());
+        }
+    }
+
+    /// The server's public address (see `Transport::public_base_url`).
+    pub fn set_public_url(&self, public_url: &str) {
+        if let Ok(mut current) = self.public_url.lock() {
+            *current = Some(public_url.to_owned());
         }
     }
 
@@ -149,5 +158,9 @@ impl Transport for FakeTransport {
 
     fn http_base_url(&self) -> Option<String> {
         self.base_url.lock().ok().and_then(|url| url.clone())
+    }
+
+    fn public_base_url(&self) -> Option<String> {
+        self.public_url.lock().ok().and_then(|url| url.clone())
     }
 }

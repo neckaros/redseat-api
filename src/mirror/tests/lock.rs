@@ -169,7 +169,10 @@ async fn a_change_waits_for_the_passphrase_of_a_library_locked_again() {
     mirror.forget_passphrase("lib");
     mirror.queue("lib", vec![rename("Second")]).await.unwrap();
     drop(gate);
-    until("the first is sent", async || mirror.actions(None).len() == 1).await;
+    until("the first is sent", async || {
+        mirror.actions(None).len() == 1
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let [waiting] = &mirror.actions(None)[..] else {
         panic!("one waits");
