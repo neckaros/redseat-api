@@ -17,7 +17,8 @@ use serde::Serialize;
 
 use super::actions::{ActionStatus, QueuedAction};
 use super::photos::{
-    BackupCounts, BackupPhoto, DevicePhoto, MediaOrigin, PhotoBackupLibrary, PhotoFilter, PhotoScan,
+    BackupCounts, BackupPhoto, DevicePhoto, KnownPhoto, MediaOrigin, PhotoBackupLibrary,
+    PhotoFilter, PhotoScan,
 };
 use super::store::{
     BookFile, Changes, EpisodeSpan, FileLinks, ItemIds, MEDIA_GEO_MAX_CELLS, MirrorStore, SyncKind,
@@ -2322,6 +2323,12 @@ impl MirrorStore for SqliteStore {
     ) -> Result<bool> {
         let library = library.to_owned();
         self.write(move |tx| photos::add(tx, &library, &photos, &scan))
+            .await
+    }
+
+    async fn known_photos(&self, library: &str, photos: Vec<KnownPhoto>) -> Result<bool> {
+        let library = library.to_owned();
+        self.write(move |tx| photos::known(tx, &library, &photos))
             .await
     }
 

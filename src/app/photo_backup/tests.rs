@@ -772,6 +772,70 @@ async fn off_forgets_what_waits_and_on_looks_at_everything_again() {
 }
 
 #[tokio::test]
+async fn what_another_version_backed_up_is_taken_over() {
+    let photos = [("sent", 1000), ("deleted", 2000), ("new", 3000)];
+    let library = FakeLibrary::empty(library_info("photos", false));
+    let setup = Setup::off(Phone::with(&photos), vec![library]).await;
+    let known = |id: &str, media: Option<&str>| KnownPhoto {
+        photo: DevicePhoto {
+            id: id.into(),
+            filename: format!("{id}.jpg"),
+            // The other version did not always know it.
+            created: 0,
+        },
+        media: media.map(str::to_owned),
+    };
+    let list = vec![known("sent", Some("m")), known("deleted", None)];
+    let elsewhere = setup.backup.take_over("not-here", list.clone()).await;
+    assert_eq!(elsewhere.unwrap_err().kind(), ErrorKind::NotFound);
+
+    setup.backup.take_over("photos", list).await.unwrap();
+    assert_eq!(setup.backup.state().libraries[0].counts.done, 1);
+    setup.backup.set_enabled("photos", true).await.unwrap();
+    assert_eq!(setup.run().await.sent, 1);
+    assert_eq!(setup.site.ids(), ["new"]);
+    let links = (setup.backup.photos_of("photos", vec!["m".into()]).await).unwrap();
+    assert_eq!(links["m"], ["sent"]);
+    // Nobody is asked about a deletion of before.
+    assert_eq!(setup.backup.photos_to_delete().await.unwrap(), []);
+
+    // Asked again, what happened since stays.
+    let again = vec![known("new", None), known("sent", Some("other"))];
+    setup.backup.take_over("photos", again).await.unwrap();
+    let ids = ["sent", "deleted", "new", "unknown"].map(str::to_owned);
+    let mut rows = (setup.backup.photos("photos", ids.to_vec()).await).unwrap();
+    rows.sort_by(|a, b| a.photo.id.cmp(&b.photo.id));
+    let rows: Vec<_> = (rows.iter())
+        .map(|row| (row.photo.id.as_str(), row.state, row.media.as_deref()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("deleted", PhotoState::Deleted, None),
+            ("new", PhotoState::Done, Some("m-new")),
+            ("sent", PhotoState::Done, Some("m")),
+        ]
+    );
+}
+
+/// One listed before it was taken over is not sent.
+#[tokio::test]
+async fn a_photo_that_waits_takes_what_is_known() {
+    let setup = Setup::plain(&[("a", 1000)]).await;
+    setup.site.answers([Answer::Refuses(500, json!({}))]);
+    setup.run().await;
+    let row = setup.row("a").await.unwrap();
+    assert_eq!(row.state, PhotoState::Waiting);
+    let known = KnownPhoto {
+        photo: row.photo,
+        media: None,
+    };
+    setup.backup.take_over("photos", vec![known]).await.unwrap();
+    assert_eq!(setup.state_of("a").await, Some(PhotoState::Deleted));
+    assert_eq!(setup.run().await.total, 0);
+}
+
+#[tokio::test]
 async fn off_stops_the_photo_being_sent() {
     let setup = Setup::plain(&[("a", 1000)]).await;
     *setup.fake.held.lock().unwrap() = Some("/libraries/photos/medias".into());
