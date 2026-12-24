@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use super::actions::QueuedAction;
 use super::photos::{
-    BackupCounts, BackupPhoto, DevicePhoto, MediaOrigin, PhotoBackupLibrary, PhotoFilter, PhotoScan,
+    BackupCounts, BackupPhoto, DevicePhoto, KnownPhoto, MediaOrigin, PhotoBackupLibrary,
+    PhotoFilter, PhotoScan,
 };
 use super::titles::{
     EpisodeQuery, EpisodeRow, NextUp, NextUpRule, Ranked, TagCount, TitleCondition, TitleKey,
@@ -692,6 +693,11 @@ pub trait MirrorStore: crate::transport::MaybeSend {
         _photos: Vec<DevicePhoto>,
         _scan: PhotoScan,
     ) -> Result<bool> {
+        Err(no_photos())
+    }
+    /// Keeps what another version of the app knows of its photos in a stored library: a
+    /// photo already here and not only waiting stays as it is. False without the library.
+    async fn known_photos(&self, _library: &str, _photos: Vec<KnownPhoto>) -> Result<bool> {
         Err(no_photos())
     }
     /// The photos `filter` keeps.

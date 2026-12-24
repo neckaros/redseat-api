@@ -6,8 +6,8 @@ use rusqlite::{Connection, Row, Transaction, params, params_from_iter};
 
 use super::{from_json, library_stored, to_json};
 use crate::mirror::photos::{
-    BackupCounts, BackupPhoto, DevicePhoto, MediaOrigin, PhotoBackupLibrary, PhotoFilter,
-    PhotoProblem, PhotoScan, PhotoState,
+    BackupCounts, BackupPhoto, DevicePhoto, KnownPhoto, MediaOrigin, PhotoBackupLibrary,
+    PhotoFilter, PhotoProblem, PhotoScan, PhotoState,
 };
 
 const COLUMNS: &str =
@@ -129,6 +129,40 @@ pub(super) fn add(
     )?;
     for photo in photos {
         insert.execute(params![library, photo.id, photo.filename, photo.created])?;
+    }
+    Ok(true)
+}
+
+/// Keeps the photos another version of the app knows, on or off: done, or never sent
+/// again. One here that waits takes what is known; any other stays. False when the
+/// library is not stored.
+pub(super) fn known(
+    tx: &Transaction<'_>,
+    library: &str,
+    photos: &[KnownPhoto],
+) -> rusqlite::Result<bool> {
+    if !library_stored(tx, library)? {
+        return Ok(false);
+    }
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO backup_photos (library, id, filename, created, state, media) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT(library, id) DO UPDATE SET state = excluded.state, media = excluded.media, \
+         attempts = 0, next_try = 0, problem = NULL WHERE state = 'waiting'",
+    )?;
+    for KnownPhoto { photo, media } in photos {
+        let state = match media {
+            Some(_) => PhotoState::Done,
+            None => PhotoState::Deleted,
+        };
+        insert.execute(params![
+            library,
+            photo.id,
+            photo.filename,
+            photo.created,
+            state.name(),
+            media
+        ])?;
     }
     Ok(true)
 }

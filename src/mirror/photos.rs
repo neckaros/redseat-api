@@ -31,6 +31,16 @@ pub struct DevicePhoto {
     pub created: i64,
 }
 
+/// A photo another version of the app backed up to a library.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct KnownPhoto {
+    pub photo: DevicePhoto,
+    /// The media it was sent as; `None` when that media was deleted from the library:
+    /// the photo is not sent again.
+    pub media: Option<String>,
+}
+
 /// Where the backup of a photo stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]

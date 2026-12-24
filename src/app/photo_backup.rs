@@ -73,7 +73,9 @@ use crate::types::media::MediaForUpdate;
 use rs_plugin_common_interfaces::RsLink;
 use transfers::{Native, Transfer};
 
-pub use crate::mirror::photos::{BackupCounts, BackupPhoto, DevicePhoto, PhotoProblem, PhotoState};
+pub use crate::mirror::photos::{
+    BackupCounts, BackupPhoto, DevicePhoto, KnownPhoto, PhotoProblem, PhotoState,
+};
 
 /// The wait after a photo's first failure; doubled after each other.
 pub const RETRY_FIRST: Duration = Duration::from_secs(30);
@@ -755,6 +757,24 @@ impl PhotoBackup {
         self.store().ask_photo_scan().await
     }
 
+    /// Takes over what another version of the app knows of the photos it backed up to a
+    /// library, before the backup is turned on: those sent stay linked to their media,
+    /// those whose media was deleted are not sent again. Those known here stay as they
+    /// are, so it can be asked again. Fails when the copy does not have the library (yet).
+    pub async fn take_over(&self, library: &str, photos: Vec<KnownPhoto>) -> Result<()> {
+        if !self.store().known_photos(library, photos).await? {
+            return Err(Error::NotFound {
+                message: "the library is not in the copy".to_owned(),
+                path: None,
+            });
+        }
+        self.refresh().await?;
+        self.shared.tell(PhotoBackupEvent::Links {
+            library: library.to_owned(),
+        });
+        Ok(())
+    }
+
     // --- State
 
     /// Where the backup stands, at once.
@@ -776,6 +796,16 @@ impl PhotoBackup {
         let filter = PhotoFilter::State {
             library: Some(library.to_owned()),
             state: PhotoState::Failed,
+        };
+        self.store().photos(filter).await
+    }
+
+    /// Where these photos of the device stand in a library; those the backup does not know
+    /// are not there.
+    pub async fn photos(&self, library: &str, photos: Vec<String>) -> Result<Vec<BackupPhoto>> {
+        let filter = PhotoFilter::Photos {
+            library: Some(library.to_owned()),
+            ids: photos,
         };
         self.store().photos(filter).await
     }
