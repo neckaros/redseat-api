@@ -80,6 +80,7 @@ jobs:
           cargo check --locked --no-default-features --features app,mirror
           cargo check --locked --no-default-features --features epub
           cargo check --locked --no-default-features --features epub,mirror
+          cargo check --locked --no-default-features --features photo-edit
       - name: Test doc examples
         run: cargo test --doc --locked
       - name: Verify package contents

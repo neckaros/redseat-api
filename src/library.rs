@@ -185,7 +185,10 @@ impl KeyCell {
     }
 
     /// The names' key ([`Error::PassphraseRequired`] while locked).
-    #[cfg(feature = "mirror")]
+    #[cfg(any(
+        feature = "mirror",
+        all(feature = "photo-edit", not(target_arch = "wasm32"))
+    ))]
     pub(crate) fn text(&self) -> Result<Key> {
         (self.lock().keys)
             .map(|keys| keys.text)
@@ -585,8 +588,11 @@ impl LibraryApi {
     }
 
     /// The keys of the passphrase, once set: files sent to the library are encrypted
-    /// with them ([`crate::app::uploads::Uploads::send_files`]).
-    #[cfg(all(feature = "app", feature = "mirror", not(target_arch = "wasm32")))]
+    /// with them (`app::uploads`, `app::photo_edit`).
+    #[cfg(all(
+        any(all(feature = "app", feature = "mirror"), feature = "photo-edit"),
+        not(target_arch = "wasm32")
+    ))]
     pub(crate) fn keys(&self) -> &KeyCell {
         &self.keys
     }

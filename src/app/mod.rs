@@ -71,6 +71,9 @@
 //!   was done when it is tried again.
 //! - [`edit`]: the edit forms of a movie, a show and a tag, and deleting a title.
 //! - [`suggest`]: what an item found online would change in a form, field by field.
+//! - [`photo_edit`] (feature `photo-edit`, native): editing a photo: crop, straighten,
+//!   light, colours, looks, drawings, shapes, texts and images over it, blur and mosaic,
+//!   undo, and the new photo added beside its original.
 //! - [`photos`] (feature `photos`, native): a photo decoder (HEIC and AVIF with their
 //!   features, orientation, Display P3 to sRGB, scaling, JPEG encoding) and, with
 //!   `mirror`, the viewers' full-size photos kept on disk ([`photos::FullPhotos`]).
@@ -120,6 +123,8 @@ pub mod person_follows;
 pub mod person_queue;
 #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
 pub mod photo_backup;
+#[cfg(all(feature = "photo-edit", not(target_arch = "wasm32")))]
+pub mod photo_edit;
 #[cfg(all(feature = "photos", not(target_arch = "wasm32")))]
 pub mod photos;
 #[cfg(feature = "mirror")]
