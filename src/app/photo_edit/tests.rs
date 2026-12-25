@@ -719,6 +719,28 @@ fn a_gesture_given_up_leaves_no_trace() {
     editor.drag("turn", |doc| doc.set_straighten(5.));
     editor.cancel();
     assert_eq!(editor.doc().straighten(), 5.);
+    // What was undone before it can still be redone, once it is given up.
+    editor.undo();
+    editor.drag("turn", |doc| doc.set_straighten(9.));
+    assert!(editor.can_undo() && !editor.can_redo());
+    editor.cancel();
+    assert!(!editor.can_undo() && editor.can_redo());
+    editor.redo();
+    assert_eq!(editor.doc().straighten(), 5.);
+}
+
+#[test]
+fn a_border_counts_in_the_pixels_drawn() {
+    let mut doc = PhotoDoc::new(1000, 1000);
+    doc.border = Some(Border {
+        size: 0.5,
+        color: Color::WHITE,
+    });
+    let mut renderer = Renderer::new(photo(1000, 1000));
+    let drawn = renderer.render(&doc, View::Picture, 250_000, PixelLayout::Rgba);
+    assert_eq!((drawn.width, drawn.height), (500, 500));
+    let whole = renderer.export(&doc);
+    assert_eq!((whole.width, whole.height), (2000, 2000));
 }
 
 // --- The file ----------------------------------------------------------------------

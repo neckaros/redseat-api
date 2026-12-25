@@ -18,8 +18,8 @@ pub struct Editor {
 #[derive(Debug, Clone)]
 struct Gesture {
     name: String,
-    /// The document as it started, until an edit changes it.
-    start: Option<PhotoDoc>,
+    /// The document as it started.
+    start: PhotoDoc,
 }
 
 impl Editor {
@@ -52,46 +52,43 @@ impl Editor {
             self.settle();
             self.gesture = Some(Gesture {
                 name: gesture.to_owned(),
-                start: Some(self.doc.clone()),
+                start: self.doc.clone(),
             });
         }
-        let result = change(&mut self.doc);
-        let doc = &self.doc;
-        let start = (self.gesture.as_mut())
-            .and_then(|gesture| gesture.start.take_if(|start| *start != *doc));
-        if let Some(start) = start {
+        change(&mut self.doc)
+    }
+
+    /// The gesture is over: the next one is undone on its own. One that came back to
+    /// where it started is no edit: what was undone before it can still be redone.
+    pub fn settle(&mut self) {
+        let start = (self.gesture.take()).map(|gesture| gesture.start);
+        if let Some(start) = start.filter(|start| *start != self.doc) {
             self.undo.push(start);
             if self.undo.len() > MOST {
                 self.undo.remove(0);
             }
             self.redo.clear();
         }
-        result
     }
 
-    /// The gesture is over: the next one is undone on its own.
-    pub fn settle(&mut self) {
-        // One that came back to where it started is nothing to undo.
-        let edited = self.gesture.take().is_some_and(|had| had.start.is_none());
-        if edited && self.undo.last() == Some(&self.doc) {
-            self.undo.pop();
-        }
-    }
-
-    /// The gesture is given up: the document is as it started.
+    /// The gesture is given up: everything is as it started.
     pub fn cancel(&mut self) {
-        let edited = self.gesture.take().is_some_and(|had| had.start.is_none());
-        if edited && let Some(start) = self.undo.pop() {
-            self.doc = start;
+        if let Some(gesture) = self.gesture.take() {
+            self.doc = gesture.start;
         }
+    }
+
+    /// Whether the gesture going on changed the document.
+    fn is_editing(&self) -> bool {
+        (self.gesture.as_ref()).is_some_and(|gesture| gesture.start != self.doc)
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+        !self.undo.is_empty() || self.is_editing()
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
+        !self.redo.is_empty() && !self.is_editing()
     }
 
     pub fn undo(&mut self) {

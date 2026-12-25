@@ -180,7 +180,13 @@ impl Renderer {
             View::Picture => doc.crop,
             View::Frame => Rect::new(0., 0., width, height),
         };
-        let pixels = f64::from(region.width) * f64::from(region.height);
+        // The border is around the picture, and counts in its pixels.
+        let border = match view {
+            View::Picture => doc.border_width(),
+            View::Frame => 0.,
+        };
+        let long = |side: f32| f64::from(side + 2. * border);
+        let pixels = long(region.width) * long(region.height);
         let scale = (max_pixels as f64 / pixels.max(1.)).sqrt().min(1.) as f32;
         let side = |side: f32| (side * scale).round().max(1.) as u32;
         let base = Base {
