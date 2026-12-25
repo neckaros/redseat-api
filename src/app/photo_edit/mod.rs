@@ -60,7 +60,7 @@ pub const LEAST_CROP: f32 = 16.;
 /// Room added around the photo.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Border {
-    /// Its width, as a share of the crop's shorter side (0.05 is 5%).
+    /// Its width, as a share of the crop's shorter side (0.05 is 5%), 1 at most.
     pub size: f32,
     pub color: Color,
 }
@@ -128,7 +128,6 @@ pub struct PhotoDoc {
     /// From the lowest up.
     pub layers: Vec<Layer>,
     pub border: Option<Border>,
-    next_id: u64,
 }
 
 /// A line shown while a layer is held to it, across the whole picture.
@@ -154,15 +153,12 @@ impl PhotoDoc {
             look: None,
             layers: Vec::new(),
             border: None,
-            next_id: 1,
         }
     }
 
     /// Whether nothing is changed.
     pub fn is_untouched(&self) -> bool {
-        let mut fresh = PhotoDoc::new(self.source.0, self.source.1);
-        fresh.next_id = self.next_id;
-        *self == fresh
+        *self == PhotoDoc::new(self.source.0, self.source.1)
     }
 
     /// The same photo, turned and cropped the same, without the rest: what to compare
@@ -278,6 +274,10 @@ impl PhotoDoc {
     }
 
     pub fn set_straighten(&mut self, degrees: f32) {
+        // The layers follow each change: one that is no number would lose them for good.
+        if !degrees.is_finite() {
+            return;
+        }
         let degrees = degrees.clamp(-MAX_STRAIGHTEN, MAX_STRAIGHTEN);
         self.place(|doc| doc.straighten = degrees);
     }
@@ -289,6 +289,9 @@ impl PhotoDoc {
 
     /// Set on whole pixels, inside the frame.
     pub fn set_crop(&mut self, crop: Rect) {
+        if !crop.is_finite() {
+            return;
+        }
         let (width, height) = self.frame();
         let crop = crop.within(width, height, LEAST_CROP);
         let (x, y) = (crop.x.round(), crop.y.round());
@@ -323,7 +326,8 @@ impl PhotoDoc {
 
     /// The border's width in the frame's pixels.
     fn border_width(&self) -> f32 {
-        let size = self.border.map_or(0., |border| border.size.max(0.));
+        let border = self.border.filter(|border| !border.size.is_nan());
+        let size = border.map_or(0., |border| border.size.clamp(0., 1.));
         (size * self.crop.width.min(self.crop.height)).round()
     }
 
@@ -335,10 +339,15 @@ impl PhotoDoc {
 
     // --- Layers ----------------------------------------------------------------------
 
+    /// An id none of the layers has. Not counted apart: a layer added then removed
+    /// leaves nothing of it, or it would be one more thing to undo.
+    fn free_id(&self) -> u64 {
+        (self.layers.iter()).fold(0, |most, layer| most.max(layer.id)) + 1
+    }
+
     /// Adds `layer` above the others and gives its id.
     pub fn add(&mut self, mut layer: Layer) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.free_id();
         layer.id = id;
         self.layers.push(layer);
         id
@@ -361,9 +370,8 @@ impl PhotoDoc {
         let at = self.layers.iter().position(|layer| layer.id == id)?;
         let step = self.unit() * 20.;
         let mut copy = self.layers.get(at)?.clone().moved(step, step);
-        copy.id = self.next_id;
-        self.next_id += 1;
-        let id = copy.id;
+        let id = self.free_id();
+        copy.id = id;
         self.layers.insert(at + 1, copy);
         Some(id)
     }

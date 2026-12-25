@@ -225,8 +225,9 @@ fn round(value: f32) -> u8 {
 }
 
 fn texel(pixels: &[u8], width: u32, height: u32, x: i32, y: i32) -> [f32; 4] {
-    let x = x.clamp(0, width as i32 - 1) as usize;
-    let y = y.clamp(0, height as i32 - 1) as usize;
+    // In this order, an image without a pixel is read as nothing.
+    let x = x.min(width as i32 - 1).max(0) as usize;
+    let y = y.min(height as i32 - 1).max(0) as usize;
     let at = (y * width as usize + x) * 4;
     match pixels.get(at..at + 4) {
         Some([r, g, b, a]) => [f32::from(*r), f32::from(*g), f32::from(*b), f32::from(*a)],
@@ -384,7 +385,8 @@ pub(super) fn draw_shape(
     opacity: f32,
 ) {
     let to_canvas = space.layer_to_canvas(place);
-    let line = shape.outline.map_or(0., |outline| outline.size);
+    let outline = shape.outline.filter(|outline| outline.size > 0.);
+    let line = outline.map_or(0., |outline| outline.size);
     let reach = match shape.form {
         Form::Arrow => line * ARROW_WIDTH,
         _ => line / 2.,
@@ -405,7 +407,7 @@ pub(super) fn draw_shape(
     let steps = Steps::new(to_canvas.inverse());
     let scale = to_canvas.scale;
     let softest = shape.width.min(shape.height) * scale / 4.;
-    let fill_fade = shape.outline.map_or(0., |outline| outline.softness) * softest;
+    let fill_fade = outline.map_or(0., |outline| outline.softness) * softest;
     canvas.rows().enumerate_range(area).for_each(|(y, row)| {
         for (x, pixel) in quads_mut(row).enumerate().take(area.right).skip(area.x) {
             // How far outside its edge, in pixels of the canvas.
@@ -421,7 +423,7 @@ pub(super) fn draw_shape(
                     _ => {}
                 }
             }
-            if let Some(outline) = shape.outline {
+            if let Some(outline) = outline {
                 let half = outline.size * scale / 2.;
                 let inside = match shape.form.is_line() {
                     true => -outside,
@@ -465,6 +467,10 @@ fn shape_distance(shape: &Shape, line: f32, at: Point) -> f32 {
             let half = head * ARROW_WIDTH / ARROW_LENGTH;
             let neck = hw - head * 0.8;
             let shaft = segment_distance(at, Point::new(-hw, 0.), Point::new(neck, 0.)) - line / 2.;
+            // Of no length yet, it is a dot.
+            if head <= 0. {
+                return shaft;
+            }
             // The two slanted sides and the back of the head.
             let slant = (at.y.abs() * head - (hw - at.x) * half) / head.hypot(half);
             let back = (hw - head) - at.x;
@@ -495,6 +501,9 @@ fn mix(pixel: &mut [u8], color: [f32; 3], alpha: f32) {
 
 /// Adds `stroke` of a layer placed at `place` to its layer's `sheet`.
 pub(super) fn draw_stroke(sheet: &mut Canvas, space: Space, place: Transform, stroke: &Stroke) {
+    if stroke.size <= 0. {
+        return;
+    }
     let to_canvas = space.layer_to_canvas(place);
     let points: Vec<Point> = (stroke.points.iter())
         .map(|point| to_canvas.apply(*point))
@@ -743,8 +752,12 @@ pub(super) fn blur_plane(plane: &[f32], width: usize, height: usize, radius: f32
     if width == 0 || height == 0 || half < 0.01 {
         return plane.to_vec();
     }
-    let across = box_rows(plane.to_vec(), width, half);
-    let along = box_rows(transposed(&across, width, height), height, half);
+    // One kept at a time: a big photo's are 256 MB each.
+    let turned = {
+        let across = box_rows(plane.to_vec(), width, half);
+        transposed(&across, width, height)
+    };
+    let along = box_rows(turned, height, half);
     transposed(&along, height, width)
 }
 

@@ -46,7 +46,8 @@ impl PhotoInfos {
         let date = self.taken.and_then(|ms| {
             let offset = UtcOffset::from_whole_seconds(self.utc_offset).unwrap_or(UtcOffset::UTC);
             let at = OffsetDateTime::from_unix_timestamp(ms.div_euclid(1000)).ok()?;
-            at.checked_to_offset(offset)
+            // A year is written in four digits.
+            (at.checked_to_offset(offset)).filter(|at| (0..=9999).contains(&at.year()))
         });
         let written = date.map(|at| {
             format!(
@@ -68,7 +69,8 @@ impl PhotoInfos {
         let mut photo = Vec::new();
         let exposure = self.exposure.as_deref().and_then(exposure);
         photo.extend(exposure.map(|value| Entry::rationals(0x829A, &[value])));
-        photo.extend((self.f_number).map(|f| Entry::rationals(0x829D, &[rational(f, 100)])));
+        let f_number = self.f_number.and_then(|f| rational(f, 100));
+        photo.extend(f_number.map(|value| Entry::rationals(0x829D, &[value])));
         let iso = self.iso.and_then(|iso| u16::try_from(iso).ok());
         photo.extend(iso.map(|iso| Entry::short(0x8827, iso)));
         photo.extend(written.as_deref().map(|date| Entry::text(0x9003, date)));
@@ -89,8 +91,11 @@ impl PhotoInfos {
             .unwrap_or_default();
 
         let mut main = Vec::new();
-        let camera = self.camera.as_deref().map(str::trim);
-        main.extend((camera.filter(|name| !name.is_empty())).map(|name| Entry::text(0x0110, name)));
+        // The whole block holds in 64 KB: a name far too long would lose it all.
+        let camera: Option<String> =
+            (self.camera.as_deref()).map(|name| name.trim().chars().take(200).collect());
+        let camera = camera.filter(|name| !name.is_empty());
+        main.extend(camera.map(|name| Entry::text(0x0110, &name)));
         // Upright: the edits have turned it.
         main.push(Entry::short(0x0112, 1));
         main.push(Entry::text(0x0131, "Redseat"));
@@ -226,8 +231,12 @@ fn write_block(out: &mut Vec<u8>, block: &[Entry]) {
     }
 }
 
-fn rational(value: f64, down: u32) -> (u32, u32) {
-    ((value.max(0.) * f64::from(down)).round() as u32, down)
+/// `None` for what is no measure: 0, less, or no number.
+fn rational(value: f64, down: u32) -> Option<(u32, u32)> {
+    let up = (value * f64::from(down)).round();
+    (1. ..=f64::from(u32::MAX))
+        .contains(&up)
+        .then_some((up as u32, down))
 }
 
 /// `1/250` or `2` as a fraction.
@@ -235,10 +244,14 @@ fn exposure(text: &str) -> Option<(u32, u32)> {
     let text = text.trim().trim_end_matches(['s', ' ']);
     match text.split_once('/') {
         Some((up, down)) => {
-            let down = down.trim().parse().ok().filter(|down| *down > 0)?;
-            Some((up.trim().parse().ok()?, down))
+            let part = |text: &str| text.trim().parse().ok().filter(|part| *part > 0);
+            Some((part(up)?, part(down)?))
         }
-        None => Some(rational(text.parse().ok()?, 1000)),
+        None => {
+            let seconds: f64 = text.parse().ok()?;
+            // Short ones are under a thousandth of a second.
+            rational(seconds, if seconds < 1. { 1_000_000 } else { 1000 })
+        }
     }
 }
 

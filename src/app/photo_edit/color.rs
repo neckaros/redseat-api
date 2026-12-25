@@ -104,7 +104,9 @@ impl Adjustments {
 
     /// Set within its bounds.
     pub fn set(&mut self, adjustment: Adjustment, value: f32) {
-        if let Some(slot) = self.0.get_mut(adjustment as usize) {
+        if let Some(slot) = self.0.get_mut(adjustment as usize)
+            && value.is_finite()
+        {
             *slot = value.clamp(adjustment.least(), 100.);
         }
     }

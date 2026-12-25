@@ -607,14 +607,16 @@ fn layers_are_ordered_and_copied() {
 
 #[test]
 fn a_draw_after_others_is_the_same_as_a_first_one() {
-    let mut kept = Renderer::new(photo(240, 160));
+    // One for each size and view, or nothing one keeps would be of use to the next draw.
+    let views = [
+        (View::Picture, u64::MAX),
+        (View::Picture, 9000),
+        (View::Frame, 9000),
+    ];
+    let mut kept = views.map(|_| Renderer::new(photo(240, 160)));
     let mut doc = PhotoDoc::new(240, 160);
-    let check = |kept: &mut Renderer, doc: &PhotoDoc| {
-        for (view, most) in [
-            (View::Picture, u64::MAX),
-            (View::Picture, 9000),
-            (View::Frame, 9000),
-        ] {
+    let check = |kept: &mut [Renderer; 3], doc: &PhotoDoc| {
+        for ((view, most), kept) in views.into_iter().zip(kept) {
             let one = kept.render(doc, view, most, PixelLayout::Rgba);
             // Drawn a second time with nothing changed.
             assert_eq!(one, kept.render(doc, view, most, PixelLayout::Rgba));
@@ -911,4 +913,145 @@ fn sample() {
         let jpeg = crate::app::photos::encode_jpeg(&preview.photo, 90).unwrap();
         std::fs::write(folder.join(format!("look-{name}.jpg")), jpeg).unwrap();
     }
+}
+
+// --- What makes no sense -----------------------------------------------------------
+
+#[test]
+fn what_is_no_number_changes_nothing() {
+    let mut doc = PhotoDoc::new(100, 80);
+    doc.add(layer(
+        LayerKind::Shape(shape(Form::Rectangle, 20., 20.)),
+        40.,
+        20.,
+    ));
+    let before = doc.clone();
+    for value in [f32::NAN, f32::INFINITY] {
+        doc.set_straighten(value);
+        doc.set_crop(Rect::new(0., value, 50., 50.));
+        doc.set_crop(Rect::new(0., 0., value, 50.));
+        doc.adjustments.set(Adjustment::Exposure, value);
+    }
+    assert_eq!(doc, before);
+    // However wide it is asked, a border is no wider than the crop.
+    for (size, width) in [(f32::NAN, 100), (f32::INFINITY, 260), (1e9, 260)] {
+        let color = Color::BLACK;
+        doc.border = Some(Border { size, color });
+        assert_eq!(doc.size().0, width);
+    }
+}
+
+#[test]
+fn a_layer_added_then_removed_leaves_nothing_to_undo() {
+    let mut editor = Editor::new(PhotoDoc::new(100, 80));
+    editor.drag("text", |doc| {
+        let id = doc.add(layer(
+            LayerKind::Shape(shape(Form::Rectangle, 20., 20.)),
+            0.,
+            0.,
+        ));
+        doc.remove(id);
+    });
+    editor.settle();
+    assert!(!editor.can_undo());
+}
+
+#[test]
+fn nothing_to_draw_is_drawn_as_nothing() {
+    let empty = |width, height| DecodedPhoto {
+        width,
+        height,
+        layout: PixelLayout::Rgba,
+        pixels: Vec::new(),
+    };
+    // A photo without a pixel, and no pixel asked.
+    let mut renderer = Renderer::new(empty(0, 0));
+    let doc = PhotoDoc::new(0, 0);
+    renderer.render(&doc, View::Picture, 0, PixelLayout::Rgba);
+    renderer.export(&doc);
+
+    let mut renderer = Renderer::new(photo(60, 40));
+    let mut doc = PhotoDoc::new(60, 40);
+    let plain = renderer.render(&doc, View::Picture, u64::MAX, PixelLayout::Rgba);
+    let one = renderer.render(&doc, View::Picture, 0, PixelLayout::Rgba);
+    assert_eq!((one.width, one.height), (1, 1));
+    // An image without a pixel, a line and a stroke without a width.
+    doc.add(layer(
+        LayerKind::Image(ImageLayer {
+            name: "Logo".into(),
+            image: Picture(Arc::new(empty(0, 5))),
+        }),
+        30.,
+        20.,
+    ));
+    let line = Shape {
+        fill: None,
+        outline: Some(Outline {
+            size: 0.,
+            color: Color::BLACK,
+            softness: 0.,
+        }),
+        ..shape(Form::Line, 40., 0.)
+    };
+    doc.add(layer(LayerKind::Shape(line), 30., 20.));
+    let drawing = Drawing {
+        effect: None,
+        strokes: vec![stroke(&[(5., 5.), (50., 30.)], 0.)],
+    };
+    doc.add(layer(LayerKind::Drawing(drawing), 0., 0.));
+    assert!(plain == renderer.render(&doc, View::Picture, u64::MAX, PixelLayout::Rgba));
+}
+
+#[test]
+fn an_arrow_of_no_length_is_a_dot() {
+    let mut renderer = Renderer::new(photo(60, 40));
+    let mut doc = PhotoDoc::new(60, 40);
+    let plain = renderer.render(&doc, View::Picture, u64::MAX, PixelLayout::Rgba);
+    let arrow = Shape {
+        fill: None,
+        outline: Some(Outline {
+            size: 4.,
+            color: Color::BLACK,
+            softness: 0.,
+        }),
+        ..shape(Form::Arrow, 0., 0.)
+    };
+    doc.add(layer(LayerKind::Shape(arrow), 30., 20.));
+    let drawn = renderer.render(&doc, View::Picture, u64::MAX, PixelLayout::Rgba);
+    let changed = (plain.pixels.chunks(4).zip(drawn.pixels.chunks(4)))
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!((8..=21).contains(&changed), "{changed}");
+}
+
+#[test]
+fn infos_that_make_no_sense_are_left_out() {
+    let exif = |infos: PhotoInfos| infos.exif();
+    let none = exif(PhotoInfos::default());
+    let odd = PhotoInfos {
+        // The year -5000.
+        taken: Some(-220_000_000_000_000),
+        f_number: Some(f64::NAN),
+        exposure: Some("0/10".into()),
+        camera: Some("  ".into()),
+        ..PhotoInfos::default()
+    };
+    assert_eq!(exif(odd), none);
+    for (exposure, f_number) in [("inf", 0.), ("-1", -2.), ("NaN", f64::INFINITY)] {
+        let odd = PhotoInfos {
+            exposure: Some(exposure.into()),
+            f_number: Some(f_number),
+            ..PhotoInfos::default()
+        };
+        assert_eq!(exif(odd), none, "{exposure}");
+    }
+    // A very short one is kept, and a very long name does not lose the rest.
+    let short = exif(PhotoInfos {
+        exposure: Some("0.000125".into()),
+        camera: Some("a".repeat(100_000)),
+        ..PhotoInfos::default()
+    });
+    let value = [125u32.to_le_bytes(), 1_000_000u32.to_le_bytes()].concat();
+    assert!(short.windows(8).any(|part| part == value));
+    assert!(short.len() < 1000);
 }

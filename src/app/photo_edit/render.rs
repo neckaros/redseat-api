@@ -187,7 +187,7 @@ impl Renderer {
         };
         let long = |side: f32| f64::from(side + 2. * border);
         let pixels = long(region.width) * long(region.height);
-        let scale = (max_pixels as f64 / pixels.max(1.)).sqrt().min(1.) as f32;
+        let scale = (max_pixels.max(1) as f64 / pixels.max(1.)).sqrt().min(1.) as f32;
         let side = |side: f32| (side * scale).round().max(1.) as u32;
         let base = Base {
             space: Space {
@@ -231,7 +231,7 @@ impl Renderer {
                 }
             };
             // Kept apart only while there is something to change of it.
-            if !plain {
+            if !plain && !base.fine {
                 self.base = Some((base, canvas.clone()));
             }
             if let Some(lut) = Lut::new(&doc.adjustments, doc.look) {
@@ -269,6 +269,11 @@ impl Renderer {
         let kept = (self.under.take()).filter(|(under, _)| doc.layers.starts_with(under));
         let (from, mut canvas) = match &kept {
             Some((under, canvas)) => (under.len(), canvas.clone()),
+            // Drawn in full, once: a copy to keep would double what a big photo takes.
+            None if base.fine => match self.graded.take() {
+                Some((_, canvas)) => (0, canvas),
+                None => (0, Canvas::new(1, 1)),
+            },
             None => (0, self.graded(doc, base).clone()),
         };
         self.under = kept;
@@ -279,7 +284,7 @@ impl Renderer {
                 self.under = Some((under, canvas.clone()));
             }
             if !layer.hidden && layer.opacity > 0. {
-                self.layer(&mut canvas, base.space, layer);
+                self.layer(&mut canvas, base, layer);
             }
         }
         self.last.clone_from(&doc.layers);
@@ -287,10 +292,11 @@ impl Renderer {
         canvas
     }
 
-    fn layer(&mut self, canvas: &mut Canvas, space: Space, layer: &Layer) {
+    fn layer(&mut self, canvas: &mut Canvas, base: Base, layer: &Layer) {
+        let space = base.space;
         let (place, opacity) = (layer.place, layer.opacity);
         match &layer.kind {
-            LayerKind::Drawing(drawing) => self.drawing(canvas, space, layer, drawing),
+            LayerKind::Drawing(drawing) => self.drawing(canvas, base, layer, drawing),
             LayerKind::Shape(shape) => draw_shape(canvas, space, place, shape, opacity),
             LayerKind::Text(text) => {
                 let (sprite, within) = self.text(text, place.scale * space.scale);
@@ -305,11 +311,11 @@ impl Renderer {
         }
     }
 
-    fn drawing(&mut self, canvas: &mut Canvas, space: Space, layer: &Layer, drawing: &Drawing) {
+    fn drawing(&mut self, canvas: &mut Canvas, base: Base, layer: &Layer, drawing: &Drawing) {
         let Some((last, before)) = drawing.strokes.split_last() else {
             return;
         };
-        let place = layer.place;
+        let (space, place) = (base.space, layer.place);
         let size = (canvas.width, canvas.height);
         let mut sheet = (self.sheet.take())
             .filter(|sheet| {
@@ -329,8 +335,13 @@ impl Renderer {
             draw_stroke(&mut sheet.canvas, space, place, stroke);
             sheet.strokes.push(Arc::clone(stroke));
         }
-        let mut whole = sheet.canvas.clone();
-        self.sheet = Some(sheet);
+        let mut whole = if base.fine {
+            sheet.canvas
+        } else {
+            let whole = sheet.canvas.clone();
+            self.sheet = Some(sheet);
+            whole
+        };
         draw_stroke(&mut whole, space, place, last);
         let effect = drawing.effect.map(|effect| (effect, place.scale));
         draw_sheet(canvas, space, &whole, effect, layer.opacity);

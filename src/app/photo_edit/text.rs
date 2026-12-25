@@ -21,6 +21,9 @@ const MARGIN: f32 = 0.25;
 const MEASURED_AT: f32 = 100.;
 /// The highest letters drawn; bigger ones are these scaled up.
 const HIGHEST: f32 = 1500.;
+/// The most pixels a text is drawn in: a long one with big letters is mostly out of the
+/// photo, and is these scaled up.
+const MOST_PIXELS: f32 = 48_000_000.;
 
 struct Fonts {
     system: FontSystem,
@@ -118,10 +121,11 @@ pub(super) fn measure(text: &Text) -> (f32, f32) {
 /// `text` drawn with `scale` pixels per pixel of its layer, and the part of its layer
 /// the image fills: its box and some room for the shadow.
 pub(super) fn sprite(text: &Text, scale: f32) -> (Sprite, Rect) {
-    let size = (text.size * scale).clamp(1., HIGHEST);
-    let scale = size / text.size.max(1e-3);
     let margin = MARGIN * text.size;
     let within = Rect::centered(text.box_size.0, text.box_size.1).grown(margin);
+    let most = (MOST_PIXELS / (within.width * within.height).max(1e-3)).sqrt();
+    let size = (text.size * scale.min(most)).clamp(1., HIGHEST);
+    let scale = size / text.size.max(1e-3);
     let width = (within.width * scale).ceil().max(1.) as usize;
     let height = (within.height * scale).ceil().max(1.) as usize;
     let mut out = Sprite {
