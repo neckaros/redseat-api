@@ -24,6 +24,12 @@ pub fn file_hash(path: &Path) -> std::io::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// [`file_hash`] of a file held in memory.
+#[cfg(all(feature = "photo-edit", not(target_arch = "wasm32")))]
+pub(crate) fn bytes_hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

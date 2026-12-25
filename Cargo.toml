@@ -1,6 +1,6 @@
 [package]
 name = "redseat-api"
-version = "0.90.1"
+version = "0.91.0"
 edition = "2024"
 rust-version = "1.98"
 description = "Rust client for Redseat media servers"
@@ -36,6 +36,9 @@ app = ["dep:sha2"]
 # BGRA pixels: EXIF orientation, Display P3 turned to sRGB, scaled down, JPEG encoding)
 # and, with `mirror`, `FullPhotos`, the full-size photo cache on disk.
 photos = ["app", "dep:image", "dep:fast_image_resize", "dep:rayon"]
+# Editing a photo (`app::photo_edit`, native only): the edits, what they do to pixels, undo,
+# and the new photo added beside its original. Texts are drawn with the system's fonts.
+photo-edit = ["photos", "dep:cosmic-text"]
 # HEIC photos in the decoder (pure Rust).
 heic = ["photos", "dep:heic-rs"]
 # AVIF photos in the decoder (pure Rust, on rav1d). `avif-decode` needs Rust 1.98.
@@ -95,6 +98,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 fast_image_resize = { version = "6.1", features = ["rayon"], optional = true }
 # The Display P3 to sRGB pass, by row bands.
 rayon = { version = "1", optional = true }
+# Letters laid out and drawn (the version GPUI uses).
+cosmic-text = { version = "0.19", optional = true }
 heic-rs = { version = "0.1.5", optional = true }
 avif-decode = { version = "3", default-features = false, optional = true }
 bytemuck = { version = "1", optional = true }

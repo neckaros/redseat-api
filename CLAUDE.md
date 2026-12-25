@@ -52,7 +52,7 @@ Library code never unwraps (`deny(clippy::unwrap_used...)`). The crate needs Rus
 | `docs/PEOPLE.md` | The people's list and its groups, a person's page, the people import queue |
 | `docs/PLAYBACK.md` | Tracks, player, live TV, readiness before playing |
 | `docs/SOURCES.md` | Files found by plugins: groups, ranking, play, add, preview |
-| `docs/PHOTOS.md` | The photo decoder and full-size cache, details panel, filters, the grid's fast scroller |
+| `docs/PHOTOS.md` | The photo decoder and full-size cache, the photo editor, details panel, filters, the grid's fast scroller |
 | `docs/TRANSFERS.md` | Downloads, video conversions, uploads, the photo backup |
 | `docs/SERVER_SETTINGS.md` | A server's settings: overview, libraries, backups, plugins, sites, and blockers |
 
@@ -93,7 +93,7 @@ RUSTFLAGS='--cfg getrandom_backend="custom"' cargo check --target wasm32-unknown
 RUSTFLAGS='--cfg getrandom_backend="custom"' cargo check --target wasm32-unknown-unknown --no-default-features --features mirror
 RUSTFLAGS='--cfg getrandom_backend="custom"' cargo check --target wasm32-unknown-unknown --no-default-features --features app
 cargo tree -i wasm-bindgen --target wasm32-unknown-unknown --no-default-features [--features mirror|app|photos,heic,avif,mirror]   # must find nothing
-cargo check --no-default-features --features photos         # the decoder alone (also photos,heic / photos,avif / photos,mirror)
+cargo check --no-default-features --features photos         # the decoder alone (also photos,heic / photos,avif / photos,mirror / photo-edit)
 cargo check --no-default-features --features epub           # the EPUB reader alone (also epub,mirror: the import)
 cargo test --all-features mirror                         # the mirror against a fake server
 cargo test --all-features app                            # the app state, on the same fake server
