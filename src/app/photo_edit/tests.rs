@@ -703,6 +703,24 @@ fn edits_are_undone_one_gesture_at_a_time() {
     assert_eq!(exposure(&editor), 15.);
 }
 
+#[test]
+fn a_gesture_given_up_leaves_no_trace() {
+    let mut editor = Editor::new(PhotoDoc::new(200, 100));
+    editor.edit(|doc| doc.set_straighten(5.));
+    editor.drag("turn", |doc| doc.set_straighten(9.));
+    editor.drag("turn", |doc| doc.set_straighten(12.));
+    editor.cancel();
+    assert_eq!(editor.doc().straighten(), 5.);
+    editor.undo();
+    assert!(editor.doc().is_untouched());
+    // Nothing under way, or nothing changed by it: the last edit stays.
+    editor.edit(|doc| doc.set_straighten(5.));
+    editor.cancel();
+    editor.drag("turn", |doc| doc.set_straighten(5.));
+    editor.cancel();
+    assert_eq!(editor.doc().straighten(), 5.);
+}
+
 // --- The file ----------------------------------------------------------------------
 
 #[test]

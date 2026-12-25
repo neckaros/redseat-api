@@ -11,8 +11,15 @@ pub struct Editor {
     doc: PhotoDoc,
     undo: Vec<PhotoDoc>,
     redo: Vec<PhotoDoc>,
-    /// The gesture going on: its edits are undone as one.
-    gesture: Option<String>,
+    gesture: Option<Gesture>,
+}
+
+/// The gesture going on: its edits are undone as one.
+#[derive(Debug, Clone)]
+struct Gesture {
+    name: String,
+    /// The document as it started, until an edit changes it.
+    start: Option<PhotoDoc>,
 }
 
 impl Editor {
@@ -32,7 +39,7 @@ impl Editor {
     /// One edit.
     pub fn edit<R>(&mut self, change: impl FnOnce(&mut PhotoDoc) -> R) -> R {
         self.settle();
-        let result = self.change(change, true);
+        let result = self.drag("", change);
         self.settle();
         result
     }
@@ -41,35 +48,42 @@ impl Editor {
     /// being typed): they are undone as one, until another gesture, another edit or
     /// [`Self::settle`].
     pub fn drag<R>(&mut self, gesture: &str, change: impl FnOnce(&mut PhotoDoc) -> R) -> R {
-        let first = self.gesture.as_deref() != Some(gesture);
-        let result = self.change(change, first);
-        self.gesture = Some(gesture.to_owned());
-        result
-    }
-
-    /// The gesture is over: the next one is undone on its own.
-    pub fn settle(&mut self) {
-        // One that came back to where it started is nothing to undo.
-        if self.gesture.take().is_some() && self.undo.last() == Some(&self.doc) {
-            self.undo.pop();
+        if self.gesture.as_ref().is_none_or(|had| had.name != gesture) {
+            self.settle();
+            self.gesture = Some(Gesture {
+                name: gesture.to_owned(),
+                start: Some(self.doc.clone()),
+            });
         }
-    }
-
-    fn change<R>(&mut self, change: impl FnOnce(&mut PhotoDoc) -> R, remember: bool) -> R {
-        if !remember {
-            return change(&mut self.doc);
-        }
-        self.settle();
-        let before = self.doc.clone();
         let result = change(&mut self.doc);
-        if before != self.doc {
-            self.undo.push(before);
+        let doc = &self.doc;
+        let start = (self.gesture.as_mut())
+            .and_then(|gesture| gesture.start.take_if(|start| *start != *doc));
+        if let Some(start) = start {
+            self.undo.push(start);
             if self.undo.len() > MOST {
                 self.undo.remove(0);
             }
             self.redo.clear();
         }
         result
+    }
+
+    /// The gesture is over: the next one is undone on its own.
+    pub fn settle(&mut self) {
+        // One that came back to where it started is nothing to undo.
+        let edited = self.gesture.take().is_some_and(|had| had.start.is_none());
+        if edited && self.undo.last() == Some(&self.doc) {
+            self.undo.pop();
+        }
+    }
+
+    /// The gesture is given up: the document is as it started.
+    pub fn cancel(&mut self) {
+        let edited = self.gesture.take().is_some_and(|had| had.start.is_none());
+        if edited && let Some(start) = self.undo.pop() {
+            self.doc = start;
+        }
     }
 
     pub fn can_undo(&self) -> bool {

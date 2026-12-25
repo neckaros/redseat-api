@@ -77,14 +77,16 @@ pub enum CropRatio {
 }
 
 impl CropRatio {
-    pub const ALL: [CropRatio; 9] = [
+    pub const ALL: [CropRatio; 11] = [
         CropRatio::Free,
         CropRatio::Original,
         CropRatio::Ratio(1, 1),
         CropRatio::Ratio(4, 5),
-        CropRatio::Ratio(2, 3),
+        CropRatio::Ratio(5, 4),
         CropRatio::Ratio(3, 4),
         CropRatio::Ratio(4, 3),
+        CropRatio::Ratio(2, 3),
+        CropRatio::Ratio(3, 2),
         CropRatio::Ratio(16, 9),
         CropRatio::Ratio(9, 16),
     ];
