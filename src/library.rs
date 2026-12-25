@@ -185,7 +185,10 @@ impl KeyCell {
     }
 
     /// The names' key ([`Error::PassphraseRequired`] while locked).
-    #[cfg(feature = "mirror")]
+    #[cfg(any(
+        feature = "mirror",
+        all(feature = "photo-edit", not(target_arch = "wasm32"))
+    ))]
     pub(crate) fn text(&self) -> Result<Key> {
         (self.lock().keys)
             .map(|keys| keys.text)
