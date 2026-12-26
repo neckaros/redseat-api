@@ -143,7 +143,8 @@ pub(super) fn measure(text: &Text) -> (f32, f32) {
 fn drawn(system: &mut FontSystem, cache: &mut SwashCache, key: CacheKey) -> Option<SwashImage> {
     let image = cache.get_image_uncached(system, key);
     #[cfg(target_vendor = "apple")]
-    if image.as_ref().is_none_or(|image| image.data.is_empty()) {
+    // An emoji of iOS is read as an outline with nothing in it.
+    if (image.as_ref()).is_none_or(|image| image.data.iter().all(|value| *value == 0)) {
         let size = f32::from_bits(key.font_size_bits);
         return super::apple::glyph(system, key.font_id, key.glyph_id, size);
     }
