@@ -4,7 +4,8 @@
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use cosmic_text::{
-    Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent, Weight,
+    Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent,
+    SwashImage, Weight,
 };
 
 use super::geometry::Rect;
@@ -138,6 +139,17 @@ pub(super) fn measure(text: &Text) -> (f32, f32) {
     )
 }
 
+/// A letter: the system's own drawing of one cosmic-text cannot read, on Apple's.
+fn drawn(system: &mut FontSystem, cache: &mut SwashCache, key: CacheKey) -> Option<SwashImage> {
+    let image = cache.get_image_uncached(system, key);
+    #[cfg(target_vendor = "apple")]
+    if image.as_ref().is_none_or(|image| image.data.is_empty()) {
+        let size = f32::from_bits(key.font_size_bits);
+        return super::apple::glyph(system, key.font_id, key.glyph_id, size);
+    }
+    image
+}
+
 /// `text` drawn with `scale` pixels per pixel of its layer, and the part of its layer
 /// the image fills: its box and some room for the shadow.
 pub(super) fn sprite(text: &Text, scale: f32) -> (Sprite, Rect) {
@@ -180,7 +192,7 @@ pub(super) fn sprite(text: &Text, scale: f32) -> (Sprite, Rect) {
         };
         for glyph in run.glyphs {
             let placed = glyph.physical((left + shift, top + run.line_y), 1.);
-            let Some(image) = cache.get_image_uncached(system, placed.cache_key) else {
+            let Some(image) = drawn(system, cache, placed.cache_key) else {
                 continue;
             };
             let x = placed.x + image.placement.left;
@@ -270,6 +282,48 @@ fn fill_box(sprite: &mut Sprite, boxed: Rect, round: f32, color: Color) {
             if covered > 0. {
                 over(sprite, x, y, scaled(color, (covered * 255.) as u8));
             }
+        }
+    }
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+mod tests {
+    use super::*;
+
+    /// On a Mac cosmic-text reads the emojis too: the system draws the same at the same place.
+    #[test]
+    fn the_system_draws_an_emoji_as_it_is_read() {
+        // Measured with the fonts: before they are held.
+        let text = Text::new("\u{1f377}", 100.);
+        let mut fonts = fonts();
+        let buffer = layout(&mut fonts, &text, 100.).unwrap();
+        let run = buffer.layout_runs().next().unwrap();
+        let key = run.glyphs[0].physical((0., 0.), 1.).cache_key;
+        let Fonts { system, cache, .. } = &mut *fonts;
+        let read = cache.get_image_uncached(system, key).unwrap();
+        let drawn = super::super::apple::glyph(system, key.font_id, key.glyph_id, 100.).unwrap();
+        // The middle of each, and its mean colour where it is opaque.
+        let seen = |image: &SwashImage| {
+            let place = image.placement;
+            let mut sums = [0_f32; 4];
+            for pixel in image.data.chunks_exact(4).filter(|pixel| pixel[3] > 200) {
+                for (sum, c) in sums.iter_mut().zip(pixel) {
+                    *sum += f32::from(*c);
+                }
+            }
+            let opaque = sums[3] / 255.;
+            [
+                place.left as f32 + place.width as f32 / 2.,
+                place.top as f32 - place.height as f32 / 2.,
+                opaque.sqrt(),
+                sums[0] / opaque,
+                sums[1] / opaque,
+                sums[2] / opaque,
+            ]
+        };
+        let (read, drawn) = (seen(&read), seen(&drawn));
+        for (one, other) in read.iter().zip(&drawn) {
+            assert!((one - other).abs() < 8., "{read:?} {drawn:?}");
         }
     }
 }

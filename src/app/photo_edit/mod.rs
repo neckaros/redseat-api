@@ -20,6 +20,8 @@
 //! straightened, so it always covers its frame. Layers follow the photo when it turns,
 //! flips or straightens: what hides a face stays on it.
 
+#[cfg(target_vendor = "apple")]
+mod apple;
 mod color;
 mod crop;
 mod exif;
@@ -114,6 +116,7 @@ impl CropRatio {
         match self {
             CropRatio::Free => None,
             CropRatio::Original => Some(size.0 / size.1.max(1.)),
+            CropRatio::Ratio(0, _) | CropRatio::Ratio(_, 0) => None,
             CropRatio::Ratio(width, height) => Some(f32::from(width) / f32::from(height)),
         }
     }

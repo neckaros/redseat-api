@@ -449,8 +449,13 @@ impl EditSession {
         }
     }
 
-    /// `knob` is turned to `value`, one edit until it is let go.
+    /// `knob` is turned to `value`, within its range: one edit until it is let go.
     pub fn turn(&mut self, knob: Knob, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
+        let (least, most, _) = knob.range();
+        let value = value.clamp(least, most);
         let unit = self.editor.doc().unit();
         let gesture = Some(knob.label());
         match knob {

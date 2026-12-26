@@ -47,7 +47,7 @@ pub struct Held {
 pub enum Pressed {
     /// Something the drag that follows edits.
     Taken,
-    /// A text to type in, now selected.
+    /// A text to type in, now selected: once the press is let go.
     Text,
     /// Nothing: the drag that follows moves the view.
     Nothing,
@@ -81,6 +81,8 @@ enum Gesture {
 
 /// The gesture's edits are undone as one.
 const GESTURE: &str = "pointer";
+/// The gesture of the keyboard.
+const TYPING: &str = "Text";
 
 /// What a background thread brought during a gesture: it neither cuts it in two nor takes
 /// its layer.
@@ -203,14 +205,20 @@ impl EditSession {
     // --- Edits -----------------------------------------------------------------------
 
     /// Changes the document: one edit, or one of the many of `gesture`, undone together
-    /// until [`Self::settle`].
+    /// until [`Self::settle`]. A press going on is let go first: another finger can be on
+    /// a slider.
     pub fn edit<R>(&mut self, gesture: Option<&str>, change: impl FnOnce(&mut PhotoDoc) -> R) -> R {
+        if gesture != Some(GESTURE) {
+            self.release();
+        }
         // Edits are seen as they are made.
         self.comparing = false;
-        match gesture {
+        let result = match gesture {
             Some(gesture) => self.editor.drag(gesture, change),
             None => self.editor.edit(change),
-        }
+        };
+        self.keep_selected();
+        result
     }
 
     /// A slider is let go, a colour is picked, a text is typed: the next change is
@@ -500,19 +508,20 @@ impl EditSession {
             Some(LayerKind::Text(text)) if text.text != typed
         );
         if written && self.gesture.is_none() {
-            self.change_text(Some("Text"), |text| typed.clone_into(&mut text.text));
+            self.change_text(Some(TYPING), |text| typed.clone_into(&mut text.text));
         }
     }
 
     /// The keyboard left the text: one with nothing in it goes.
     pub fn end_typing(&mut self) {
-        self.settle();
-        let empty = self.selected_layer().is_some_and(
+        let empty = self.selected_layer().filter(
             |layer| matches!(&layer.kind, LayerKind::Text(text) if text.text.trim().is_empty()),
         );
-        if empty {
-            self.delete_selected();
+        // Undone with what was typed.
+        if let Some(id) = empty.map(|layer| layer.id) {
+            self.edit(Some(TYPING), |doc| doc.remove(id));
         }
+        self.settle();
     }
 
     /// Lays `image` over the photo: a watermark in the lower right corner, any other image
@@ -604,6 +613,7 @@ impl EditSession {
     /// Crops to the largest frame of `ratio`, where faces usually are: for a portrait or a
     /// poster.
     pub fn frame_portrait(&mut self, ratio: CropRatio) {
+        self.release();
         self.use_tool(Tool::Crop);
         self.style.ratio = ratio;
         let frame = self.doc().frame();
@@ -649,6 +659,7 @@ impl EditSession {
 
     /// The brush hides what is under it, or paints its colour: on a drawing of its own.
     pub fn pick_paint(&mut self, paint: Option<EffectKind>) {
+        self.release();
         self.style.brush_effect = paint;
         self.selected = None;
     }
@@ -656,6 +667,7 @@ impl EditSession {
     /// The shape is made `form`: a line selected has no height to become a rectangle, and
     /// nothing but its outline.
     pub fn pick_form(&mut self, form: Form) {
+        self.release();
         if self.shape().form.is_line() != form.is_line() {
             self.selected = None;
         }
@@ -1206,6 +1218,38 @@ mod tests {
         session.write(" ");
         session.end_typing();
         assert!(session.doc().layers.is_empty());
+        session.undo();
+        session.select(Some(1));
+        assert_eq!(session.text().text, "Sea");
+    }
+
+    #[test]
+    fn an_option_changed_during_a_drag_ends_it() {
+        let mut session = session(Tool::Crop);
+        session.press(at(0., 0.), REACH, 0);
+        session.drag(at(200., 100.), Held::default());
+        session.turn_photo(true);
+        assert!(!session.is_held());
+        assert!(!session.drag(at(900., 700.), Held::default()));
+        // Given up after, the edits made stay, each its own.
+        session.cancel();
+        assert_eq!(session.doc().frame(), (800., 1200.));
+        session.undo();
+        assert_eq!(session.doc().crop(), Rect::new(200., 100., 1000., 700.));
+        session.undo();
+        assert_eq!(*session.doc(), PhotoDoc::new(1200, 800));
+    }
+
+    #[test]
+    fn a_slider_stays_in_its_range() {
+        let mut session = session(Tool::Text);
+        session.add_text(None);
+        session.turn(Knob::Opacity, f32::NAN);
+        assert_eq!(session.knob(Knob::Opacity), 100.);
+        session.turn(Knob::Opacity, 400.);
+        assert_eq!(session.knob(Knob::Opacity), 100.);
+        session.turn(Knob::Opacity, -4.);
+        assert_eq!(session.knob(Knob::Opacity), 0.);
     }
 
     #[test]
