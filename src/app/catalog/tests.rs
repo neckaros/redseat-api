@@ -5,8 +5,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    Catalog, Fact, Playable, ShelfKind, ShelfStyle, TitleKind, TitleSearch, TitleSort,
-    WatchedFilter, movie_page, next_episode, show_page,
+    Catalog, CatalogSource, CombinedCatalog, Fact, HomeKind, Playable, ShelfKind, ShelfStyle,
+    TitleKind, TitleSearch, TitleSort, WatchedFilter, movie_page, next_episode, show_page,
 };
 use crate::app::filter::{NamedRelation, Relation, Token};
 use crate::mirror::{EpisodeSpan, FileLinks, ItemImage};
@@ -94,6 +94,16 @@ fn links(movies: &[&str], episodes: &[(&str, u32, u32, u32)]) -> FileLinks {
     }
 }
 
+/// The home of one library.
+fn home_of(catalog: Catalog, kind: HomeKind) -> super::Home {
+    let source = CatalogSource {
+        server: "server".into(),
+        library: "library".into(),
+        catalog,
+    };
+    CombinedCatalog::new(vec![source]).home(kind)
+}
+
 fn shelf_ids(home: &super::Home, kind: ShelfKind) -> Vec<String> {
     (home.shelves.iter())
         .find(|shelf| shelf.kind == kind)
@@ -134,11 +144,16 @@ fn continue_watching_keeps_movies_started_lately_and_not_done() {
         links(&["started", "stale", "watched", "done", "later"], &[]),
         NOW,
     );
-    let home = catalog.home();
+    let home = home_of(catalog, HomeKind::Movies);
     assert_eq!(
         shelf_ids(&home, ShelfKind::ContinueWatching),
-        ["later", "started"]
+        ["later", "started", "no-file"],
+        "with a file or not"
     );
+    let available: Vec<bool> = (home.shelves[0].tiles.iter())
+        .map(|t| t.available)
+        .collect();
+    assert_eq!(available, [true, true, false]);
     let shelf = &home.shelves[0];
     assert_eq!(shelf.style, ShelfStyle::Landscape);
     let tile = &shelf.tiles[1];
@@ -173,7 +188,7 @@ fn the_movies_home_has_its_shelves_and_features_titles_with_a_backdrop() {
         links(&["a", "b", "c"], &[]),
         NOW,
     );
-    let home = catalog.home();
+    let home = home_of(catalog, HomeKind::Movies);
     let kinds: Vec<&ShelfKind> = home.shelves.iter().map(|s| &s.kind).collect();
     assert_eq!(
         kinds,
@@ -181,7 +196,7 @@ fn the_movies_home_has_its_shelves_and_features_titles_with_a_backdrop() {
             &ShelfKind::RecentlyAdded,
             &ShelfKind::Unwatched,
             &ShelfKind::TopRated,
-            &ShelfKind::Genre("drama".into()),
+            &ShelfKind::GenreName("drama".into()),
         ],
         "no empty shelf, a genre needs three titles"
     );
@@ -447,7 +462,7 @@ fn the_next_episode_follows_the_last_watched_or_the_one_started() {
 }
 
 #[test]
-fn up_next_shows_the_next_aired_episode_with_a_file_of_shows_started() {
+fn up_next_shows_the_next_aired_episode_of_shows_started() {
     let serie = |id: &str| Serie {
         id: id.into(),
         name: format!("Show {id}"),
@@ -462,6 +477,13 @@ fn up_next_shows_the_next_aired_episode_with_a_file_of_shows_started() {
     unaired.airdate = Some(NOW + DAY);
     let mut waited = episode("waiting", 1, 1);
     waited.watched = Some(NOW);
+    let mut no_file = episode("no-file", 1, 1);
+    no_file.watched = Some(NOW - 2 * DAY);
+    // Seen long ago, but an episode after its next one just aired.
+    let mut returning = episode("returning", 1, 1);
+    returning.watched = Some(NOW - 90 * DAY);
+    let mut just_aired = episode("returning", 1, 3);
+    just_aired.airdate = Some(NOW - DAY / 2);
     let episodes = vec![
         watched,
         episode("started", 1, 2),
@@ -469,13 +491,25 @@ fn up_next_shows_the_next_aired_episode_with_a_file_of_shows_started() {
         resumed,
         waited,
         unaired,
+        no_file,
+        episode("no-file", 1, 2),
+        returning,
+        episode("returning", 1, 2),
+        just_aired,
         episode("untouched", 1, 1),
     ];
     let catalog = Catalog::shows(
-        ["started", "resumed", "waiting", "untouched"]
-            .into_iter()
-            .map(|id| plain(serie(id)))
-            .collect(),
+        [
+            "started",
+            "resumed",
+            "waiting",
+            "no-file",
+            "returning",
+            "untouched",
+        ]
+        .into_iter()
+        .map(|id| plain(serie(id)))
+        .collect(),
         episodes,
         &[],
         links(
@@ -489,9 +523,15 @@ fn up_next_shows_the_next_aired_episode_with_a_file_of_shows_started() {
         ),
         NOW,
     );
-    let home = catalog.home();
-    assert_eq!(shelf_ids(&home, ShelfKind::UpNext), ["resumed", "started"]);
+    let home = home_of(catalog, HomeKind::Shows);
+    assert_eq!(
+        shelf_ids(&home, ShelfKind::UpNext),
+        ["returning", "resumed", "no-file", "started"]
+    );
     let tiles = &home.shelves[0].tiles;
+    assert!(!tiles[2].available && tiles[2].play.is_some(), "no file");
+    let tiles = [&tiles[1], &tiles[3]];
+    assert!(tiles[0].available && tiles[1].available);
     assert_eq!(tiles[0].title.kind, TitleKind::Show);
     let episode = tiles[0].episode.as_ref().expect("its episode");
     assert_eq!(

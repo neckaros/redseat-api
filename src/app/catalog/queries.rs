@@ -14,30 +14,29 @@
 //! dates, rating: [`crate::mirror::TitleKey`]) by the catalog's order, then reads the
 //! rows of its page only.
 //!
-//! [`ServerCopy::home`] and [`ServerCopy::titles`] give a library's own home and grid
-//! ([`Catalog::home`]'s rules); [`CombinedHome`] those of several libraries of several
-//! servers ([`CombinedCatalog`](super::CombinedCatalog)'s rules). Nothing is kept between calls: a call reads
-//! the copy as it is, so call again on each change.
+//! [`CombinedHome`] gives the home and grid of one library or of several, of several
+//! servers ([`CombinedCatalog`](super::CombinedCatalog)'s rules);
+//! [`ServerCopy::titles`] a library's own grid. Nothing is kept between calls: a call
+//! reads the copy as it is, so call again on each change.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use super::combined::{
-    Combined, GenreCount, HomeShelves, Item, assemble as assemble_combined, chosen_genres,
-    featured_title, genre_key, genre_shelf, latest, posters, soonest,
+    Combined, GenreCount, HomeShelves, Item, assemble, chosen_genres, featured_title, genre_key,
+    genre_shelf, latest, posters, soonest,
 };
 use super::{
     Catalog, CatalogKind, Entry, FEATURED_LIMIT, Featured, Home, HomeKind, Location,
-    RELEASE_WINDOW, RESUME_WINDOW, SHELF_LIMIT, ShelfKind, Tile, Title, TitleKind, TitleSort,
-    WatchedFilter, assemble, credits, featurable, interleave_picks, movie_progress, person_ids,
-    show_entry, sort_key, tag_ids,
+    RELEASE_WINDOW, RESUME_WINDOW, SHELF_LIMIT, Tile, Title, TitleKind, TitleSort, WatchedFilter,
+    credits, movie_progress, person_ids, show_entry, sort_key, tag_ids,
 };
 use crate::app::ServerCopy;
 use crate::client::now_ms;
 use crate::error::{Error, Result};
 use crate::mirror::{
-    EpisodeQuery, EpisodeRow, EpisodeSpan, FileLinks, NextUpRule, Ranked, TitleCondition,
-    TitleOrder, TitleQuery, TitleRow, TitleTable,
+    EpisodeQuery, EpisodeRow, EpisodeSpan, FileLinks, Ranked, TitleCondition, TitleOrder,
+    TitleQuery, TitleRow, TitleTable,
 };
 use crate::types::ItemWithRelations;
 use crate::types::episode::Episode;
@@ -48,8 +47,6 @@ use crate::types::serie::Serie;
 /// Rows a shelf reads past what it shows when its rule is checked after the query (a
 /// movie's 95 %): a few fail it.
 const SLACK: usize = 8;
-/// Titles each list a billboard picks from reads at first.
-const FEATURED_READ: usize = 32;
 
 /// A library of a server, read through the copy of that server: what a combined home
 /// reads.
@@ -156,7 +153,7 @@ fn watched_condition(filter: WatchedFilter, now: i64) -> Option<TitleCondition> 
     }
 }
 
-/// A movie started that Continue Watching keeps (with a file in a library's own home).
+/// A movie started that Continue Watching keeps.
 fn resumes(entry: &Entry) -> bool {
     matches!(&entry.title, Title::Movie(movie) if movie_progress(movie).is_some())
 }
@@ -356,146 +353,6 @@ impl<'a> Source<'a> {
         Ok(self.catalog(entries, links))
     }
 
-    /// The genre shelves of a library's own home.
-    async fn genre_shelves(&self) -> Result<Vec<super::Shelf>> {
-        let counts = (self.copy.mirror())
-            .tag_counts(self.library, self.table())
-            .await?;
-        let counts = (counts.into_values()).map(|c| (c.tag, usize::try_from(c.uses).unwrap_or(0)));
-        let chosen = self
-            .catalog(Vec::new(), FileLinks::default())
-            .chosen_genres(counts);
-        let mut shelves = Vec::new();
-        for id in chosen {
-            let query =
-                (self.query(TitleOrder::Added)).with(TitleCondition::Tagged(vec![id.clone()]));
-            let catalog = self.first(query, SHELF_LIMIT).await?;
-            shelves.push(catalog.genre_shelf(id, &catalog.by_added(|_| true)));
-        }
-        Ok(shelves)
-    }
-
-    /// A library's own home ([`Catalog::home`]'s rules).
-    async fn home(&self) -> Result<Home> {
-        match self.kind {
-            CatalogKind::Movies => self.movies_home().await,
-            CatalogKind::Shows => self.shows_home().await,
-        }
-    }
-
-    async fn movies_home(&self) -> Result<Home> {
-        let resumed = self.resumed_query().with(TitleCondition::Available);
-        let resumed = self.until(resumed, SHELF_LIMIT, resumes).await?;
-        let continuing = self.catalog(resumed, FileLinks::default());
-        let recent = self
-            .first(self.query(TitleOrder::Added), SHELF_LIMIT)
-            .await?;
-        let unwatched_query =
-            (self.query(TitleOrder::Added)).with(TitleCondition::Unfinished { now: self.now });
-        let unwatched = self.first(unwatched_query.clone(), SHELF_LIMIT).await?;
-        let rated_query = self.query(TitleOrder::Rating).with(TitleCondition::Rated);
-        let rated = self.first(rated_query, SHELF_LIMIT).await?;
-        let shelves = vec![
-            continuing.continue_watching(),
-            recent.posters(ShelfKind::RecentlyAdded, &recent.by_added(|_| true)),
-            unwatched.posters(
-                ShelfKind::Unwatched,
-                &unwatched.by_added(|entry| !unwatched.finished(entry)),
-            ),
-            rated.posters(ShelfKind::TopRated, &rated.top_rated()),
-        ];
-
-        // Featured: unwatched and recent ones in turn, read until six are found.
-        let mut limit = FEATURED_READ;
-        let picks = loop {
-            let (unwatched, unwatched_all) =
-                self.read(unwatched_query.clone().limit(limit)).await?;
-            let (recent, recent_all) = self
-                .read(self.query(TitleOrder::Added).limit(limit))
-                .await?;
-            let first = unwatched.by_added(|entry| !unwatched.finished(entry));
-            let second = recent.by_added(|_| true);
-            let picks =
-                interleave_picks((&first, unwatched_all), (&second, recent_all), featurable);
-            if let Some(picks) = picks {
-                break (picks.iter())
-                    .map(|e| (e.title.id().to_owned(), e.available))
-                    .collect::<Vec<_>>();
-            }
-            limit *= 4;
-        };
-        let featured = self
-            .featured(&picks, |catalog, entry| catalog.featured_movie(entry))
-            .await?;
-        Ok(assemble(shelves, self.genre_shelves().await?, featured))
-    }
-
-    async fn shows_home(&self) -> Result<Home> {
-        let mirror = self.copy.mirror();
-        let next = (mirror.next_up(
-            self.library,
-            self.now,
-            NextUpRule::AiredWithFile,
-            SHELF_LIMIT,
-        ))
-        .await?
-        .rows;
-        let (shows, episodes) = self.shows_of(next.iter().map(|n| &n.episode)).await?;
-        let last: HashMap<&str, i64> = (next.iter())
-            .map(|n| (n.episode.serie.as_str(), n.last_watched.unwrap_or(0)))
-            .collect();
-        let started: Vec<(&Entry, &Episode, i64)> = (shows.entries.iter())
-            .filter_map(|entry| {
-                let id = entry.title.id();
-                Some((entry, episodes.get(id)?, *last.get(id)?))
-            })
-            .collect();
-        let up_next = shows.up_next(started);
-
-        let recent = self
-            .first(self.query(TitleOrder::Added), SHELF_LIMIT)
-            .await?;
-        let rated_query = self.query(TitleOrder::Rating).with(TitleCondition::Rated);
-        let rated = self.first(rated_query, SHELF_LIMIT).await?;
-        let shelves = vec![
-            up_next,
-            recent.posters(ShelfKind::RecentlyAdded, &recent.by_added(|_| true)),
-            rated.posters(ShelfKind::TopRated, &rated.top_rated()),
-        ];
-
-        let featurable_query = (self.query(TitleOrder::Added))
-            .with(TitleCondition::Available)
-            .with(TitleCondition::Backdrop);
-        let candidates = self.first(featurable_query, FEATURED_LIMIT).await?;
-        let picks: Vec<(String, bool)> = (candidates.by_added(|_| true).into_iter())
-            .filter(|entry| featurable(entry))
-            .take(FEATURED_LIMIT)
-            .map(|e| (e.title.id().to_owned(), e.available))
-            .collect();
-        let featured = self
-            .featured(&picks, |catalog, entry| Some(catalog.featured_show(entry)))
-            .await?;
-        Ok(assemble(shelves, self.genre_shelves().await?, featured))
-    }
-
-    /// The featured titles of `picks` (id, has a file), in their order, read whole.
-    async fn featured(
-        &self,
-        picks: &[(String, bool)],
-        feature: impl Fn(&Catalog, &Entry) -> Option<Featured>,
-    ) -> Result<Vec<Featured>> {
-        if picks.is_empty() {
-            return Ok(Vec::new());
-        }
-        let whole = self.whole(picks).await?;
-        Ok((picks.iter())
-            .filter_map(|(id, _)| {
-                let entry = whole.entries.iter().find(|e| e.title.id() == id)?;
-                feature(&whole, entry)
-            })
-            .collect())
-    }
-
     /// The shows of `episodes` as a catalog with what has a file among them, and each
     /// show's episode.
     async fn shows_of<'r>(
@@ -620,30 +477,6 @@ async fn grid_page(
 }
 
 impl ServerCopy {
-    /// A movies or shows library's home, from the copy: featured titles, then the
-    /// shelves that have titles, by the rules of a library's own home (see
-    /// [`Catalog`]: a file is needed for Continue Watching, Up Next and featured; up to
-    /// 4 genres). Each shelf reads only the titles it can show (see the module). `None`
-    /// for another kind of library. Its tiles' [`Location`] is empty.
-    pub async fn home(&self, library: &str) -> Result<Option<Home>> {
-        self.home_at(library, now_ms()).await
-    }
-
-    /// [`Self::home`] with its rules applied at `now` (Unix ms).
-    pub async fn home_at(&self, library: &str, now: i64) -> Result<Option<Home>> {
-        let Some(kind) = catalog_kind(self, library).await? else {
-            return Ok(None);
-        };
-        if !self.mirror().has_title_queries(library).await? {
-            return Ok(self
-                .catalog(library)
-                .await?
-                .map(|c| c.with_now(now).home_rules()));
-        }
-        let source = Source::open(self, library, kind, Location::default(), now).await?;
-        Ok(Some(source.home().await?))
-    }
-
     /// Every title of a movies or shows library matching `filter`, in `order`, as
     /// poster tiles, from the copy: its All grid. The copy filters and sorts light rows
     /// (no whole title is read); ties are broken like [`Catalog::search`]. `None` for
@@ -728,13 +561,14 @@ fn slice(tiles: Vec<Tile>, range: std::ops::Range<usize>) -> TitlePage {
 }
 
 /// The movies and shows libraries of several servers together, as the TV app shows
-/// them: its home, its Movies and Shows pages ([`HomeKind`]) and the All grid, by the
-/// rules [`CombinedCatalog`](super::CombinedCatalog) has, read with small queries of each library's copy (see
-/// the module). Each tile and featured title says where its title lives
-/// ([`Location`]). Sources of another kind of library are left out; ties left by every
-/// rule keep the sources' order. A library that cannot be read (its copy's store fails
-/// on it) is left out too: the others still show. Only when every library fails is the
-/// read an error.
+/// them, or one library alone, as the phone and desktop apps do: its home, its Movies
+/// and Shows pages ([`HomeKind`]) and the All grid, by the rules
+/// [`CombinedCatalog`](super::CombinedCatalog) has, read with small queries of each
+/// library's copy (see the module). Each tile and featured title says where its title
+/// lives ([`Location`]). Sources of another kind of library are left out; ties left by
+/// every rule keep the sources' order. A library that cannot be read (its copy's store
+/// fails on it) is left out too: the others still show. Only when every library fails
+/// is the read an error.
 #[derive(Clone)]
 pub struct CombinedHome {
     sources: Vec<LibrarySource>,
@@ -975,7 +809,7 @@ impl CombinedHome {
         };
         let picks = self.combined(Vec::new(), now).featured_picks(&lists);
         let featured = self.featured(&sources, &picks).await?;
-        Ok(assemble_combined(kind, parts, featured))
+        Ok(assemble(kind, parts, featured))
     }
 
     /// Up Next: movies resumed lately (`resumed`) or just released in digital, and the
@@ -1004,7 +838,7 @@ impl CombinedHome {
         let mut cards = combined.movie_up_next();
         for source in shows {
             let next = (source.copy.mirror())
-                .next_up(source.library, now, NextUpRule::OnAir, SHELF_LIMIT)
+                .next_up(source.library, now, SHELF_LIMIT)
                 .await?
                 .rows;
             let (catalog, episodes) = source.shows_of(next.iter().map(|n| &n.episode)).await?;

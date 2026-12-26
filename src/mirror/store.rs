@@ -11,8 +11,8 @@ use super::photos::{
     PhotoFilter, PhotoScan,
 };
 use super::titles::{
-    EpisodeQuery, EpisodeRow, NextUp, NextUpRule, Ranked, TagCount, TitleCondition, TitleKey,
-    TitleQuery, TitleRow, TitleTable,
+    EpisodeQuery, EpisodeRow, NextUp, Ranked, TagCount, TitleCondition, TitleKey, TitleQuery,
+    TitleRow, TitleTable,
 };
 use crate::error::{Error, Result};
 use crate::library::MediaItem;
@@ -629,14 +629,14 @@ pub trait MirrorStore: crate::transport::MaybeSend {
     ) -> Result<Option<Ranked<EpisodeRow>>> {
         Ok(None)
     }
-    /// The next episode of every show started in a library (see [`NextUp`]) that `rule`
-    /// keeps, ranked by it, the latest first: the first `limit`, then those tied with
-    /// the last. `None` as for [`Self::title_rows`].
+    /// The next episode of every show started in a library (see [`NextUp`]), once aired
+    /// by `now`, ranked as [`Mirror::next_up`](super::Mirror::next_up) says, the latest
+    /// first: the first `limit`, then those tied with the last. `None` as for
+    /// [`Self::title_rows`].
     async fn next_up(
         &self,
         _library: &str,
         _now: i64,
-        _rule: NextUpRule,
         _limit: usize,
     ) -> Result<Option<Ranked<NextUp>>> {
         Ok(None)

@@ -25,8 +25,8 @@ use super::store::{
     SyncState, ThumbRecord, TitleRating, Written,
 };
 use super::titles::{
-    EpisodeQuery, EpisodeRow, NextUp, NextUpRule, Ranked, TagCount, TitleCondition, TitleKey,
-    TitleQuery, TitleRow, TitleTable,
+    EpisodeQuery, EpisodeRow, NextUp, Ranked, TagCount, TitleCondition, TitleKey, TitleQuery,
+    TitleRow, TitleTable,
 };
 use crate::client::now_ms;
 use crate::error::{Error, Result};
@@ -2271,11 +2271,10 @@ impl MirrorStore for SqliteStore {
         &self,
         library: &str,
         now: i64,
-        rule: NextUpRule,
         limit: usize,
     ) -> Result<Option<Ranked<NextUp>>> {
         let library = library.to_owned();
-        self.read(move |conn| titles::next_up(conn, &library, now, rule, limit).map(Some))
+        self.read(move |conn| titles::next_up(conn, &library, now, limit).map(Some))
             .await
     }
 

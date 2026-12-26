@@ -632,18 +632,19 @@ fn the_next_episode_skips_specials() {
 }
 
 #[test]
-fn a_librarys_own_home_says_where_it_lives_once_told() {
+fn a_catalogs_tiles_say_where_they_live_once_told() {
     let fixture = Fixture::new();
     let links = FileLinks {
         movies: ["a-old", "a-new", "a-seen"].map(String::from).into(),
         ..Default::default()
     };
     let catalog = Catalog::movies(fixture.films.clone(), &[], links, NOW);
-    let tile = &catalog.home().shelves[0].tiles[0];
-    assert_eq!(tile.location, Location::default());
-    let catalog = catalog.at("home", "films");
-    let home = catalog.home();
-    let tile = &home.shelves[0].tiles[0];
-    assert_eq!(tile.location.server, "home");
-    assert_eq!(home.featured[0].location.library, "films");
+    let first = |catalog: &Catalog| {
+        let all = catalog.search(TitleSort::Name, WatchedFilter::All, &Default::default());
+        all[0].location.clone()
+    };
+    assert_eq!(first(&catalog), Location::default());
+    let location = first(&catalog.at("home", "films"));
+    assert_eq!(location.server, "home");
+    assert_eq!(location.library, "films");
 }

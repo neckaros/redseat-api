@@ -78,8 +78,8 @@ pub use store::{
 pub use thumbs::ThumbDir;
 pub use thumbs::ThumbStore;
 pub use titles::{
-    EpisodeQuery, EpisodeRow, NextUp, NextUpRule, RATING_TIE, Ranked, TagCount, TitleCondition,
-    TitleKey, TitleOrder, TitleQuery, TitleRow, TitleTable,
+    EpisodeQuery, EpisodeRow, NextUp, RATING_TIE, Ranked, TagCount, TitleCondition, TitleKey,
+    TitleOrder, TitleQuery, TitleRow, TitleTable,
 };
 
 use crate::client::EventOptions;

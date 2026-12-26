@@ -9,9 +9,7 @@ use super::{
     title_sql,
 };
 use crate::mirror::store::{Changes, Removal, SyncKind};
-use crate::mirror::titles::{
-    EpisodeQuery, NextUpRule, TitleCondition, TitleOrder, TitleQuery, TitleTable,
-};
+use crate::mirror::titles::{EpisodeQuery, TitleCondition, TitleOrder, TitleQuery, TitleTable};
 
 const LIB: &str = "lib";
 const NOW: i64 = 1_800_000_000_000;
@@ -156,10 +154,8 @@ fn read_all(conn: &Connection) -> Vec<String> {
         let rows = episode_rows(conn, LIB, &query).expect("the episodes");
         read.push(format!("{query:?}: {rows:?}"));
     }
-    for rule in [NextUpRule::AiredWithFile, NextUpRule::OnAir] {
-        let rows = next_up(conn, LIB, NOW, rule, 3).expect("next up");
-        read.push(format!("{rule:?}: {rows:?}"));
-    }
+    let rows = next_up(conn, LIB, NOW, 3).expect("next up");
+    read.push(format!("next up: {rows:?}"));
     for table in [TitleTable::Movies, TitleTable::Series] {
         let mut counts = tag_counts(conn, LIB, table).expect("the counts");
         counts.sort_by(|a, b| a.tag.cmp(&b.tag));
@@ -311,13 +307,11 @@ fn the_title_queries_read_through_the_indexes() {
         }
     }
     // Each show started is read through its part of the episodes' index.
-    for rule in [NextUpRule::AiredWithFile, NextUpRule::OnAir] {
-        let values = vec![LIB.to_owned().into(), NOW.into()];
-        let plan = plan(&conn, &next_up_sql(rule), values);
-        assert!(plan.contains("INDEX episodes_serie"), "{rule:?}:\n{plan}");
-        assert!(
-            !plan.contains("SCAN") && !plan.contains("episodes_airdate"),
-            "{rule:?}:\n{plan}"
-        );
-    }
+    let values = vec![LIB.to_owned().into(), NOW.into()];
+    let plan = plan(&conn, &next_up_sql(), values);
+    assert!(plan.contains("INDEX episodes_serie"), "{plan}");
+    assert!(
+        !plan.contains("SCAN") && !plan.contains("episodes_airdate"),
+        "{plan}"
+    );
 }

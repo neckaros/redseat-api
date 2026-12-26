@@ -10,8 +10,8 @@ use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, Row, params_from_iter};
 
 use crate::mirror::titles::{
-    EpisodeQuery, EpisodeRow, NextUp, NextUpRule, RATING_TIE, Ranked, TagCount, TitleCondition,
-    TitleKey, TitleOrder, TitleQuery, TitleRow, TitleTable,
+    EpisodeQuery, EpisodeRow, NextUp, RATING_TIE, Ranked, TagCount, TitleCondition, TitleKey,
+    TitleOrder, TitleQuery, TitleRow, TitleTable,
 };
 
 /// A video media `m`, as `catalog::is_video` reads one.
@@ -580,14 +580,13 @@ pub(super) fn next_up(
     conn: &Connection,
     library: &str,
     now: i64,
-    rule: NextUpRule,
     limit: usize,
 ) -> rusqlite::Result<Ranked<NextUp>> {
     let tx = conn.unchecked_transaction()?;
     let values = vec![SqlValue::Text(library.to_owned()), SqlValue::Integer(now)];
     let ranked = ranked(
         &tx,
-        &next_up_sql(rule),
+        &next_up_sql(),
         values,
         Some(limit),
         Tie::Equal,
@@ -611,7 +610,7 @@ pub(super) fn next_up(
 }
 
 /// The SQL of [`next_up`]: `?1` the library, `?2` now.
-fn next_up_sql(rule: NextUpRule) -> String {
+fn next_up_sql() -> String {
     // A regular episode of show `{serie}` (`x`), through the show's part of the
     // episodes' index: SQLite would read a `MAX(airdate)` from the air dates' index,
     // every show's.
@@ -622,27 +621,12 @@ fn next_up_sql(rule: NextUpRule) -> String {
         )
     };
     let unwatched = "IFNULL(x.watched, 0) <= 0";
-    let (keep, recency) = match rule {
-        NextUpRule::AiredWithFile => (
-            format!(
-                "(e.airdate IS NULL OR e.airdate <= ?2) AND {}",
-                episode_available()
-            ),
-            "MAX(IFNULL(n.last_watched, 0), IFNULL(e.progress_modified, 0), IFNULL(e.airdate, 0))"
-                .to_owned(),
-        ),
-        NextUpRule::OnAir => {
-            let low = i64::MIN;
-            (
-                "e.airdate IS NOT NULL AND e.airdate <= ?2".to_owned(),
-                format!(
-                    "CASE WHEN n.last_watched IS NULL AND n.latest_aired IS NULL \
-                     AND e.progress_modified IS NULL THEN 0 ELSE MAX(IFNULL(n.last_watched, {low}), \
-                     IFNULL(n.latest_aired, {low}), IFNULL(e.progress_modified, {low})) END"
-                ),
-            )
-        }
-    };
+    let low = i64::MIN;
+    let recency = format!(
+        "CASE WHEN n.last_watched IS NULL AND n.latest_aired IS NULL \
+         AND e.progress_modified IS NULL THEN 0 ELSE MAX(IFNULL(n.last_watched, {low}), \
+         IFNULL(n.latest_aired, {low}), IFNULL(e.progress_modified, {low})) END"
+    );
     format!(
         "WITH started AS (SELECT s.id AS serie, s.name AS name FROM series s WHERE s.library = ?1 \
          AND EXISTS (SELECT 1 {regular_s} AND (IFNULL(x.watched, 0) > 0 OR IFNULL(x.progress, 0) > 0))), \
@@ -661,7 +645,7 @@ fn next_up_sql(rule: NextUpRule) -> String {
           OR (x.season = l.season AND x.number > l.number)) ORDER BY x.season, x.number LIMIT 1)) \
          AS episode FROM pick p) \
          SELECT e.rowid, n.last_watched, n.latest_aired, {recency} AS recency FROM next n \
-         JOIN episodes e ON e.rowid = n.episode WHERE {keep} \
+         JOIN episodes e ON e.rowid = n.episode WHERE e.airdate IS NOT NULL AND e.airdate <= ?2 \
          ORDER BY recency DESC, n.name COLLATE NOCASE, n.serie",
         regular_s = regular("s.id"),
         regular_st = regular("st.serie"),
