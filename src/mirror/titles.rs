@@ -179,19 +179,6 @@ pub enum EpisodeQuery {
     Of(Vec<String>),
 }
 
-/// Which next episodes a shows library's Up Next keeps, and how it ranks them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NextUpRule {
-    /// A library's own home: aired by `now` or without an air date, with a file,
-    /// ranked by the latest of when the show was last watched, when the episode was
-    /// resumed and its air date (each 0 when unknown).
-    AiredWithFile,
-    /// A combined home: aired by `now` (a known air date), ranked by the latest of when
-    /// the show was last watched, when its latest unwatched aired episode aired and
-    /// when the episode was resumed (0 when none is known).
-    OnAir,
-}
-
 /// The next episode of a show the user started (a regular episode watched or with a
 /// position): the one started and not watched, else the first not watched after the
 /// last watched (by date; of several watched together, the last in order).
@@ -273,16 +260,12 @@ impl Mirror {
         (self.inner.store.episode_rows(library, query).await?).ok_or_else(unsupported)
     }
 
-    /// The next episodes of the shows started, ranked by `rule`, the latest first: the
-    /// first `limit`, then those tied with the last.
-    pub async fn next_up(
-        &self,
-        library: &str,
-        now: i64,
-        rule: NextUpRule,
-        limit: usize,
-    ) -> Result<Ranked<NextUp>> {
-        (self.inner.store.next_up(library, now, rule, limit).await?).ok_or_else(unsupported)
+    /// The next episodes of the shows started, once aired by `now` (a known air date),
+    /// with a file or not, the latest first: by the later of when the show was last
+    /// watched, when its latest unwatched aired episode aired and when the episode was
+    /// resumed (0 when none is known). The first `limit`, then those tied with the last.
+    pub async fn next_up(&self, library: &str, now: i64, limit: usize) -> Result<Ranked<NextUp>> {
+        (self.inner.store.next_up(library, now, limit).await?).ok_or_else(unsupported)
     }
 
     /// How many titles of a library carry each tag (tags no title carries left out).

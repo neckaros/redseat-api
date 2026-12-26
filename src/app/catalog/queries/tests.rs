@@ -398,13 +398,16 @@ fn same_home(old: &Home, new: &Home, what: &str) {
     assert_eq!(old, new, "{what}");
 }
 
-/// A library's home and every grid, read whole and with queries.
+/// Every grid of a library, and its home (an app that shows one library), read whole
+/// and with queries.
 pub(crate) async fn check_library(copy: &ServerCopy, library: &str, what: &str) {
     check_library_at(copy, library, what, NOW).await;
 }
 
 /// [`check_library`], the rules applied at `now`.
 pub(crate) async fn check_library_at(copy: &ServerCopy, library: &str, what: &str, now: i64) {
+    let own = [source("s", library, copy)];
+    check_combined_at(&own, &format!("{what} alone"), now).await;
     let catalog = (copy.catalog(library).await)
         .expect("the catalog")
         .expect("a catalog")
@@ -416,22 +419,6 @@ pub(crate) async fn check_library_at(copy: &ServerCopy, library: &str, what: &st
             .expect("asked"),
         "{what}: read with queries"
     );
-    let new = copy
-        .home_at(library, now)
-        .await
-        .expect("the home")
-        .expect("a home");
-    if std::env::var_os("SHOW_HOMES").is_some() {
-        let shelves: Vec<String> = (new.shelves.iter())
-            .map(|s| format!("{:?}={}", s.kind, s.tiles.len()))
-            .collect();
-        eprintln!(
-            "{what}: {} featured, {}",
-            new.featured.len(),
-            shelves.join(" ")
-        );
-    }
-    same_home(&catalog.home(), &new, what);
     for order in SORTS {
         for filter in FILTERS {
             let old = catalog.titles(order, filter);
@@ -717,7 +704,11 @@ async fn edge_cases_have_the_homes_of_whole_catalogs() {
         vec![(library("p", "photos", false), Changes::default())],
     )
     .await;
-    assert_eq!(photos.home_at("p", NOW).await.expect("read"), None);
+    let home = CombinedHome::new(vec![source("s", "p", &photos)]).with_now(NOW);
+    assert_eq!(
+        home.home(HomeKind::MoviesAndShows).await.expect("read"),
+        Home::default()
+    );
     assert_eq!(
         photos
             .titles("p", TitleSort::Name, WatchedFilter::All)

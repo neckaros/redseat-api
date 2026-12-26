@@ -146,7 +146,7 @@ async fn kept(copy: &ServerCopy, library: &str) -> Catalog {
 /// A copy's movies and shows libraries: home and grid, old and new.
 async fn compare(copy: &ServerCopy, movies: &str, shows: &str, now: i64) {
     const RUNS: usize = 5;
-    for library in [movies, shows] {
+    for (library, kind) in [(movies, HomeKind::Movies), (shows, HomeKind::Shows)] {
         header(&format!("Library `{library}`"));
         // Read whole each time (as after a write), then from the kept catalog.
         let (catalog, cost) = measure(RUNS, || async {
@@ -160,8 +160,6 @@ async fn compare(copy: &ServerCopy, movies: &str, shows: &str, now: i64) {
         .await;
         report("old: catalog read whole", &cost);
         let catalog = catalog.with_now(now);
-        let (_, cost) = measure(RUNS, || async { catalog.home() }).await;
-        report("old: home of the catalog", &cost);
         let (_, cost) = measure(RUNS, || async {
             catalog.titles(TitleSort::Added, WatchedFilter::Unwatched)
         })
@@ -174,10 +172,9 @@ async fn compare(copy: &ServerCopy, movies: &str, shows: &str, now: i64) {
         report("old: grid (name) of the catalog", &cost);
         drop(catalog);
         let (_, cost) = measure(RUNS, || async {
-            copy.home_at(library, now)
+            (CombinedHome::new(vec![source("s", library, copy)]).with_now(now))
+                .home(kind)
                 .await
-                .ok()
-                .flatten()
                 .expect("a home")
         })
         .await;
