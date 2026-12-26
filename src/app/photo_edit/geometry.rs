@@ -3,6 +3,7 @@
 
 /// A point, in pixels of the space it is given in.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Point {
     pub x: f32,
     pub y: f32,
@@ -25,6 +26,7 @@ impl Point {
 
 /// A rectangle by its top left corner and its size.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Rect {
     pub x: f32,
     pub y: f32,

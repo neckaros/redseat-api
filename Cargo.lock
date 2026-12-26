@@ -1900,6 +1900,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-graphics"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e022c9d066895efa1345f8e33e584b9f958da2fd4cd116792e15e07e4720a807"
+dependencies = [
+ "bitflags",
+ "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-core-text"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0cde0dfb48d25d2b4862161a4d5fcc0e3c24367869ad306b0c9ec0073bfed92d"
+dependencies = [
+ "bitflags",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+]
+
+[[package]]
 name = "objc2-encode"
 version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2358,7 +2379,7 @@ dependencies = [
 
 [[package]]
 name = "redseat-api"
-version = "0.92.0"
+version = "0.93.0"
 dependencies = [
  "async-trait",
  "avif-decode",
@@ -2375,6 +2396,9 @@ dependencies = [
  "jiff",
  "keyring",
  "multer",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-text",
  "rayon",
  "redseat-crypto",
  "reqwest",
