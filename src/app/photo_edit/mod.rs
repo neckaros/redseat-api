@@ -6,6 +6,8 @@
 //!   [`Adjustments`] and [`Look`], its [`Layer`]s (drawings, shapes, texts, images) and
 //!   its border. Nothing is lost: every edit can be changed again.
 //! - [`Editor`] holds it with undo and redo.
+//! - [`EditSession`] is that editor in an app's hands: its tools, sliders and colours, the
+//!   layer selected, presses and drags. An app shows what it says.
 //! - [`Renderer`] draws it, as small as the screen needs or in full
 //!   ([`Renderer::export`]). It takes time: call it on a background thread.
 //! - [`EditedPhoto`] is the new file, sent beside its original
@@ -19,6 +21,7 @@
 //! flips or straightens: what hides a face stays on it.
 
 mod color;
+mod crop;
 mod exif;
 mod geometry;
 mod history;
@@ -26,11 +29,14 @@ mod layers;
 mod raster;
 mod render;
 mod save;
+mod session;
+mod style;
 #[cfg(test)]
 mod tests;
 mod text;
 
 pub use color::{Adjustment, AdjustmentGroup, Adjustments, Look};
+pub use crop::{CropDrag, Cropper, Grip};
 pub use exif::PhotoInfos;
 pub use geometry::{Point, Rect, Transform};
 pub use history::Editor;
@@ -40,6 +46,8 @@ pub use layers::{
 };
 pub use render::{LookPreview, Renderer, View};
 pub use save::{EditedPhoto, QUALITY, edited_name};
+pub use session::{EditSession, Held, Marks, Options, Pressed, Reach, Shot};
+pub use style::{Filling, Ink, Knob, Style, Tool};
 pub use text::font_families;
 
 use crate::app::photos::{DecodeOptions, PixelLayout};
@@ -67,6 +75,7 @@ pub struct Border {
 
 /// The shapes a crop can be held to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum CropRatio {
     #[default]
     Free,
@@ -132,6 +141,7 @@ pub struct PhotoDoc {
 
 /// A line shown while a layer is held to it, across the whole picture.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum Guide {
     /// At this x of the frame.
     Vertical(f32),

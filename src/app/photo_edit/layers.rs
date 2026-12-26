@@ -9,6 +9,7 @@ use crate::app::photos::DecodedPhoto;
 
 /// A colour, 8-bit sRGB, alpha not premultiplied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Color {
     pub r: u8,
     pub g: u8,
@@ -41,6 +42,7 @@ pub const SWATCHES: [Color; 10] = [
 
 /// Hides what is under it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum EffectKind {
     Blur,
     Mosaic,
@@ -94,6 +96,7 @@ pub struct Drawing {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum Form {
     Rectangle,
     Ellipse,
@@ -147,6 +150,7 @@ pub struct Shape {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum Align {
     Left,
     #[default]
@@ -238,6 +242,7 @@ pub struct Layer {
 
 /// What a UI drags to resize or turn a layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum Handle {
     TopLeft,
     Top,

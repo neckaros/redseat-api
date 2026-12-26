@@ -12,6 +12,7 @@ use super::raster::{Canvas, blur_plane, quads, quads_mut};
 /// A slider of the photo's light, colour or detail. Its value goes from
 /// [`Adjustment::least`] to 100, 0 changing nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum Adjustment {
     Exposure,
     Contrast,
@@ -31,6 +32,7 @@ pub enum Adjustment {
 
 /// The adjustments shown together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum AdjustmentGroup {
     Light,
     Color,
@@ -175,6 +177,7 @@ impl Adjustments {
 
 /// A ready-made mood.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum Look {
     Vivid,
     Golden,

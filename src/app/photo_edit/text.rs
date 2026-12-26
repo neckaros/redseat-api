@@ -32,7 +32,7 @@ struct Fonts {
 }
 
 static FONTS: LazyLock<Mutex<Fonts>> = LazyLock::new(|| {
-    let mut system = FontSystem::new();
+    let mut system = font_system();
     let mut families: Vec<String> = (system.db().faces())
         .filter_map(|face| Some(face.families.first()?.0.clone()))
         // The ones a system keeps for itself, and Windows' vertical ones.
@@ -60,6 +60,26 @@ static FONTS: LazyLock<Mutex<Fonts>> = LazyLock::new(|| {
         families,
     })
 });
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn font_system() -> FontSystem {
+    FontSystem::new()
+}
+
+/// A phone's fonts, whose folder cosmic-text does not know.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+fn font_system() -> FontSystem {
+    let folder = if cfg!(target_os = "android") {
+        "/system/fonts".to_owned()
+    } else {
+        // The simulator's own, not its Mac's.
+        let root = std::env::var("SIMULATOR_ROOT").unwrap_or_default();
+        format!("{root}/System/Library/Fonts")
+    };
+    let mut fonts = cosmic_text::fontdb::Database::new();
+    fonts.load_fonts_dir(folder);
+    FontSystem::new_with_locale_and_db("en-US".to_owned(), fonts)
+}
 
 fn fonts() -> MutexGuard<'static, Fonts> {
     FONTS.lock().unwrap_or_else(PoisonError::into_inner)
