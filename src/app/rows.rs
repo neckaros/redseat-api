@@ -49,24 +49,26 @@ fn cell_shape(shape: f32) -> f32 {
 
 impl MediaRows {
     /// Rows `width` wide and `height` high, `gap` between two cells, for medias of these
-    /// shapes in the grid's order. No row without a width or a height.
+    /// shapes in the grid's order. No row without a width or a height; a gap without a
+    /// sense is none.
     pub fn new(shapes: Arc<[f32]>, width: f32, height: f32, gap: f32) -> MediaRows {
         let mut firsts = Vec::new();
-        if width > 0. && height > 0. {
+        let gap = if gap.is_finite() { gap.max(0.) } else { 0. };
+        let sized = |side: f32| side.is_finite() && side > 0.;
+        if sized(width) && sized(height) {
             // The row being filled: its first media, and the shapes in it.
             let (mut first, mut sum) = (0, 0.);
             for (position, shape) in shapes.iter().enumerate() {
                 let shape = cell_shape(*shape);
                 let count = position - first;
                 // How far the cells of a row are from their own shape, once they fill it.
-                let change = |count: usize, sum: f32| {
-                    let room = (width - gap * count.saturating_sub(1) as f32).max(1.);
-                    (room / (sum * height)).ln()
-                };
+                let change = |room: f32, sum: f32| (room / (sum * height)).ln();
                 if count > 0 {
-                    let with = change(count + 1, sum + shape);
-                    // Full, and nearer to its shapes without this one.
-                    if with < 0. && change(count, sum).abs() <= with.abs() {
+                    let room = width - gap * count as f32;
+                    let with = change(room, sum + shape);
+                    // No room left beside the gaps; or full, and nearer to its shapes
+                    // without this one.
+                    if room < 1. || with < 0. && change(room + gap, sum).abs() <= with.abs() {
                         firsts.push(first);
                         (first, sum) = (position, 0.);
                     }
@@ -127,13 +129,14 @@ impl MediaRows {
     /// past the last.
     pub fn cells(&self, row: usize) -> Vec<RowCell> {
         let positions = self.positions(row..row.saturating_add(1));
-        let Some(shapes) = self.shapes.get(positions.clone()) else {
-            return Vec::new();
+        let shapes = match self.shapes.get(positions.clone()) {
+            Some(shapes) if !shapes.is_empty() => shapes,
+            _ => return Vec::new(),
         };
         let own: f32 = shapes.iter().map(|s| cell_shape(*s) * self.height).sum();
         let gaps = self.gap * shapes.len().saturating_sub(1) as f32;
-        let mut fill = (self.width - gaps).max(1.) / own.max(1.);
-        if row + 1 == self.len() {
+        let mut fill = (self.width - gaps) / own;
+        if positions.end == self.medias() {
             fill = fill.min(1.);
         }
         let mut x = 0.;
@@ -233,15 +236,44 @@ mod tests {
             rows(&[], 800.),
             rows(&[1., 2.], 0.),
             rows(&[1.], f32::NAN),
+            rows(&[1.], f32::INFINITY),
+            MediaRows::new([1.].into(), 800., f32::INFINITY, 2.),
             MediaRows::default(),
         ] {
             assert!(rows.is_empty());
             assert_eq!(rows.positions(0..3), 0..0);
             assert_eq!((rows.row_of(5), rows.cells(0)), (0, Vec::new()));
+            assert_eq!(rows.cells(usize::MAX), []);
         }
         // A shape without a sense is a square; one alone wider than the grid fits it.
         let odd = rows(&[f32::NAN, 1.], 100.);
         assert_eq!(odd.len(), 2);
         assert_eq!(odd.cells(0)[0].width, 100.);
+        assert_eq!(odd.cells(usize::MAX), []);
+    }
+
+    #[test]
+    fn no_gap_pushes_a_media_out_of_the_width() {
+        for gap in [f32::NAN, f32::INFINITY, -250.] {
+            let rows = MediaRows::new([1.; 4].into(), 800., 200., gap);
+            let cells = rows.cells(0);
+            let places: Vec<_> = cells.iter().map(|c| (c.x, c.width)).collect();
+            assert_eq!(
+                places,
+                [(0., 200.), (200., 200.), (400., 200.), (600., 200.)]
+            );
+        }
+        // Gaps as wide as the grid: a media in each row.
+        for (height, gap) in [(5., 100.), (0.2, 100.), (5., 99.5)] {
+            let rows = MediaRows::new([0.6; 6].into(), 100., height, gap);
+            assert_eq!(rows.len(), 6);
+        }
+        for (height, gap) in [(0.2, 60.), (5., 30.)] {
+            let rows = MediaRows::new([1.; 60].into(), 100., height, gap);
+            for row in 0..rows.len() {
+                let last = rows.cells(row).pop().unwrap();
+                assert!(last.x + last.width <= 101., "{last:?}");
+            }
+        }
     }
 }

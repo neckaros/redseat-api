@@ -369,7 +369,8 @@ const MIGRATIONS: &[&str] = &[
         FROM (SELECT json_extract(data, '$.width') AS w, json_extract(data, '$.height') AS h,
             IFNULL(json_extract(data, '$.orientation') BETWEEN 5 AND 8
                 AND IFNULL(json_extract(data, '$.mimetype'), '') <> 'image/avif', 0) AS turned))
-        WHERE json_type(data, '$.width') = 'integer' AND json_type(data, '$.height') = 'integer';
+        WHERE CASE WHEN json_valid(data) THEN json_type(data, '$.width') = 'integer'
+            AND json_type(data, '$.height') = 'integer' END;
     DROP INDEX medias_modified;
     DROP INDEX medias_added;
     DROP INDEX medias_created;
@@ -3538,6 +3539,13 @@ mod tests {
             )
             .unwrap();
         }
+        // One that does not read has no shape, and does not keep the copy from opening.
+        old.execute(
+            "INSERT INTO medias (library, id, type, name, modified, gen, data) \
+             VALUES ('other', 'broken', 'photo', 'broken', 1, 1, '{bad')",
+            [],
+        )
+        .unwrap();
         migrate(&mut old).unwrap();
         let mut new = database(SCHEMA_VERSION);
         new.execute(
@@ -3556,9 +3564,9 @@ mod tests {
         tx.commit().unwrap();
         let shapes = |conn: &Connection| -> Vec<(String, Option<i64>)> {
             let mut statement = conn
-                .prepare("SELECT id, shape FROM medias ORDER BY id")
+                .prepare("SELECT id, shape FROM medias WHERE library = ?1 ORDER BY id")
                 .unwrap();
-            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+            let rows = statement.query_map([LIB], |row| Ok((row.get(0)?, row.get(1)?)));
             rows.unwrap().map(Result::unwrap).collect()
         };
         let (old, new) = (shapes(&old), shapes(&new));
