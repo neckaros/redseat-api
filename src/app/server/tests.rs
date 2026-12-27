@@ -115,6 +115,12 @@ async fn a_grids_timeline_and_codecs_come_from_the_copy() {
                 } else {
                     json!(n * 11 * day)
                 };
+                // Each its own shape, some turned, some without a size.
+                if n % 7 != 0 {
+                    item["width"] = json!(1_000 + n);
+                    item["height"] = json!(2_000);
+                    item["orientation"] = json!(if n % 3 == 0 { 6 } else { 1 });
+                }
                 if n % 2 == 0 {
                     item["relations"] = json!({"tags": [{"id": "cats"}]});
                     // The same codec, spelled two ways.
@@ -150,6 +156,9 @@ async fn a_grids_timeline_and_codecs_come_from_the_copy() {
                 assert_eq!(copy.count("photos", &query).await.unwrap(), total);
                 assert_eq!(timeline.total, total);
                 let medias = copy.medias("photos", &query, 0, 100).await.unwrap();
+                let shapes = copy.shapes("photos", &query).await.unwrap();
+                let wanted = medias.iter().map(|m| crate::library::media_shape(&m.item));
+                assert_eq!(shapes, wanted.collect::<Vec<_>>());
                 let mut dated = 0;
                 for year in &timeline.years {
                     let months: u64 = year.months.iter().map(|m| m.count).sum();

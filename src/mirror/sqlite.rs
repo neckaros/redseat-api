@@ -356,15 +356,61 @@ const MIGRATIONS: &[&str] = &[
         WHERE json_type(data, '$.vcodecs') = 'array';
     CREATE INDEX medias_vcodecs ON medias(library, vcodecs, id) WHERE vcodecs IS NOT NULL;
     ",
+    // 13: the shape a media shows at (`library::shown_size`), its width over its height
+    // in thousandths, for a grid of rows whose cells have the medias' shapes. A column
+    // copied from `data` here, then written with the media (`write_media`), and the last
+    // one of every sort's index: the shapes of a whole library, in any order, are read
+    // from the index alone, never past the `data` of each media (seconds).
+    "
+    ALTER TABLE medias ADD COLUMN shape INTEGER;
+    UPDATE medias SET shape = (
+        SELECT CASE WHEN w > 0 AND h > 0 THEN MAX(1, CAST(ROUND(
+            CASE WHEN turned THEN 1000.0 * h / w ELSE 1000.0 * w / h END) AS INTEGER)) END
+        FROM (SELECT json_extract(data, '$.width') AS w, json_extract(data, '$.height') AS h,
+            IFNULL(json_extract(data, '$.orientation') BETWEEN 5 AND 8
+                AND IFNULL(json_extract(data, '$.mimetype'), '') <> 'image/avif', 0) AS turned))
+        WHERE json_type(data, '$.width') = 'integer' AND json_type(data, '$.height') = 'integer';
+    DROP INDEX medias_modified;
+    DROP INDEX medias_added;
+    DROP INDEX medias_created;
+    DROP INDEX medias_name;
+    DROP INDEX medias_size;
+    DROP INDEX medias_rating_desc;
+    DROP INDEX medias_rating_asc;
+    DROP INDEX medias_duration_sort;
+    CREATE INDEX medias_modified ON medias(library, modified, id, type, shape);
+    CREATE INDEX medias_added ON medias(library, added, id, type, shape);
+    CREATE INDEX medias_created ON medias(library, created, id, type, shape);
+    CREATE INDEX medias_name ON medias(library, name COLLATE NOCASE, id, type, shape);
+    CREATE INDEX medias_size ON medias(library, size, id, type, shape);
+    CREATE INDEX medias_rating_desc ON medias(library, rating, added, id, type, shape);
+    CREATE INDEX medias_rating_asc ON medias(library, rating, added DESC, id, type, shape);
+    CREATE INDEX medias_duration_sort ON medias(library, IFNULL(duration, 0), id, type, shape);
+    ",
 ];
 
-/// Takes migrations 6 to 12 back, for tests that make a copy of an older version from
+/// Takes migrations 6 to 13 back, for tests that make a copy of an older version from
 /// a new one (then `user_version` set back).
 #[cfg(test)]
-pub(crate) const UNDO_MIGRATIONS_6_TO_12: &str = "
+pub(crate) const UNDO_MIGRATIONS_6_TO_13: &str = "
+    DROP INDEX medias_duration_sort;
+    DROP INDEX medias_modified;
+    DROP INDEX medias_added;
+    DROP INDEX medias_created;
+    DROP INDEX medias_name;
+    DROP INDEX medias_size;
+    DROP INDEX medias_rating_desc;
+    DROP INDEX medias_rating_asc;
+    ALTER TABLE medias DROP COLUMN shape;
+    CREATE INDEX medias_modified ON medias(library, modified, id, type);
+    CREATE INDEX medias_added ON medias(library, added, id, type);
+    CREATE INDEX medias_created ON medias(library, created, id, type);
+    CREATE INDEX medias_name ON medias(library, name COLLATE NOCASE, id, type);
+    CREATE INDEX medias_size ON medias(library, size, id, type);
+    CREATE INDEX medias_rating_desc ON medias(library, rating, added, id, type);
+    CREATE INDEX medias_rating_asc ON medias(library, rating, added DESC, id, type);
     DROP INDEX medias_vcodecs;
     ALTER TABLE medias DROP COLUMN vcodecs;
-    DROP INDEX medias_duration_sort;
     DROP TABLE photo_backups;
     DROP TABLE backup_photos;
     DROP INDEX medias_origin;
@@ -817,6 +863,7 @@ fn write_media(
                     (item.description.clone()).map_or(SqlValue::Null, SqlValue::Text),
                 ),
                 ("duration", u64_value(item.duration.map(|d| d as u64))),
+                ("shape", int(crate::library::stored_shape(item))),
                 (
                     "vcodecs",
                     (item.vcodecs.as_ref().filter(|codecs| !codecs.is_empty()))
@@ -1490,6 +1537,30 @@ fn media_dates_sql(library: &str, query: &MediaQuery) -> (String, Vec<SqlValue>)
     (sql, values)
 }
 
+/// [`MirrorStore::media_shapes`] on a connection.
+fn read_media_shapes(
+    conn: &Connection,
+    library: &str,
+    query: &MediaQuery,
+) -> rusqlite::Result<Vec<f32>> {
+    let (sql, values) = media_shapes_sql(library, query);
+    let mut statement = conn.prepare_cached(&sql)?;
+    let rows = statement.query_map(params_from_iter(values), |row| {
+        let kind = row.get_ref(1)?.as_str_or_null()?.unwrap_or_default();
+        Ok(crate::library::shape_or_usual(row.get(0)?, kind))
+    })?;
+    rows.collect()
+}
+
+fn media_shapes_sql(library: &str, query: &MediaQuery) -> (String, Vec<SqlValue>) {
+    let (filter, values) = media_where(library, query, false);
+    let sql = format!(
+        "SELECT m.shape, m.type FROM medias m {filter} {}",
+        media_order(query)
+    );
+    (sql, values)
+}
+
 /// The lists of codecs a library's medias have, each once, from the index alone.
 const VIDEO_CODECS: &str =
     "SELECT DISTINCT vcodecs FROM medias WHERE library = ?1 AND vcodecs IS NOT NULL";
@@ -1709,6 +1780,12 @@ impl MirrorStore for SqliteStore {
     async fn media_dates(&self, library: &str, query: MediaQuery) -> Result<Vec<Option<i64>>> {
         let library = library.to_owned();
         self.read(move |conn| read_media_dates(conn, &library, &query))
+            .await
+    }
+
+    async fn media_shapes(&self, library: &str, query: MediaQuery) -> Result<Vec<f32>> {
+        let library = library.to_owned();
+        self.read(move |conn| read_media_shapes(conn, &library, &query))
             .await
     }
 
@@ -3224,6 +3301,16 @@ mod tests {
             tags: Vec<(&'static str, Option<u16>)>,
             people: Vec<usize>,
             codecs: Vec<&'static str>,
+            /// 0 for one without a size.
+            width: i64,
+        }
+        impl Plain {
+            fn shape(&self) -> f32 {
+                match self.width {
+                    0 => 16. / 9.,
+                    width => width as f32 / 1000.,
+                }
+            }
         }
         let mut numbers = Numbers(0x51_7c_c1_b7_27_22_0a_95);
         let medias: Vec<Plain> = (0..400)
@@ -3241,6 +3328,7 @@ mod tests {
                         .collect(),
                     people,
                     codecs: codecs.into_iter().map(|c| CODECS[c]).collect(),
+                    width: value(3000).unwrap_or(0),
                     id: numbers.id(),
                 }
             })
@@ -3278,7 +3366,8 @@ mod tests {
                     let people = m.people.iter().map(|p| json!({"id": PEOPLE[*p].0}));
                     serde_json::from_value(json!({"id": m.id, "name": m.id, "type": "video",
                         "mimetype": "video/mp4", "created": m.created, "modified": 1,
-                        "duration": m.duration, "vcodecs": m.codecs, "relations":
+                        "duration": m.duration, "vcodecs": m.codecs, "width": m.width,
+                        "height": 1000, "relations":
                         {"tags": tags.collect::<Vec<_>>(), "people": people.collect::<Vec<_>>()}}))
                     .unwrap()
                 })
@@ -3354,6 +3443,9 @@ mod tests {
                                         expected.iter().map(|m| m.created).collect();
                                     assert_eq!(dates, wanted, "{query:?}");
                                 }
+                                let shapes = read_media_shapes(&conn, LIB, &query).unwrap();
+                                let wanted: Vec<_> = expected.iter().map(|m| m.shape()).collect();
+                                assert_eq!(shapes, wanted, "{query:?}");
                                 checked += found.len();
                             }
                         }
@@ -3385,6 +3477,96 @@ mod tests {
                 assert_eq!(plan, [index]);
             }
         }
+    }
+
+    /// The shapes of a grid come from its sort's index alone, whatever the filters: read
+    /// from the medias, they are past their JSON (seconds on a large library).
+    #[test]
+    fn shapes_read_their_index_alone() {
+        let conn = database(SCHEMA_VERSION);
+        insert_positions(&conn);
+        let steps = |query: &MediaQuery| -> Vec<String> {
+            let (sql, values) = media_shapes_sql(LIB, query);
+            let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let rows = statement.query_map(params_from_iter(values), |row| row.get(3));
+            rows.unwrap().map(Result::unwrap).collect()
+        };
+        for query in all_queries() {
+            let plan = steps(&query);
+            let what = format!("{:?} {:?} {plan:?}", query.sort, query.order);
+            assert_eq!(plan.len(), 1, "{what}");
+            assert!(
+                plan[0].starts_with("SEARCH m USING COVERING INDEX medias_"),
+                "{what}"
+            );
+            let filtered = MediaQuery {
+                tags: vec!["t".into()],
+                people: vec!["p".into()],
+                ..query
+            };
+            let plan = steps(&filtered);
+            let medias: Vec<_> = plan.iter().filter(|s| s.contains(" m ")).collect();
+            assert_eq!(medias.len(), 1, "{plan:?}");
+            assert!(medias[0].contains("COVERING INDEX medias_"), "{plan:?}");
+        }
+    }
+
+    /// The migration gives a media the very shape a sync writes.
+    #[test]
+    fn the_migration_writes_the_shapes_a_sync_does() {
+        let mut medias = Vec::new();
+        let sizes = [None, Some(0), Some(1), Some(333), Some(3024), Some(4032)];
+        for mimetype in ["image/jpeg", "image/avif", "video/mp4"] {
+            for orientation in [None, Some(1), Some(3), Some(5), Some(6), Some(8), Some(9)] {
+                for width in sizes {
+                    for height in sizes {
+                        let id = medias.len().to_string();
+                        medias.push(json!({"id": id, "name": id, "type": "photo", "modified": 1,
+                            "mimetype": mimetype, "width": width, "height": height,
+                            "orientation": orientation}));
+                    }
+                }
+            }
+        }
+        let library = json!({"id": LIB, "name": "Photos", "type": "photos", "roles": ["admin"]});
+        let mut old = database(12);
+        for media in &medias {
+            old.execute(
+                "INSERT INTO medias (library, id, type, name, modified, gen, data) \
+                 VALUES (?1, ?2, 'photo', ?2, 1, 1, ?3)",
+                [LIB, media["id"].as_str().unwrap(), &media.to_string()],
+            )
+            .unwrap();
+        }
+        migrate(&mut old).unwrap();
+        let mut new = database(SCHEMA_VERSION);
+        new.execute(
+            "INSERT INTO libraries (id, position, data) VALUES (?1, 0, ?2)",
+            [LIB.to_owned(), library.to_string()],
+        )
+        .unwrap();
+        let changes = Changes {
+            medias: (medias.iter())
+                .map(|media| serde_json::from_value(media.clone()).unwrap())
+                .collect(),
+            ..Default::default()
+        };
+        let tx = new.transaction().unwrap();
+        apply_changes(&tx, LIB, 1, changes).unwrap();
+        tx.commit().unwrap();
+        let shapes = |conn: &Connection| -> Vec<(String, Option<i64>)> {
+            let mut statement = conn
+                .prepare("SELECT id, shape FROM medias ORDER BY id")
+                .unwrap();
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+            rows.unwrap().map(Result::unwrap).collect()
+        };
+        let (old, new) = (shapes(&old), shapes(&new));
+        assert_eq!(old, new);
+        assert_eq!(
+            new.iter().filter(|(_, shape)| shape.is_some()).count(),
+            3 * 7 * 16
+        );
     }
 
     /// A read takes a free connection: it never waits behind a slow read while another
