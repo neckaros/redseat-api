@@ -54,7 +54,7 @@ Library code never unwraps (`deny(clippy::unwrap_used...)`). The crate needs Rus
 | `docs/SOURCES.md` | Files found by plugins: groups, ranking, play, add, preview |
 | `docs/PHOTOS.md` | The photo decoder and full-size cache, the photo editor, details panel, filters, the grid's fast scroller |
 | `docs/TRANSFERS.md` | Downloads, video conversions, uploads, the photo backup |
-| `docs/SERVER_SETTINGS.md` | A server's settings: overview, libraries, backups, plugins, sites, and blockers |
+| `docs/SERVER_SETTINGS.md` | A server's settings: overview, libraries, backups, plugins, sites, tools, and blockers |
 
 ## Rules that apply everywhere
 

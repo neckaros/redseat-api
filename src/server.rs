@@ -12,6 +12,7 @@ use crate::types::credential::Credential;
 use crate::types::gallery_dl::GalleryDlSite;
 use crate::types::library::{ServerLibraryForAdd, ServerLibraryForRead};
 use crate::types::plugin::{Plugin, PluginForInstall, PluginForUpdate};
+use crate::types::server_tool::{ServerTool, ServerToolId};
 use crate::types::watched::Watched;
 
 /// Calls on a whole server.
@@ -94,6 +95,19 @@ impl ServerApi {
     /// Runs a backup now. The `backups` events tell how it goes.
     pub async fn start_backup(&self, backup: &str) -> Result<()> {
         self.client.run(calls::start_backup(backup)).await
+    }
+
+    // --- Tools (the server's admins)
+
+    /// The programs the server downloads and runs, with their versions.
+    pub async fn get_tools(&self) -> Result<Vec<ServerTool>> {
+        self.client.run(calls::get_tools()).await
+    }
+
+    /// Starts the update of a program to its newest version and returns it, updating.
+    /// The update goes on in the background: [`Self::get_tools`] says when it ends.
+    pub async fn update_tool(&self, tool: ServerToolId) -> Result<ServerTool> {
+        self.client.run(calls::update_tool(tool)).await
     }
 
     // --- Plugins (the server's admins)
@@ -240,6 +254,7 @@ pub mod calls {
     use crate::types::gallery_dl::GalleryDlSite;
     use crate::types::library::{ServerLibraryForAdd, ServerLibraryForRead};
     use crate::types::plugin::{Plugin, PluginForInstall, PluginForUpdate, PluginRepoAdd};
+    use crate::types::server_tool::{ServerTool, ServerToolId};
     use crate::types::watched::Watched;
 
     fn body(value: &impl serde::Serialize) -> Result<serde_json::Value> {
@@ -318,6 +333,16 @@ pub mod calls {
             "/backups/{}/start",
             path_segment(backup)
         )))
+    }
+
+    /// [`super::ServerApi::get_tools`].
+    pub fn get_tools() -> Call<Vec<ServerTool>> {
+        Call::json(Request::get("/tools"))
+    }
+
+    /// [`super::ServerApi::update_tool`].
+    pub fn update_tool(tool: ServerToolId) -> Call<ServerTool> {
+        Call::json(Request::post(format!("/tools/{}/update", tool.as_str())))
     }
 
     /// [`super::ServerApi::get_plugins`].
@@ -500,6 +525,16 @@ mod tests {
         assert_eq!(requests[1].method, Method::Post);
         assert_eq!(requests[1].path, "/users/me/unhidelibrary");
         assert_eq!(requests[1].body, body);
+    }
+
+    #[test]
+    fn tool_calls() {
+        use crate::types::server_tool::ServerToolId;
+        let list = calls::get_tools().request;
+        assert_eq!((list.method, list.path.as_str()), (Method::Get, "/tools"));
+        let update = calls::update_tool(ServerToolId::GalleryDl).request;
+        assert_eq!(update.method, Method::Post);
+        assert_eq!(update.path, "/tools/galleryDl/update");
     }
 
     #[tokio::test]

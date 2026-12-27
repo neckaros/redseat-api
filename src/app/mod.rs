@@ -35,6 +35,8 @@
 //!   what solving each takes (a site's session from a browser, or a credential).
 //! - [`sites`]: a server's gallery-dl sites in its settings: the list and its search,
 //!   adding one, and signing in to one in a browser (its cookies as a credential).
+//! - [`tools`]: the programs a server downloads and runs (FFmpeg, yt-dlp, gallery-dl) in
+//!   its settings: their versions and their update.
 //! - [`text`]: what the screens say: durations, sizes, times ago, the sync's
 //!   progress, cloud errors.
 //! - [`tracks`]: a video's audio and subtitle tracks: their labels and the ones to
@@ -143,6 +145,7 @@ pub mod suggest;
 pub mod text;
 pub mod timeline;
 mod tokens;
+pub mod tools;
 pub mod tracks;
 #[cfg(feature = "mirror")]
 pub mod uploads;
