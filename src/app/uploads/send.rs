@@ -137,15 +137,16 @@ impl UploadTarget {
         }
     }
 
-    /// The request of a link: the server downloads `url` as `upload_id`.
-    fn request(&self, url: &str, upload_id: &str) -> RsRequest {
+    /// `request`, of a link or a page, with what this target goes with, as `upload_id`.
+    fn complete(&self, request: RsRequest, upload_id: &str) -> RsRequest {
+        let episode = self.episode.as_ref();
+        let some = |list: &[String]| (!list.is_empty()).then(|| list.to_vec());
         RsRequest {
-            url: url.to_owned(),
             upload_id: Some(upload_id.to_owned()),
             movie: self.movie.clone(),
-            albums: (self.episode.as_ref()).map(|episode| vec![episode.id.clone()]),
-            season: self.episode.as_ref().and_then(|episode| episode.season),
-            episode: self.episode.as_ref().and_then(|episode| episode.episode),
+            albums: episode.map(|episode| vec![episode.id.clone()]),
+            season: episode.map_or(request.season, |episode| episode.season),
+            episode: episode.map_or(request.episode, |episode| episode.episode),
             // Only its id is read: a book has no season nor episode.
             book: (self.book.clone()).map(|id| FileEpisode {
                 id,
@@ -153,9 +154,9 @@ impl UploadTarget {
                 episode: None,
                 episode_to: None,
             }),
-            tags: (!self.tags.is_empty()).then(|| self.tags.clone()),
-            people: (!self.people.is_empty()).then(|| self.people.clone()),
-            ..Default::default()
+            tags: some(&self.tags),
+            people: some(&self.people),
+            ..request
         }
     }
 
@@ -545,17 +546,29 @@ impl Uploads {
         if url.is_empty() {
             return;
         }
+        let download = RsGroupDownload {
+            requests: vec![RsRequest::from_url(url)],
+            ..Default::default()
+        };
+        self.add_download(target, download);
+    }
+
+    /// Has the server add `download` to `target`'s library, as [`Self::add_link`] does a
+    /// link: one request, or several as one album. The id it is listed by.
+    pub fn add_download(&self, target: UploadTarget, mut download: RsGroupDownload) -> String {
         let id = new_id();
-        let request = target.request(url, &id);
-        let upload = local(
-            &id,
-            &target.library,
-            link_name(url),
-            UploadStatus::Downloading,
-        );
+        for request in &mut download.requests {
+            *request = target.complete(std::mem::take(request), &id);
+        }
+        let name = (download.requests.first()).map_or_else(String::new, |request| {
+            let title = request.title.clone().filter(|_| download.group);
+            title.unwrap_or_else(|| link_name(&request.url))
+        });
+        let upload = local(&id, &target.library, name, UploadStatus::Downloading);
         lock(&self.shared.list).push(upload);
-        self.download(id, target.library, request);
+        self.download(id.clone(), target.library, download);
         self.shared.tell();
+        id
     }
 
     /// Chooses the file of a link that holds several ([`UploadStatus::ChooseFile`]):
@@ -583,7 +596,7 @@ impl Uploads {
                     upload.update();
                 }
                 drop(list);
-                self.download(id.to_owned(), library, request);
+                self.download(id.to_owned(), library, alone(request));
             }
             None => {
                 lock(&self.shared.list).retain(|u| u.id != id);
@@ -597,7 +610,7 @@ impl Uploads {
                     };
                     let upload = local(&id, &library, file.name.clone(), UploadStatus::Downloading);
                     lock(&self.shared.list).push(upload);
-                    self.download(id, library.clone(), one);
+                    self.download(id, library.clone(), alone(one));
                 }
             }
         }
@@ -621,20 +634,20 @@ impl Uploads {
         self.shared.tell();
     }
 
-    /// Hands `request` to the server as `id`: its events follow it from there.
-    fn download(&self, id: String, library: String, request: RsRequest) {
-        lock(&self.shared.sending.links).insert(id.clone(), (library.clone(), request.clone()));
+    /// Hands `download` to the server as `id`: its events follow it from there.
+    fn download(&self, id: String, library: String, download: RsGroupDownload) {
+        // An album has no file to choose, and keeps its own name: the server's is its zip's.
+        if let [request] = download.requests.as_slice()
+            && !download.group
+        {
+            lock(&self.shared.sending.links).insert(id.clone(), (library.clone(), request.clone()));
+        }
         let weak = Arc::downgrade(&self.shared);
         let task_id = id.clone();
         let run = self.shared.sending.run();
         let future = async move {
             let Some(shared) = weak.upgrade() else {
                 return;
-            };
-            let download = RsGroupDownload {
-                group: false,
-                requests: vec![request],
-                ..Default::default()
             };
             let api = api(&shared.copy, &library);
             // Not kept while the server answers: closing the uploads stops it.
@@ -705,6 +718,14 @@ impl Shared {
         let run = self.sending.run();
         let task = send_one(Arc::downgrade(self), id.clone(), run, target.clone(), file);
         self.sending.start(self, id, run, task);
+    }
+}
+
+/// A request by itself.
+fn alone(request: RsRequest) -> RsGroupDownload {
+    RsGroupDownload {
+        requests: vec![request],
+        ..Default::default()
     }
 }
 

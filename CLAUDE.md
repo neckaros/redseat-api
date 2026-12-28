@@ -52,6 +52,7 @@ Library code never unwraps (`deny(clippy::unwrap_used...)`). The crate needs Rus
 | `docs/PEOPLE.md` | The people's list and its groups, a person's page, the people import queue |
 | `docs/PLAYBACK.md` | Tracks, player, live TV, readiness before playing |
 | `docs/SOURCES.md` | Files found by plugins: groups, ranking, play, add, preview |
+| `docs/PAGE_CAPTURE.md` | What an app's browser finds in a page to add: its files, the page parsers, the requests made |
 | `docs/PHOTOS.md` | The photo decoder and full-size cache, the photo editor, details panel, filters, the grid's fast scroller |
 | `docs/TRANSFERS.md` | Downloads, video conversions, uploads, the photo backup |
 | `docs/SERVER_SETTINGS.md` | A server's settings: overview, libraries, backups, plugins, sites, tools, and blockers |

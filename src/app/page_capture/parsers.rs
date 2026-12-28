@@ -1,0 +1,598 @@
+//! Page parsers: what tells the description, people, tags and files of a site's pages, by
+//! address. The user's own, in the browser extension's format (a file exported there
+//! reads here, and back), then ours.
+//!
+//! Their patterns are JavaScript regular expressions, as the extension runs them
+//! (`regress`): a look-behind works here too.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use regress::{Match, Regex};
+use serde::{Deserialize, Serialize};
+
+/// What reads the pages of a site.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PageParser {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The addresses it reads: a regular expression.
+    pub pattern: String,
+    /// Changes to the links of the files and the thumbnail: a small picture's into the
+    /// full one's, for instance.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "or_empty")]
+    pub url_replacements: Vec<UrlReplacement>,
+    /// Texts taken out of the description, the people and the tags.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "or_empty")]
+    pub clean_text: Vec<String>,
+    /// Each finds a line of it.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "or_empty")]
+    pub description: Vec<Selector>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumb: Option<Selector>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub season: Option<Selector>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub episode: Option<Selector>,
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "or_empty")]
+    pub series: Vec<Selector>,
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "or_empty")]
+    pub fixed_series: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "or_empty")]
+    pub person: Vec<Selector>,
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "or_empty")]
+    pub fixed_people: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "or_empty")]
+    pub tags: Vec<Selector>,
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "or_empty")]
+    pub fixed_tags: Vec<String>,
+    /// Each finds a group of files, to add as an album.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "or_empty")]
+    pub files_selectors: Vec<Selector>,
+}
+
+/// A change made to a link.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UrlReplacement {
+    pub from: String,
+    pub to: String,
+    /// `from` is a regular expression, and `to` may name its groups (`$1`).
+    pub use_regex: bool,
+}
+
+/// What finds a value in the page, and what is kept of it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Selector {
+    pub selector: String,
+    /// `xpath` (one element), else a CSS selector.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// The property of the element (or its `data-` attribute): its text by default, a
+    /// file's `src`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub property: Option<String>,
+    /// Only the text before its first child element.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_only: Option<bool>,
+    /// A regular expression whose first group is kept, when it matches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub regex: Option<String>,
+    /// Only its first word.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before_space_only: Option<bool>,
+    /// Texts changed, the first one of each found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<Vec<(String, String)>>,
+}
+
+/// A list the file holds as `null` is empty.
+fn or_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// The property a list of elements is read by, when its selector names none.
+const HTML: &str = "innerHTML";
+
+/// A field of a page, as the page's script is asked for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Description,
+    Thumb,
+    Season,
+    Episode,
+    Series,
+    Person,
+    Tags,
+    Files,
+}
+
+impl Field {
+    const ALL: [Field; 8] = [
+        Field::Description,
+        Field::Thumb,
+        Field::Season,
+        Field::Episode,
+        Field::Series,
+        Field::Person,
+        Field::Tags,
+        Field::Files,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Field::Description => "description",
+            Field::Thumb => "thumb",
+            Field::Season => "season",
+            Field::Episode => "episode",
+            Field::Series => "series",
+            Field::Person => "person",
+            Field::Tags => "tags",
+            Field::Files => "files",
+        }
+    }
+
+    fn selectors(self, parser: &PageParser) -> &[Selector] {
+        match self {
+            Field::Description => &parser.description,
+            Field::Thumb => parser.thumb.as_slice(),
+            Field::Season => parser.season.as_slice(),
+            Field::Episode => parser.episode.as_slice(),
+            Field::Series => &parser.series,
+            Field::Person => &parser.person,
+            Field::Tags => &parser.tags,
+            Field::Files => &parser.files_selectors,
+        }
+    }
+
+    /// Every element its selectors find, not only the first.
+    fn all(self) -> bool {
+        matches!(
+            self,
+            Field::Series | Field::Person | Field::Tags | Field::Files
+        )
+    }
+
+    fn property(self, selector: &Selector) -> &str {
+        match selector.property.as_deref() {
+            Some(property) if !property.is_empty() => property,
+            _ if self == Field::Files => "src",
+            _ if self.all() => HTML,
+            _ => "innerText",
+        }
+    }
+}
+
+/// What the page's script finds: by parser, by field, the values of each selector.
+pub(super) type Values = BTreeMap<String, BTreeMap<String, Vec<Vec<String>>>>;
+
+/// What the parsers tell of a page.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct Parsed {
+    pub description: Option<String>,
+    pub thumbnail: Option<String>,
+    pub people: Vec<String>,
+    pub tags: Vec<String>,
+    pub series: Vec<String>,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    /// The links of each group.
+    pub groups: Vec<Vec<String>>,
+}
+
+struct Compiled {
+    parser: PageParser,
+    /// `None` when it isn't one: the parser reads no page.
+    pattern: Option<Regex>,
+    replacements: Vec<Replacement>,
+}
+
+enum Replacement {
+    Text(String, String),
+    Regex(Regex, String),
+}
+
+/// The user's parsers, then ours. Cheap to clone.
+#[derive(Clone)]
+pub struct PageParsers {
+    own: Vec<PageParser>,
+    compiled: Arc<[Compiled]>,
+}
+
+impl std::fmt::Debug for PageParsers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PageParsers").field(&self.own).finish()
+    }
+}
+
+impl PartialEq for PageParsers {
+    fn eq(&self, other: &Self) -> bool {
+        self.own == other.own
+    }
+}
+
+impl Default for PageParsers {
+    fn default() -> Self {
+        PageParsers::new(Vec::new())
+    }
+}
+
+impl PageParsers {
+    /// The user's parsers, in their order. One with the id of one of ours replaces it.
+    pub fn new(own: Vec<PageParser>) -> PageParsers {
+        let ours = built_in().into_iter();
+        let compiled = (own.iter().cloned())
+            .chain(ours.filter(|parser| own.iter().all(|own| own.id != parser.id)))
+            .map(Compiled::new)
+            .collect();
+        PageParsers { own, compiled }
+    }
+
+    /// The user's, as [`Self::to_json`] (or the extension's export) wrote them: a list,
+    /// or one alone.
+    pub fn from_json(text: &str) -> Result<PageParsers, String> {
+        let mut parsers = PageParsers::default();
+        parsers.import(text)?;
+        Ok(parsers)
+    }
+
+    /// The user's parsers as the extension exports them: to keep, or to a file.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(&self.own).unwrap_or_else(|_| "[]".to_owned())
+    }
+
+    /// The user's parsers, ours left out.
+    pub fn own(&self) -> &[PageParser] {
+        &self.own
+    }
+
+    /// Adds a parser, or replaces the user's of the same id.
+    pub fn put(&mut self, parser: PageParser) {
+        self.put_all(vec![parser]);
+    }
+
+    pub fn remove(&mut self, id: &str) {
+        let mut own = std::mem::take(&mut self.own);
+        own.retain(|parser| parser.id != id);
+        *self = PageParsers::new(own);
+    }
+
+    /// Adds the parsers of an exported file, one or a list, replacing the user's of the
+    /// same ids. How many it holds; what is wrong with it otherwise, nothing added.
+    pub fn import(&mut self, text: &str) -> Result<usize, String> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum File {
+            List(Vec<PageParser>),
+            One(Box<PageParser>),
+        }
+        let text = text.trim_start_matches('\u{feff}');
+        let parsers = match serde_json::from_str(text) {
+            Ok(File::List(parsers)) => parsers,
+            Ok(File::One(parser)) => vec![*parser],
+            Err(_) => return Err("This file holds no page parsers.".to_owned()),
+        };
+        for parser in &parsers {
+            if parser.id.is_empty() || parser.pattern.is_empty() {
+                return Err("A page parser of this file has no id or no address.".to_owned());
+            }
+            if let Some(problem) = parser.problem() {
+                return Err(format!("{}: {problem}", parser.label()));
+            }
+        }
+        let count = parsers.len();
+        self.put_all(parsers);
+        Ok(count)
+    }
+
+    fn put_all(&mut self, parsers: Vec<PageParser>) {
+        let mut own = std::mem::take(&mut self.own);
+        for parser in parsers {
+            match own.iter_mut().find(|own| own.id == parser.id) {
+                Some(before) => *before = parser,
+                None => own.push(parser),
+            }
+        }
+        *self = PageParsers::new(own);
+    }
+
+    fn matching<'a>(&'a self, page: &'a str) -> impl Iterator<Item = &'a Compiled> {
+        (self.compiled.iter())
+            .filter(move |p| p.pattern.as_ref().is_some_and(|r| r.find(page).is_some()))
+    }
+
+    /// `url` of a file of `page`, as its parsers change it.
+    pub fn replace_url(&self, page: &str, url: &str) -> String {
+        (self.matching(page)).fold(url.to_owned(), |url, parser| parser.replace_url(&url))
+    }
+
+    /// What to ask the page's script: the selectors of the parsers of `page`, as JSON.
+    pub(super) fn asked(&self, page: &str) -> String {
+        #[derive(Serialize)]
+        struct Asked<'a> {
+            id: &'a str,
+            fields: BTreeMap<&'static str, Vec<AskedSelector<'a>>>,
+        }
+        #[derive(Serialize)]
+        struct AskedSelector<'a> {
+            selector: &'a str,
+            method: Option<&'a str>,
+            property: &'a str,
+            all: bool,
+        }
+        let asked: Vec<Asked> = (self.matching(page))
+            .map(|Compiled { parser, .. }| {
+                let fields = (Field::ALL.into_iter())
+                    .map(|field| {
+                        let selectors = (field.selectors(parser).iter())
+                            .map(|selector| AskedSelector {
+                                selector: &selector.selector,
+                                method: selector.method.as_deref(),
+                                property: field.property(selector),
+                                all: field.all(),
+                            })
+                            .collect();
+                        (field.name(), selectors)
+                    })
+                    .collect();
+                Asked {
+                    id: &parser.id,
+                    fields,
+                }
+            })
+            .collect();
+        serde_json::to_string(&asked).unwrap_or_else(|_| "[]".to_owned())
+    }
+
+    /// What the parsers of `page` make of the values its script found. The first parser
+    /// to tell a description, a thumbnail, a season or an episode has the word; their
+    /// people, tags, series and files go together.
+    pub(super) fn parse(&self, page: &str, values: &Values) -> Parsed {
+        let mut parsed = Parsed::default();
+        for compiled in self.matching(page) {
+            let parser = &compiled.parser;
+            let found = |field: Field| -> Vec<Vec<String>> {
+                let raw = values.get(&parser.id).and_then(|v| v.get(field.name()));
+                let raw = raw.map(Vec::as_slice).unwrap_or_default();
+                (field.selectors(parser).iter().zip(raw))
+                    .map(|(selector, raw)| {
+                        let html = field.property(selector) == HTML;
+                        (raw.iter())
+                            .map(|value| selector.keep(value, html))
+                            .filter(|value| !value.is_empty())
+                            .collect()
+                    })
+                    .collect()
+            };
+            let first = |field| found(field).into_iter().flatten().next();
+            let named = |list: &mut Vec<String>, field, fixed: &[String]| {
+                let names = found(field).into_iter().flatten();
+                extend(list, names.chain(fixed.iter().cloned()));
+            };
+            if parsed.description.is_none() {
+                let lines: Vec<String> = found(Field::Description).into_iter().flatten().collect();
+                parsed.description = (!lines.is_empty()).then(|| lines.join("\n"));
+            }
+            if parsed.thumbnail.is_none() {
+                parsed.thumbnail = first(Field::Thumb).map(|url| compiled.replace_url(&url));
+            }
+            parsed.season = (parsed.season).or_else(|| number(&first(Field::Season)?));
+            parsed.episode = (parsed.episode).or_else(|| number(&first(Field::Episode)?));
+            named(&mut parsed.people, Field::Person, &parser.fixed_people);
+            named(&mut parsed.series, Field::Series, &parser.fixed_series);
+            named(&mut parsed.tags, Field::Tags, &parser.fixed_tags);
+            for links in found(Field::Files) {
+                let mut group = Vec::new();
+                extend(
+                    &mut group,
+                    links.iter().map(|url| compiled.replace_url(url)),
+                );
+                if !group.is_empty() {
+                    parsed.groups.push(group);
+                }
+            }
+            for text in &parser.clean_text {
+                let texts = (parsed.description.iter_mut())
+                    .chain(&mut parsed.people)
+                    .chain(&mut parsed.tags);
+                for value in texts {
+                    *value = value.replacen(text.as_str(), "", 1).trim().to_owned();
+                }
+            }
+            parsed.description = parsed.description.filter(|text| !text.is_empty());
+            parsed.people.retain(|name| !name.is_empty());
+            parsed.tags.retain(|name| !name.is_empty());
+        }
+        parsed
+    }
+}
+
+/// Adds those `list` does not have yet.
+fn extend(list: &mut Vec<String>, more: impl Iterator<Item = String>) {
+    for one in more {
+        if !one.is_empty() && !list.contains(&one) {
+            list.push(one);
+        }
+    }
+}
+
+/// The number a text starts with, as JavaScript's `parseInt`: "3 of 12" is 3.
+fn number(text: &str) -> Option<u32> {
+    let text = text.trim_start();
+    let end = text.find(|c: char| !c.is_ascii_digit());
+    text[..end.unwrap_or(text.len())].parse().ok()
+}
+
+impl PageParser {
+    /// Its name, else its id.
+    pub fn label(&self) -> &str {
+        (self.name.as_deref())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.id)
+    }
+
+    /// What is wrong with its regular expressions, if one doesn't read.
+    pub fn problem(&self) -> Option<String> {
+        let selectors = Field::ALL.into_iter().flat_map(|f| f.selectors(self));
+        let replacements = self.url_replacements.iter().filter(|r| r.use_regex);
+        std::iter::once(&self.pattern)
+            .chain(replacements.map(|r| &r.from))
+            .chain(selectors.filter_map(|s| s.regex.as_ref()))
+            .find_map(|regex| {
+                let error = Regex::new(regex).err()?;
+                Some(format!("“{regex}” isn’t a regular expression ({error})."))
+            })
+    }
+}
+
+impl Selector {
+    /// What is kept of a `value` found, `html` when it is markup.
+    fn keep(&self, value: &str, html: bool) -> String {
+        let mut value = value.to_owned();
+        if self.root_only == Some(true) {
+            value = value
+                .split('<')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+        }
+        if self.before_space_only == Some(true) {
+            value = (value.split([' ', '\n']).next().unwrap_or_default()).to_owned();
+        }
+        let regex = (self.regex.as_deref()).filter(|regex| !regex.is_empty());
+        if let Some(regex) = regex.and_then(|regex| Regex::new(regex).ok())
+            && let Some(group) = regex.find(&value).and_then(|found| found.group(1))
+            && !group.is_empty()
+        {
+            value = value[group].to_owned();
+        }
+        for (from, to) in self.replaces.iter().flatten() {
+            value = value.replacen(from.as_str(), to, 1);
+        }
+        if html {
+            // All that markup escapes in a text; `&amp;` last: "&amp;lt;" says "&lt;".
+            for (from, to) in [
+                ("&nbsp;", " "),
+                ("&lt;", "<"),
+                ("&gt;", ">"),
+                ("&amp;", "&"),
+            ] {
+                value = value.replace(from, to);
+            }
+        }
+        value.trim().to_owned()
+    }
+}
+
+impl Compiled {
+    fn new(parser: PageParser) -> Compiled {
+        let replacements = (parser.url_replacements.iter())
+            .filter(|replacement| !replacement.from.is_empty())
+            .filter_map(
+                |UrlReplacement {
+                     from,
+                     to,
+                     use_regex,
+                 }| {
+                    Some(if *use_regex {
+                        Replacement::Regex(Regex::new(from).ok()?, to.clone())
+                    } else {
+                        Replacement::Text(from.clone(), to.clone())
+                    })
+                },
+            )
+            .collect();
+        Compiled {
+            pattern: Regex::new(&parser.pattern).ok(),
+            replacements,
+            parser,
+        }
+    }
+
+    fn replace_url(&self, url: &str) -> String {
+        (self.replacements.iter()).fold(url.to_owned(), |url, replacement| match replacement {
+            Replacement::Text(from, to) => url.replace(from.as_str(), to),
+            Replacement::Regex(from, to) => {
+                let mut replaced = String::new();
+                let mut end = 0;
+                for found in from.find_iter(&url) {
+                    replaced.push_str(&url[end..found.start()]);
+                    expand(to, &url, &found, &mut replaced);
+                    end = found.end();
+                }
+                replaced.push_str(&url[end..]);
+                replaced
+            }
+        })
+    }
+}
+
+/// Writes `template` as JavaScript's `replace` does: `$1` to `$99` are the groups of
+/// `found` (nothing for one that matched nothing), `$&` all of it, `$$` a dollar.
+fn expand(template: &str, url: &str, found: &Match, into: &mut String) {
+    let mut rest = template;
+    while let Some(at) = rest.find('$') {
+        into.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        // Two digits when there are that many groups, else one.
+        let group = [2, 1].into_iter().find_map(|digits| {
+            let text = rest.get(..digits)?;
+            let digit = text.bytes().all(|byte| byte.is_ascii_digit());
+            let group = text.parse::<usize>().ok().filter(|_| digit)?;
+            (1..=found.captures.len())
+                .contains(&group)
+                .then_some((digits, group))
+        });
+        if let Some((digits, group)) = group {
+            into.push_str(found.group(group).map_or("", |range| &url[range]));
+            rest = &rest[digits..];
+        } else if let Some(after) = rest.strip_prefix('&') {
+            into.push_str(&url[found.range()]);
+            rest = after;
+        } else {
+            into.push('$');
+            rest = rest.strip_prefix('$').unwrap_or(rest);
+        }
+    }
+    into.push_str(rest);
+}
+
+/// Ours: the extension's.
+fn built_in() -> Vec<PageParser> {
+    let selector = |selector: &str| Selector {
+        selector: selector.to_owned(),
+        ..Default::default()
+    };
+    let content = |css: &str| Selector {
+        property: Some("content".to_owned()),
+        ..selector(css)
+    };
+    vec![
+        PageParser {
+            id: "twitter-status".to_owned(),
+            name: Some("X".to_owned()),
+            pattern: r"^https://([^./]+\.)?(x|twitter)\.com/[^/]+/status/".to_owned(),
+            description: vec![selector(r#"div[data-testid="tweetText"]"#)],
+            ..Default::default()
+        },
+        PageParser {
+            id: "instagram-post".to_owned(),
+            name: Some("Instagram".to_owned()),
+            pattern: r"^https://www\.instagram\.com/p/".to_owned(),
+            description: vec![content(r#"meta[name="description"]"#)],
+            person: vec![Selector {
+                regex: Some(r"\(@([a-zA-Z0-9_.]+)\)".to_owned()),
+                ..content(r#"meta[name="twitter:title"]"#)
+            }],
+            ..Default::default()
+        },
+    ]
+}

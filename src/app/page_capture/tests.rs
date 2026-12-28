@@ -1,0 +1,569 @@
+use serde_json::json;
+
+use super::*;
+
+const PAGE: &str = "https://www.site.example/post/12#top";
+
+fn capture() -> PageCapture {
+    with_parsers(PageParsers::default())
+}
+
+fn with_parsers(parsers: PageParsers) -> PageCapture {
+    let mut capture = PageCapture::new(parsers);
+    capture.opened(PAGE);
+    capture
+}
+
+fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    (list.iter())
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+}
+
+fn answer(url: &str, mime: &str, size: u64) -> PageResponse {
+    PageResponse {
+        url: url.to_owned(),
+        status: 200,
+        request_headers: Vec::new(),
+        response_headers: pairs(&[
+            ("Content-Type", mime),
+            ("Content-Length", &size.to_string()),
+        ]),
+    }
+}
+
+fn urls(capture: &PageCapture) -> Vec<String> {
+    capture.medias().into_iter().map(|m| m.url).collect()
+}
+
+fn pick(urls: &[&str], album: bool) -> Pick {
+    Pick::Medias {
+        urls: urls.iter().map(|url| url.to_string()).collect(),
+        album,
+    }
+}
+
+fn cookie(name: &str, domain: &str, path: &str, secure: bool) -> BrowserCookie {
+    BrowserCookie {
+        name: name.to_owned(),
+        value: "1".to_owned(),
+        domain: domain.to_owned(),
+        path: path.to_owned(),
+        secure,
+        expires: None,
+    }
+}
+
+#[test]
+fn lists_images_videos_and_streams_only() {
+    let kind = |url: &str, mime: &str| {
+        let mut capture = capture();
+        capture.heard(answer(url, mime, 200_000));
+        capture.medias().first().map(|media| media.kind)
+    };
+    let (image, video, stream) = (
+        Some(FoundKind::Image),
+        Some(FoundKind::Video),
+        Some(FoundKind::Stream),
+    );
+    let cdn = "https://cdn.example/";
+    for (path, mime, expected) in [
+        ("a", "image/webp", image),
+        ("a", "Video/MP4; codecs=avc1", video),
+        ("a", "application/x-mpegURL", stream),
+        ("a", "audio/mpegurl", stream),
+        ("a", "application/dash+xml", stream),
+        // A playlist told by its address, whatever its type says.
+        ("a.m3u8?t=1", "text/plain", stream),
+        ("a.MP4", "application/octet-stream", video),
+        ("a.jpg", "application/octet-stream", image),
+        ("a.ts", "video/mp2t", video),
+        // The page about a photo, a script, an icon.
+        ("photo.jpg", "text/html", None),
+        ("a.ts", "text/plain", None),
+        ("a.mp4", "application/json", None),
+        ("a.svg", "image/svg+xml", None),
+        ("a", "image/x-icon", None),
+        ("a", "application/octet-stream", None),
+        ("a.m4s", "video/mp4", None),
+    ] {
+        assert_eq!(
+            kind(&format!("{cdn}{path}"), mime),
+            expected,
+            "{path} {mime}"
+        );
+    }
+    assert_eq!(kind("blob:https://site.example/1", "video/mp4"), None);
+}
+
+#[test]
+fn a_player_s_file_without_a_type_is_a_video() {
+    let mut capture = capture();
+    let mut response = answer("https://cdn.example/file/9", "application/octet-stream", 10);
+    response.status = 206;
+    response.request_headers = pairs(&[("Sec-Fetch-Dest", "video")]);
+    (response.response_headers).push(("Content-Range".into(), "bytes 0-9/5000000".into()));
+    assert!(capture.heard(response));
+    let media = &capture.medias()[0];
+    assert_eq!(media.kind, FoundKind::Video);
+    // The file's size, not the part's.
+    assert_eq!(media.size, Some(5_000_000));
+}
+
+#[test]
+fn refused_answers_are_not_listed() {
+    let mut capture = capture();
+    for (status, listed) in [(403, false), (302, false), (304, true)] {
+        let mut response = answer("https://cdn.example/a.jpg", "image/jpeg", 9000);
+        response.status = status;
+        assert_eq!(capture.heard(response), listed, "{status}");
+    }
+}
+
+#[test]
+fn a_stream_hides_its_parts() {
+    let mut capture = capture();
+    let part = |at: u8| {
+        answer(
+            &format!("https://cdn.example/{at}.ts"),
+            "video/mp2t",
+            500_000,
+        )
+    };
+    assert!(capture.heard(part(1)));
+    let list = "https://cdn.example/list.m3u8";
+    assert!(capture.heard(answer(list, "application/vnd.apple.mpegurl", 900)));
+    assert!(!capture.heard(part(2)));
+    assert_eq!(urls(&capture), [list]);
+}
+
+#[test]
+fn a_file_loaded_in_parts_is_listed_whole() {
+    let mut capture = capture();
+    let url = "https://cdn.example/v.mp4?sig=a%2Fb%3D&bytestart=0&byteend=99";
+    capture.heard(answer(url, "video/mp4", 100));
+    capture.heard(answer(
+        "https://cdn.example/v.mp4?sig=a%2Fb%3D&bytestart=100&byteend=199",
+        "video/mp4",
+        100,
+    ));
+    let medias = capture.medias();
+    assert_eq!(medias.len(), 1);
+    // The signature is left as written.
+    assert_eq!(medias[0].url, "https://cdn.example/v.mp4?sig=a%2Fb%3D");
+    assert_eq!(medias[0].size, None);
+}
+
+#[test]
+fn another_page_forgets_the_files_and_an_address_changed_in_place_does_not() {
+    let mut capture = capture();
+    capture.heard(answer("https://cdn.example/a.jpg", "image/jpeg", 9000));
+    capture.moved("https://www.site.example/post/13");
+    assert_eq!(capture.medias().len(), 1);
+    capture.opened("https://www.site.example/post/14");
+    assert!(capture.medias().is_empty());
+}
+
+#[test]
+fn the_oldest_files_go_past_the_most_kept() {
+    let mut capture = capture();
+    for at in 0..MEDIAS_KEPT + 2 {
+        capture.heard(answer(
+            &format!("https://cdn.example/{at}.jpg"),
+            "image/jpeg",
+            9000,
+        ));
+    }
+    let urls = urls(&capture);
+    assert_eq!(urls.len(), MEDIAS_KEPT);
+    assert_eq!(urls[0], "https://cdn.example/2.jpg");
+}
+
+#[test]
+fn decoration_is_small() {
+    let mut capture = capture();
+    capture.heard(answer("https://cdn.example/icon.png", "image/png", 900));
+    capture.heard(answer("https://cdn.example/photo.jpg", "image/jpeg", 9000));
+    capture.heard(answer("https://cdn.example/empty.mp4", "video/mp4", 9000));
+    let mut told = |name: &str, side: u32| {
+        let url = format!("https://cdn.example/{name}.jpg");
+        capture.message(
+            &json!({"redseat": "media", "url": url, "tag": "image", "width": side, "height": 10})
+                .to_string(),
+        )
+    };
+    assert!(told("avatar", 48));
+    assert!(told("banner", 900));
+    let small: Vec<bool> = (capture.medias().iter())
+        .map(FoundMedia::is_small)
+        .collect();
+    assert_eq!(small, [true, false, true, true, false]);
+}
+
+#[test]
+fn a_page_s_messages_name_files_and_nothing_else() {
+    let mut capture = capture();
+    let frame = "https://player.example/embed/1?autoplay=1";
+    assert!(
+        capture.message(
+            &json!({
+                "redseat": "media", "url": "https://cdn.example/live", "status": 200,
+                "type": "application/vnd.apple.mpegurl", "document": frame,
+                // Not its to say.
+                "headers": [["authorization", "x"]], "referer": "https://bank.example/",
+            })
+            .to_string()
+        )
+    );
+    for text in [
+        "touch",
+        "{}",
+        r#"{"redseat":"other","url":"https://cdn.example/a.jpg"}"#,
+        r#"{"redseat":"media","url":"javascript:alert(1)","tag":"image"}"#,
+        r#"{"redseat":"media","url":7}"#,
+    ] {
+        assert!(!capture.message(text), "{text}");
+    }
+    let downloads = capture.downloads(
+        &pick(&["https://cdn.example/live"], false),
+        &PageInfo::default(),
+        &BrowserState::default(),
+        false,
+    );
+    let request = &downloads[0].requests[0];
+    assert_eq!(request.headers, None);
+    // The frame that loaded it, as a browser tells another site.
+    assert_eq!(request.referer.as_deref(), Some("https://player.example/"));
+    assert_eq!(
+        request.manifest.as_ref().map(|manifest| manifest.kind),
+        Some(RsManifestKind::Hls)
+    );
+}
+
+#[test]
+fn a_file_is_asked_as_the_browser_loaded_it() {
+    let mut capture = capture();
+    let url = "https://img.site.example/full/a.jpg";
+    let mut response = answer(url, "image/jpeg", 9000);
+    response.request_headers = pairs(&[
+        ("User-Agent", "Browser/1"),
+        ("Referer", "https://www.site.example/post/12"),
+        ("X-Key", "k"),
+        ("Range", "bytes=0-"),
+        ("Accept-Encoding", "br"),
+        ("Cookie", "a=1"),
+        ("If-None-Match", "x"),
+        (":authority", "img.site.example"),
+    ]);
+    capture.heard(response);
+    let browser = BrowserState {
+        cookies: vec![
+            cookie("site", ".site.example", "/", true),
+            cookie("host", "img.site.example", "/full", false),
+            cookie("other-path", "img.site.example", "/fu", false),
+            cookie("other-host", "www.site.example", "/", false),
+            cookie("other-site", "badsite.example", "/", false),
+            cookie("parent", "example.site.example", "/", false),
+        ],
+        user_agent: Some("Browser/2".into()),
+    };
+    let info = PageInfo {
+        title: Some("A post".into()),
+        people: vec!["Alice".into()],
+        season: Some(2),
+        thumbnail: Some("/t.jpg".into()),
+        ..Default::default()
+    };
+    let downloads = capture.downloads(&pick(&[url], false), &info, &browser, true);
+    assert_eq!(downloads.len(), 1);
+    assert!(!downloads[0].group);
+    let request = &downloads[0].requests[0];
+    assert_eq!(request.url, url);
+    assert_eq!(
+        request.headers,
+        Some(pairs(&[("user-agent", "Browser/1"), ("x-key", "k")]))
+    );
+    assert_eq!(
+        request.referer.as_deref(),
+        Some("https://www.site.example/post/12")
+    );
+    let names = |request: &RsRequest| -> Vec<String> {
+        let cookies = request.cookies.iter().flatten();
+        cookies.map(|cookie| cookie.name.clone()).collect()
+    };
+    assert_eq!(names(request), ["site", "host"]);
+    assert!(request.ignore_origin_duplicate);
+    assert_eq!(request.origin_url.as_deref(), Some(PAGE));
+    assert_eq!(request.title.as_deref(), Some("A post"));
+    assert_eq!(request.people_lookup, Some(vec!["Alice".to_owned()]));
+    assert_eq!(request.tags_lookup, None);
+    assert_eq!(request.season, Some(2));
+    let thumbnail = request.thumbnail.as_ref().unwrap();
+    assert_eq!(thumbnail.url, "https://www.site.example/t.jpg");
+    assert_eq!(names(thumbnail), ["site", "other-host"]);
+    assert_eq!(
+        thumbnail.headers,
+        Some(pairs(&[("user-agent", "Browser/2")]))
+    );
+}
+
+#[test]
+fn an_album_is_one_download_and_files_apart_are_each_theirs() {
+    let mut capture = capture();
+    let (a, b) = ("https://cdn.example/a.jpg", "https://cdn.example/b.jpg");
+    for url in [a, b] {
+        capture.heard(answer(url, "image/jpeg", 9000));
+    }
+    let count = |urls: &[&str], album: bool| -> Vec<usize> {
+        let (info, browser) = (PageInfo::default(), BrowserState::default());
+        (capture.downloads(&pick(urls, album), &info, &browser, false))
+            .iter()
+            .map(|download| {
+                assert_eq!(download.group, album);
+                download.requests.len()
+            })
+            .collect()
+    };
+    assert_eq!(count(&[a, b], true), [2]);
+    assert_eq!(count(&[a, b], false), [1, 1]);
+    assert_eq!(count(&[], true), [0; 0]);
+    assert_eq!(count(&["file:///c:/secret.jpg"], false), [0; 0]);
+}
+
+#[test]
+fn a_page_and_its_links_are_sent_as_they_are() {
+    let capture = capture();
+    let sent = |pick: Pick| {
+        let (info, browser) = (PageInfo::default(), BrowserState::default());
+        let downloads = capture.downloads(&pick, &info, &browser, false);
+        (downloads.first()).map(|download| {
+            let request = &download.requests[0];
+            (request.url.clone(), request.referer.clone())
+        })
+    };
+    assert_eq!(sent(Pick::Page), Some((PAGE.into(), Some(PAGE.into()))));
+    let link = |url: &str| Pick::Link { url: url.into() };
+    assert_eq!(
+        sent(link("/post/9")),
+        Some((
+            "https://www.site.example/post/9".into(),
+            Some("https://www.site.example/post/12".into())
+        ))
+    );
+    assert_eq!(
+        sent(link("https://host.example/f/1")).unwrap().1.as_deref(),
+        Some("https://www.site.example/")
+    );
+    assert_eq!(sent(link("magnet:?xt=1")), None);
+}
+
+// --- Page parsers
+
+/// A file as the extension exports it.
+fn exported() -> String {
+    json!([{
+        "id": "p1",
+        "name": "Site",
+        "pattern": r"site\.example\/post\/\d+",
+        "urlReplacements": [
+            {"from": "/small/", "to": "/full/"},
+            {"from": r"(?<=_)(\d+)x(\d+)\.", "to": "$2-$1$$.", "useRegex": true},
+        ],
+        "cleanText": [" (official)"],
+        "description": [{"selector": "h1"}, {"selector": ".text", "method": "selector"}],
+        "thumb": {"selector": "img.cover", "property": "src"},
+        "season": {"selector": ".season"},
+        "person": [{"selector": ".author", "rootOnly": true, "replaces": [["by ", ""]]}],
+        "fixedPeople": ["Bob"],
+        "tags": [{"selector": ".tag", "beforeSpaceOnly": true}, {"selector": "a", "regex": "#(\\w+)"}],
+        "fixedTags": [],
+        "filesSelectors": [{"selector": ".gallery img"}],
+        "series": null,
+    }])
+    .to_string()
+}
+
+fn read(capture: &mut PageCapture, values: serde_json::Value) -> bool {
+    capture.read(&json!({"url": PAGE, "title": " The page ", "values": {"p1": values}}).to_string())
+}
+
+#[test]
+fn a_page_is_read_by_the_user_s_parsers() {
+    let mut capture = with_parsers(PageParsers::from_json(&exported()).unwrap());
+    let script = capture.read_script();
+    assert!(
+        script.contains(r#""selector":".gallery img","method":null,"property":"src","all":true"#)
+    );
+    assert!(script.contains(r#""selector":"h1","method":null,"property":"innerText","all":false"#));
+    assert!(read(
+        &mut capture,
+        json!({
+            "description": [["A title (official)"], ["Some text"]],
+            "thumb": [["https://cdn.example/small/c_10x20.jpg"]],
+            "season": [["2 of 5"]],
+            "person": [["by Tom &amp; Ann (official)<span>x</span>", "Bob"]],
+            "tags": [["blue sky", ""], ["see #red now", "plain"]],
+            "files": [["https://cdn.example/small/1_10x20.jpg", "/small/2.jpg", "data:image/png,x"]],
+        })
+    ));
+    assert_eq!(
+        *capture.info(),
+        PageInfo {
+            title: Some("The page".into()),
+            description: Some("A title\nSome text".into()),
+            people: vec!["Tom & Ann".into(), "Bob".into()],
+            tags: vec!["blue".into(), "red".into(), "plain".into()],
+            series: vec![],
+            season: Some(2),
+            episode: None,
+            thumbnail: Some("https://cdn.example/full/c_20-10$.jpg".into()),
+        }
+    );
+    let groups = capture.groups();
+    assert_eq!(groups.len(), 1);
+    let files: Vec<&str> = groups[0].iter().map(|media| media.file.as_str()).collect();
+    assert_eq!(
+        files,
+        [
+            "https://cdn.example/full/1_20-10$.jpg",
+            "https://www.site.example/full/2.jpg"
+        ]
+    );
+}
+
+#[test]
+fn a_file_loaded_small_is_added_full() {
+    let mut capture = with_parsers(PageParsers::from_json(&exported()).unwrap());
+    let small = "https://cdn.example/small/a.jpg";
+    capture.heard(answer(small, "image/jpeg", 9000));
+    let media = &capture.medias()[0];
+    assert_eq!(media.url, small);
+    assert_eq!(media.file, "https://cdn.example/full/a.jpg");
+    let (info, browser) = (PageInfo::default(), BrowserState::default());
+    let downloads = capture.downloads(&pick(&[small], false), &info, &browser, false);
+    assert_eq!(downloads[0].requests[0].url, media.file);
+    // On another page, its parsers don't.
+    capture.moved("https://www.site.example/about");
+    assert_eq!(capture.medias()[0].file, small);
+}
+
+#[test]
+fn an_album_s_image_is_tried_in_the_other_formats() {
+    let mut capture = with_parsers(PageParsers::from_json(&exported()).unwrap());
+    read(
+        &mut capture,
+        json!({"files": [["https://cdn.example/a.jpg/1.jpg?v=.jpg"]]}),
+    );
+    let url = |capture: &PageCapture| capture.groups()[0][0].url.clone();
+    for format in ["png", "webp"] {
+        assert!(capture.preview_failed(&url(&capture)));
+        assert_eq!(
+            url(&capture),
+            format!("https://cdn.example/a.jpg/1.{format}?v=.jpg")
+        );
+    }
+    assert!(!capture.preview_failed(&url(&capture)));
+    let (info, browser) = (PageInfo::default(), BrowserState::default());
+    let shown = url(&capture);
+    let downloads = capture.downloads(&pick(&[&shown], true), &info, &browser, false);
+    assert_eq!(downloads[0].requests[0].url, shown);
+}
+
+#[test]
+fn what_a_page_shows_completes_what_it_loaded() {
+    let mut capture = capture();
+    let photo = "https://cdn.example/a.jpg";
+    capture.heard(answer(photo, "image/jpeg", 9000));
+    let page = json!({"url": PAGE, "title": "", "medias": [
+        {"url": photo, "tag": "image", "width": 800, "height": 600},
+        {"url": "https://cdn.example/v", "tag": "video", "width": 0, "height": 0,
+         "poster": "https://cdn.example/p.jpg"},
+    ]});
+    // As a web view answers it: JSON, or a JSON text holding it.
+    assert!(capture.read(&json!(page.to_string()).to_string()));
+    let medias = capture.medias();
+    assert_eq!(medias.len(), 2);
+    assert_eq!((medias[0].size, medias[0].width), (Some(9000), Some(800)));
+    assert_eq!((medias[1].kind, medias[1].width), (FoundKind::Video, None));
+    assert_eq!(
+        medias[1].poster.as_deref(),
+        Some("https://cdn.example/p.jpg")
+    );
+    assert_eq!(capture.info().title, None);
+}
+
+#[test]
+fn an_answer_of_another_site_s_page_is_left() {
+    let mut capture = capture();
+    for text in [
+        "null",
+        "",
+        "[]",
+        r#"{"url":"https://other.example/","title":"x"}"#,
+        r#"{"url":"","title":"x"}"#,
+    ] {
+        assert!(!capture.read(text), "{text}");
+    }
+    assert_eq!(*capture.info(), PageInfo::default());
+    // The same site's, whose address changed in place.
+    assert!(capture.read(r#"{"url":"https://www.site.example/post/13","title":"x"}"#));
+    assert_eq!(capture.url(), "https://www.site.example/post/13");
+}
+
+#[test]
+fn parsers_are_kept_and_exchanged_as_the_extension_s_files() {
+    let mut parsers = PageParsers::from_json(&exported()).unwrap();
+    assert_eq!(PageParsers::from_json(&parsers.to_json()).unwrap(), parsers);
+    // One alone, the same: replaced.
+    let one = r#"{"id": "p1", "name": "New", "pattern": "x"}"#;
+    assert_eq!(parsers.import(one), Ok(1));
+    assert_eq!(parsers.own().len(), 1);
+    assert_eq!(parsers.own()[0].label(), "New");
+    // Nothing added from a file with a wrong one.
+    for wrong in [
+        "nothing",
+        "3",
+        r#"[{"id": "p2", "pattern": "x"}, {"id": "p3", "pattern": "("}]"#,
+        r#"{"name": "no id"}"#,
+    ] {
+        assert!(parsers.import(wrong).is_err(), "{wrong}");
+    }
+    assert_eq!(parsers.own().len(), 1);
+    parsers.remove("p1");
+    assert_eq!(parsers, PageParsers::default());
+    assert_eq!(parsers.to_json(), "[]");
+}
+
+#[test]
+fn our_parsers_read_the_pages_they_are_for() {
+    let asked = |parsers: &PageParsers, url: &str| -> Vec<String> {
+        let asked: Vec<serde_json::Value> = serde_json::from_str(&parsers.asked(url)).unwrap();
+        (asked.iter())
+            .map(|parser| parser["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let ours = PageParsers::default();
+    let post = "https://x.com/someone/status/1/photo/1";
+    assert_eq!(asked(&ours, post), ["twitter-status"]);
+    assert_eq!(
+        asked(&ours, "https://www.instagram.com/p/abc/"),
+        ["instagram-post"]
+    );
+    for other in ["https://netflix.com/a/status/1", "https://x.com/someone"] {
+        assert!(asked(&ours, other).is_empty(), "{other}");
+    }
+    // The user's of the same id is read instead.
+    let own = PageParser {
+        id: "twitter-status".into(),
+        pattern: "nowhere".into(),
+        ..Default::default()
+    };
+    assert!(asked(&PageParsers::new(vec![own]), post).is_empty());
+}
+
+#[test]
+fn the_watching_script_posts_as_the_web_view_takes_it() {
+    let script = watch_script("window.ipc.postMessage");
+    assert!(script.contains("window.ipc.postMessage(stringify(media))"));
+    assert!(!script.contains("__POST__"));
+}
