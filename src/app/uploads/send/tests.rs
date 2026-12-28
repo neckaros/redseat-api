@@ -737,11 +737,14 @@ pub(crate) mod live {
             panic!("a JSON body");
         };
         assert_eq!(body["group"], true);
+        assert_eq!(body["groupFilename"], "A post");
+        // Followed by its first request: a library without albums adds the others apart.
+        assert_eq!(body["requests"][0]["uploadId"], list[0].id.as_str());
+        assert_eq!(body["requests"][1]["uploadId"], json!(null));
         let requests = body["requests"].as_array().unwrap();
         assert_eq!(requests.len(), 2);
         for (request, url) in requests.iter().zip(&urls) {
             assert_eq!(request["url"], url.as_str());
-            assert_eq!(request["uploadId"], list[0].id.as_str());
             assert_eq!(request["people"], json!(["alice"]));
             // The page's, kept without an episode added on.
             assert_eq!(request["season"], 3);

@@ -382,7 +382,9 @@ impl PageParsers {
                 parsed.description = (!lines.is_empty()).then(|| lines.join("\n"));
             }
             if parsed.thumbnail.is_none() {
-                parsed.thumbnail = first(Field::Thumb).map(|url| compiled.replace_url(&url));
+                parsed.thumbnail = first(Field::Thumb)
+                    .and_then(|link| super::web_url(&link, Some(page)))
+                    .map(|url| compiled.replace_url(url.as_str()));
             }
             parsed.season = (parsed.season).or_else(|| number(&first(Field::Season)?));
             parsed.episode = (parsed.episode).or_else(|| number(&first(Field::Episode)?));
@@ -391,7 +393,9 @@ impl PageParsers {
             named(&mut parsed.tags, Field::Tags, &parser.fixed_tags);
             for links in found(Field::Files) {
                 let mut group: Vec<(String, String)> = Vec::new();
-                for found in links {
+                // Whole before it is changed: a lazy image's may be written without its site.
+                let links = links.iter().filter_map(|l| super::web_url(l, Some(page)));
+                for found in links.map(String::from) {
                     let url = compiled.replace_url(&found);
                     if !url.is_empty() && group.iter().all(|(_, known)| *known != url) {
                         group.push((found, url));
@@ -468,7 +472,8 @@ impl Selector {
                 .to_owned();
         }
         if self.before_space_only == Some(true) {
-            value = (value.split([' ', '\n']).next().unwrap_or_default()).to_owned();
+            let word = value.trim_start().split([' ', '\n']).next();
+            value = word.unwrap_or_default().to_owned();
         }
         let regex = (self.regex.as_deref()).filter(|regex| !regex.is_empty());
         if let Some(regex) = regex.and_then(|regex| Regex::new(regex).ok())
@@ -481,6 +486,7 @@ impl Selector {
             value = value.replacen(from.as_str(), to, 1);
         }
         if html {
+            value = without_tags(&value);
             // All that markup escapes in a text; `&amp;` last: "&amp;lt;" says "&lt;".
             for (from, to) in [
                 ("&nbsp;", " "),
@@ -493,6 +499,20 @@ impl Selector {
         }
         value.trim().to_owned()
     }
+}
+
+/// The text of a markup: what is left of it once a parser took its part.
+fn without_tags(html: &str) -> String {
+    let mut text = String::new();
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        let Some(end) = rest[start..].find('>') else {
+            break;
+        };
+        text.push_str(&rest[..start]);
+        rest = &rest[start + end + 1..];
+    }
+    text + rest
 }
 
 impl Compiled {

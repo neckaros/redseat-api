@@ -15,8 +15,8 @@
   // The whole file's size. Of a part (206), its length says nothing, and another site's
   // range may be hidden from the page: then unknown.
   function whole(status, header) {
-    if (status !== 206) return number(header('content-length'));
-    return number((header('content-range') || '').split('/').pop().trim());
+    if (status === 200) return number(header('content-length'));
+    return status !== 206 ? null : number((header('content-range') || '').split('/').pop().trim());
   }
 
   // What scripts ask for: playlists, the files of players. Their answers say their type.
@@ -35,9 +35,10 @@
       });
     };
   }
-  var send = XMLHttpRequest.prototype.send;
+  var send = XMLHttpRequest.prototype.send, heard = new WeakSet();
   XMLHttpRequest.prototype.send = function () {
-    this.addEventListener('load', function () {
+    // Once each: a page may send the same one again.
+    if (!heard.has(this)) heard.add(this), this.addEventListener('load', function () {
       var request = this;
       try {
         tell({

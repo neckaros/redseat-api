@@ -137,25 +137,27 @@ impl UploadTarget {
         }
     }
 
-    /// `request`, of a link or a page, with what this target goes with, as `upload_id`.
-    fn complete(&self, request: RsRequest, upload_id: &str) -> RsRequest {
+    /// `request`, of a link or a page, with what this target goes with: what it doesn't
+    /// say stays the request's.
+    fn complete(&self, request: RsRequest) -> RsRequest {
         let episode = self.episode.as_ref();
         let some = |list: &[String]| (!list.is_empty()).then(|| list.to_vec());
         RsRequest {
-            upload_id: Some(upload_id.to_owned()),
-            movie: self.movie.clone(),
-            albums: episode.map(|episode| vec![episode.id.clone()]),
+            movie: self.movie.clone().or(request.movie),
+            albums: (episode.map(|episode| vec![episode.id.clone()])).or(request.albums),
             season: episode.map_or(request.season, |episode| episode.season),
             episode: episode.map_or(request.episode, |episode| episode.episode),
             // Only its id is read: a book has no season nor episode.
-            book: (self.book.clone()).map(|id| FileEpisode {
-                id,
-                season: None,
-                episode: None,
-                episode_to: None,
-            }),
-            tags: some(&self.tags),
-            people: some(&self.people),
+            book: (self.book.clone())
+                .map(|id| FileEpisode {
+                    id,
+                    season: None,
+                    episode: None,
+                    episode_to: None,
+                })
+                .or(request.book),
+            tags: some(&self.tags).or(request.tags),
+            people: some(&self.people).or(request.people),
             ..request
         }
     }
@@ -554,16 +556,20 @@ impl Uploads {
     }
 
     /// Has the server add `download` to `target`'s library, as [`Self::add_link`] does a
-    /// link: one request, or several as one album. The id it is listed by.
+    /// link: one request, or several as one album (`group`). The id it is listed by;
+    /// without a request, nothing is. The server follows an album by its first request: a
+    /// virtual library, which has no album, adds the others apart, each told on its own.
     pub fn add_download(&self, target: UploadTarget, mut download: RsGroupDownload) -> String {
         let id = new_id();
         for request in &mut download.requests {
-            *request = target.complete(std::mem::take(request), &id);
+            *request = target.complete(std::mem::take(request));
         }
-        let name = (download.requests.first()).map_or_else(String::new, |request| {
-            let title = request.title.clone().filter(|_| download.group);
-            title.unwrap_or_else(|| link_name(&request.url))
-        });
+        let Some(first) = download.requests.first_mut() else {
+            return id;
+        };
+        first.upload_id = Some(id.clone());
+        let name = (download.group_filename.clone().filter(|_| download.group))
+            .unwrap_or_else(|| link_name(&first.url));
         let upload = local(&id, &target.library, name, UploadStatus::Downloading);
         lock(&self.shared.list).push(upload);
         self.download(id.clone(), target.library, download);

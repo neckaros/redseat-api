@@ -23,7 +23,7 @@ mod parsers;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use rs_plugin_common_interfaces::request::{
     RsCookie, RsGroupDownload, RsManifestKind, RsRequest, RsRequestManifest,
@@ -207,11 +207,16 @@ struct Loaded {
     poster: Option<String>,
     referer: Option<String>,
     headers: Vec<(String, String)>,
+    /// Told by the web view, not by the page: its headers and referer are the true ones.
+    answered: bool,
 }
 
 /// An image of an album, and the formats it was tried in.
+#[derive(Clone)]
 struct GroupFile {
     url: String,
+    /// `url` before another format was tried.
+    first: String,
     /// The link found in the page, before the parser changed it.
     found: String,
     tried: Vec<&'static str>,
@@ -231,8 +236,18 @@ struct Told {
     width: Option<u32>,
     height: Option<u32>,
     poster: Option<String>,
-    /// The address of the page or frame that loaded it.
+    /// The address of the page or frame that loaded it, as a page says: only its site is
+    /// kept, so a page never writes a referer.
     document: Option<String>,
+}
+
+/// Why a link is not listed again by an element naming it.
+#[derive(Clone, Copy, PartialEq)]
+enum Refused {
+    /// Answered by an error.
+    Failed,
+    /// Answered by something else than an image or a video.
+    Other,
 }
 
 /// The files of the page a browser shows, and what the page says of them.
@@ -241,8 +256,7 @@ pub struct PageCapture {
     parsers: PageParsers,
     page: Page,
     medias: Vec<Loaded>,
-    /// The links last answered by an error: an element still names them.
-    failed: HashSet<String>,
+    refused: HashMap<String, Refused>,
     groups: Vec<Vec<GroupFile>>,
     info: PageInfo,
     /// The add of each file added, by its url.
@@ -281,7 +295,7 @@ impl PageCapture {
     /// Forgets the files found, not what the page says.
     pub fn clear(&mut self) {
         self.medias.clear();
-        self.failed.clear();
+        self.refused.clear();
         self.uploads.clear();
     }
 
@@ -294,18 +308,20 @@ impl PageCapture {
         let whole = range.and_then(|range| range.rsplit('/').next()?.trim().parse().ok());
         let length = answer("content-length").and_then(|length| length.trim().parse().ok());
         // A player's file under a type that says nothing.
-        let video = range.is_some() && asked("sec-fetch-dest") == Some("video");
+        let video = asked("sec-fetch-dest") == Some("video");
         let told = Told {
             url: response.url.clone(),
             status: Some(response.status),
             mime: answer("content-type").map(str::to_owned),
-            size: whole.or(length.filter(|_| range.is_none())),
+            // The length of a part, or of a file not sent again (304), is not the file's.
+            size: whole.or(length.filter(|_| response.status == 200)),
             tag: video.then(|| "video".to_owned()),
             ..Default::default()
         };
         let Some(mut loaded) = self.loaded(told) else {
             return false;
         };
+        loaded.answered = true;
         loaded.referer = asked("referer").map(str::to_owned).or(loaded.referer);
         loaded.headers = (response.request_headers.into_iter())
             .map(|(name, value)| (name.to_ascii_lowercase(), value))
@@ -365,15 +381,20 @@ impl PageCapture {
         };
         let parsed = self.parsers.parse(&self.page.url, &answer.values);
         let absolute = |link: &String| web_url(link, Some(&self.page.url)).map(String::from);
+        // The format an image was found to show in is kept.
+        let before: Vec<GroupFile> = self.groups.drain(..).flatten().collect();
         self.groups = (parsed.groups.iter())
             .map(|links| {
                 (links.iter())
                     .filter_map(|(found, url)| {
-                        Some(GroupFile {
+                        let file = GroupFile {
+                            first: absolute(url)?,
                             url: absolute(url)?,
-                            found: absolute(found)?,
+                            found: found.clone(),
                             tried: Vec::new(),
-                        })
+                        };
+                        let same = |b: &&GroupFile| b.first == file.first && b.found == file.found;
+                        Some(before.iter().find(same).cloned().unwrap_or(file))
                     })
                     .collect::<Vec<_>>()
             })
@@ -496,6 +517,8 @@ impl PageCapture {
         let download = |group: bool, requests: Vec<RsRequest>| RsGroupDownload {
             group,
             requests,
+            // The album's name: the server reads it nowhere else.
+            group_filename: info.title.clone().filter(|_| group),
             group_thumbnail: thumbnail.clone(),
             ..Default::default()
         };
@@ -529,11 +552,12 @@ impl PageCapture {
             added.push(uploads.add_download(target.clone(), download));
         }
         if let Pick::Medias { urls, album } = pick {
-            // Those that made no request are no link of the web: nothing the page loaded.
-            let urls = urls.iter().filter(|url| web_url(url, None).is_some());
-            for (at, url) in urls.enumerate() {
+            // Those that made no request were not sent.
+            let sent = |url: &&String| self.media_request(url, browser).is_some();
+            let urls: Vec<String> = urls.iter().filter(sent).cloned().collect();
+            for (at, url) in urls.into_iter().enumerate() {
                 if let Some(upload) = added.get(if *album { 0 } else { at }) {
-                    self.uploads.insert(url.clone(), upload.clone());
+                    self.uploads.insert(url, upload.clone());
                 }
             }
         }
@@ -553,13 +577,15 @@ impl PageCapture {
             Some(_) => url.to_owned(),
             None => self.parsers.replace_url(&self.page.url, url),
         };
+        // A parser may have made anything of it.
+        let link = web_url(&file, None)?;
         // Changed to another site's link, it gets nothing that was meant for the first one
         // (an `authorization`), as when a browser asks another site.
         let same_site = same_origin(&loaded.url, &file);
         let document = loaded.referer.as_deref().unwrap_or(&self.page.url);
         let referer = match &loaded.referer {
             Some(referer) if same_site => Some(referer.clone()),
-            _ => web_url(&file, None).and_then(|file| referer_of(document, &file)),
+            _ => referer_of(document, &link),
         };
         let headers = if same_site { &loaded.headers[..] } else { &[] };
         let manifest = (loaded.kind == Some(FoundKind::Stream)).then(|| RsRequestManifest {
@@ -610,26 +636,38 @@ impl PageCapture {
         let url = web_url(&told.url, None)?;
         match told.status {
             // Not changed since the browser kept it (304): loaded all the same.
-            Some(200..300 | 304) => {
-                self.failed.remove(url.as_str());
+            Some(200..=203 | 206 | 304) => {
+                self.refused.remove(url.as_str());
             }
             Some(status) => {
-                if status >= 400 && self.failed.len() < MEDIAS_KEPT {
-                    self.failed.insert(url.into());
+                if status >= 400 {
+                    self.refuse(url, Refused::Failed);
                 }
                 return None;
             }
-            // An element whose file failed; one with a size did show it.
-            None if told.width.unwrap_or(0) == 0 && self.failed.contains(url.as_str()) => {
-                return None;
-            }
-            None => {}
+            // One an element shows with a size did load since.
+            None => match self.refused.get(url.as_str()) {
+                Some(Refused::Failed) if told.width.unwrap_or(0) > 0 => {}
+                Some(_) => return None,
+                None => {}
+            },
         }
         let mime = told.mime.unwrap_or_default().to_ascii_lowercase();
         let mime = mime.split(';').next().unwrap_or_default().trim();
-        let (kind, segment) = kind_of(&url, mime, told.tag.as_deref())?;
+        let Some((kind, segment)) = kind_of(&url, mime, told.tag.as_deref()) else {
+            // Only what an element or its address would list: not every answer of a page.
+            if is_other(mime) && (mime.starts_with("image/") || kind_of(&url, "", None).is_some()) {
+                self.refuse(url, Refused::Other);
+            }
+            return None;
+        };
         let (url, part) = without_byte_range(url);
-        let document = told.document.as_deref().unwrap_or(&self.page.url);
+        // A frame's site only, as a browser tells another site.
+        let frame = (told.document.as_deref())
+            .and_then(|document| web_url(document, None))
+            .map(|document| format!("{}/", document.origin().ascii_serialization()))
+            .filter(|frame| !same_origin(frame, &self.page.url));
+        let document = frame.as_deref().unwrap_or(&self.page.url);
         let side = |side: Option<u32>| side.filter(|side| *side > 0);
         Some(Loaded {
             referer: referer_of(document, &url),
@@ -644,12 +682,31 @@ impl PageCapture {
                 .and_then(|poster| web_url(poster, None))
                 .map(String::from),
             headers: Vec::new(),
+            answered: false,
         })
+    }
+
+    fn refuse(&mut self, url: Url, why: Refused) {
+        if self.refused.len() >= MEDIAS_KEPT {
+            self.refused.clear();
+        }
+        self.refused.insert(url.into(), why);
     }
 
     /// Lists a file, or completes the one known. Whether the list changed.
     fn keep(&mut self, new: Loaded) -> bool {
-        if let Some(known) = self.medias.iter_mut().find(|known| known.url == new.url) {
+        let stream = |loaded: &Loaded| loaded.kind == Some(FoundKind::Stream);
+        let known = self.medias.iter().position(|known| known.url == new.url);
+        // Its type tells a playlist an element showed as a video: its parts go too.
+        if let Some(at) = known.filter(|at| stream(&new) && !stream(&self.medias[*at])) {
+            self.medias[at].kind = new.kind;
+            self.medias[at].segment = false;
+            self.medias[at].mime = None;
+            self.medias.retain(|known| !known.segment);
+            self.keep(new);
+            return true;
+        }
+        if let Some(known) = known.map(|at| &mut self.medias[at]) {
             let before = (known.size, known.width, known.height);
             known.mime = known.mime.take().or(new.mime);
             known.size = known.size.or(new.size);
@@ -657,13 +714,13 @@ impl PageCapture {
             known.height = known.height.or(new.height);
             known.poster = known.poster.take().or(new.poster);
             // The web view's own answer knows better than the page.
-            if !new.headers.is_empty() {
+            if new.answered {
+                known.answered = true;
                 known.headers = new.headers;
                 known.referer = new.referer;
             }
             return before != (known.size, known.width, known.height);
         }
-        let stream = |loaded: &Loaded| loaded.kind == Some(FoundKind::Stream);
         if new.segment && self.medias.iter().any(stream) {
             return false;
         }
@@ -723,6 +780,17 @@ fn is_dash(url: &str, mime: Option<&str>) -> bool {
         || web_url(url, None).is_some_and(|u| extension(&u) == "mpd")
 }
 
+/// A type that is no image nor video to add: icons, scripts, and pages about a file at an
+/// address ending like it.
+fn is_other(mime: &str) -> bool {
+    mime.starts_with("image/svg")
+        || mime.ends_with("icon")
+        || mime.starts_with("text/")
+        || mime.ends_with("json")
+        || mime.ends_with("javascript")
+        || mime.ends_with("typescript")
+}
+
 /// What a file is, by its type (lower case, without its parameters), its address, then
 /// the element showing it; whether it is a part of a stream. `None` for what isn't an
 /// image or a video.
@@ -735,19 +803,13 @@ fn kind_of(url: &Url, mime: &str, tag: Option<&str>) -> Option<(FoundKind, bool)
     if playlist {
         return Some((FoundKind::Stream, false));
     }
-    if mime == "video/mp2t" || extension == "ts" && !mime.starts_with("text/") {
+    if is_other(mime) {
+        return None;
+    }
+    if mime == "video/mp2t" || extension == "ts" {
         return Some((FoundKind::Video, true));
     }
     if mime == "video/iso.segment" || one_of(SEGMENTS) {
-        return None;
-    }
-    // Icons, and pages about a file at an address ending like it.
-    if mime.starts_with("image/svg")
-        || mime.ends_with("icon")
-        || mime.starts_with("text/")
-        || mime.ends_with("json")
-        || mime.ends_with("javascript")
-    {
         return None;
     }
     let kind = if mime.starts_with("video/") {
@@ -818,7 +880,9 @@ fn request(
     }
 }
 
-/// The cookies a browser sends to `url`.
+/// The cookies a browser sends to `url`. A web view doesn't always say which cookies are
+/// of their host alone ([`BrowserCookie::domain`]): those go to its subdomains too, but
+/// for the ones whose name says it.
 fn cookies_of(url: &str, cookies: &[BrowserCookie]) -> Vec<RsCookie> {
     let Some(url) = web_url(url, None) else {
         return Vec::new();
@@ -827,11 +891,14 @@ fn cookies_of(url: &str, cookies: &[BrowserCookie]) -> Vec<RsCookie> {
     let sent = |cookie: &&BrowserCookie| {
         let domain = cookie.domain.trim().trim_start_matches('.');
         let domain = domain.to_ascii_lowercase();
-        let of_host =
-            host == domain || (host.strip_suffix(&domain)).is_some_and(|sub| sub.ends_with('.'));
-        let path = cookie.path.trim_end_matches('/');
-        let of_path = (url.path().strip_prefix(path))
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+        let named = matches!(url.host(), Some(url::Host::Domain(_)));
+        let alone = !named || cookie.name.starts_with("__Host-");
+        let of_host = host == domain
+            || !alone && (host.strip_suffix(&domain)).is_some_and(|sub| sub.ends_with('.'));
+        let of_path = cookie.path.is_empty()
+            || (url.path().strip_prefix(cookie.path.as_str())).is_some_and(|rest| {
+                rest.is_empty() || rest.starts_with('/') || cookie.path.ends_with('/')
+            });
         !domain.is_empty() && of_host && of_path && (!cookie.secure || url.scheme() == "https")
     };
     (cookies.iter().filter(sent))
