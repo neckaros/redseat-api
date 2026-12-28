@@ -12,6 +12,12 @@
     try { __POST__(stringify(media)); } catch (error) {}
   }
   function number(text) { return /^\d+$/.test(text || '') ? parseInt(text, 10) : null; }
+  // The whole file's size. Of a part (206), its length says nothing, and another site's
+  // range may be hidden from the page: then unknown.
+  function whole(status, header) {
+    if (status !== 206) return number(header('content-length'));
+    return number((header('content-range') || '').split('/').pop().trim());
+  }
 
   // What scripts ask for: playlists, the files of players. Their answers say their type.
   var fetched = window.fetch;
@@ -22,7 +28,7 @@
           tell({
             url: response.url, status: response.status,
             type: response.headers.get('content-type'),
-            size: number(response.headers.get('content-length'))
+            size: whole(response.status, function (name) { return response.headers.get(name); })
           });
         } catch (error) {}
         return response;
@@ -32,11 +38,12 @@
   var send = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.send = function () {
     this.addEventListener('load', function () {
+      var request = this;
       try {
         tell({
           url: this.responseURL, status: this.status,
           type: this.getResponseHeader('content-type'),
-          size: number(this.getResponseHeader('content-length'))
+          size: whole(this.status, function (name) { return request.getResponseHeader(name); })
         });
       } catch (error) {}
     });
@@ -65,7 +72,9 @@
   try {
     new PerformanceObserver(function (list) {
       list.getEntries().forEach(function (entry) {
-        tell({ url: entry.name, size: entry.encodedBodySize || null });
+        // A size only when known to be the whole file's: a player asks for parts.
+        var size = entry.responseStatus === 200 ? entry.encodedBodySize : 0;
+        tell({ url: entry.name, size: size || null });
       });
     }).observe({ type: 'resource', buffered: true });
   } catch (error) {}
