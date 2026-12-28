@@ -31,8 +31,10 @@
     }
   }
   function web(url) { return /^https?:/i.test(url || ''); }
-  // What it covers of the page, zoomed or not: 0 when hidden.
+  // What it covers of the page, zoomed or not: 0 when hidden. Not when transparent: some
+  // sites (X) lay a clear image over the same one drawn as a background.
   function shown(element) {
+    if (getComputedStyle(element).visibility !== 'visible') return 0;
     var box = element.getBoundingClientRect();
     return Math.round(box.width * box.height);
   }
