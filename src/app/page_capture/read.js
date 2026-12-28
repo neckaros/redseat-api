@@ -38,7 +38,7 @@
     var box = element.getBoundingClientRect();
     return Math.round(box.width * box.height);
   }
-  var answer = { url: location.href, title: document.title, values: {}, medias: [] };
+  var answer = { url: location.href, title: document.title, values: {}, medias: [], players: [] };
   parsers.forEach(function (parser) {
     var fields = answer.values[parser.id] = {};
     Object.keys(parser.fields).forEach(function (field) {
@@ -55,10 +55,11 @@
   Array.prototype.slice.call(document.getElementsByTagName('video'), 0, FOUND).forEach(function (video) {
     var source = video.querySelector('source[src]');
     var url = [video.currentSrc, video.src, source && source.src].filter(web)[0];
-    if (!url) return;
-    answer.medias.push({
-      url: url, tag: 'video', width: video.videoWidth, height: video.videoHeight,
-      poster: web(video.poster) ? video.poster : null, shown: shown(video)
+    // One fed by a script (a stream's player) has no link: Rust finds which stream it plays.
+    (url ? answer.medias : answer.players).push({
+      url: url || '', tag: 'video', width: video.videoWidth, height: video.videoHeight,
+      poster: web(video.poster) ? video.poster : null, shown: shown(video),
+      playing: !video.paused && !video.ended
     });
   });
   return answer;

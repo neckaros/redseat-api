@@ -19,17 +19,26 @@
     return status !== 206 ? null : number((header('content-range') || '').split('/').pop().trim());
   }
 
+  // A playlist's text too: the main one lists the others of its video.
+  function playlist(url, status, type, text) {
+    if (text && text.length < 500000) tell({ url: url, status: status, type: type, playlist: text });
+  }
+  function listed(url, type) { return /mpegurl/i.test(type || '') || /\.m3u8([?#]|$)/i.test(url || ''); }
+
   // What scripts ask for: playlists, the files of players. Their answers say their type.
   var fetched = window.fetch;
   if (fetched) {
     window.fetch = function () {
       return fetched.apply(this, arguments).then(function (response) {
         try {
+          var type = response.headers.get('content-type');
           tell({
-            url: response.url, status: response.status,
-            type: response.headers.get('content-type'),
+            url: response.url, status: response.status, type: type,
             size: whole(response.status, function (name) { return response.headers.get(name); })
           });
+          if (listed(response.url, type)) response.clone().text().then(function (text) {
+            playlist(response.url, response.status, type, text);
+          }, function () {});
         } catch (error) {}
         return response;
       });
@@ -41,11 +50,17 @@
     if (!heard.has(this)) heard.add(this), this.addEventListener('load', function () {
       var request = this;
       try {
+        var type = this.getResponseHeader('content-type');
         tell({
-          url: this.responseURL, status: this.status,
-          type: this.getResponseHeader('content-type'),
+          url: this.responseURL, status: this.status, type: type,
           size: whole(this.status, function (name) { return request.getResponseHeader(name); })
         });
+        if (listed(this.responseURL, type)) {
+          var text = this.responseType === 'arraybuffer'
+            ? new TextDecoder().decode(this.response)
+            : /^(text)?$/.test(this.responseType) ? this.responseText : null;
+          playlist(this.responseURL, this.status, type, text);
+        }
       } catch (error) {}
     });
     return send.apply(this, arguments);
