@@ -31,6 +31,11 @@
     }
   }
   function web(url) { return /^https?:/i.test(url || ''); }
+  // What it covers of the page, zoomed or not: 0 when hidden.
+  function shown(element) {
+    var box = element.getBoundingClientRect();
+    return Math.round(box.width * box.height);
+  }
   var answer = { url: location.href, title: document.title, values: {}, medias: [] };
   parsers.forEach(function (parser) {
     var fields = answer.values[parser.id] = {};
@@ -41,7 +46,9 @@
   Array.prototype.forEach.call(document.images, function (image) {
     var url = image.currentSrc || image.src;
     if (!web(url) || !image.naturalWidth || answer.medias.length >= FOUND) return;
-    answer.medias.push({ url: url, tag: 'image', width: image.naturalWidth, height: image.naturalHeight });
+    answer.medias.push({
+      url: url, tag: 'image', width: image.naturalWidth, height: image.naturalHeight, shown: shown(image)
+    });
   });
   Array.prototype.slice.call(document.getElementsByTagName('video'), 0, FOUND).forEach(function (video) {
     var source = video.querySelector('source[src]');
@@ -49,7 +56,7 @@
     if (!url) return;
     answer.medias.push({
       url: url, tag: 'video', width: video.videoWidth, height: video.videoHeight,
-      poster: web(video.poster) ? video.poster : null
+      poster: web(video.poster) ? video.poster : null, shown: shown(video)
     });
   });
   return answer;

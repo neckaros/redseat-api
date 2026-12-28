@@ -803,6 +803,80 @@ fn what_a_page_shows_completes_what_it_loaded() {
 }
 
 #[test]
+fn files_are_listed_by_their_place_on_the_page_or_their_size() {
+    let mut capture = capture();
+    let url = |name: &str| format!("https://cdn.example/{name}");
+    let loaded = [
+        ("unseen.jpg", "image/jpeg", 700),
+        ("small.jpg", "image/jpeg", 900),
+        ("large.jpg", "image/jpeg", 500),
+        ("clip.mp4", "video/mp4", 800),
+        ("live.m3u8", "application/vnd.apple.mpegurl", 100),
+    ];
+    for (name, mime, size) in loaded {
+        capture.heard(answer(&url(name), mime, size));
+    }
+    let read = |capture: &mut PageCapture, shown: &[(&str, &str, u32)]| {
+        let medias: Vec<_> = (shown.iter())
+            .map(|(name, tag, shown)| {
+                json!({"url": url(name), "tag": tag, "width": 9, "height": 9, "shown": shown})
+            })
+            .collect();
+        assert!(capture.read(&json!({"url": PAGE, "medias": medias}).to_string()));
+    };
+    let names = |capture: &PageCapture, order| -> Vec<String> {
+        let medias = capture.medias_by(order).into_iter();
+        medias.map(|media| media.name).collect()
+    };
+    // The large one shows small too, after.
+    let shown = [
+        ("small.jpg", "image", 100),
+        ("large.jpg", "image", 9000),
+        ("large.jpg", "image", 50),
+        ("clip.mp4", "video", 400),
+    ];
+    read(&mut capture, &shown);
+    // The stream's player says nothing of it.
+    assert_eq!(
+        names(&capture, FoundOrder::Shown),
+        [
+            "live.m3u8",
+            "large.jpg",
+            "clip.mp4",
+            "small.jpg",
+            "unseen.jpg"
+        ]
+    );
+    assert_eq!(
+        names(&capture, FoundOrder::Size),
+        [
+            "small.jpg",
+            "clip.mp4",
+            "unseen.jpg",
+            "large.jpg",
+            "live.m3u8"
+        ]
+    );
+    assert_eq!(capture.medias()[0].name, "unseen.jpg", "as loaded");
+
+    // Read again: the large one closed, the small one opened.
+    read(
+        &mut capture,
+        &[("small.jpg", "image", 9000), ("clip.mp4", "video", 0)],
+    );
+    assert_eq!(
+        names(&capture, FoundOrder::Shown),
+        [
+            "live.m3u8",
+            "small.jpg",
+            "clip.mp4",
+            "unseen.jpg",
+            "large.jpg"
+        ]
+    );
+}
+
+#[test]
 fn an_answer_of_another_site_s_page_is_left() {
     let mut capture = capture();
     for text in [
