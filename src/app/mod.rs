@@ -20,6 +20,8 @@
 //!   wording, and the query they make.
 //! - [`timeline`]: the fast scroller of a grid sorted by a date: its months, and what a
 //!   place of its track shows and says.
+//! - [`rows`]: a grid of rows whose cells have the shape of their media, for an app that
+//!   shows one rather than square cells.
 //! - [`overview`]: a server's Overview in its settings: what the user is on it, how
 //!   this device reaches it, the addresses it reports, and leaving or deleting it.
 //! - [`library_settings`]: a library's page in a server's settings: its fields and
@@ -135,6 +137,7 @@ pub mod plugins;
 pub mod readiness;
 #[cfg(feature = "mirror")]
 mod reveal;
+pub mod rows;
 #[cfg(feature = "mirror")]
 mod server;
 pub mod sites;

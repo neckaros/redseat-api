@@ -67,7 +67,7 @@ pub use runtime::TokioRuntime;
 pub use runtime::{BoxFuture, Runtime};
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 #[cfg(test)]
-pub(crate) use sqlite::UNDO_MIGRATIONS_6_TO_12;
+pub(crate) use sqlite::UNDO_MIGRATIONS_6_TO_13;
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 pub use sqlite::{SCHEMA_VERSION, SqliteStore, needs_update};
 pub use store::{
@@ -1003,6 +1003,18 @@ impl Mirror {
             ..query.clone()
         };
         self.inner.store.media_dates(library, query).await
+    }
+
+    /// The shape ([`media_shape`](crate::library::media_shape)) of every media matching
+    /// `query`, in its order: the media [`Self::medias_at`] reads at a position has the
+    /// shape at that position, and there are as many as [`Self::count_medias`] counts.
+    pub async fn media_shapes(&self, library: &str, query: &MediaQuery) -> Result<Vec<f32>> {
+        let query = MediaQuery {
+            page_key: None,
+            limit: None,
+            ..query.clone()
+        };
+        self.inner.store.media_shapes(library, query).await
     }
 
     /// The video codecs the medias of a library have, as they are written there, in lower

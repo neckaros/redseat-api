@@ -1411,19 +1411,7 @@ pub fn map_url(media: &Media) -> Option<String> {
     ))
 }
 
-/// The size a photo shows at before its file is read: the media's, its sides swapped
-/// when its EXIF orientation turns it a quarter (5 to 8).
-pub fn shown_size(media: &Media) -> (u64, u64) {
-    let (w, h) = (
-        media.width.unwrap_or(0) as u64,
-        media.height.unwrap_or(0) as u64,
-    );
-    if media.orientation.is_some_and(|o| (5..=8).contains(&o)) {
-        (h, w)
-    } else {
-        (w, h)
-    }
-}
+pub use crate::library::shown_size;
 
 fn dimensions(media: &Media) -> Option<String> {
     let (width, height) = (media.width?, media.height?);

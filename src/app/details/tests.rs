@@ -884,7 +884,13 @@ fn a_turned_photo_shows_its_sides_swapped() {
     assert_eq!(shown_size(&turned), (3000, 4000));
     let upright = Media {
         orientation: Some(1),
-        ..turned
+        ..turned.clone()
     };
     assert_eq!(shown_size(&upright), (4000, 3000));
+    // An AVIF's size is that of its picture, turned already.
+    let avif = Media {
+        mimetype: "image/avif".into(),
+        ..turned
+    };
+    assert_eq!(shown_size(&avif), (4000, 3000));
 }

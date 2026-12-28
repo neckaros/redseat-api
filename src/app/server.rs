@@ -1193,6 +1193,15 @@ impl ServerCopy {
         self.shared.mirror.count_medias(library, query).await
     }
 
+    /// The shape (width over height, [`media_shape`](crate::library::media_shape)) of
+    /// every media of a library matching `query`, in its order, from the copy: what a
+    /// grid of rows of the medias' shapes needs ([`MediaRows`](super::rows::MediaRows)).
+    /// Their number is [`Self::count`]'s, so such a grid reads this in its place; a grid
+    /// of square cells never needs it.
+    pub async fn shapes(&self, library: &str, query: &MediaQuery) -> Result<Vec<f32>> {
+        self.shared.mirror.media_shapes(library, query).await
+    }
+
     /// Where media `id` is among a library's medias matching `query`, in its order, from
     /// the copy: the position [`Self::medias`] reads it at, so a grid can open on it
     /// without changing its order or filters. `None` when it does not match.

@@ -115,6 +115,46 @@ pub(crate) fn video_codec(codec: &str) -> Option<&'static (&'static str, &'stati
     (VIDEO_CODECS.iter()).find(|(_, all)| all.iter().any(|one| one.eq_ignore_ascii_case(codec)))
 }
 
+/// The size a media shows at before its file is read: its own, the sides swapped when its
+/// EXIF orientation turns it a quarter (5 to 8). An AVIF's is already turned: the server
+/// reads it from the decoded picture. (0, 0) without one.
+pub fn shown_size(media: &Media) -> (u64, u64) {
+    let (w, h) = (
+        media.width.unwrap_or(0) as u64,
+        media.height.unwrap_or(0) as u64,
+    );
+    let turned = media.orientation.is_some_and(|o| (5..=8).contains(&o));
+    if turned && media.mimetype != "image/avif" {
+        (h, w)
+    } else {
+        (w, h)
+    }
+}
+
+/// The shape a media shows at, its width over its height, to the thousandth: that of
+/// [`shown_size`], else the usual one of its type (16:9 for a video, a cover's for an
+/// album, a square for the others).
+pub fn media_shape(media: &Media) -> f32 {
+    shape_or_usual(stored_shape(media), &media.kind.to_string())
+}
+
+/// What the copy keeps of a media's shape: the thousandths of [`media_shape`], `None`
+/// without a size.
+pub(crate) fn stored_shape(media: &Media) -> Option<i64> {
+    let (w, h) = shown_size(media);
+    (w > 0 && h > 0).then(|| ((1000. * w as f64 / h as f64).round() as i64).max(1))
+}
+
+/// [`media_shape`] from [`stored_shape`] and the media's type.
+pub(crate) fn shape_or_usual(stored: Option<i64>, kind: &str) -> f32 {
+    match stored {
+        Some(shape) => shape as f32 / 1000.,
+        None if kind == "video" => 16. / 9.,
+        None if kind == "album" => 0.78,
+        None => 1.,
+    }
+}
+
 /// One page of medias.
 #[derive(Debug, Clone)]
 pub struct MediaPage {

@@ -468,6 +468,19 @@ pub trait MirrorStore: crate::transport::MaybeSend {
             })
             .collect())
     }
+    /// The shape ([`media_shape`](crate::library::media_shape)) of the medias matching
+    /// `query` (without its page key and limit), one for each, in its order. By default,
+    /// every media is read.
+    async fn media_shapes(&self, library: &str, query: MediaQuery) -> Result<Vec<f32>> {
+        let query = MediaQuery {
+            page_key: None,
+            limit: None,
+            ..query
+        };
+        let medias = self.medias(library, query, 0).await?;
+        let shapes = medias.iter().map(|m| crate::library::media_shape(&m.item));
+        Ok(shapes.collect())
+    }
     /// The video codecs of a library's medias, each once, in lower case. By default,
     /// every media is read.
     async fn video_codecs(&self, library: &str) -> Result<BTreeSet<String>> {
