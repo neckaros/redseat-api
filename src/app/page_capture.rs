@@ -321,8 +321,11 @@ impl PageCapture {
         let Some(mut loaded) = self.loaded(told) else {
             return false;
         };
-        loaded.answered = true;
-        loaded.referer = asked("referer").map(str::to_owned).or(loaded.referer);
+        // Without any header told, its referer isn't known either.
+        loaded.answered = !response.request_headers.is_empty();
+        if loaded.answered {
+            loaded.referer = asked("referer").map(str::to_owned);
+        }
         loaded.headers = (response.request_headers.into_iter())
             .map(|(name, value)| (name.to_ascii_lowercase(), value))
             .filter(|(name, _)| !name.starts_with(':') && !OWN_HEADERS.contains(&name.as_str()))
@@ -585,6 +588,8 @@ impl PageCapture {
         let document = loaded.referer.as_deref().unwrap_or(&self.page.url);
         let referer = match &loaded.referer {
             Some(referer) if same_site => Some(referer.clone()),
+            // Asked without one, as its page wants: so is this.
+            None if loaded.answered => None,
             _ => referer_of(document, &link),
         };
         let headers = if same_site { &loaded.headers[..] } else { &[] };

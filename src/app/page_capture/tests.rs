@@ -272,6 +272,24 @@ fn the_web_view_s_referer_wins_over_the_page_s() {
 }
 
 #[test]
+fn a_file_asked_without_a_referer_is_added_without_one() {
+    let url = "https://cdn.example/a.jpg";
+    let referer = |headers: &[(&str, &str)]| {
+        let mut capture = capture();
+        // The page's script may have told of it first.
+        capture.message(&said(url, json!({"document": PAGE})));
+        let mut response = answer(url, "image/jpeg", 9000);
+        response.request_headers = pairs(headers);
+        capture.heard(response);
+        one_request(&capture, url).unwrap().referer
+    };
+    assert_eq!(referer(&[("Accept", "image/*")]), None);
+    // No header told at all: not known.
+    let site = Some("https://www.site.example/".to_owned());
+    assert_eq!(referer(&[]), site);
+}
+
+#[test]
 fn a_link_changed_into_something_else_is_not_sent() {
     let parsers = json!([{
         "id": "p1", "name": "Site", "pattern": r"site\.example",
