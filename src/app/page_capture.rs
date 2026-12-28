@@ -23,7 +23,7 @@ mod parsers;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rs_plugin_common_interfaces::request::{
     RsCookie, RsGroupDownload, RsManifestKind, RsRequest, RsRequestManifest,
@@ -239,6 +239,8 @@ pub struct PageCapture {
     parsers: PageParsers,
     page: Page,
     medias: Vec<Loaded>,
+    /// The links last answered by an error: an element still names them.
+    failed: HashSet<String>,
     groups: Vec<Vec<GroupFile>>,
     info: PageInfo,
     /// The add of each file added, by its url.
@@ -277,6 +279,7 @@ impl PageCapture {
     /// Forgets the files found, not what the page says.
     pub fn clear(&mut self) {
         self.medias.clear();
+        self.failed.clear();
         self.uploads.clear();
     }
 
@@ -320,7 +323,8 @@ impl PageCapture {
         }
         match serde_json::from_str::<Message>(text) {
             Ok(message) if message.redseat == "media" => {
-                (self.loaded(message.told)).is_some_and(|loaded| self.keep(loaded))
+                let loaded = self.loaded(message.told);
+                loaded.is_some_and(|loaded| self.keep(loaded))
             }
             _ => false,
         }
@@ -541,8 +545,15 @@ impl PageCapture {
         } else {
             self.parsers.replace_url(&self.page.url, url)
         };
-        let referer = (loaded.referer)
-            .or_else(|| referer_of(&self.page.url, &web_url(&file, Some(&self.page.url))?));
+        // Changed to another site's link, it gets nothing that was meant for the first one
+        // (an `authorization`), as when a browser asks another site.
+        let same_site = same_origin(&loaded.url, &file);
+        let document = loaded.referer.as_deref().unwrap_or(&self.page.url);
+        let referer = match &loaded.referer {
+            Some(referer) if same_site => Some(referer.clone()),
+            _ => web_url(&file, None).and_then(|file| referer_of(document, &file)),
+        };
+        let headers = if same_site { &loaded.headers[..] } else { &[] };
         let manifest = (loaded.kind == Some(FoundKind::Stream)).then(|| RsRequestManifest {
             kind: if is_dash(&loaded.url, loaded.mime.as_deref()) {
                 RsManifestKind::Dash
@@ -554,7 +565,7 @@ impl PageCapture {
         });
         Some(RsRequest {
             manifest,
-            ..request(file, referer, &loaded.headers, browser)
+            ..request(file, referer, headers, browser)
         })
     }
 
@@ -584,12 +595,25 @@ impl PageCapture {
     }
 
     /// A file heard of, when it is one to list.
-    fn loaded(&self, told: Told) -> Option<Loaded> {
-        // Not changed since the browser kept it (304): loaded all the same.
-        if (told.status).is_some_and(|status| !(200..300).contains(&status) && status != 304) {
-            return None;
-        }
+    fn loaded(&mut self, told: Told) -> Option<Loaded> {
         let url = web_url(&told.url, None)?;
+        match told.status {
+            // Not changed since the browser kept it (304): loaded all the same.
+            Some(200..300 | 304) => {
+                self.failed.remove(url.as_str());
+            }
+            Some(status) => {
+                if status >= 400 && self.failed.len() < MEDIAS_KEPT {
+                    self.failed.insert(url.into());
+                }
+                return None;
+            }
+            // An element whose file failed; one with a size did show it.
+            None if told.width.unwrap_or(0) == 0 && self.failed.contains(url.as_str()) => {
+                return None;
+            }
+            None => {}
+        }
         let mime = told.mime.unwrap_or_default().to_ascii_lowercase();
         let mime = mime.split(';').next().unwrap_or_default().trim();
         let (kind, segment) = kind_of(&url, mime, told.tag.as_deref())?;

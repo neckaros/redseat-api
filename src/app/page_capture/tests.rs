@@ -121,6 +121,66 @@ fn refused_answers_are_not_listed() {
 }
 
 #[test]
+fn an_element_whose_file_failed_is_not_listed() {
+    let mut capture = capture();
+    let url = "https://cdn.example/private.mp4";
+    let mut response = answer(url, "text/plain", 10);
+    response.status = 403;
+    assert!(!capture.heard(response));
+    let shown = |width: u32| {
+        json!({"url": PAGE, "medias": [{"url": url, "tag": "video", "width": width}]}).to_string()
+    };
+    // Its element still names it.
+    assert!(capture.read(&shown(0)));
+    assert!(!capture.message(&json!({"redseat": "media", "url": url}).to_string()));
+    assert!(capture.medias().is_empty());
+    // Loaded since: it is one.
+    assert!(capture.read(&shown(640)));
+    assert_eq!(urls(&capture), [url]);
+    capture.clear();
+    assert!(capture.heard(answer(url, "video/mp4", 900_000)));
+    assert!(capture.read(&shown(0)));
+    assert_eq!(urls(&capture), [url]);
+}
+
+#[test]
+fn a_link_changed_to_another_site_carries_nothing_of_the_first() {
+    let parsers = json!([{
+        "id": "p1", "name": "Site", "pattern": r"site\.example",
+        "urlReplacements": [{"from": "//small.example/", "to": "//full.example/"}],
+    }]);
+    let mut capture = with_parsers(PageParsers::from_json(&parsers.to_string()).unwrap());
+    let browser = BrowserState {
+        cookies: vec![
+            cookie("small", "small.example", "/", true),
+            cookie("full", "full.example", "/", true),
+        ],
+        user_agent: Some("Browser".into()),
+    };
+    let mut sent = |url: &str| {
+        let mut response = answer(url, "image/jpeg", 9000);
+        response.request_headers = pairs(&[
+            ("Authorization", "Bearer x"),
+            ("Referer", "https://small.example/frame?id=1"),
+        ]);
+        capture.heard(response);
+        let picked = pick(&[url], false);
+        let mut downloads = capture.downloads(&picked, &PageInfo::default(), &browser, false);
+        downloads.remove(0).requests.remove(0)
+    };
+    let changed = sent("https://small.example/a.jpg");
+    assert_eq!(changed.url, "https://full.example/a.jpg");
+    assert_eq!(changed.headers, Some(pairs(&[("user-agent", "Browser")])));
+    assert_eq!(changed.referer.as_deref(), Some("https://small.example/"));
+    let cookies = changed.cookies.unwrap();
+    assert_eq!(cookies.len(), 1);
+    assert_eq!(cookies[0].name, "full");
+    // The same site's keeps them.
+    let kept = sent("https://other.example/a.jpg").headers.unwrap();
+    assert!(kept.contains(&("authorization".into(), "Bearer x".into())));
+}
+
+#[test]
 fn a_stream_hides_its_parts() {
     let mut capture = capture();
     let part = |at: u8| {
