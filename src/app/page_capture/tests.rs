@@ -836,15 +836,14 @@ fn files_are_listed_by_their_place_on_the_page_or_their_size() {
         ("clip.mp4", "video", 400),
     ];
     read(&mut capture, &shown);
-    // The stream's player says nothing of it.
     assert_eq!(
         names(&capture, FoundOrder::Shown),
         [
-            "live.m3u8",
             "large.jpg",
             "clip.mp4",
             "small.jpg",
-            "unseen.jpg"
+            "unseen.jpg",
+            "live.m3u8"
         ]
     );
     assert_eq!(
@@ -867,13 +866,107 @@ fn files_are_listed_by_their_place_on_the_page_or_their_size() {
     assert_eq!(
         names(&capture, FoundOrder::Shown),
         [
-            "live.m3u8",
             "small.jpg",
             "clip.mp4",
             "unseen.jpg",
-            "large.jpg"
+            "large.jpg",
+            "live.m3u8"
         ]
     );
+}
+
+/// The main playlist of a video, its others beside it.
+const MAIN: &str = "#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Audio\",URI=\"/video/1234567890/sound.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360,CODECS=\"avc1,mp4a\"
+low.m3u8
+
+#EXT-X-STREAM-INF:BANDWIDTH=2500000,CODECS=\"avc1,mp4a\",RESOLUTION=1280x720
+https://cdn.example/video/1234567890/high.m3u8?t=1
+";
+
+#[test]
+fn a_video_s_playlists_are_listed_as_its_main_one() {
+    let base = "https://cdn.example/video/1234567890";
+    let hls = "application/x-mpegURL";
+    let main = answer(&format!("{base}/main.m3u8"), hls, 500);
+    assert!(main.is_playlist() && !main.is_part());
+    assert!(answer(&format!("{base}/1.m4s"), "video/mp4", 500).is_part());
+
+    let mut capture = capture();
+    // Heard before the main one's text is read, or after.
+    capture.heard(answer(&format!("{base}/low.m3u8"), hls, 500));
+    capture.heard(main.clone());
+    assert_eq!(capture.medias().len(), 2);
+    assert!(capture.playlist(&main.url, MAIN));
+    assert!(!capture.playlist(&main.url, MAIN), "known");
+    for other in ["high.m3u8?t=1", "sound.m3u8"] {
+        assert!(!capture.heard(answer(&format!("{base}/{other}"), hls, 500)));
+    }
+    let parts = "#EXTM3U\n#EXTINF:3.0,\n1.m4s\n";
+    assert!(!capture.playlist(&format!("{base}/low.m3u8"), parts));
+    let medias = capture.medias();
+    assert_eq!(medias.len(), 1);
+    assert_eq!(medias[0].name, "main.m3u8");
+    assert_eq!((medias[0].width, medias[0].height), (Some(1280), Some(720)));
+
+    // Told by the page itself.
+    let mut capture = self::capture();
+    let told = |name: &str, text: &str| {
+        let url = format!("{base}/{name}");
+        json!({"redseat": "media", "url": url, "status": 200, "type": hls, "playlist": text})
+            .to_string()
+    };
+    assert!(capture.message(&told("main.m3u8", MAIN)));
+    assert!(!capture.message(&told("low.m3u8", parts)));
+    assert_eq!(capture.medias().len(), 1);
+}
+
+#[test]
+fn a_stream_shows_as_its_player_does() {
+    let mut capture = capture();
+    let hls = "application/x-mpegURL";
+    let stream = |id: &str| format!("https://cdn.example/video/{id}/pl/main.m3u8");
+    let ids = ["1111111111", "2222222222", "3333333333"];
+    for id in ids {
+        capture.heard(answer(&stream(id), hls, 500));
+    }
+    let player = |id: &str, shown: u32, playing: bool| {
+        let poster = format!("https://img.example/video_thumb/{id}/img/a.jpg");
+        json!({"url": "", "tag": "video", "poster": poster, "shown": shown, "playing": playing})
+    };
+    let read = |capture: &mut PageCapture, players: Vec<serde_json::Value>| {
+        assert!(capture.read(&json!({"url": PAGE, "players": players}).to_string()));
+        let medias = capture.medias_by(FoundOrder::Shown).into_iter();
+        medias
+            .map(|media| (media.url, media.playing, media.poster.is_some()))
+            .collect::<Vec<_>>()
+    };
+    // The one playing, though smaller; the one loaded ahead last.
+    let players = vec![player(ids[1], 900, false), player(ids[2], 500, true)];
+    let shown = read(&mut capture, players);
+    let expected = [
+        (stream(ids[2]), true, true),
+        (stream(ids[1]), false, true),
+        (stream(ids[0]), false, false),
+    ];
+    assert_eq!(shown, expected);
+    // Another one plays; one hidden is no one's.
+    let players = vec![player(ids[1], 900, true), player(ids[0], 0, true)];
+    let shown = read(&mut capture, players);
+    assert_eq!(shown[0], (stream(ids[1]), true, true));
+    assert!(shown[1..].iter().all(|(_, playing, _)| !playing));
+
+    // Without a common id, a player is known only when alone with a stream.
+    let bare = json!({"url": "", "tag": "video", "shown": 500, "playing": true});
+    assert!(
+        read(&mut capture, vec![bare.clone()])
+            .iter()
+            .all(|(_, playing, _)| !playing)
+    );
+    let mut capture = self::capture();
+    capture.heard(answer(&stream(ids[0]), hls, 500));
+    assert!(read(&mut capture, vec![bare])[0].1);
 }
 
 #[test]

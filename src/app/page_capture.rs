@@ -23,7 +23,7 @@ mod parsers;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rs_plugin_common_interfaces::request::{
     RsCookie, RsGroupDownload, RsManifestKind, RsRequest, RsRequestManifest,
@@ -103,7 +103,7 @@ pub enum FoundKind {
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[serde(rename_all = "camelCase")]
 pub enum FoundOrder {
-    /// The one covering the most of the page first.
+    /// The one playing first, then the one covering the most of the page.
     #[default]
     Shown,
     /// The biggest file first.
@@ -130,6 +130,8 @@ pub struct FoundMedia {
     /// What it covers of the page, in square CSS pixels, as last read: 0 when hidden,
     /// unknown when no element of the page shows it.
     pub shown: Option<u32>,
+    /// A video the page was playing when last read.
+    pub playing: bool,
     /// A video's image.
     pub poster: Option<String>,
     /// The id of its add, once added ([`Uploads`](crate::app::uploads::Uploads) tells
@@ -139,13 +141,16 @@ pub struct FoundMedia {
 
 impl FoundMedia {
     /// Its place in an order, the highest first; one of unknown size is the last. A video
-    /// no element shows is a player's (a stream, a frame's): what the page is for, most
-    /// often, so the first of those shown.
-    fn rank(&self, order: FoundOrder) -> Option<u64> {
+    /// no element shows is a frame's player's: what the page is for, most often, so the
+    /// first of those shown. A stream isn't: pages load some ahead, for what comes next.
+    fn rank(&self, order: FoundOrder) -> (bool, Option<u64>) {
+        let shown = self.shown.map(u64::from);
         match order {
-            FoundOrder::Shown if self.kind == FoundKind::Image => self.shown.map(u64::from),
-            FoundOrder::Shown => Some(self.shown.map_or(u64::MAX, u64::from)),
-            FoundOrder::Size => self.size,
+            FoundOrder::Shown if self.kind == FoundKind::Video => {
+                (self.playing, shown.or(Some(u64::MAX)))
+            }
+            FoundOrder::Shown => (self.playing, shown),
+            FoundOrder::Size => (false, self.size),
         }
     }
 
@@ -191,6 +196,29 @@ pub struct PageResponse {
     pub response_headers: Vec<(String, String)>,
 }
 
+impl PageResponse {
+    /// Whether it is a stream's playlist, whose text goes to [`PageCapture::playlist`].
+    pub fn is_playlist(&self) -> bool {
+        self.is(|url, mime| matches!(kind_of(url, mime, None), Some((FoundKind::Stream, _))))
+    }
+
+    /// Whether it is a part of a stream: a player is going, maybe not the one that was
+    /// when the page was last read.
+    pub fn is_part(&self) -> bool {
+        self.is(|url, mime| {
+            matches!(mime, "video/mp2t" | "video/iso.segment")
+                || SEGMENTS.contains(&extension(url).as_str())
+        })
+    }
+
+    fn is(&self, what: impl Fn(&Url, &str) -> bool) -> bool {
+        let mime = header(&self.response_headers, "content-type").unwrap_or_default();
+        let mime = mime.split(';').next().unwrap_or_default().trim();
+        (200..300).contains(&self.status)
+            && web_url(&self.url, None).is_some_and(|url| what(&url, &mime.to_ascii_lowercase()))
+    }
+}
+
 /// The browser's own state, read when adding.
 #[derive(Clone, Default)]
 pub struct BrowserState {
@@ -231,6 +259,7 @@ struct Loaded {
     width: Option<u32>,
     height: Option<u32>,
     shown: Option<u32>,
+    playing: bool,
     poster: Option<String>,
     referer: Option<String>,
     headers: Vec<(String, String)>,
@@ -263,7 +292,10 @@ struct Told {
     width: Option<u32>,
     height: Option<u32>,
     shown: Option<u32>,
+    playing: bool,
     poster: Option<String>,
+    /// The text of a playlist.
+    playlist: Option<String>,
     /// The address of the page or frame that loaded it, as a page says: only its site is
     /// kept, so a page never writes a referer.
     document: Option<String>,
@@ -285,6 +317,8 @@ pub struct PageCapture {
     page: Page,
     medias: Vec<Loaded>,
     refused: HashMap<String, Refused>,
+    /// The playlists a main one lists: not listed.
+    variants: HashSet<String>,
     groups: Vec<Vec<GroupFile>>,
     info: PageInfo,
     /// The add of each file added, by its url.
@@ -325,6 +359,36 @@ impl PageCapture {
         self.medias.clear();
         self.refused.clear();
         self.uploads.clear();
+        self.variants.clear();
+    }
+
+    /// The text of the playlist at `url` ([`PageResponse::is_playlist`]). The main one of a
+    /// video lists its others (its qualities, its sounds): only the main one stays in
+    /// [`Self::medias`], as big as its best quality. Whether they changed.
+    pub fn playlist(&mut self, url: &str, text: &str) -> bool {
+        let Some(url) = web_url(url, None) else {
+            return false;
+        };
+        let (variants, best) = variants(&url, text);
+        if variants.is_empty() {
+            return false;
+        }
+        if self.variants.len() >= MEDIAS_KEPT {
+            self.variants.clear();
+        }
+        self.variants.extend(variants);
+        let before = self.medias.len();
+        (self.medias).retain(|known| !self.variants.contains(&known.url));
+        let mut changed = self.medias.len() != before;
+        let main = self
+            .medias
+            .iter_mut()
+            .find(|known| known.url == url.as_str());
+        if let Some((main, (width, height))) = main.zip(best) {
+            changed |= (main.width, main.height) != (Some(width), Some(height));
+            (main.width, main.height) = (Some(width), Some(height));
+        }
+        changed
     }
 
     /// An answer the web view got. Whether [`Self::medias`] changed.
@@ -371,9 +435,11 @@ impl PageCapture {
             told: Told,
         }
         match serde_json::from_str::<Message>(text) {
-            Ok(message) if message.redseat == "media" => {
-                let loaded = self.loaded(message.told);
-                loaded.is_some_and(|loaded| self.keep(loaded))
+            Ok(Message { redseat, mut told }) if redseat == "media" => {
+                let playlist = told.playlist.take().map(|text| (told.url.clone(), text));
+                let loaded = self.loaded(told);
+                let kept = loaded.is_some_and(|loaded| self.keep(loaded));
+                playlist.is_some_and(|(url, text)| self.playlist(&url, &text)) || kept
             }
             _ => false,
         }
@@ -397,6 +463,8 @@ impl PageCapture {
             title: Option<String>,
             values: Values,
             medias: Vec<Told>,
+            /// The videos without a link of their own.
+            players: Vec<Told>,
         }
         let answer = serde_json::from_str::<String>(answer).unwrap_or_else(|_| answer.to_owned());
         let Ok(answer) = serde_json::from_str::<Answer>(&answer) else {
@@ -444,13 +512,55 @@ impl PageCapture {
         // As the page is now: one it no longer shows covers nothing.
         for known in &mut self.medias {
             known.shown = None;
+            known.playing = false;
         }
         for told in answer.medias {
             if let Some(loaded) = self.loaded(told) {
                 self.keep(loaded);
             }
         }
+        self.match_players(answer.players);
         true
+    }
+
+    /// Tells the streams what their players show. A page doesn't say which stream a player
+    /// plays: its poster and its playlist are often kept under a same id, and a player
+    /// alone with a stream plays it.
+    fn match_players(&mut self, mut players: Vec<Told>) {
+        players.retain(|player| player.shown.unwrap_or(0) > 0);
+        let mut matched = HashSet::new();
+        players.retain(|player| {
+            let Some(at) = self.stream_of(player) else {
+                return true;
+            };
+            matched.insert(at);
+            self.medias[at].plays(player);
+            false
+        });
+        let mut left = (self.medias.iter_mut().enumerate())
+            .filter(|(at, known)| known.kind == Some(FoundKind::Stream) && !matched.contains(at));
+        if let ([player], Some((_, stream)), None) = (&players[..], left.next(), left.next()) {
+            stream.plays(player);
+        }
+    }
+
+    /// The stream whose address has the most ids of the player's poster, when only one has.
+    fn stream_of(&self, player: &Told) -> Option<usize> {
+        let poster = web_url(player.poster.as_deref()?, None)?;
+        let ids: HashSet<&str> = ids(&poster).collect();
+        let shared = |loaded: &Loaded| {
+            let url = web_url(&loaded.url, None)?;
+            let shared = self::ids(&url).filter(|id| ids.contains(id)).count();
+            (loaded.kind == Some(FoundKind::Stream) && shared > 0).then_some(shared)
+        };
+        let streams: Vec<(usize, usize)> = (self.medias.iter().enumerate())
+            .filter_map(|(at, loaded)| Some((shared(loaded)?, at)))
+            .collect();
+        let most = streams.iter().map(|(shared, _)| *shared).max()?;
+        let mut best = streams.iter().filter(|(shared, _)| *shared == most);
+        best.next()
+            .filter(|_| best.next().is_none())
+            .map(|(_, at)| *at)
     }
 
     /// The page's address.
@@ -670,6 +780,7 @@ impl PageCapture {
             width: loaded.width,
             height: loaded.height,
             shown: loaded.shown,
+            playing: loaded.playing,
             poster: loaded.poster.clone(),
             upload: self.uploads.get(&loaded.url).cloned(),
             url: loaded.url.clone(),
@@ -724,6 +835,7 @@ impl PageCapture {
             width: side(told.width),
             height: side(told.height),
             shown: told.shown,
+            playing: told.playing,
             poster: (told.poster.as_deref())
                 .and_then(|poster| web_url(poster, None))
                 .map(String::from),
@@ -742,6 +854,9 @@ impl PageCapture {
     /// Lists a file, or completes the one known. Whether the list changed.
     fn keep(&mut self, new: Loaded) -> bool {
         let stream = |loaded: &Loaded| loaded.kind == Some(FoundKind::Stream);
+        if self.variants.contains(&new.url) {
+            return false;
+        }
         let known = self.medias.iter().position(|known| known.url == new.url);
         // Its type tells a playlist an element showed as a video: its parts go too.
         if let Some(at) = known.filter(|at| stream(&new) && !stream(&self.medias[*at])) {
@@ -760,6 +875,7 @@ impl PageCapture {
             known.height = known.height.or(new.height);
             // Shown more than once: the biggest.
             known.shown = known.shown.max(new.shown);
+            known.playing |= new.playing;
             known.poster = known.poster.take().or(new.poster);
             // The web view's own answer knows better than the page.
             if new.answered {
@@ -876,6 +992,54 @@ fn kind_of(url: &Url, mime: &str, tag: Option<&str>) -> Option<(FoundKind, bool)
         }
     };
     Some((kind, false))
+}
+
+impl Loaded {
+    /// A stream, as its player shows it.
+    fn plays(&mut self, player: &Told) {
+        self.shown = self.shown.max(player.shown);
+        self.playing |= player.playing;
+        let poster = player.poster.as_deref().and_then(|url| web_url(url, None));
+        self.poster = poster.map(String::from).or(self.poster.take());
+    }
+}
+
+/// The parts of an address that look like an id: long, with a digit.
+fn ids(url: &Url) -> impl Iterator<Item = &str> {
+    (url.path().split('/'))
+        .map(|part| part.split('.').next().unwrap_or_default())
+        .filter(|part| part.len() >= 8 && part.contains(|c: char| c.is_ascii_digit()))
+}
+
+/// The playlists the main one (HLS) of a video lists, and the size of its best quality.
+/// None for another one: it lists the parts of the video.
+fn variants(url: &Url, text: &str) -> (Vec<String>, Option<(u32, u32)>) {
+    let (mut found, mut best, mut quality) = (Vec::new(), None::<(u32, u32)>, false);
+    let mut add = |link: &str| {
+        let link = web_url(link, Some(url.as_str())).filter(|link| link != url);
+        found.extend(link.map(String::from));
+    };
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if line.starts_with("#EXT-X-STREAM-INF:") {
+            quality = true;
+            let side = line.split_once("RESOLUTION=").map(|(_, side)| side);
+            let side = side.and_then(|side| side.split(',').next()?.split_once('x'));
+            let side = side.and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+            best = best.max(side);
+        } else if line.starts_with("#EXT-X-MEDIA:")
+            || line.starts_with("#EXT-X-I-FRAME-STREAM-INF:")
+        {
+            let link = line
+                .split_once("URI=\"")
+                .and_then(|(_, link)| link.split_once('"'));
+            if let Some((link, _)) = link {
+                add(link);
+            }
+        } else if !line.starts_with('#') && std::mem::take(&mut quality) {
+            add(line);
+        }
+    }
+    (found, best)
 }
 
 /// The link of the whole file, from that of a part some sites load by its bytes
