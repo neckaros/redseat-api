@@ -72,9 +72,11 @@
   try {
     new PerformanceObserver(function (list) {
       list.getEntries().forEach(function (entry) {
+        // Not known everywhere, and 0 when another site hides it: then taken as loaded.
+        var status = entry.responseStatus || null;
         // A size only when known to be the whole file's: a player asks for parts.
-        var size = entry.responseStatus === 200 ? entry.encodedBodySize : 0;
-        tell({ url: entry.name, size: size || null });
+        var size = status === 200 ? entry.encodedBodySize : 0;
+        tell({ url: entry.name, status: status, size: size || null });
       });
     }).observe({ type: 'resource', buffered: true });
   } catch (error) {}
