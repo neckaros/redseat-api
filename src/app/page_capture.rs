@@ -317,8 +317,8 @@ pub struct PageCapture {
     page: Page,
     medias: Vec<Loaded>,
     refused: HashMap<String, Refused>,
-    /// The playlists a main one lists: not listed.
-    variants: HashSet<String>,
+    /// The playlists a main one lists, not listed, and that main one.
+    variants: HashMap<String, String>,
     groups: Vec<Vec<GroupFile>>,
     info: PageInfo,
     /// The add of each file added, by its url.
@@ -376,10 +376,14 @@ impl PageCapture {
         if self.variants.len() >= MEDIAS_KEPT {
             self.variants.clear();
         }
-        self.variants.extend(variants);
-        let before = self.medias.len();
-        (self.medias).retain(|known| !self.variants.contains(&known.url));
-        let mut changed = self.medias.len() != before;
+        let main = |variant| (variant, url.to_string());
+        self.variants.extend(variants.into_iter().map(main));
+        let listed = |known: &mut Loaded| self.variants.contains_key(&known.url);
+        let gone: Vec<Loaded> = self.medias.extract_if(.., listed).collect();
+        let mut changed = !gone.is_empty();
+        for variant in gone {
+            self.keep(variant);
+        }
         let main = self
             .medias
             .iter_mut()
@@ -528,19 +532,18 @@ impl PageCapture {
     /// alone with a stream plays it.
     fn match_players(&mut self, mut players: Vec<Told>) {
         players.retain(|player| player.shown.unwrap_or(0) > 0);
-        let mut matched = HashSet::new();
         players.retain(|player| {
-            let Some(at) = self.stream_of(player) else {
-                return true;
-            };
-            matched.insert(at);
-            self.medias[at].plays(player);
-            false
+            let stream = self.stream_of(player);
+            if let Some(at) = stream {
+                self.medias[at].plays(player.shown, player.playing, player.poster());
+            }
+            stream.is_none()
         });
-        let mut left = (self.medias.iter_mut().enumerate())
-            .filter(|(at, known)| known.kind == Some(FoundKind::Stream) && !matched.contains(at));
-        if let ([player], Some((_, stream)), None) = (&players[..], left.next(), left.next()) {
-            stream.plays(player);
+        // Not one an element shows already.
+        let mut left = (self.medias.iter_mut())
+            .filter(|known| known.kind == Some(FoundKind::Stream) && known.shown.is_none());
+        if let ([player], Some(stream), None) = (&players[..], left.next(), left.next()) {
+            stream.plays(player.shown, player.playing, player.poster());
         }
     }
 
@@ -808,7 +811,11 @@ impl PageCapture {
                 None => {}
             },
         }
-        let mime = told.mime.unwrap_or_default().to_ascii_lowercase();
+        let mime = told
+            .mime
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         let mime = mime.split(';').next().unwrap_or_default().trim();
         let Some((kind, segment)) = kind_of(&url, mime, told.tag.as_deref()) else {
             // Only what an element or its address would list: not every answer of a page.
@@ -836,9 +843,7 @@ impl PageCapture {
             height: side(told.height),
             shown: told.shown,
             playing: told.playing,
-            poster: (told.poster.as_deref())
-                .and_then(|poster| web_url(poster, None))
-                .map(String::from),
+            poster: told.poster(),
             headers: Vec::new(),
             answered: false,
         })
@@ -854,7 +859,11 @@ impl PageCapture {
     /// Lists a file, or completes the one known. Whether the list changed.
     fn keep(&mut self, new: Loaded) -> bool {
         let stream = |loaded: &Loaded| loaded.kind == Some(FoundKind::Stream);
-        if self.variants.contains(&new.url) {
+        // Shown by an element of its own, it is its video's main one that plays.
+        if let Some(main) = self.variants.get(&new.url) {
+            if let Some(main) = self.medias.iter_mut().find(|known| known.url == *main) {
+                main.plays(new.shown, new.playing, new.poster);
+            }
             return false;
         }
         let known = self.medias.iter().position(|known| known.url == new.url);
@@ -996,11 +1005,16 @@ fn kind_of(url: &Url, mime: &str, tag: Option<&str>) -> Option<(FoundKind, bool)
 
 impl Loaded {
     /// A stream, as its player shows it.
-    fn plays(&mut self, player: &Told) {
-        self.shown = self.shown.max(player.shown);
-        self.playing |= player.playing;
-        let poster = player.poster.as_deref().and_then(|url| web_url(url, None));
-        self.poster = poster.map(String::from).or(self.poster.take());
+    fn plays(&mut self, shown: Option<u32>, playing: bool, poster: Option<String>) {
+        self.shown = self.shown.max(shown);
+        self.playing |= playing;
+        self.poster = poster.or(self.poster.take());
+    }
+}
+
+impl Told {
+    fn poster(&self) -> Option<String> {
+        web_url(self.poster.as_deref()?, None).map(String::from)
     }
 }
 

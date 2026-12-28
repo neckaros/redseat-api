@@ -910,6 +910,14 @@ fn a_video_s_playlists_are_listed_as_its_main_one() {
     assert_eq!(medias[0].name, "main.m3u8");
     assert_eq!((medias[0].width, medias[0].height), (Some(1280), Some(720)));
 
+    // An element plays one of the others: the main one plays.
+    let low = json!({"url": format!("{base}/low.m3u8"), "tag": "video", "shown": 900,
+        "playing": true, "poster": "https://cdn.example/p.jpg"});
+    assert!(capture.read(&json!({"url": PAGE, "medias": [low]}).to_string()));
+    let medias = capture.medias();
+    assert_eq!((medias.len(), medias[0].shown), (1, Some(900)));
+    assert!(medias[0].playing && medias[0].poster.is_some());
+
     // Told by the page itself.
     let mut capture = self::capture();
     let told = |name: &str, text: &str| {
@@ -966,7 +974,14 @@ fn a_stream_shows_as_its_player_does() {
     );
     let mut capture = self::capture();
     capture.heard(answer(&stream(ids[0]), hls, 500));
-    assert!(read(&mut capture, vec![bare])[0].1);
+    assert!(read(&mut capture, vec![bare.clone()])[0].1);
+    // Another one that an element of its own shows is not left.
+    capture.heard(answer(&stream(ids[1]), hls, 500));
+    let own = json!({"url": stream(ids[1]), "tag": "video", "shown": 400});
+    let page = json!({"url": PAGE, "medias": [own], "players": [bare]});
+    assert!(capture.read(&page.to_string()));
+    let playing: Vec<_> = capture.medias().iter().map(|media| media.playing).collect();
+    assert_eq!(playing, [true, false]);
 }
 
 #[test]
