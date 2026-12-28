@@ -164,7 +164,8 @@ impl Field {
         match selector.property.as_deref() {
             Some(property) if !property.is_empty() => property,
             _ if self == Field::Files => "src",
-            _ if self.all() => HTML,
+            // Its children are only told from its text in its markup.
+            _ if self.all() || selector.root_only == Some(true) => HTML,
             _ => "innerText",
         }
     }
@@ -183,8 +184,8 @@ pub(super) struct Parsed {
     pub series: Vec<String>,
     pub season: Option<u32>,
     pub episode: Option<u32>,
-    /// The links of each group.
-    pub groups: Vec<Vec<String>>,
+    /// The files of each group: the link found, and the one to add.
+    pub groups: Vec<Vec<(String, String)>>,
 }
 
 struct Compiled {
@@ -389,11 +390,13 @@ impl PageParsers {
             named(&mut parsed.series, Field::Series, &parser.fixed_series);
             named(&mut parsed.tags, Field::Tags, &parser.fixed_tags);
             for links in found(Field::Files) {
-                let mut group = Vec::new();
-                extend(
-                    &mut group,
-                    links.iter().map(|url| compiled.replace_url(url)),
-                );
+                let mut group: Vec<(String, String)> = Vec::new();
+                for found in links {
+                    let url = compiled.replace_url(&found);
+                    if !url.is_empty() && group.iter().all(|(_, known)| *known != url) {
+                        group.push((found, url));
+                    }
+                }
                 if !group.is_empty() {
                     parsed.groups.push(group);
                 }

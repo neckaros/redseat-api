@@ -492,6 +492,48 @@ fn a_page_is_read_by_the_user_s_parsers() {
 }
 
 #[test]
+fn an_album_s_full_picture_is_asked_as_the_small_one_was() {
+    let mut capture = with_parsers(PageParsers::from_json(&exported()).unwrap());
+    let small = "https://cdn.example/small/a.jpg";
+    let full = "https://cdn.example/full/a.jpg";
+    let mut response = answer(small, "image/jpeg", 900);
+    response.request_headers = pairs(&[
+        ("Authorization", "Bearer x"),
+        ("Referer", "https://player.example/"),
+    ]);
+    capture.heard(response);
+    assert!(read(&mut capture, json!({"files": [[small]]})));
+    // Its size is the small one's: not told as the full one's.
+    let group = &capture.groups()[0];
+    assert_eq!((group[0].url.as_str(), group[0].size), (full, None));
+    let downloads = capture.downloads(
+        &pick(&[full], true),
+        &PageInfo::default(),
+        &BrowserState::default(),
+        false,
+    );
+    let request = &downloads[0].requests[0];
+    assert_eq!(request.url, full);
+    assert_eq!(request.referer.as_deref(), Some("https://player.example/"));
+    let headers = Some(pairs(&[("authorization", "Bearer x")]));
+    assert_eq!(request.headers, headers);
+}
+
+#[test]
+fn a_text_without_its_children_is_read_from_its_markup() {
+    let parsers = json!([{
+        "id": "p1", "name": "Site", "pattern": r"site\.example",
+        "description": [{"selector": "h1", "rootOnly": true}],
+    }]);
+    let mut capture = with_parsers(PageParsers::from_json(&parsers.to_string()).unwrap());
+    let script = capture.read_script();
+    assert!(script.contains(r#""selector":"h1","method":null,"property":"innerHTML""#));
+    let found = json!({"description": [["Tom &amp; Ann<span>Buy now</span>"]]});
+    assert!(read(&mut capture, found));
+    assert_eq!(capture.info().description.as_deref(), Some("Tom & Ann"));
+}
+
+#[test]
 fn a_file_loaded_small_is_added_full() {
     let mut capture = with_parsers(PageParsers::from_json(&exported()).unwrap());
     let small = "https://cdn.example/small/a.jpg";

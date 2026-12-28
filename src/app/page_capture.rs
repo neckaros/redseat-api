@@ -212,6 +212,8 @@ struct Loaded {
 /// An image of an album, and the formats it was tried in.
 struct GroupFile {
     url: String,
+    /// The link found in the page, before the parser changed it.
+    found: String,
     tried: Vec<&'static str>,
 }
 
@@ -365,10 +367,13 @@ impl PageCapture {
         let absolute = |link: &String| web_url(link, Some(&self.page.url)).map(String::from);
         self.groups = (parsed.groups.iter())
             .map(|links| {
-                (links.iter().filter_map(absolute))
-                    .map(|url| GroupFile {
-                        url,
-                        tried: Vec::new(),
+                (links.iter())
+                    .filter_map(|(found, url)| {
+                        Some(GroupFile {
+                            url: absolute(url)?,
+                            found: absolute(found)?,
+                            tried: Vec::new(),
+                        })
                     })
                     .collect::<Vec<_>>()
             })
@@ -537,13 +542,16 @@ impl PageCapture {
     /// The request of a file of the page, by its url.
     fn media_request(&self, url: &str, browser: &BrowserState) -> Option<RsRequest> {
         web_url(url, None)?;
-        let mut groups = self.groups.iter().flatten();
-        let loaded = self.group_file(url);
-        // An album's link is changed already, and may be of no file loaded.
-        let file = if groups.any(|file| file.url == url) {
-            url.to_owned()
-        } else {
-            self.parsers.replace_url(&self.page.url, url)
+        let group = (self.groups.iter().flatten()).find(|file| file.url == url);
+        // An album's link is changed already, and may be of no file loaded: then asked as
+        // the picture it was made from.
+        let loaded = (self.known(url))
+            .or_else(|| self.known(&group?.found))
+            .cloned()
+            .unwrap_or_else(|| self.group_file(url));
+        let file = match group {
+            Some(_) => url.to_owned(),
+            None => self.parsers.replace_url(&self.page.url, url),
         };
         // Changed to another site's link, it gets nothing that was meant for the first one
         // (an `authorization`), as when a browser asks another site.
@@ -569,10 +577,13 @@ impl PageCapture {
         })
     }
 
+    fn known(&self, url: &str) -> Option<&Loaded> {
+        self.medias.iter().find(|loaded| loaded.url == url)
+    }
+
     /// The file loaded from `url`, or what its address says of one that wasn't.
     fn group_file(&self, url: &str) -> Loaded {
-        let known = self.medias.iter().find(|loaded| loaded.url == url);
-        known.cloned().unwrap_or_else(|| Loaded {
+        self.known(url).cloned().unwrap_or_else(|| Loaded {
             url: url.to_owned(),
             kind: web_url(url, None).and_then(|url| Some(kind_of(&url, "", None)?.0)),
             ..Default::default()
