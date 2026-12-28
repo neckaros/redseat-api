@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use rs_plugin_common_interfaces::request::{
     RsCookie, RsGroupDownload, RsManifestKind, RsRequest, RsRequestManifest,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use self::parsers::Values;
@@ -98,6 +98,18 @@ pub enum FoundKind {
     Stream,
 }
 
+/// How the files of a page are listed ([`PageCapture::medias_by`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[serde(rename_all = "camelCase")]
+pub enum FoundOrder {
+    /// The one covering the most of the page first.
+    #[default]
+    Shown,
+    /// The biggest file first.
+    Size,
+}
+
 /// A file of the page, to show and to add.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
@@ -115,6 +127,9 @@ pub struct FoundMedia {
     /// In pixels.
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// What it covers of the page, in square CSS pixels, as last read: 0 when hidden,
+    /// unknown when no element of the page shows it.
+    pub shown: Option<u32>,
     /// A video's image.
     pub poster: Option<String>,
     /// The id of its add, once added ([`Uploads`](crate::app::uploads::Uploads) tells
@@ -123,6 +138,17 @@ pub struct FoundMedia {
 }
 
 impl FoundMedia {
+    /// Its place in an order, the highest first; one of unknown size is the last. A video
+    /// no element shows is a player's (a stream, a frame's): what the page is for, most
+    /// often, so the first of those shown.
+    fn rank(&self, order: FoundOrder) -> Option<u64> {
+        match order {
+            FoundOrder::Shown if self.kind == FoundKind::Image => self.shown.map(u64::from),
+            FoundOrder::Shown => Some(self.shown.map_or(u64::MAX, u64::from)),
+            FoundOrder::Size => self.size,
+        }
+    }
+
     /// Whether it looks like decoration (an icon, a player's empty clip), for an app to
     /// leave out. One of unknown size doesn't.
     pub fn is_small(&self) -> bool {
@@ -204,6 +230,7 @@ struct Loaded {
     size: Option<u64>,
     width: Option<u32>,
     height: Option<u32>,
+    shown: Option<u32>,
     poster: Option<String>,
     referer: Option<String>,
     headers: Vec<(String, String)>,
@@ -235,6 +262,7 @@ struct Told {
     tag: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
+    shown: Option<u32>,
     poster: Option<String>,
     /// The address of the page or frame that loaded it, as a page says: only its site is
     /// kept, so a page never writes a referer.
@@ -413,6 +441,10 @@ impl PageCapture {
             episode: parsed.episode,
             thumbnail: parsed.thumbnail.as_ref().and_then(absolute),
         };
+        // As the page is now: one it no longer shows covers nothing.
+        for known in &mut self.medias {
+            known.shown = None;
+        }
         for told in answer.medias {
             if let Some(loaded) = self.loaded(told) {
                 self.keep(loaded);
@@ -441,6 +473,13 @@ impl PageCapture {
                 )
             })
             .collect()
+    }
+
+    /// The same files, in the order a list shows them; those alike as the page loaded them.
+    pub fn medias_by(&self, order: FoundOrder) -> Vec<FoundMedia> {
+        let mut medias = self.medias();
+        medias.sort_by_key(|media| std::cmp::Reverse(media.rank(order)));
+        medias
     }
 
     /// The albums the parsers found, each its files in order.
@@ -630,6 +669,7 @@ impl PageCapture {
             size: loaded.size,
             width: loaded.width,
             height: loaded.height,
+            shown: loaded.shown,
             poster: loaded.poster.clone(),
             upload: self.uploads.get(&loaded.url).cloned(),
             url: loaded.url.clone(),
@@ -683,6 +723,7 @@ impl PageCapture {
             size: told.size.filter(|_| !part),
             width: side(told.width),
             height: side(told.height),
+            shown: told.shown,
             poster: (told.poster.as_deref())
                 .and_then(|poster| web_url(poster, None))
                 .map(String::from),
@@ -717,6 +758,8 @@ impl PageCapture {
             known.size = known.size.or(new.size);
             known.width = known.width.or(new.width);
             known.height = known.height.or(new.height);
+            // Shown more than once: the biggest.
+            known.shown = known.shown.max(new.shown);
             known.poster = known.poster.take().or(new.poster);
             // The web view's own answer knows better than the page.
             if new.answered {
