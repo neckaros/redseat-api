@@ -1,6 +1,6 @@
 [package]
 name = "redseat-api"
-version = "0.95.0"
+version = "0.96.0"
 edition = "2024"
 rust-version = "1.98"
 description = "Rust client for Redseat media servers"
@@ -31,7 +31,7 @@ sqlite = ["mirror", "dep:rusqlite"]
 # targets the hash of a file as the server keeps it (`hash`, sha2). With `mirror`, also a
 # server through its local copy (`ServerCopy`: the connection, libraries, a library's count
 # and sync, changes by kind) and the files a device sends (`uploads`).
-app = ["dep:sha2"]
+app = ["dep:sha2", "dep:regress"]
 # Photos (native only, nothing on wasm): a decoder shared by the apps (bytes to RGBA or
 # BGRA pixels: EXIF orientation, Display P3 turned to sRGB, scaled down, JPEG encoding)
 # and, with `mirror`, `FullPhotos`, the full-size photo cache on disk.
@@ -82,6 +82,8 @@ futures-util = { version = "0.3.31", default-features = false, features = ["std"
 thiserror = "2"
 time = { version = "0.3.41", default-features = false, features = ["std", "parsing"] }
 url = "2.5"
+# The page parsers' patterns (`app::page_capture`): JavaScript's, as the browser extension runs them.
+regress = { version = "0.12", optional = true }
 # `gzip` and `zstd`: JSON answers come compressed from servers that compress them. On wasm
 # reqwest leaves them out, the browser decompresses.
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "charset", "system-proxy", "stream", "gzip", "zstd"], optional = true }

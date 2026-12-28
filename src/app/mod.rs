@@ -39,6 +39,8 @@
 //!   adding one, and signing in to one in a browser (its cookies as a credential).
 //! - [`tools`]: the programs a server downloads and runs (FFmpeg, yt-dlp, gallery-dl) in
 //!   its settings: their versions and their update.
+//! - [`page_capture`]: what a browser in the app finds in a page to add to a library: the
+//!   files it loads, what the user's page parsers read of it, and the downloads to ask.
 //! - [`text`]: what the screens say: durations, sizes, times ago, the sync's
 //!   progress, cloud errors.
 //! - [`tracks`]: a video's audio and subtitle tracks: their labels and the ones to
@@ -117,6 +119,7 @@ pub mod live;
 #[cfg(feature = "mirror")]
 pub mod lookup;
 pub mod overview;
+pub mod page_capture;
 #[cfg(feature = "mirror")]
 pub mod people;
 #[cfg(feature = "mirror")]

@@ -693,6 +693,78 @@ pub(crate) mod live {
     }
 
     #[tokio::test]
+    async fn an_album_of_a_page_is_one_add() {
+        use crate::app::page_capture::{BrowserState, PageCapture, PageInfo, PageParsers, Pick};
+
+        let setup = Setup::new(false, |request| {
+            (request.path == "/libraries/photos/medias/download")
+                .then(|| json!({"downloading": true, "medias": ["album"]}))
+        })
+        .await;
+        let mut capture = PageCapture::new(PageParsers::default());
+        capture.opened("https://site.example/post/9");
+        let urls = ["a", "b"].map(|name| format!("https://cdn.example/{name}.jpg"));
+        for url in &urls {
+            let told = json!({"redseat": "media", "url": url, "tag": "image"});
+            assert!(capture.message(&told.to_string()));
+        }
+        let target = UploadTarget {
+            people: vec!["alice".into()],
+            ..UploadTarget::library("photos")
+        };
+        let info = PageInfo {
+            title: Some("A post".into()),
+            season: Some(3),
+            ..Default::default()
+        };
+        let pick = Pick::Medias {
+            urls: urls.to_vec(),
+            album: true,
+        };
+        let browser = BrowserState::default();
+        capture.add(&setup.uploads, target, &pick, &info, &browser, false);
+        until("asked", async || setup.uploads.list()[0].media.is_some()).await;
+        let list = setup.uploads.list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].filename, "A post");
+        let upload = Some(list[0].id.clone());
+        assert!(capture.medias().iter().all(|media| media.upload == upload));
+
+        let asked = (setup.fake.requests().into_iter())
+            .find(|r| r.path == "/libraries/photos/medias/download")
+            .unwrap();
+        let Some(Body::Json(body)) = asked.body else {
+            panic!("a JSON body");
+        };
+        assert_eq!(body["group"], true);
+        assert_eq!(body["groupFilename"], "A post");
+        // Followed by its first request: a library without albums adds the others apart.
+        assert_eq!(body["requests"][0]["uploadId"], list[0].id.as_str());
+        assert_eq!(body["requests"][1]["uploadId"], json!(null));
+        let requests = body["requests"].as_array().unwrap();
+        assert_eq!(requests.len(), 2);
+        for (request, url) in requests.iter().zip(&urls) {
+            assert_eq!(request["url"], url.as_str());
+            assert_eq!(request["people"], json!(["alice"]));
+            // The page's, kept without an episode added on.
+            assert_eq!(request["season"], 3);
+        }
+
+        // Its events move it on, under its own name.
+        setup.fake.send_event(
+            "upload_progress",
+            "uploadProgress",
+            json!({"library": "photos", "progress": {
+                "id": list[0].id, "type": "finished", "filename": "x1.zip", "media": "album"
+            }}),
+        );
+        setup.ended(1).await;
+        let upload = setup.uploads.list()[0].clone();
+        assert_eq!(upload.status, UploadStatus::Added);
+        assert_eq!(upload.filename, "A post");
+    }
+
+    #[tokio::test]
     async fn all_the_files_of_a_link_are_each_their_own_add() {
         let setup = Setup::new(false, |request| {
             (request.path == "/libraries/photos/medias/download")
