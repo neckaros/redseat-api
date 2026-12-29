@@ -45,6 +45,7 @@ use crate::types::tagging::{
     MediaTaggingProcessResult, MediaTaggingStatus, ModelTag, ModelTagsCopyResult, ModelTagsPage,
     ModelTagsQuery,
 };
+use rs_plugin_common_interfaces::domain::plugin::PagePlugin;
 use rs_plugin_common_interfaces::lookup::{
     RsLookupBook, RsLookupMovie, RsLookupPerson, RsLookupPersonFilter, RsLookupSerie,
     RsLookupSerieFilter, RsLookupTagFilter, SearchResultGroup, SseLookupSearchEvent,
@@ -1079,6 +1080,13 @@ impl LibraryApi {
         self.client
             .run(calls::video_convert_plugins(self.id()))
             .await
+    }
+
+    /// The library's plugins that read the pages of some sites, for an app with a browser
+    /// ([`PageCapture::plugins`](crate::app::page_capture::PageCapture::plugins)): for who
+    /// can add to the library. An older server answers `NotFound`.
+    pub async fn page_plugins(&self) -> Result<Vec<PagePlugin>> {
+        self.client.run(calls::page_plugins(self.id())).await
     }
 
     /// Removes a plugin's conversion from the server's list, cancelling it while it
@@ -2330,6 +2338,7 @@ pub mod calls {
     };
     use crate::types::view_progress::ViewProgressLigh;
     use crate::types::watched::WatchedLight;
+    use rs_plugin_common_interfaces::domain::plugin::PagePlugin;
     use rs_plugin_common_interfaces::request::{RsGroupDownload, RsRequest};
     use rs_plugin_common_interfaces::url::RsLink;
     use rs_plugin_common_interfaces::video::{VideoConvertPlugin, VideoConvertRequest};
@@ -2826,6 +2835,11 @@ pub mod calls {
     /// [`super::LibraryApi::video_convert_plugins`].
     pub fn video_convert_plugins(library: &str) -> Call<Vec<VideoConvertPlugin>> {
         Call::json(Request::get(library_path(library, "/plugins/videoconvert")))
+    }
+
+    /// [`super::LibraryApi::page_plugins`].
+    pub fn page_plugins(library: &str) -> Call<Vec<PagePlugin>> {
+        Call::json(Request::get(library_path(library, "/plugins/pages")))
     }
 
     /// [`super::LibraryApi::remove_video_convert_job`]. Its answer is not read.
@@ -4594,6 +4608,20 @@ mod tests {
             &[("url", "https://www.instagram.com/alice")],
             None,
         );
+    }
+
+    #[tokio::test]
+    async fn lists_the_plugins_reading_pages() {
+        let fake = FakeTransport::new(|request| {
+            assert_eq!(request.path, "/libraries/lib%201/plugins/pages");
+            Ok(FakeTransport::json(serde_json::json!([{
+                "id": "p1", "name": "Site", "domains": ["site.example"]
+            }])))
+        });
+        let api = LibraryApi::new(client(fake), library(false));
+        let plugins = api.page_plugins().await.unwrap();
+        assert_eq!(plugins[0].name, "Site");
+        assert_eq!(plugins[0].domains, ["site.example"]);
     }
 
     #[tokio::test]

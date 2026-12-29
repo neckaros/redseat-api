@@ -1059,3 +1059,31 @@ fn the_watching_script_posts_as_the_web_view_takes_it() {
     assert!(script.contains("window.ipc.postMessage(stringify(media))"));
     assert!(!script.contains("__POST__"));
 }
+
+#[test]
+fn the_plugins_reading_the_page_are_those_of_its_site() {
+    let plugin = |id: &str, domains: &[&str]| PagePlugin {
+        id: id.into(),
+        name: id.into(),
+        domains: domains.iter().map(|domain| domain.to_string()).collect(),
+    };
+    let plugins = [
+        plugin("site", &["other.example", "Site.example"]),
+        plugin("novels", &["site.example/novel"]),
+        plugin("alike", &["notsite.example", "example.site"]),
+    ];
+    let of = |url: &str| -> Vec<String> {
+        let mut capture = PageCapture::default();
+        capture.opened(url);
+        let plugins = capture.plugins(&plugins);
+        plugins.into_iter().map(|plugin| plugin.id).collect()
+    };
+    assert_eq!(of(PAGE), ["site"]);
+    assert_eq!(of("https://site.example/?id=12"), ["site"]);
+    assert_eq!(of("https://m.site.example/novel/3"), ["site", "novels"]);
+    assert_eq!(of("https://site.example/novels/3"), ["site"]);
+    // A front page is no post.
+    assert!(of("https://www.site.example/#top").is_empty());
+    assert!(of("https://unknown.example/post").is_empty());
+    assert!(of("about:blank").is_empty());
+}
