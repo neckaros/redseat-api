@@ -700,6 +700,171 @@ fn a_page_is_read_by_the_user_s_parsers() {
 }
 
 #[test]
+fn a_parser_being_written_is_tried_on_the_open_page() {
+    let mut own = PageParsers::from_json(&exported()).unwrap().own()[0].clone();
+    // It reads another site for now, and one of its selectors isn't one.
+    own.pattern = r"other\.example".into();
+    let mut capture = capture();
+    let files = capture.medias().len();
+    let script = capture.try_script(&own);
+    assert!(script.contains(r#""selector":".gallery img""#), "{script}");
+
+    let answer = |values: serde_json::Value| {
+        json!({"url": PAGE, "title": "x", "values": {"p1": values}}).to_string()
+    };
+    let values = json!({
+        "description": [["A title (official)"], null],
+        "season": [["2 of 5"]],
+        "person": [["by Tom &amp; Ann (official)<span>x</span>"]],
+        "tags": [["blue sky", "blue sea"], []],
+        "files": [["/small/2.jpg", "data:image/png,x"]],
+    });
+    let tried = capture.tried(&own, &answer(values.clone())).unwrap();
+    assert!(!tried.reads_page);
+    let of = |field| -> Vec<SelectorTried> {
+        let found = tried.found.iter().find(|(of, _)| *of == field);
+        found.unwrap().1.clone()
+    };
+    let found = |values: &[&str]| {
+        SelectorTried::Found(values.iter().map(|value| (*value).to_owned()).collect())
+    };
+    assert_eq!(
+        of(ParserField::Description),
+        [found(&["A title"]), SelectorTried::Unreadable]
+    );
+    assert_eq!(of(ParserField::Season), [found(&["2"])]);
+    assert_eq!(of(ParserField::Person), [found(&["Tom & Ann"])]);
+    assert_eq!(of(ParserField::Tags), [found(&["blue"]), found(&[])]);
+    assert_eq!(
+        of(ParserField::Files),
+        [found(&["https://www.site.example/full/2.jpg"])]
+    );
+    assert!(of(ParserField::Series).is_empty());
+
+    own.pattern = r"site\.example".into();
+    let tried = capture.tried(&own, &answer(values)).unwrap();
+    assert!(tried.reads_page);
+    // Nothing of the page changed, and another page's answer is left.
+    assert_eq!((capture.medias().len(), capture.groups().len()), (files, 0));
+    assert!(capture.info().tags.is_empty());
+    capture.opened("https://other.example/");
+    assert_eq!(capture.tried(&own, &answer(json!({}))), None);
+}
+
+#[test]
+fn a_new_parser_reads_the_site_it_is_made_on() {
+    let parser = PageParser::of_site("n".into(), "https://www.site.example/post/1");
+    assert_eq!(parser.label(), "site.example");
+    assert_eq!(parser.problem(), None);
+    let mut parsers = PageParsers::new(vec![parser.clone()]);
+    let mut reads = |page: &str| {
+        parsers.put(PageParser {
+            url_replacements: vec![UrlReplacement {
+                from: "a".into(),
+                to: "b".into(),
+                ..Default::default()
+            }],
+            ..parser.clone()
+        });
+        parsers.replace_url(page, "a") == "b"
+    };
+    assert!(reads("https://www.site.example/post/2"));
+    assert!(reads("https://site.example/"));
+    assert!(reads("http://m.site.example:8080/x"));
+    assert!(!reads("https://othersite.example/"));
+    assert!(!reads("https://other.example/?https://site.example/"));
+
+    let address = "http://[::1]:8080/post";
+    let mut local = PageParser::of_site("l".into(), address);
+    local.fixed_tags = vec!["here".into()];
+    let mut capture = PageCapture::new(PageParsers::new(vec![local.clone()]));
+    capture.opened(address);
+    let answer = json!({"url": address, "values": {"l": {}}}).to_string();
+    assert!(capture.tried(&local, &answer).expect("tried").reads_page);
+
+    // Alone in its file, as the extension exports one.
+    let mut others = PageParsers::default();
+    assert_eq!(others.import(&parser.to_json()), Ok(1));
+    assert_eq!(others.own(), [parser]);
+}
+
+#[test]
+fn what_a_parser_says_that_we_do_not_know_is_kept() {
+    let written = json!([{
+        "id": "a", "pattern": "a", "newer": {"x": 1},
+        "urlReplacements": [{"from": "a", "to": "b", "useRegex": false, "newer": 2}],
+        "tags": [{"selector": ".t", "newer": [3]}],
+    }]);
+    let parsers = PageParsers::from_json(&written.to_string()).unwrap();
+    let again: serde_json::Value = serde_json::from_str(&parsers.to_json()).unwrap();
+    assert_eq!(again, written);
+}
+
+#[test]
+fn a_description_tried_is_cleaned_as_the_one_kept() {
+    let line = |selector: &str| Selector {
+        selector: selector.into(),
+        ..Default::default()
+    };
+    let parser = PageParser {
+        id: "d".into(),
+        pattern: r"site\.example".into(),
+        clean_text: vec![" (official)".into()],
+        description: vec![line(".a"), line(".b")],
+        ..Default::default()
+    };
+    let mut capture = PageCapture::new(PageParsers::new(vec![parser.clone()]));
+    capture.opened(PAGE);
+    let values = json!({"d": {"description": [["A (official)"], ["B (official)"]]}});
+    let answer = json!({"url": PAGE, "title": "x", "values": values}).to_string();
+    let tried = capture.tried(&parser, &answer).unwrap();
+    let (_, found) = (tried.found.into_iter())
+        .find(|(field, _)| *field == ParserField::Description)
+        .unwrap();
+    let lines: Vec<String> = (found.into_iter())
+        .flat_map(|found| match found {
+            SelectorTried::Found(values) => values,
+            SelectorTried::Unreadable => vec![],
+        })
+        .collect();
+    assert!(capture.read(&answer));
+    assert_eq!(lines, ["A", "B (official)"]);
+    assert_eq!(capture.info().description, Some(lines.join("\n")));
+}
+
+#[test]
+fn a_parser_without_an_address_reads_no_page() {
+    let parser = PageParser {
+        id: "a".into(),
+        ..Default::default()
+    };
+    let answer = json!({"url": PAGE, "values": {}}).to_string();
+    assert!(!capture().tried(&parser, &answer).unwrap().reads_page);
+}
+
+#[test]
+fn a_field_is_edited_by_its_list() {
+    let mut parser = PageParser::default();
+    for field in ParserField::ALL {
+        let selectors = ["a", "b"].map(|selector| Selector {
+            selector: selector.into(),
+            ..Default::default()
+        });
+        field.set_selectors(&mut parser, selectors.to_vec());
+        let kept = if field.single() { 1 } else { 2 };
+        assert_eq!(field.selectors(&parser), &selectors[..kept]);
+        field.set_fixed(&mut parser, vec!["one".into()]);
+    }
+    let fixed: Vec<_> = (ParserField::ALL.into_iter())
+        .filter(|field| field.fixed(&parser).is_some_and(|names| names == ["one"]))
+        .collect();
+    assert_eq!(
+        fixed,
+        [ParserField::Series, ParserField::Person, ParserField::Tags]
+    );
+}
+
+#[test]
 fn an_album_s_full_picture_is_asked_as_the_small_one_was() {
     let mut capture = with_parsers(PageParsers::from_json(&exported()).unwrap());
     let small = "https://cdn.example/small/a.jpg";

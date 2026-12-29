@@ -415,6 +415,75 @@ async fn a_refused_listing_ends_the_session() {
     assert_eq!(fixture.saved(), None);
 }
 
+#[tokio::test]
+async fn the_page_parsers_are_changed_as_the_account_has_them() {
+    use crate::app::page_capture::PageParser;
+    use crate::transport::Body;
+
+    let parser = |id: &str| PageParser {
+        id: id.into(),
+        pattern: "site".into(),
+        ..Default::default()
+    };
+    // Another device adds `b` just before this one's first change is saved.
+    let stored = Arc::new(Mutex::new((1, vec![serde_json::json!(parser("a"))])));
+    let kept = Arc::clone(&stored);
+    let raced = Mutex::new(false);
+    let fake = FakeTransport::new(move |request: &Request| {
+        let mut kept = kept.lock().unwrap();
+        match (request.path.as_str(), &request.method) {
+            ("/api/auth/get-session", _) => Ok(FakeTransport::json(serde_json::json!({
+                "session": {"expiresAt": "2027-01-01T00:00:00.000Z"}, "user": {"id": "ada"},
+            }))),
+            ("/api/servers", _) => Ok(FakeTransport::json(serde_json::json!([]))),
+            ("/api/page-parsers", Method::Get) => Ok(FakeTransport::json(
+                serde_json::json!({"version": kept.0, "parsers": kept.1}),
+            )),
+            ("/api/page-parsers", Method::Put) => {
+                let Some(Body::Json(sent)) = &request.body else {
+                    panic!("no parsers");
+                };
+                if !std::mem::replace(&mut *raced.lock().unwrap(), true) {
+                    kept.0 += 1;
+                    kept.1.push(serde_json::json!(parser("b")));
+                }
+                if sent["version"] != kept.0 {
+                    return Err(Error::from_status(409, None, b"{}"));
+                }
+                *kept = (kept.0 + 1, sent["parsers"].as_array().unwrap().clone());
+                Ok(FakeTransport::json(serde_json::json!({"version": kept.0})))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+    let account = Account::new(
+        CloudClient::new(fake.clone()),
+        Arc::new(MemoryTokenStore::with_token("saved")),
+        Remembered::default(),
+        |_| {},
+    );
+    assert_eq!(
+        account.page_parsers().await.unwrap_err().kind(),
+        ErrorKind::Unauthorized,
+        "not signed in yet"
+    );
+    account.restore().await;
+    let ids = |parsers: &PageParsers| -> Vec<String> {
+        parsers.own().iter().map(|p| p.id.clone()).collect()
+    };
+    assert_eq!(ids(&account.page_parsers().await.unwrap()), ["a"]);
+
+    let changed = (account.change_page_parsers(|parsers| parsers.put(parser("c")))).await;
+    assert_eq!(ids(&changed.unwrap()), ["a", "b", "c"]);
+    assert_eq!(stored.lock().unwrap().0, 3);
+
+    // Nothing to save when nothing changes.
+    let asked = fake.requests().len();
+    let same = (account.change_page_parsers(|parsers| parsers.remove("z"))).await;
+    assert_eq!(ids(&same.unwrap()), ["a", "b", "c"]);
+    assert_eq!(fake.requests().len(), asked + 1);
+}
+
 /// Holds every request until a permit is given.
 struct Gated {
     fake: Arc<FakeTransport>,
@@ -483,6 +552,8 @@ fn the_actions_can_run_on_a_multithreaded_runtime() {
     send(&fixture.account.reconnect());
     send(&fixture.account.sign_in_with_id_token("x"));
     send(&fixture.account.reload_servers());
+    send(&fixture.account.page_parsers());
+    send(&fixture.account.change_page_parsers(|_| {}));
     send(&fixture.account.sign_out());
     #[cfg(feature = "desktop-auth")]
     send(&fixture.account.sign_in_google(|_| true));

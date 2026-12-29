@@ -120,6 +120,16 @@ impl ServerToken {
     }
 }
 
+/// The user's page parsers, kept in their account: what the browsers of their apps read a
+/// site's pages with (`app::page_capture::PageParsers`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct StoredPageParsers {
+    /// Raised by each change; 0 when none was ever saved.
+    pub version: i64,
+    /// In the browser extension's format.
+    pub parsers: Vec<serde_json::Value>,
+}
+
 /// Client of the Redseat cloud. Cheap to clone.
 #[derive(Clone)]
 pub struct CloudClient {
@@ -226,6 +236,23 @@ impl CloudClient {
             .await
     }
 
+    /// The user's page parsers. `NotFound` from a cloud that doesn't keep them.
+    pub async fn page_parsers(&self, session_token: &str) -> Result<StoredPageParsers> {
+        self.run(calls::page_parsers(session_token)).await
+    }
+
+    /// Replaces the user's page parsers, `version` being the one read before the change.
+    /// Their new version; `None`, nothing changed, when another device changed them since:
+    /// read them again.
+    pub async fn save_page_parsers(
+        &self,
+        stored: &StoredPageParsers,
+        session_token: &str,
+    ) -> Result<Option<i64>> {
+        self.run(calls::save_page_parsers(stored, session_token))
+            .await
+    }
+
     /// Runs `call` (one of [`calls`]): sends its request to the cloud and reads the
     /// answer.
     pub async fn run<T>(&self, call: Call<T>) -> Result<T> {
@@ -239,7 +266,9 @@ impl CloudClient {
 pub mod calls {
     use serde::Deserialize;
 
-    use super::{CloudServer, CloudSession, ServerToken, parse_session, sign_in_error};
+    use super::{
+        CloudServer, CloudSession, ServerToken, StoredPageParsers, parse_session, sign_in_error,
+    };
     use crate::call::Call;
     use crate::error::{Error, Result};
     use crate::library::path_segment;
@@ -316,6 +345,28 @@ pub mod calls {
     pub fn delete_server(server_id: &str, session_token: &str) -> Call<()> {
         let path = format!("/api/servers/{}", path_segment(server_id));
         Call::empty(Request::delete(path).bearer(session_token))
+    }
+
+    /// [`super::CloudClient::page_parsers`].
+    pub fn page_parsers(session_token: &str) -> Call<StoredPageParsers> {
+        Call::json(Request::get("/api/page-parsers").bearer(session_token))
+    }
+
+    /// [`super::CloudClient::save_page_parsers`]: the new version, `None` when they were
+    /// changed since `stored.version`.
+    pub fn save_page_parsers(stored: &StoredPageParsers, session_token: &str) -> Call<Option<i64>> {
+        #[derive(Deserialize)]
+        struct Saved {
+            version: i64,
+        }
+        let request = Request::put("/api/page-parsers")
+            .bearer(session_token)
+            .json(serde_json::json!(stored));
+        Call::new(request, |result: Result<Response>| match result {
+            Ok(response) => Ok(Some(response.json::<Saved>()?.version)),
+            Err(error) if error.status() == Some(409) => Ok(None),
+            Err(error) => Err(error),
+        })
     }
 }
 

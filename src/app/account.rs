@@ -34,9 +34,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use serde::{Deserialize, Serialize};
 
 use crate::app::TokenStore;
+use crate::app::page_capture::PageParsers;
 use crate::app::text;
 use crate::client::CloudTokenSource;
-use crate::cloud::{CloudClient, CloudServer, CloudSession, CloudUser};
+use crate::cloud::{CloudClient, CloudServer, CloudSession, CloudUser, StoredPageParsers};
 use crate::error::{Error, ErrorKind, Result};
 
 #[cfg(all(feature = "desktop-auth", not(target_arch = "wasm32")))]
@@ -280,6 +281,15 @@ enum Checked {
     In,
     /// Anything else: nothing more to do.
     Done,
+}
+
+/// How many times a change of the page parsers is made again on newer ones.
+const PARSERS_TRIES: usize = 5;
+
+fn parsers_of(stored: Vec<serde_json::Value>) -> Result<PageParsers> {
+    let parsers = serde_json::from_value(serde_json::Value::Array(stored));
+    (parsers.map(PageParsers::new))
+        .map_err(|e| Error::malformed(format!("page parsers: {e}"), None))
 }
 
 impl Account {
@@ -600,6 +610,57 @@ impl Account {
             }
         };
         self.list_servers(epoch).await;
+    }
+
+    /// The user's page parsers, kept in their account. The app keeps the last ones read,
+    /// for when the cloud isn't reachable.
+    pub async fn page_parsers(&self) -> Result<PageParsers> {
+        let stored = self.inner.cloud.page_parsers(&self.token()?).await?;
+        parsers_of(stored.parsers)
+    }
+
+    /// Changes the user's page parsers as they are now in their account, not as the app
+    /// last read them: another device may have changed them. `change` runs again when one
+    /// does meanwhile. What they are then.
+    pub async fn change_page_parsers(
+        &self,
+        change: impl Fn(&mut PageParsers) + Send + Sync,
+    ) -> Result<PageParsers> {
+        let token = self.token()?;
+        for _ in 0..PARSERS_TRIES {
+            let stored = self.inner.cloud.page_parsers(&token).await?;
+            let before = parsers_of(stored.parsers)?;
+            let mut parsers = before.clone();
+            change(&mut parsers);
+            if parsers == before {
+                return Ok(parsers);
+            }
+            let changed = StoredPageParsers {
+                version: stored.version,
+                parsers: (parsers.own().iter())
+                    .map(|parser| serde_json::json!(parser))
+                    .collect(),
+            };
+            let saved = (self.inner.cloud)
+                .save_page_parsers(&changed, &token)
+                .await?;
+            if saved.is_some() {
+                return Ok(parsers);
+            }
+        }
+        Err(Error::malformed(
+            "the page parsers keep changing on another device",
+            None,
+        ))
+    }
+
+    fn token(&self) -> Result<String> {
+        let session = self.session();
+        (session.map(|session| session.token)).ok_or_else(|| Error::Unauthorized {
+            status: None,
+            message: text::SESSION_EXPIRED.to_owned(),
+            path: None,
+        })
     }
 
     async fn list_servers(&self, epoch: u64) {

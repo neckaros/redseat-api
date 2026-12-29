@@ -33,7 +33,9 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use self::parsers::Values;
-pub use self::parsers::{PageParser, PageParsers, Selector, UrlReplacement};
+pub use self::parsers::{
+    PageParser, PageParsers, ParserField, ParserTried, Selector, SelectorTried, UrlReplacement,
+};
 use crate::app::blockers::covers;
 use crate::app::sites::BrowserCookie;
 
@@ -456,6 +458,25 @@ impl PageCapture {
     pub fn read_script(&self) -> String {
         include_str!("page_capture/read.js")
             .replace("__PARSERS__", &self.parsers.asked(&self.page.url))
+    }
+
+    /// [`Self::read_script`] for a parser being written, whatever pages it reads; its
+    /// answer goes to [`Self::tried`].
+    pub fn try_script(&self, parser: &PageParser) -> String {
+        include_str!("page_capture/read.js").replace("__PARSERS__", &parser.asked())
+    }
+
+    /// What `parser` finds in the open page, from what [`Self::try_script`] answered.
+    /// Nothing of the page is changed. `None` for what isn't an answer of its site.
+    pub fn tried(&self, parser: &PageParser, answer: &str) -> Option<ParserTried> {
+        #[derive(Deserialize)]
+        struct Answer {
+            url: String,
+            values: Values,
+        }
+        let answer = serde_json::from_str::<String>(answer).unwrap_or_else(|_| answer.to_owned());
+        let answer = serde_json::from_str::<Answer>(&answer).ok()?;
+        same_origin(&answer.url, &self.page.url).then(|| parser.tried(&answer.url, &answer.values))
     }
 
     /// Takes what [`Self::read_script`] answered, as JSON (or a JSON text holding it, as
