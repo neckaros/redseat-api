@@ -51,6 +51,9 @@ pub struct PageParser {
     /// Each finds a group of files, to add as an album.
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "or_empty")]
     pub files_selectors: Vec<Selector>,
+    /// What a newer app or extension writes there and this one doesn't know: kept.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
 }
 
 /// A change made to a link.
@@ -61,6 +64,9 @@ pub struct UrlReplacement {
     pub to: String,
     /// `from` is a regular expression, and `to` may name its groups (`$1`).
     pub use_regex: bool,
+    /// What a newer app or extension writes there and this one doesn't know: kept.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
 }
 
 /// What finds a value in the page, and what is kept of it.
@@ -87,6 +93,9 @@ pub struct Selector {
     /// Texts changed, the first one of each found.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replaces: Option<Vec<(String, String)>>,
+    /// What a newer app or extension writes there and this one doesn't know: kept.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
 }
 
 /// A list the file holds as `null` is empty.
@@ -273,7 +282,7 @@ pub(super) struct Parsed {
 
 struct Compiled {
     parser: PageParser,
-    /// `None` when it isn't one: the parser reads no page.
+    /// `None` when it isn't one, or is empty: the parser reads no page.
     pattern: Option<Regex>,
     replacements: Vec<Replacement>,
 }
@@ -690,6 +699,7 @@ impl Compiled {
                      from,
                      to,
                      use_regex,
+                     ..
                  }| {
                     Some(if *use_regex {
                         Replacement::Regex(Regex::new(from).ok()?, to.clone())
@@ -700,7 +710,8 @@ impl Compiled {
             )
             .collect();
         Compiled {
-            pattern: Regex::new(&parser.pattern).ok(),
+            pattern: (Some(&parser.pattern).filter(|pattern| !pattern.is_empty()))
+                .and_then(|pattern| Regex::new(pattern).ok()),
             replacements,
             parser,
         }

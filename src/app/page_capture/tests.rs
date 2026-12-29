@@ -762,7 +762,7 @@ fn a_new_parser_reads_the_site_it_is_made_on() {
             url_replacements: vec![UrlReplacement {
                 from: "a".into(),
                 to: "b".into(),
-                use_regex: false,
+                ..Default::default()
             }],
             ..parser.clone()
         });
@@ -786,6 +786,28 @@ fn a_new_parser_reads_the_site_it_is_made_on() {
     let mut others = PageParsers::default();
     assert_eq!(others.import(&parser.to_json()), Ok(1));
     assert_eq!(others.own(), [parser]);
+}
+
+#[test]
+fn what_a_parser_says_that_we_do_not_know_is_kept() {
+    let written = json!([{
+        "id": "a", "pattern": "a", "newer": {"x": 1},
+        "urlReplacements": [{"from": "a", "to": "b", "useRegex": false, "newer": 2}],
+        "tags": [{"selector": ".t", "newer": [3]}],
+    }]);
+    let parsers = PageParsers::from_json(&written.to_string()).unwrap();
+    let again: serde_json::Value = serde_json::from_str(&parsers.to_json()).unwrap();
+    assert_eq!(again, written);
+}
+
+#[test]
+fn a_parser_without_an_address_reads_no_page() {
+    let parser = PageParser {
+        id: "a".into(),
+        ..Default::default()
+    };
+    let answer = json!({"url": PAGE, "values": {}}).to_string();
+    assert!(!capture().tried(&parser, &answer).unwrap().reads_page);
 }
 
 #[test]
