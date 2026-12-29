@@ -101,9 +101,10 @@ where
 /// The property a list of elements is read by, when its selector names none.
 const HTML: &str = "innerHTML";
 
-/// A field of a page, as the page's script is asked for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Field {
+/// What a parser tells of a page. An editor goes through [`Self::ALL`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum ParserField {
     Description,
     Thumb,
     Season,
@@ -111,11 +112,14 @@ enum Field {
     Series,
     Person,
     Tags,
+    /// Each selector finds a group of files, to add as an album.
     Files,
 }
 
-impl Field {
-    const ALL: [Field; 8] = [
+use ParserField as Field;
+
+impl ParserField {
+    pub const ALL: [ParserField; 8] = [
         Field::Description,
         Field::Thumb,
         Field::Season,
@@ -139,7 +143,13 @@ impl Field {
         }
     }
 
-    fn selectors(self, parser: &PageParser) -> &[Selector] {
+    /// Whether it has one selector at most.
+    pub fn single(self) -> bool {
+        matches!(self, Field::Thumb | Field::Season | Field::Episode)
+    }
+
+    /// What finds it in the page.
+    pub fn selectors(self, parser: &PageParser) -> &[Selector] {
         match self {
             Field::Description => &parser.description,
             Field::Thumb => parser.thumb.as_slice(),
@@ -152,12 +162,63 @@ impl Field {
         }
     }
 
+    /// Replaces what finds it; only the first is kept of a [`Self::single`] one.
+    pub fn set_selectors(self, parser: &mut PageParser, selectors: Vec<Selector>) {
+        let list = match self {
+            Field::Description => &mut parser.description,
+            Field::Series => &mut parser.series,
+            Field::Person => &mut parser.person,
+            Field::Tags => &mut parser.tags,
+            Field::Files => &mut parser.files_selectors,
+            Field::Thumb | Field::Season | Field::Episode => {
+                let one = selectors.into_iter().next();
+                match self {
+                    Field::Thumb => parser.thumb = one,
+                    Field::Season => parser.season = one,
+                    _ => parser.episode = one,
+                }
+                return;
+            }
+        };
+        *list = selectors;
+    }
+
+    /// The names every page of the parser gets, whatever it holds; `None` for a field
+    /// that has none.
+    pub fn fixed(self, parser: &PageParser) -> Option<&[String]> {
+        match self {
+            Field::Series => Some(&parser.fixed_series),
+            Field::Person => Some(&parser.fixed_people),
+            Field::Tags => Some(&parser.fixed_tags),
+            _ => None,
+        }
+    }
+
+    /// Replaces them.
+    pub fn set_fixed(self, parser: &mut PageParser, names: Vec<String>) {
+        match self {
+            Field::Series => parser.fixed_series = names,
+            Field::Person => parser.fixed_people = names,
+            Field::Tags => parser.fixed_tags = names,
+            _ => {}
+        }
+    }
+
     /// Every element its selectors find, not only the first.
     fn all(self) -> bool {
         matches!(
             self,
             Field::Series | Field::Person | Field::Tags | Field::Files
         )
+    }
+
+    /// What is kept of the values `selector` found.
+    fn kept(self, selector: &Selector, values: &[String]) -> Vec<String> {
+        let html = self.property(selector) == HTML;
+        (values.iter())
+            .map(|value| selector.keep(value, html))
+            .filter(|value| !value.is_empty())
+            .collect()
     }
 
     fn property(self, selector: &Selector) -> &str {
@@ -171,8 +232,30 @@ impl Field {
     }
 }
 
-/// What the page's script finds: by parser, by field, the values of each selector.
-pub(super) type Values = BTreeMap<String, BTreeMap<String, Vec<Vec<String>>>>;
+/// What the page's script finds: by parser, by field, the values of each selector; `None`
+/// for one that isn't a selector.
+pub(super) type Values = BTreeMap<String, BTreeMap<String, Vec<Option<Vec<String>>>>>;
+
+/// What a parser being written finds in the open page
+/// ([`PageCapture::tried`](super::PageCapture::tried)).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ParserTried {
+    /// Whether it reads the page: its pattern matches the address. What its selectors find
+    /// is told all the same.
+    pub reads_page: bool,
+    /// What each selector of the field finds, as it would be kept.
+    pub found: Vec<(ParserField, Vec<SelectorTried>)>,
+}
+
+/// What a selector finds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum SelectorTried {
+    /// Nothing, when empty.
+    Found(Vec<String>),
+    /// The page can't read it: it isn't a selector.
+    Unreadable,
+}
 
 /// What the parsers tell of a page.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -316,40 +399,7 @@ impl PageParsers {
 
     /// What to ask the page's script: the selectors of the parsers of `page`, as JSON.
     pub(super) fn asked(&self, page: &str) -> String {
-        #[derive(Serialize)]
-        struct Asked<'a> {
-            id: &'a str,
-            fields: BTreeMap<&'static str, Vec<AskedSelector<'a>>>,
-        }
-        #[derive(Serialize)]
-        struct AskedSelector<'a> {
-            selector: &'a str,
-            method: Option<&'a str>,
-            property: &'a str,
-            all: bool,
-        }
-        let asked: Vec<Asked> = (self.matching(page))
-            .map(|Compiled { parser, .. }| {
-                let fields = (Field::ALL.into_iter())
-                    .map(|field| {
-                        let selectors = (field.selectors(parser).iter())
-                            .map(|selector| AskedSelector {
-                                selector: &selector.selector,
-                                method: selector.method.as_deref(),
-                                property: field.property(selector),
-                                all: field.all(),
-                            })
-                            .collect();
-                        (field.name(), selectors)
-                    })
-                    .collect();
-                Asked {
-                    id: &parser.id,
-                    fields,
-                }
-            })
-            .collect();
-        serde_json::to_string(&asked).unwrap_or_else(|_| "[]".to_owned())
+        asked(self.matching(page).map(|compiled| &compiled.parser))
     }
 
     /// What the parsers of `page` make of the values its script found. The first parser
@@ -363,13 +413,7 @@ impl PageParsers {
                 let raw = values.get(&parser.id).and_then(|v| v.get(field.name()));
                 let raw = raw.map(Vec::as_slice).unwrap_or_default();
                 (field.selectors(parser).iter().zip(raw))
-                    .map(|(selector, raw)| {
-                        let html = field.property(selector) == HTML;
-                        (raw.iter())
-                            .map(|value| selector.keep(value, html))
-                            .filter(|value| !value.is_empty())
-                            .collect()
-                    })
+                    .map(|(selector, raw)| field.kept(selector, raw.as_deref().unwrap_or_default()))
                     .collect()
             };
             let first = |field| found(field).into_iter().flatten().next();
@@ -410,7 +454,7 @@ impl PageParsers {
                     .chain(&mut parsed.people)
                     .chain(&mut parsed.tags);
                 for value in texts {
-                    *value = value.replacen(text.as_str(), "", 1).trim().to_owned();
+                    *value = without(value, text);
                 }
             }
             parsed.description = parsed.description.filter(|text| !text.is_empty());
@@ -419,6 +463,49 @@ impl PageParsers {
         }
         parsed
     }
+}
+
+/// What to ask the page's script for `parsers`, as JSON.
+fn asked<'a>(parsers: impl Iterator<Item = &'a PageParser>) -> String {
+    #[derive(Serialize)]
+    struct Asked<'a> {
+        id: &'a str,
+        fields: BTreeMap<&'static str, Vec<AskedSelector<'a>>>,
+    }
+    #[derive(Serialize)]
+    struct AskedSelector<'a> {
+        selector: &'a str,
+        method: Option<&'a str>,
+        property: &'a str,
+        all: bool,
+    }
+    let asked: Vec<Asked> = parsers
+        .map(|parser| {
+            let fields = (Field::ALL.into_iter())
+                .map(|field| {
+                    let selectors = (field.selectors(parser).iter())
+                        .map(|selector| AskedSelector {
+                            selector: &selector.selector,
+                            method: selector.method.as_deref(),
+                            property: field.property(selector),
+                            all: field.all(),
+                        })
+                        .collect();
+                    (field.name(), selectors)
+                })
+                .collect();
+            Asked {
+                id: &parser.id,
+                fields,
+            }
+        })
+        .collect();
+    serde_json::to_string(&asked).unwrap_or_else(|_| "[]".to_owned())
+}
+
+/// `value` once a parser took `text` out of it.
+fn without(value: &str, text: &str) -> String {
+    value.replacen(text, "", 1).trim().to_owned()
 }
 
 /// Adds those `list` does not have yet.
@@ -438,6 +525,79 @@ fn number(text: &str) -> Option<u32> {
 }
 
 impl PageParser {
+    /// A new one, reading the site of `page`, for the user to complete.
+    pub fn of_site(id: String, page: &str) -> PageParser {
+        let page = super::web_url(page, None);
+        let site = (page.as_ref().and_then(|page| page.host_str()))
+            .map(|host| host.strip_prefix("www.").unwrap_or(host))
+            .unwrap_or_default();
+        let pattern = match site {
+            "" => String::new(),
+            site => format!(r"^https?://([^/]+\.)?{}(:\d+)?/", site.replace('.', r"\.")),
+        };
+        PageParser {
+            id,
+            name: Some(site.to_owned()),
+            pattern,
+            ..Default::default()
+        }
+    }
+
+    /// The parser alone, as the extension exports one.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    /// What to ask the page's script to try it, whatever pages it reads.
+    pub(super) fn asked(&self) -> String {
+        asked(std::iter::once(self))
+    }
+
+    /// What it makes of the values the script of `page` found for it.
+    pub(super) fn tried(&self, page: &str, values: &Values) -> ParserTried {
+        let compiled = Compiled::new(self.clone());
+        let found = (Field::ALL.into_iter())
+            .map(|field| {
+                let raw = values.get(&self.id).and_then(|v| v.get(field.name()));
+                let raw = raw.map(Vec::as_slice).unwrap_or_default();
+                let tried = (field.selectors(self).iter().zip(raw)).map(|(selector, raw)| {
+                    let Some(raw) = raw else {
+                        return SelectorTried::Unreadable;
+                    };
+                    let kept = field.kept(selector, raw).into_iter();
+                    let mut values = Vec::new();
+                    match field {
+                        Field::Thumb | Field::Files => {
+                            let links = kept.filter_map(|link| super::web_url(&link, Some(page)));
+                            extend(
+                                &mut values,
+                                links.map(|link| compiled.replace_url(link.as_str())),
+                            );
+                        }
+                        Field::Season | Field::Episode => {
+                            let numbers = kept.filter_map(|text| Some(number(&text)?.to_string()));
+                            extend(&mut values, numbers);
+                        }
+                        Field::Series => extend(&mut values, kept),
+                        Field::Description | Field::Person | Field::Tags => extend(
+                            &mut values,
+                            kept.map(|value| {
+                                (self.clean_text.iter())
+                                    .fold(value, |value, text| without(&value, text))
+                            }),
+                        ),
+                    }
+                    SelectorTried::Found(values)
+                });
+                (field, tried.collect())
+            })
+            .collect();
+        ParserTried {
+            reads_page: (compiled.pattern).is_some_and(|pattern| pattern.find(page).is_some()),
+            found,
+        }
+    }
+
     /// Its name, else its id.
     pub fn label(&self) -> &str {
         (self.name.as_deref())

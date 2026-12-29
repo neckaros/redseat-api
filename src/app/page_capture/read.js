@@ -20,14 +20,14 @@
       ? Array.prototype.slice.call(document.querySelectorAll(selector.selector), 0, FOUND)
       : [document.querySelector(selector.selector)];
   }
-  // A selector that isn't one finds nothing: the others still do.
+  // A selector that isn't one is told so: the others still find theirs.
   function values(selector) {
     try {
       return elements(selector)
         .map(function (element) { return element && value(element, selector.property); })
         .filter(function (found) { return found !== null; });
     } catch (error) {
-      return [];
+      return null;
     }
   }
   function web(url) { return /^https?:/i.test(url || ''); }
