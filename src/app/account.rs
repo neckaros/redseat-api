@@ -37,7 +37,9 @@ use crate::app::TokenStore;
 use crate::app::page_capture::PageParsers;
 use crate::app::text;
 use crate::client::CloudTokenSource;
-use crate::cloud::{CloudClient, CloudServer, CloudSession, CloudUser, StoredPageParsers};
+use crate::cloud::{
+    CloudClient, CloudServer, CloudSession, CloudUser, PinnedTab, StoredPageParsers, TabToPin,
+};
 use crate::error::{Error, ErrorKind, Result};
 
 #[cfg(all(feature = "desktop-auth", not(target_arch = "wasm32")))]
@@ -652,6 +654,23 @@ impl Account {
             "the page parsers keep changing on another device",
             None,
         ))
+    }
+
+    /// The browser tabs the user pinned, in all their libraries, the first pinned first:
+    /// kept in their account, so they are on all their devices.
+    pub async fn pinned_tabs(&self) -> Result<Vec<PinnedTab>> {
+        self.inner.cloud.pinned_tabs(&self.token()?).await
+    }
+
+    /// Pins `tab` on all the user's devices, and gives it as it is pinned.
+    pub async fn pin_tab(&self, tab: TabToPin) -> Result<PinnedTab> {
+        let id = self.inner.cloud.pin_tab(&tab, &self.token()?).await?;
+        Ok(PinnedTab { id, tab })
+    }
+
+    /// Unpins the tab `id` on all the user's devices.
+    pub async fn unpin_tab(&self, id: &str) -> Result<()> {
+        self.inner.cloud.unpin_tab(id, &self.token()?).await
     }
 
     fn token(&self) -> Result<String> {

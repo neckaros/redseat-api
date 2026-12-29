@@ -586,6 +586,11 @@ async fn reads_work_from_a_thread_outside_tokio() {
     let fake = FakeServer::new(vec![sample_library("photos")]);
     let (copy, _) = open(&dir).await;
     connect(&copy, &fake);
+    // Its medias, not only no sync under way: the first may not have started yet.
+    until("the medias copied", async || {
+        copy.library("photos").await.unwrap().count == 3
+    })
+    .await;
     synced(&copy, "photos").await;
 
     // An app's UI thread: no tokio runtime there.

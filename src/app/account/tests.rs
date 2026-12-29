@@ -533,6 +533,67 @@ async fn a_sign_out_during_a_restore_wins() {
     assert_eq!(fixture.saved(), None);
 }
 
+#[tokio::test]
+async fn a_tab_is_pinned_and_unpinned_in_the_account() {
+    use crate::cloud::TabToPin;
+    use crate::transport::Body;
+
+    let kept = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let stored = Arc::clone(&kept);
+    let fake = FakeTransport::new(move |request: &Request| {
+        let mut kept = stored.lock().unwrap();
+        match (request.path.as_str(), &request.method) {
+            ("/api/auth/get-session", _) => Ok(FakeTransport::json(serde_json::json!({
+                "session": {"expiresAt": "2027-01-01T00:00:00.000Z"}, "user": {"id": "ada"},
+            }))),
+            ("/api/servers", _) => Ok(FakeTransport::json(serde_json::json!([]))),
+            ("/api/pinned-tabs", Method::Get) => {
+                Ok(FakeTransport::json(serde_json::json!({"tabs": *kept})))
+            }
+            ("/api/pinned-tabs", Method::Post) => {
+                let Some(Body::Json(sent)) = &request.body else {
+                    panic!("no tab");
+                };
+                let mut tab = sent.clone();
+                tab["id"] = "t/1".into();
+                kept.push(tab);
+                Ok(FakeTransport::json(serde_json::json!({"id": "t/1"})))
+            }
+            ("/api/pinned-tabs/t%2F1", Method::Delete) => {
+                kept.clear();
+                Ok(FakeTransport::bytes(Vec::new()))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+    let account = Account::new(
+        CloudClient::new(fake),
+        Arc::new(MemoryTokenStore::with_token("saved")),
+        Remembered::default(),
+        |_| {},
+    );
+    assert_eq!(
+        account.pinned_tabs().await.unwrap_err().kind(),
+        ErrorKind::Unauthorized,
+        "not signed in yet"
+    );
+    account.restore().await;
+    let tab = TabToPin {
+        server: "home".into(),
+        library: "photos".into(),
+        url: "https://site.example/a".into(),
+        title: "A page".into(),
+    };
+    let pinned = account.pin_tab(tab.clone()).await.unwrap();
+    assert_eq!((pinned.id.as_str(), &pinned.tab), ("t/1", &tab));
+    assert_eq!(account.pinned_tabs().await.unwrap(), [pinned]);
+    // What the cloud is sent and answers: one flat object.
+    assert_eq!(kept.lock().unwrap()[0]["library"], "photos");
+
+    account.unpin_tab("t/1").await.unwrap();
+    assert!(account.pinned_tabs().await.unwrap().is_empty());
+}
+
 #[test]
 fn the_display_name_is_the_name_else_the_email_else_the_id() {
     let mut someone = user("ada");
@@ -554,6 +615,8 @@ fn the_actions_can_run_on_a_multithreaded_runtime() {
     send(&fixture.account.reload_servers());
     send(&fixture.account.page_parsers());
     send(&fixture.account.change_page_parsers(|_| {}));
+    send(&fixture.account.pinned_tabs());
+    send(&fixture.account.unpin_tab("x"));
     send(&fixture.account.sign_out());
     #[cfg(feature = "desktop-auth")]
     send(&fixture.account.sign_in_google(|_| true));
