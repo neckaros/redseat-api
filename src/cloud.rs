@@ -130,6 +130,27 @@ pub struct StoredPageParsers {
     pub parsers: Vec<serde_json::Value>,
 }
 
+/// A tab to pin in the browser of a library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabToPin {
+    /// The ids of the server and of its library.
+    pub server: String,
+    pub library: String,
+    /// An `http` or `https` address.
+    pub url: String,
+    /// The page's title, empty when it has none. The cloud cuts a very long one.
+    #[serde(default)]
+    pub title: String,
+}
+
+/// A tab the user pinned in the browser of a library, kept in their account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedTab {
+    pub id: String,
+    #[serde(flatten)]
+    pub tab: TabToPin,
+}
+
 /// Client of the Redseat cloud. Cheap to clone.
 #[derive(Clone)]
 pub struct CloudClient {
@@ -253,6 +274,23 @@ impl CloudClient {
             .await
     }
 
+    /// The tabs the user pinned, in all their libraries, the first pinned first.
+    /// `NotFound` from a cloud that doesn't keep them.
+    pub async fn pinned_tabs(&self, session_token: &str) -> Result<Vec<PinnedTab>> {
+        self.run(calls::pinned_tabs(session_token)).await
+    }
+
+    /// Pins `tab` and gives its id: the one it has when its address is pinned in that
+    /// library already, which takes the new title.
+    pub async fn pin_tab(&self, tab: &TabToPin, session_token: &str) -> Result<String> {
+        self.run(calls::pin_tab(tab, session_token)).await
+    }
+
+    /// Unpins the tab `id`, on all the user's devices; no error when it isn't pinned.
+    pub async fn unpin_tab(&self, id: &str, session_token: &str) -> Result<()> {
+        self.run(calls::unpin_tab(id, session_token)).await
+    }
+
     /// Runs `call` (one of [`calls`]): sends its request to the cloud and reads the
     /// answer.
     pub async fn run<T>(&self, call: Call<T>) -> Result<T> {
@@ -267,7 +305,8 @@ pub mod calls {
     use serde::Deserialize;
 
     use super::{
-        CloudServer, CloudSession, ServerToken, StoredPageParsers, parse_session, sign_in_error,
+        CloudServer, CloudSession, PinnedTab, ServerToken, StoredPageParsers, TabToPin,
+        parse_session, sign_in_error,
     };
     use crate::call::Call;
     use crate::error::{Error, Result};
@@ -367,6 +406,38 @@ pub mod calls {
             Err(error) if error.status() == Some(409) => Ok(None),
             Err(error) => Err(error),
         })
+    }
+
+    /// [`super::CloudClient::pinned_tabs`].
+    pub fn pinned_tabs(session_token: &str) -> Call<Vec<PinnedTab>> {
+        #[derive(Deserialize)]
+        struct Pinned {
+            tabs: Vec<PinnedTab>,
+        }
+        let request = Request::get("/api/pinned-tabs").bearer(session_token);
+        Call::new(request, |result: Result<Response>| {
+            Ok(result?.json::<Pinned>()?.tabs)
+        })
+    }
+
+    /// [`super::CloudClient::pin_tab`].
+    pub fn pin_tab(tab: &TabToPin, session_token: &str) -> Call<String> {
+        #[derive(Deserialize)]
+        struct Pinned {
+            id: String,
+        }
+        let request = Request::post("/api/pinned-tabs")
+            .bearer(session_token)
+            .json(serde_json::json!(tab));
+        Call::new(request, |result: Result<Response>| {
+            Ok(result?.json::<Pinned>()?.id)
+        })
+    }
+
+    /// [`super::CloudClient::unpin_tab`].
+    pub fn unpin_tab(id: &str, session_token: &str) -> Call<()> {
+        let path = format!("/api/pinned-tabs/{}", path_segment(id));
+        Call::empty(Request::delete(path).bearer(session_token))
     }
 }
 
