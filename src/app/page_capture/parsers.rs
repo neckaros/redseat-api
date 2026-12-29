@@ -533,7 +533,13 @@ impl PageParser {
             .unwrap_or_default();
         let pattern = match site {
             "" => String::new(),
-            site => format!(r"^https?://([^/]+\.)?{}(:\d+)?/", site.replace('.', r"\.")),
+            site => {
+                // An IPv6 address has brackets.
+                let site = (site.replace('.', r"\."))
+                    .replace('[', r"\[")
+                    .replace(']', r"\]");
+                format!(r"^https?://([^/]+\.)?{site}(:\d+)?/")
+            }
         };
         PageParser {
             id,

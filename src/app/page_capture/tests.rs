@@ -774,6 +774,14 @@ fn a_new_parser_reads_the_site_it_is_made_on() {
     assert!(!reads("https://othersite.example/"));
     assert!(!reads("https://other.example/?https://site.example/"));
 
+    let address = "http://[::1]:8080/post";
+    let mut local = PageParser::of_site("l".into(), address);
+    local.fixed_tags = vec!["here".into()];
+    let mut capture = PageCapture::new(PageParsers::new(vec![local.clone()]));
+    capture.opened(address);
+    let answer = json!({"url": address, "values": {"l": {}}}).to_string();
+    assert!(capture.tried(&local, &answer).expect("tried").reads_page);
+
     // Alone in its file, as the extension exports one.
     let mut others = PageParsers::default();
     assert_eq!(others.import(&parser.to_json()), Ok(1));
