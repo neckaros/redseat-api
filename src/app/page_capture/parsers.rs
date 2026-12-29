@@ -571,6 +571,8 @@ impl PageParser {
     /// What it makes of the values the script of `page` found for it.
     pub(super) fn tried(&self, page: &str, values: &Values) -> ParserTried {
         let compiled = Compiled::new(self.clone());
+        // Each text is taken once out of the whole description, not out of each line.
+        let mut left: Vec<&String> = self.clean_text.iter().collect();
         let found = (Field::ALL.into_iter())
             .map(|field| {
                 let raw = values.get(&self.id).and_then(|v| v.get(field.name()));
@@ -594,7 +596,20 @@ impl PageParser {
                             extend(&mut values, numbers);
                         }
                         Field::Series => extend(&mut values, kept),
-                        Field::Description | Field::Person | Field::Tags => extend(
+                        Field::Description => {
+                            let cleaned = kept.map(|mut line| {
+                                left.retain(|text| {
+                                    let there = line.contains(text.as_str());
+                                    if there {
+                                        line = without(&line, text);
+                                    }
+                                    !there
+                                });
+                                line
+                            });
+                            extend(&mut values, cleaned);
+                        }
+                        Field::Person | Field::Tags => extend(
                             &mut values,
                             kept.map(|value| {
                                 (self.clean_text.iter())

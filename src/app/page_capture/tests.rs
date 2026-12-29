@@ -801,6 +801,38 @@ fn what_a_parser_says_that_we_do_not_know_is_kept() {
 }
 
 #[test]
+fn a_description_tried_is_cleaned_as_the_one_kept() {
+    let line = |selector: &str| Selector {
+        selector: selector.into(),
+        ..Default::default()
+    };
+    let parser = PageParser {
+        id: "d".into(),
+        pattern: r"site\.example".into(),
+        clean_text: vec![" (official)".into()],
+        description: vec![line(".a"), line(".b")],
+        ..Default::default()
+    };
+    let mut capture = PageCapture::new(PageParsers::new(vec![parser.clone()]));
+    capture.opened(PAGE);
+    let values = json!({"d": {"description": [["A (official)"], ["B (official)"]]}});
+    let answer = json!({"url": PAGE, "title": "x", "values": values}).to_string();
+    let tried = capture.tried(&parser, &answer).unwrap();
+    let (_, found) = (tried.found.into_iter())
+        .find(|(field, _)| *field == ParserField::Description)
+        .unwrap();
+    let lines: Vec<String> = (found.into_iter())
+        .flat_map(|found| match found {
+            SelectorTried::Found(values) => values,
+            SelectorTried::Unreadable => vec![],
+        })
+        .collect();
+    assert!(capture.read(&answer));
+    assert_eq!(lines, ["A", "B (official)"]);
+    assert_eq!(capture.info().description, Some(lines.join("\n")));
+}
+
+#[test]
 fn a_parser_without_an_address_reads_no_page() {
     let parser = PageParser {
         id: "a".into(),
