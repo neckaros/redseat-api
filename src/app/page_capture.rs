@@ -25,6 +25,7 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 
+use rs_plugin_common_interfaces::domain::plugin::PagePlugin;
 use rs_plugin_common_interfaces::request::{
     RsCookie, RsGroupDownload, RsManifestKind, RsRequest, RsRequestManifest,
 };
@@ -33,6 +34,7 @@ use url::Url;
 
 use self::parsers::Values;
 pub use self::parsers::{PageParser, PageParsers, Selector, UrlReplacement};
+use crate::app::blockers::covers;
 use crate::app::sites::BrowserCookie;
 
 /// How many files of a page are kept: past them, the oldest are forgotten.
@@ -576,6 +578,17 @@ impl PageCapture {
         &self.info
     }
 
+    /// Those of the library's plugins ([`LibraryApi::page_plugins`](crate::LibraryApi))
+    /// reading the page: [`Pick::Page`] is then what they find in it, for an app to offer
+    /// by their name. None on a site's front page: it is no post.
+    pub fn plugins(&self, plugins: &[PagePlugin]) -> Vec<PagePlugin> {
+        let Some(page) = web_url(&self.page.url, None) else {
+            return Vec::new();
+        };
+        let reads = |plugin: &&PagePlugin| plugin.domains.iter().any(|site| is_on(site, &page));
+        plugins.iter().filter(reads).cloned().collect()
+    }
+
     /// The files the page loaded, in their order.
     pub fn medias(&self) -> Vec<FoundMedia> {
         (self.medias.iter())
@@ -920,6 +933,21 @@ fn web_url(link: &str, base: Option<&str>) -> Option<Url> {
         None => Url::parse(link),
     };
     (url.ok()).filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+}
+
+/// Whether `page` is a page of `site` (`a.example`, or `a.example/novel` for those under
+/// it only), its front page left out.
+fn is_on(site: &str, page: &Url) -> bool {
+    let (domain, root) = site.split_once('/').unwrap_or((site, ""));
+    let host = page.host_str().unwrap_or_default();
+    let under = match root.trim_matches('/') {
+        "" => Some(page.path()),
+        root => (page.path().strip_prefix('/'))
+            .and_then(|path| path.strip_prefix(root))
+            .filter(|rest| rest.is_empty() || rest.starts_with('/')),
+    };
+    covers(&domain.to_ascii_lowercase(), host.trim_end_matches('.'))
+        && under.is_some_and(|rest| !rest.trim_matches('/').is_empty() || page.query().is_some())
 }
 
 fn same_origin(one: &str, other: &str) -> bool {
