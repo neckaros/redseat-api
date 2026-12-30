@@ -132,7 +132,7 @@ pub async fn read(ask: Ask) -> Result<Vec<u8>, Refusal> {
 }
 
 /// Whether the site has the picture of `ask`, its content left unread.
-pub async fn exists(ask: Ask) -> Result<(), Refusal> {
+async fn exists(ask: Ask) -> Result<(), Refusal> {
     let _turn = TURNS.acquire().await.map_err(|_| Refusal::Unknown)?;
     answer(client(), ask).await.map(|_| ())
 }
