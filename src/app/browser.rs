@@ -57,12 +57,12 @@ pub const SIGN_INS: &str = concat!(
     r"^https:\/\/(?:",
     r"(?:accounts\.google\.com|appleid\.apple\.com|login\.live\.com|login\.microsoftonline\.com)\/",
     // With a version first: "/v19.0/dialog/oauth".
-    r"|www\.facebook\.com\/(?:v\d[\d.]*\/)?dialog\/oauth",
+    r"|(?:(?:www|web|m)\.)?facebook\.com\/(?:v\d[\d.]*\/)?dialog\/oauth",
     r"|discord\.com\/oauth2\/",
     r"|github\.com\/login\/oauth\/",
     r"|(?:x|twitter)\.com\/i\/oauth2\/",
-    r"|api\.twitter\.com\/oauth\/",
-    r"|[a-z0-9.-]+\.firebaseapp\.com\/__\/auth\/handler(?:[?#]|$)",
+    r"|api\.(?:x|twitter)\.com\/oauth\/",
+    r"|[a-z0-9.-]+\.(?:firebaseapp\.com|web\.app)\/__\/auth\/handler(?:[?#]|$)",
     r")",
 );
 
@@ -84,8 +84,8 @@ pub fn is_sign_in(url: &str) -> bool {
 /// The page has the click first: it may do something else with it (`preventDefault`), or
 /// say then where its link opens.
 ///
-/// The app gets the tabs to open as a message with [`TAB_KEY`]'s value, made for each page
-/// and known to this script alone: a page could post one too, and open any number of them.
+/// The app gets the tabs to open as a message with `key`, made for each page and known to
+/// this script alone: a page could post one too, and open any number of them.
 /// It runs before the page's own scripts, and keeps what it calls: they can replace it. It
 /// is strict, for what it calls not to reach its functions (`caller`).
 ///
@@ -172,6 +172,10 @@ mod tests {
             "https://github.com/login/oauth/authorize?client_id=1",
             "https://discord.com/oauth2/authorize?client_id=1",
             "https://an-app.firebaseapp.com/__/auth/handler?apiKey=1",
+            "https://an-app.web.app/__/auth/handler?apiKey=1",
+            "https://m.facebook.com/v19.0/dialog/oauth?client_id=1",
+            "https://facebook.com/dialog/oauth?client_id=1",
+            "https://api.x.com/oauth/authenticate?oauth_token=1",
         ] {
             assert!(is_sign_in(url), "{url}");
         }
@@ -188,6 +192,8 @@ mod tests {
             "https://www.facebook.com/a-page",
             "https://www.facebook.com/video/dialog/oauth",
             "https://an-app.firebaseapp.com/offer",
+            "https://an-app.web.app/",
+            "https://ads.facebook.com/dialog/oauth",
             "https://an-app.firebaseapp.com/v1/__/auth/handler",
             "https://an-app.firebaseapp.com/v/__/auth/handler",
             "https://www.facebook.com/v/dialog/oauth",

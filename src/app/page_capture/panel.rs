@@ -10,7 +10,7 @@ use rs_plugin_common_interfaces::domain::plugin::PagePlugin;
 
 use super::{
     BrowserState, FoundKind, FoundMedia, FoundOrder, PageCapture, PageInfo, PageParsers,
-    PageResponse, Pick, Posted, web_url,
+    PageResponse, Pick, Posted, kind_of, web_url,
 };
 use crate::app::text;
 use crate::app::uploads::{Upload, UploadStatus};
@@ -255,18 +255,19 @@ impl PagePanel {
     /// Another page opens.
     pub fn opened(&mut self, url: &str) {
         self.leave();
-        self.capture.opened(url);
+        self.capture.opened(&address(url));
         self.picked.clear();
     }
 
     /// The page's address may have changed in place. Whether it did: what was read, typed
     /// or being added was of the last.
     pub fn moved(&mut self, url: &str) -> bool {
+        let url = address(url);
         if self.capture.url() == url {
             return false;
         }
         self.leave();
-        self.capture.moved(url);
+        self.capture.moved(&url);
         true
     }
 
@@ -279,6 +280,7 @@ impl PagePanel {
     pub fn heard(&mut self, response: PageResponse) -> PageTold {
         let part = response.is_part();
         let found = self.capture.heard(response);
+        self.forget_hidden();
         PageTold {
             found,
             read: found || part,
@@ -288,6 +290,7 @@ impl PagePanel {
     /// The page posted what it loads, or anything else ([`PageCapture::message`]).
     pub fn told(&mut self, text: &str) -> PageTold {
         let found = self.capture.message(text);
+        self.forget_hidden();
         PageTold {
             found,
             read: found || tells_part(text),
@@ -296,7 +299,9 @@ impl PagePanel {
 
     /// The text of a playlist the page got ([`PageCapture::playlist`]).
     pub fn playlist(&mut self, url: &str, text: &str) -> bool {
-        self.capture.playlist(url, text)
+        let changed = self.capture.playlist(url, text);
+        self.forget_hidden();
+        changed
     }
 
     /// Takes what the page answered ([`PageCapture::read`]).
@@ -363,6 +368,14 @@ impl PagePanel {
         Some(Pick::Medias { urls, album: true })
     }
 
+    /// Whether the file at `url` is a playlist, whatever shows it.
+    fn is_playlist(&self, url: &str) -> bool {
+        let named = web_url(url, None).and_then(|url| kind_of(&url, "", None));
+        named.is_some_and(|(kind, _)| kind == FoundKind::Stream)
+            || (self.capture.medias().iter())
+                .any(|file| file.kind == FoundKind::Stream && (file.url == url || file.file == url))
+    }
+
     /// The files listed, in their order.
     fn listed(&self) -> Vec<FoundMedia> {
         let mut files = self.capture.medias_by(self.order);
@@ -381,7 +394,8 @@ impl PagePanel {
     }
 
     /// Adds `pick` to `target`'s library, under the title shown: the server downloads it, or
-    /// this device ([`Self::set_fetch`]). `uploads` tells then where it stands, by the ids
+    /// this device ([`Self::set_fetch`]), whose files are named by their address until the
+    /// user writes a title. `uploads` tells then where it stands, by the ids
     /// returned.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn send(
@@ -432,6 +446,9 @@ impl PagePanel {
         let Pick::Medias { urls, .. } = pick else {
             return Vec::new();
         };
+        let title = (self.title.as_deref().map(str::trim))
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned);
         let mut added = Vec::new();
         for url in urls {
             let file = Pick::Medias {
@@ -439,7 +456,7 @@ impl PagePanel {
                 album: false,
             };
             if let Some(ask) = super::pictures::Ask::of(&self.capture, &file, browser) {
-                let id = uploads.fetch(target.clone(), ask, folder);
+                let id = uploads.fetch(target.clone(), ask, title.clone(), folder);
                 self.capture.uploads.insert(url.clone(), id.clone());
                 added.push(id);
             }
@@ -457,10 +474,7 @@ impl PagePanel {
         id: &str,
         file: Option<&str>,
     ) -> Vec<String> {
-        let ids = || uploads.list().into_iter().map(|upload| upload.id);
-        let before: HashSet<String> = ids().collect();
-        uploads.choose_file(id, file);
-        let added: Vec<String> = ids().filter(|id| !before.contains(id)).collect();
+        let added = uploads.choose_file(id, file);
         self.adds.extend(added.iter().cloned());
         added
     }
@@ -477,7 +491,10 @@ impl PagePanel {
         let link = link.filter(|_| self.fetch.is_none());
         // A player's `blob:` is no file, a script's link no page.
         let media = media
-            .filter(|(_, url)| web_url(url, None).is_some())
+            .filter(|(kind, url)| {
+                let playlist = || *kind == FoundKind::Stream || self.is_playlist(url);
+                web_url(url, None).is_some() && (self.fetch.is_none() || !playlist())
+            })
             .map(|(kind, url)| {
                 let what = match kind {
                     FoundKind::Image => "Image",
@@ -560,9 +577,7 @@ impl PagePanel {
                     1 => "Album of 1 picture".to_owned(),
                     count => format!("Album of {count} pictures"),
                 },
-                mark: (files.first())
-                    .and_then(|file| stand_of(file, uploads))
-                    .map(AddMark::from),
+                mark: album_stand(&files, uploads).map(AddMark::from),
                 files,
             })
             .collect();
@@ -629,6 +644,31 @@ fn stand_of(file: &FoundMedia, uploads: &[Upload]) -> Option<AddStand> {
     let id = file.upload.as_ref()?;
     let upload = uploads.iter().find(|upload| upload.id == *id)?;
     Some(AddStand::of(&upload.status))
+}
+
+/// Where an album stands, once all its files were added: together, or each apart (an
+/// encrypted library's). What is still to come, or to see, has the word.
+fn album_stand(files: &[FoundMedia], uploads: &[Upload]) -> Option<AddStand> {
+    if files.iter().any(|file| file.upload.is_none()) {
+        return None;
+    }
+    let stands: Vec<AddStand> = (files.iter())
+        .filter_map(|file| stand_of(file, uploads))
+        .collect();
+    let first = [
+        AddStand::Adding,
+        AddStand::Choose,
+        AddStand::Failed,
+        AddStand::Added,
+        AddStand::There,
+    ];
+    first.into_iter().find(|stand| stands.contains(stand))
+}
+
+/// An address as the page itself says it: "https://site.example" is
+/// "https://site.example/" there, which is no other page.
+fn address(url: &str) -> String {
+    web_url(url, None).map_or_else(|| url.to_owned(), String::from)
 }
 
 /// Whether a text the page posted tells a part of a stream, as [`PageResponse::is_part`].

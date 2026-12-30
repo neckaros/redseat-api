@@ -578,10 +578,12 @@ impl Uploads {
     }
 
     /// Chooses the file of a link that holds several ([`UploadStatus::ChooseFile`]):
-    /// `file`, one of [`Upload::files`], or all of them when `None`, each its own add.
-    pub fn choose_file(&self, id: &str, file: Option<&str>) {
+    /// `file`, one of [`Upload::files`], or all of them when `None`, each its own add,
+    /// whose ids are returned.
+    pub fn choose_file(&self, id: &str, file: Option<&str>) -> Vec<String> {
+        let mut added = Vec::new();
         let Some((library, request)) = lock(&self.shared.sending.links).remove(id) else {
-            return;
+            return added;
         };
         self.shared.sending.stop(id);
         match file {
@@ -616,11 +618,13 @@ impl Uploads {
                     };
                     let upload = local(&id, &library, file.name.clone(), UploadStatus::Downloading);
                     lock(&self.shared.list).push(upload);
+                    added.push(id.clone());
                     self.download(id, library.clone(), alone(one));
                 }
             }
         }
         self.shared.tell();
+        added
     }
 
     /// Stops an add of this device and takes it out of the list: a file waiting, read

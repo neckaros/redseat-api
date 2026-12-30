@@ -36,12 +36,15 @@
   function hasFrame(name, w, depth) {
     w = w || window.top;
     depth = depth || 0;
-    try { if (w.frames[name]) return true; } catch (e) {}
-    if (depth >= 4) return false;
+    // The name may also be one of the window's own (`external`), or an element's id.
+    var named = null;
+    try { named = w[name]; } catch (e) {}
     var count = 0;
-    try { count = w.frames.length; } catch (e) {}
+    try { count = w.length; } catch (e) {}
+    for (var at = 0; named && at < count; at++) if (w[at] === named) return true;
+    if (depth >= 4) return false;
     for (var i = 0; i < count; i++) {
-      try { if (hasFrame(name, w.frames[i], depth + 1)) return true; } catch (e) {}
+      try { if (hasFrame(name, w[i], depth + 1)) return true; } catch (e) {}
     }
     return false;
   }
@@ -66,10 +69,6 @@
     var a = link(event);
     if (!a) return;
     var asked = event.button === 1 || event.ctrlKey || event.shiftKey || event.metaKey;
-    if (!tabs && !asked && opensWindow(a)) {
-      a.target = '_top';
-      return;
-    }
     var click = last = { event: event, a: a, asked: asked, taken: false };
     // Added again, it comes after the page's own on the window: any of them may cancel.
     apply(forget, window, [event.type, passed]);

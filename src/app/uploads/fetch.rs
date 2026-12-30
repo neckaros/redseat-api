@@ -20,6 +20,8 @@ const SILENCE: Duration = Duration::from_secs(30);
 /// A file to download.
 pub(super) struct Fetch {
     ask: Ask,
+    /// What the user calls it: its address names it otherwise.
+    title: Option<String>,
     /// Where it is written until it is sent.
     folder: PathBuf,
 }
@@ -36,11 +38,21 @@ impl Drop for Temporary {
 impl Uploads {
     /// Has this device download the file of `ask`, then send it to `target`'s library: for
     /// an encrypted one, which takes no link. Listed at once by the id returned; it is kept
-    /// in `folder` (the app's cache) until it is sent.
-    pub fn fetch(&self, target: UploadTarget, ask: Ask, folder: &Path) -> String {
-        let name = link_name(&ask.url);
-        let folder = folder.to_owned();
-        let id = (self.shared).add_fetch(&target, name, Fetch { ask, folder });
+    /// in `folder` (the app's cache) until it is sent. Called `title`, or by its address.
+    pub fn fetch(
+        &self,
+        target: UploadTarget,
+        ask: Ask,
+        title: Option<String>,
+        folder: &Path,
+    ) -> String {
+        let name = title.clone().unwrap_or_else(|| link_name(&ask.url));
+        let fetch = Fetch {
+            ask,
+            title,
+            folder: folder.to_owned(),
+        };
+        let id = self.shared.add_fetch(&target, name, fetch);
         self.shared.tell();
         id
     }
@@ -66,6 +78,10 @@ impl Fetch {
         let mime = mime.and_then(|mime| mime.to_str().ok()).unwrap_or_default();
         let mime = mime.split(';').next().unwrap_or_default().trim();
         let mime = mime.to_ascii_lowercase();
+        // Only a server makes the file of a playlist.
+        if mime.ends_with("mpegurl") || mime == "application/dash+xml" {
+            return Err(failed("A playlist can’t be added to an encrypted library."));
+        }
 
         (tokio::fs::create_dir_all(&self.folder).await).map_err(io_error)?;
         let path = self.folder.join(new_id());
@@ -81,6 +97,7 @@ impl Fetch {
         file.flush().await.map_err(io_error)?;
 
         let (name, mimetype) = named(name, &mime);
+        let name = titled(self.title, name);
         let file = SentFile {
             name: Some(name),
             mimetype,
@@ -113,11 +130,27 @@ fn named(name: String, mime: &str) -> (String, Option<String>) {
     (name, Some(mime.to_owned()))
 }
 
+/// The file `name` called `title`, its extension kept.
+fn titled(title: Option<String>, name: String) -> String {
+    let Some(title) = title else {
+        return name;
+    };
+    // A file's name is no path.
+    let title = title.replace(['/', '\\'], "-");
+    match name.rsplit_once('.') {
+        Some((_, extension)) if mime_of(&name) != DEFAULT_MIME => format!("{title}.{extension}"),
+        _ => title,
+    }
+}
+
 fn refused(refusal: Refusal) -> Error {
-    let message = match refusal {
+    failed(match refusal {
         Refusal::NoPicture => "The site doesn’t give this file.",
         Refusal::Unknown => "The file could not be downloaded.",
-    };
+    })
+}
+
+fn failed(message: &str) -> Error {
     Error::Network {
         message: message.to_owned(),
         path: None,
@@ -126,7 +159,7 @@ fn refused(refusal: Refusal) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::named;
+    use super::{named, titled};
 
     #[test]
     fn a_file_is_called_by_its_address_and_its_type() {
@@ -141,5 +174,17 @@ mod tests {
             named("a.mp4", "application/octet-stream"),
             ("a.mp4".into(), None)
         );
+    }
+
+    #[test]
+    fn a_title_keeps_the_file_s_extension() {
+        let titled = |title: Option<&str>, name: &str| titled(title.map(Into::into), name.into());
+        assert_eq!(
+            titled(Some("At the sea 1.2"), "a.jpg"),
+            "At the sea 1.2.jpg"
+        );
+        assert_eq!(titled(Some("Day 1/2"), "photo.webp"), "Day 1-2.webp");
+        assert_eq!(titled(Some("At the sea"), "photo"), "At the sea");
+        assert_eq!(titled(None, "a.jpg"), "a.jpg");
     }
 }

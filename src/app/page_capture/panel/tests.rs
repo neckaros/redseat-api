@@ -135,6 +135,44 @@ fn the_files_chosen_go_in_the_page_s_order() {
 }
 
 #[test]
+fn a_file_that_leaves_the_list_is_no_longer_chosen() {
+    let mut panel = panel();
+    let url = "https://cdn.example/a.jpg";
+    let unknown = json!({"redseat": "media", "url": url, "tag": "image"});
+    panel.told(&unknown.to_string());
+    panel.pick(url);
+    assert_eq!(panel.view(&[]).add_picked.as_deref(), Some("Add 1"));
+    // Its size comes later: it is a small one.
+    load(&mut panel, "a.jpg", "image/jpeg", 900);
+    assert_eq!(panel.view(&[]).add_picked, None);
+}
+
+#[test]
+fn an_album_is_added_once_all_its_files_are() {
+    let mut panel = panel();
+    for name in ["a.jpg", "b.jpg"] {
+        load(&mut panel, name, "image/jpeg", 300_000);
+    }
+    let stand = |panel: &PagePanel, uploads: &[Upload]| album_stand(&panel.listed(), uploads);
+    let add = |panel: &mut PagePanel, name: &str, id: &str| {
+        let url = format!("https://cdn.example/{name}");
+        panel.capture.uploads.insert(url, id.to_owned());
+    };
+    add(&mut panel, "a.jpg", "1");
+    let added = upload("1", UploadStatus::Added);
+    assert_eq!(stand(&panel, std::slice::from_ref(&added)), None);
+    add(&mut panel, "b.jpg", "2");
+    for (status, album) in [
+        (UploadStatus::Downloading, AddStand::Adding),
+        (UploadStatus::Failed("no".into()), AddStand::Failed),
+        (UploadStatus::Duplicate("m".into()), AddStand::Added),
+    ] {
+        let uploads = [added.clone(), upload("2", status)];
+        assert_eq!(stand(&panel, &uploads), Some(album));
+    }
+}
+
+#[test]
 fn a_title_the_user_wrote_stays_until_another_page() {
     let mut panel = panel();
     assert!(read(&mut panel, PAGE, "A post"));
@@ -151,6 +189,12 @@ fn a_title_the_user_wrote_stays_until_another_page() {
     // The address changed in place, as told or as read.
     panel.set_title("Mine");
     assert!(!panel.moved(PAGE));
+    // The same page, as typed and as the page says it.
+    panel.opened("HTTPS://Site.example");
+    panel.set_title("Mine");
+    assert!(!panel.moved("https://site.example/"));
+    assert!(read(&mut panel, "https://site.example/", "Home"));
+    assert_eq!(panel.title(), "Mine");
     assert!(panel.moved("https://site.example/post/2"));
     assert!(panel.visit() > visit);
     panel.set_title("Mine");
@@ -298,4 +342,9 @@ fn an_encrypted_library_gets_files_only() {
     let labels: Vec<&str> = offers.iter().map(|offer| offer.label.as_str()).collect();
     assert_eq!(labels, ["Add Image to “Photos”"]);
     assert!(panel.offers("Photos", link, None).is_empty());
+    // Only a server makes the file of a playlist, whatever the page shows it with.
+    for (kind, name) in [(FoundKind::Stream, "main"), (FoundKind::Video, "a.m3u8")] {
+        let video = Some((kind, format!("https://cdn.example/{name}")));
+        assert!(panel.offers("Photos", None, video).is_empty(), "{name}");
+    }
 }

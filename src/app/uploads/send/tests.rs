@@ -1369,6 +1369,7 @@ pub(crate) mod live {
             panel.told(&json!({"redseat": "media", "url": url, "tag": "image"}).to_string());
         }
         panel.pick_all(crate::app::page_capture::FoundKind::Image, true);
+        panel.set_title("At the sea");
         let (target, browser) = (UploadTarget::library("photos"), BrowserState::default());
         let pick = panel.picked(false);
         assert_eq!(
@@ -1397,6 +1398,7 @@ pub(crate) mod live {
         let infos = sent_infos(&setup).await;
         assert_eq!((infos.len(), &infos[0]["kind"]), (1, &json!("photo")));
         assert_eq!(infos[0]["mimetype"], "image/jpeg");
+        assert_eq!(list[0].filename, "At the sea");
         assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
         let asked = (setup.fake.requests().iter()).any(|r| r.path.ends_with("/medias/download"));
         assert!(!asked, "its server writes nothing");
