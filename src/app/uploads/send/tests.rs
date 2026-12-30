@@ -828,15 +828,18 @@ pub(crate) mod live {
 
     #[tokio::test]
     async fn all_the_files_of_a_link_are_each_their_own_add() {
+        use crate::app::page_capture::panel::{AddStand, PagePanel};
+        use crate::app::page_capture::{BrowserState, PageParsers, Pick};
+
         let setup = Setup::new(false, |request| {
             (request.path == "/libraries/photos/medias/download")
                 .then(|| json!({"downloading": true, "medias": []}))
         })
         .await;
-        setup.uploads.add_link(
-            UploadTarget::library("photos"),
-            "https://site.example/post/9",
-        );
+        let mut panel = PagePanel::new(PageParsers::default());
+        panel.opened("https://site.example/post/9");
+        let (target, browser) = (UploadTarget::library("photos"), BrowserState::default());
+        panel.send(&setup.uploads, target, &Pick::Page, &browser);
         until("listed", async || !setup.uploads.list().is_empty()).await;
         let id = setup.uploads.list()[0].id.clone();
         until("sent", async || {
@@ -860,7 +863,7 @@ pub(crate) mod live {
             setup.uploads.list()[0].status == UploadStatus::ChooseFile
         })
         .await;
-        setup.uploads.choose_file(&id, None);
+        assert_eq!(panel.choose_file(&setup.uploads, &id, None).len(), 2);
         until("both sent", async || {
             (setup.fake.requests().iter())
                 .filter(|r| r.path.ends_with("/medias/download"))
@@ -872,6 +875,16 @@ pub(crate) mod live {
         let names: Vec<&str> = list.iter().map(|u| u.filename.as_str()).collect();
         assert_eq!(names, ["one.mp4", "two.mp4"]);
         assert!(list.iter().all(|u| u.id != id && u.sent_here));
+        // The page they come from still says where they stand.
+        let view = panel.view(&list);
+        assert!(view.page.as_ref().is_some_and(|page| page.going));
+        let ended = [UploadStatus::Added, UploadStatus::Failed("no".into())];
+        let ended: Vec<crate::app::uploads::Upload> = (list.into_iter().zip(ended))
+            .map(|(upload, status)| crate::app::uploads::Upload { status, ..upload })
+            .collect();
+        let page = panel.view(&ended).page.unwrap();
+        assert!(!page.going);
+        assert_eq!(page.mark, Some(AddStand::Failed.into()));
     }
 
     #[tokio::test]

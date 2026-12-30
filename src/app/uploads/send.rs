@@ -796,7 +796,9 @@ async fn send_given(
     let (file, _kept) = match given {
         Given::File(file) => (*file, None),
         Given::Link(link) => {
-            let (file, kept) = link.get(shared, id).await?;
+            let runtime = (shared.upgrade()).and_then(|shared| shared.sending.runtime.clone());
+            let got = crate::mirror::runtime::within(runtime, link.get(shared, id)).await;
+            let (file, kept) = got.unwrap_or_else(|| Err(super::fetch::not_downloaded()))?;
             (file, Some(kept))
         }
     };

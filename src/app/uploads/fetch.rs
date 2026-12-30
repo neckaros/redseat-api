@@ -143,6 +143,11 @@ fn titled(title: Option<String>, name: String) -> String {
     }
 }
 
+/// It could not even be asked.
+pub(super) fn not_downloaded() -> Error {
+    refused(Refusal::Unknown)
+}
+
 fn refused(refusal: Refusal) -> Error {
     failed(match refusal {
         Refusal::NoPicture => "The site doesn’t give this file.",

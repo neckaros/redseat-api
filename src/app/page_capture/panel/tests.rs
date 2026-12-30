@@ -153,7 +153,7 @@ fn an_album_is_added_once_all_its_files_are() {
     for name in ["a.jpg", "b.jpg"] {
         load(&mut panel, name, "image/jpeg", 300_000);
     }
-    let stand = |panel: &PagePanel, uploads: &[Upload]| album_stand(&panel.listed(), uploads);
+    let stand = |panel: &PagePanel, uploads: &[Upload]| panel.album_stand(&panel.listed(), uploads);
     let add = |panel: &mut PagePanel, name: &str, id: &str| {
         let url = format!("https://cdn.example/{name}");
         panel.capture.uploads.insert(url, id.to_owned());

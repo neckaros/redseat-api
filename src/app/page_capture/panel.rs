@@ -204,6 +204,9 @@ pub struct PagePanel {
     adds: HashSet<String>,
     /// The last add of each page itself, by the page's address.
     page_adds: HashMap<String, String>,
+    /// The adds that took the place of one holding several files, by its id: all were
+    /// chosen.
+    chosen: HashMap<String, Vec<String>>,
     /// Where this device writes the files it downloads itself, for an encrypted library.
     fetch: Option<PathBuf>,
 }
@@ -423,7 +426,7 @@ impl PagePanel {
             Pick::Medias { urls, .. } => (self.capture.medias().iter())
                 .chain(self.capture.groups().iter().flatten())
                 .filter(|file| urls.contains(&file.url))
-                .any(|file| stand_of(file, &list) == Some(AddStand::There)),
+                .any(|file| self.stand_of(file, &list) == Some(AddStand::There)),
             Pick::Page | Pick::Link { .. } => false,
         };
         let added = (self.capture).add(uploads, target, pick, &info, browser, again);
@@ -476,6 +479,9 @@ impl PagePanel {
     ) -> Vec<String> {
         let added = uploads.choose_file(id, file);
         self.adds.extend(added.iter().cloned());
+        if !added.is_empty() {
+            self.chosen.insert(id.to_owned(), added.clone());
+        }
         added
     }
 
@@ -558,7 +564,7 @@ impl PagePanel {
                     .filter(|file| file.kind == *kind)
                     .map(|file| FoundFile {
                         measured: measured(file),
-                        mark: stand_of(file, uploads).map(AddMark::from),
+                        mark: self.stand_of(file, uploads).map(AddMark::from),
                         picked: self.picked.contains(&file.url),
                         media: file.clone(),
                     })
@@ -577,7 +583,7 @@ impl PagePanel {
                     1 => "Album of 1 picture".to_owned(),
                     count => format!("Album of {count} pictures"),
                 },
-                mark: album_stand(&files, uploads).map(AddMark::from),
+                mark: self.album_stand(&files, uploads).map(AddMark::from),
                 files,
             })
             .collect();
@@ -622,14 +628,18 @@ impl PagePanel {
 
     fn page_add(&self, uploads: &[Upload]) -> PageAdd {
         let reads = with(&self.capture.plugins(&self.plugins));
-        let add = (self.page_adds.get(self.capture.url()))
-            .and_then(|id| uploads.iter().find(|upload| upload.id == *id));
-        let going = add.filter(|add| !add.status.ended());
+        let id = self.page_adds.get(self.capture.url());
+        let adds: Vec<&Upload> = (id.into_iter())
+            .flat_map(|id| self.uploads_of(id, uploads))
+            .collect();
+        let going = adds.iter().find(|add| !add.status.ended());
         PageAdd {
             reads: reads.is_some(),
             going: going.is_some(),
-            mark: (add.filter(|_| going.is_none()))
-                .map(|add| AddMark::from(AddStand::of(&add.status))),
+            mark: (going.is_none())
+                .then(|| first_stand(adds.iter().map(|add| AddStand::of(&add.status))))
+                .flatten()
+                .map(AddMark::from),
             label: match (going, reads) {
                 (Some(add), _) => add.status_text.clone(),
                 (None, Some(with)) => format!("Add {with}"),
@@ -637,24 +647,34 @@ impl PagePanel {
             },
         }
     }
-}
 
-/// Where the add of a file stands.
-fn stand_of(file: &FoundMedia, uploads: &[Upload]) -> Option<AddStand> {
-    let id = file.upload.as_ref()?;
-    let upload = uploads.iter().find(|upload| upload.id == *id)?;
-    Some(AddStand::of(&upload.status))
-}
-
-/// Where an album stands, once all its files were added: together, or each apart (an
-/// encrypted library's). What is still to come, or to see, has the word.
-fn album_stand(files: &[FoundMedia], uploads: &[Upload]) -> Option<AddStand> {
-    if files.iter().any(|file| file.upload.is_none()) {
-        return None;
+    /// The add `id`, or those that took its place.
+    fn uploads_of<'a>(&self, id: &'a String, uploads: &'a [Upload]) -> Vec<&'a Upload> {
+        let ids = (self.chosen.get(id)).map_or(std::slice::from_ref(id), Vec::as_slice);
+        (uploads.iter())
+            .filter(|upload| ids.contains(&upload.id))
+            .collect()
     }
-    let stands: Vec<AddStand> = (files.iter())
-        .filter_map(|file| stand_of(file, uploads))
-        .collect();
+
+    /// Where the add of a file stands.
+    fn stand_of(&self, file: &FoundMedia, uploads: &[Upload]) -> Option<AddStand> {
+        let adds = self.uploads_of(file.upload.as_ref()?, uploads);
+        first_stand(adds.iter().map(|add| AddStand::of(&add.status)))
+    }
+
+    /// Where an album stands, once all its files were added: together, or each apart (an
+    /// encrypted library's).
+    fn album_stand(&self, files: &[FoundMedia], uploads: &[Upload]) -> Option<AddStand> {
+        if files.iter().any(|file| file.upload.is_none()) {
+            return None;
+        }
+        first_stand(files.iter().filter_map(|file| self.stand_of(file, uploads)))
+    }
+}
+
+/// Where several adds stand together: what is still to come, or to see, has the word.
+fn first_stand(stands: impl Iterator<Item = AddStand>) -> Option<AddStand> {
+    let stands: Vec<AddStand> = stands.collect();
     let first = [
         AddStand::Adding,
         AddStand::Choose,
