@@ -765,16 +765,81 @@ pub(crate) mod live {
     }
 
     #[tokio::test]
+    async fn what_a_browser_s_panel_adds_is_followed_by_it() {
+        use crate::app::page_capture::panel::{AddStand, PagePanel};
+        use crate::app::page_capture::{BrowserState, PageParsers, Pick};
+
+        let setup = Setup::new(false, |request| {
+            (request.path == "/libraries/photos/medias/download")
+                .then(|| json!({"downloading": true, "medias": ["m"]}))
+        })
+        .await;
+        let target = || UploadTarget::library("photos");
+        // Not the browser's.
+        setup.uploads.add_link(target(), "https://other.example/x");
+        let mut panel = PagePanel::new(PageParsers::default());
+        panel.opened("https://site.example/post/9");
+        let url = "https://cdn.example/a.jpg";
+        let told = json!({"redseat": "media", "url": url, "tag": "image"});
+        panel.told(&told.to_string());
+        panel.set_title(" Mine ");
+        panel.pick(url);
+        let browser = BrowserState::default();
+        panel.send(&setup.uploads, target(), &panel.picked(false), &browser);
+        panel.send(&setup.uploads, target(), &Pick::Page, &browser);
+        let asked = || -> Vec<Value> {
+            (setup.fake.requests().into_iter())
+                .filter(|r| r.path == "/libraries/photos/medias/download")
+                .filter_map(|r| match r.body {
+                    Some(Body::Json(body)) => Some(body["requests"][0].clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        until("asked", async || asked().len() == 3).await;
+        let of = |url: &str| (asked().into_iter()).find(|r| r["url"] == url).unwrap();
+        assert_eq!(of(url)["title"], "Mine");
+        assert_eq!(of(url)["ignoreOriginDuplicate"], false);
+        assert_eq!(of("https://site.example/post/9")["title"], "Mine");
+        let view = panel.view(&setup.uploads.list());
+        assert_eq!(view.add_picked, None, "nothing is left chosen");
+        assert_eq!(view.summary.as_deref(), Some("Adding 2"));
+        assert!(view.page.expect("the page's add").going);
+        let mark = view.sections[0].files[0].mark.clone().unwrap();
+        assert_eq!(mark.stand, AddStand::Adding);
+
+        // The library had it: asked again, it is another file of this page.
+        let id = of(url)["uploadId"].as_str().unwrap().to_owned();
+        setup.fake.send_event(
+            "upload_progress",
+            "uploadProgress",
+            json!({"library": "photos", "progress": {"id": id, "type": {"duplicate": "m0"}}}),
+        );
+        let there = || panel.view(&setup.uploads.list()).summary;
+        until("there", async || {
+            there().as_deref() == Some("Adding 1 · 1 already in the library")
+        })
+        .await;
+        panel.pick(url);
+        panel.send(&setup.uploads, target(), &panel.picked(false), &browser);
+        until("asked again", async || asked().len() == 4).await;
+        assert_eq!(asked()[3]["ignoreOriginDuplicate"], true);
+    }
+
+    #[tokio::test]
     async fn all_the_files_of_a_link_are_each_their_own_add() {
+        use crate::app::page_capture::panel::{AddStand, PagePanel};
+        use crate::app::page_capture::{BrowserState, PageParsers, Pick};
+
         let setup = Setup::new(false, |request| {
             (request.path == "/libraries/photos/medias/download")
                 .then(|| json!({"downloading": true, "medias": []}))
         })
         .await;
-        setup.uploads.add_link(
-            UploadTarget::library("photos"),
-            "https://site.example/post/9",
-        );
+        let mut panel = PagePanel::new(PageParsers::default());
+        panel.opened("https://site.example/post/9");
+        let (target, browser) = (UploadTarget::library("photos"), BrowserState::default());
+        panel.send(&setup.uploads, target, &Pick::Page, &browser);
         until("listed", async || !setup.uploads.list().is_empty()).await;
         let id = setup.uploads.list()[0].id.clone();
         until("sent", async || {
@@ -798,7 +863,7 @@ pub(crate) mod live {
             setup.uploads.list()[0].status == UploadStatus::ChooseFile
         })
         .await;
-        setup.uploads.choose_file(&id, None);
+        assert_eq!(panel.choose_file(&setup.uploads, &id, None).len(), 2);
         until("both sent", async || {
             (setup.fake.requests().iter())
                 .filter(|r| r.path.ends_with("/medias/download"))
@@ -810,6 +875,16 @@ pub(crate) mod live {
         let names: Vec<&str> = list.iter().map(|u| u.filename.as_str()).collect();
         assert_eq!(names, ["one.mp4", "two.mp4"]);
         assert!(list.iter().all(|u| u.id != id && u.sent_here));
+        // The page they come from still says where they stand.
+        let view = panel.view(&list);
+        assert!(view.page.as_ref().is_some_and(|page| page.going));
+        let ended = [UploadStatus::Added, UploadStatus::Failed("no".into())];
+        let ended: Vec<crate::app::uploads::Upload> = (list.into_iter().zip(ended))
+            .map(|(upload, status)| crate::app::uploads::Upload { status, ..upload })
+            .collect();
+        let page = panel.view(&ended).page.unwrap();
+        assert!(!page.going);
+        assert_eq!(page.mark, Some(AddStand::Failed.into()));
     }
 
     #[tokio::test]
@@ -1270,6 +1345,76 @@ pub(crate) mod live {
         drop(held);
         until("named", async || setup.uploads.list()[0].media.is_some()).await;
         assert_eq!(setup.uploads.list()[0].media.as_deref(), Some("added"));
+    }
+
+    #[cfg(feature = "http")]
+    #[tokio::test]
+    async fn an_encrypted_library_gets_a_page_s_files_through_this_device() {
+        use crate::app::page_capture::panel::PagePanel;
+        use crate::app::page_capture::{BrowserState, PageParsers, Pick};
+        use std::io::{Read as _, Write as _};
+
+        // A site that has one picture, whose address doesn't say it is one.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut asked = [0; 4096];
+                let read = stream.read(&mut asked).unwrap_or_default();
+                let there = asked[..read].starts_with(b"GET /photo ");
+                let status = if there { "200 OK" } else { "404 Not Found" };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\nConnection: close\r\n\r\njpeg"
+                );
+            }
+        });
+        let setup = Setup::new(true, |_| None).await;
+        (setup.copy.mirror().set_passphrase("photos", "secret"))
+            .await
+            .unwrap();
+        let mut panel = PagePanel::new(PageParsers::default());
+        let folder = setup.files.0.join("fetched");
+        panel.set_fetch(folder.clone());
+        panel.opened(&format!("{site}/post"));
+        for name in ["photo", "gone"] {
+            let url = format!("{site}/{name}");
+            panel.told(&json!({"redseat": "media", "url": url, "tag": "image"}).to_string());
+        }
+        panel.pick_all(crate::app::page_capture::FoundKind::Image, true);
+        panel.set_title("At the sea");
+        let (target, browser) = (UploadTarget::library("photos"), BrowserState::default());
+        let pick = panel.picked(false);
+        assert_eq!(
+            panel
+                .send(&setup.uploads, target.clone(), &pick, &browser)
+                .len(),
+            2
+        );
+        assert!(
+            panel
+                .send(&setup.uploads, target, &Pick::Page, &browser)
+                .is_empty()
+        );
+        setup.ended(2).await;
+
+        let list = setup.uploads.list();
+        assert_eq!(list[0].status, UploadStatus::Added);
+        let refused = UploadStatus::Failed("The site doesn’t give this file.".into());
+        assert_eq!(list[1].status, refused);
+        let view = panel.view(&list);
+        assert_eq!(view.summary.as_deref(), Some("1 added · 1 not added"));
+        assert_eq!(
+            view.sections[0].files[0].mark.as_ref().unwrap().label,
+            "Added"
+        );
+        let infos = sent_infos(&setup).await;
+        assert_eq!((infos.len(), &infos[0]["kind"]), (1, &json!("photo")));
+        assert_eq!(infos[0]["mimetype"], "image/jpeg");
+        assert_eq!(list[0].filename, "At the sea");
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
+        let asked = (setup.fake.requests().iter()).any(|r| r.path.ends_with("/medias/download"));
+        assert!(!asked, "its server writes nothing");
     }
 
     #[tokio::test]

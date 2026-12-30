@@ -11,6 +11,8 @@
 //! library has it (its hash), and in an encrypted library everything the server cannot
 //! read (size, duration, thumbnail) is read here and the file encrypted as it is sent.
 
+#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+mod fetch;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod send;
 

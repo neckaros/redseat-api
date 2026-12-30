@@ -5,11 +5,26 @@
   if (window.__redseatWatch) return;
   window.__redseatWatch = true;
   var stringify = JSON.stringify;
+  function post(text) { try { __POST__(text); } catch (error) {} }
+  // A page shown again as it was left (Back) loads nothing: the medias it told are told
+  // again, not all the rest a page loads.
+  var told = new Map();
+  var kept = /"(tag|playlist)":|"type":"(image|video|audio)\/|mpegurl|dash\+xml|\.(m3u8|mpd|mp4|m4v|webm|mkv|mov|avi|flv|jpe?g|png|webp|gif|avif|hei[cf]|bmp|tiff)\b/i;
+  var other = /^\{"url":"[^"?#]*\.(ts|m4s|cmf[va]|js|css|json)["?#]/i;
+  window.addEventListener('pageshow', function (event) {
+    if (event.persisted) told.forEach(function (text) { post(text); });
+  });
   function tell(media) {
     if (!/^https?:/i.test(media.url || '')) return;
     media.redseat = 'media';
     media.document = location.href;
-    try { __POST__(stringify(media)); } catch (error) {}
+    var text = stringify(media);
+    if (kept.test(text) && !other.test(text)) {
+      // As last told: a live stream's player asks for its playlist again and again.
+      var key = [media.tag || '', media.playlist ? 'playlist' : '', media.url].join(' ');
+      if (told.has(key) || told.size < 5000) told.set(key, text);
+    }
+    post(text);
   }
   function number(text) { return /^\d+$/.test(text || '') ? parseInt(text, 10) : null; }
   // The whole file's size. Of a part (206), its length says nothing, and another site's

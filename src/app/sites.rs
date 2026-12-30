@@ -356,6 +356,7 @@ fn host_of(url: &str) -> Option<String> {
 
 /// A cookie of the browser the user signed in with, as the app reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct BrowserCookie {
     pub name: String,
     pub value: String,

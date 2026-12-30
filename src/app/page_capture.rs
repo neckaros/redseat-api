@@ -19,7 +19,11 @@
 //! anything: its messages only name files. Headers come from the web view's own answers,
 //! and cookies from the app ([`BrowserState`]), each sent for its site only.
 
+#[cfg(feature = "mirror")]
+pub mod panel;
 mod parsers;
+#[cfg(all(feature = "http", feature = "mirror", not(target_arch = "wasm32")))]
+pub mod pictures;
 #[cfg(test)]
 mod tests;
 
@@ -225,6 +229,7 @@ impl PageResponse {
 
 /// The browser's own state, read when adding.
 #[derive(Clone, Default)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct BrowserState {
     /// Every cookie it holds: each request takes those of its site.
     pub cookies: Vec<BrowserCookie>,
@@ -303,6 +308,14 @@ struct Told {
     /// The address of the page or frame that loaded it, as a page says: only its site is
     /// kept, so a page never writes a referer.
     document: Option<String>,
+}
+
+/// A text [`watch_script`] posted.
+#[derive(Deserialize)]
+struct Posted {
+    redseat: String,
+    #[serde(flatten)]
+    told: Told,
 }
 
 /// Why a link is not listed again by an element naming it.
@@ -436,14 +449,8 @@ impl PageCapture {
     /// A text the page posted, for [`watch_script`]'s; any other is ignored. Whether
     /// [`Self::medias`] changed.
     pub fn message(&mut self, text: &str) -> bool {
-        #[derive(Deserialize)]
-        struct Message {
-            redseat: String,
-            #[serde(flatten)]
-            told: Told,
-        }
-        match serde_json::from_str::<Message>(text) {
-            Ok(Message { redseat, mut told }) if redseat == "media" => {
+        match serde_json::from_str::<Posted>(text) {
+            Ok(Posted { redseat, mut told }) if redseat == "media" => {
                 let playlist = told.playlist.take().map(|text| (told.url.clone(), text));
                 let loaded = self.loaded(told);
                 let kept = loaded.is_some_and(|loaded| self.keep(loaded));
@@ -725,7 +732,7 @@ impl PageCapture {
     }
 
     /// Has the server add `pick` to `target`'s library: [`Self::downloads`], listed in
-    /// `uploads`. The files added then say it ([`FoundMedia::upload`]).
+    /// `uploads` by the ids returned. The files added then say it ([`FoundMedia::upload`]).
     #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
     pub fn add(
         &mut self,
@@ -735,7 +742,7 @@ impl PageCapture {
         info: &PageInfo,
         browser: &BrowserState,
         again: bool,
-    ) {
+    ) -> Vec<String> {
         let mut added = Vec::new();
         for download in self.downloads(pick, info, browser, again) {
             added.push(uploads.add_download(target.clone(), download));
@@ -750,6 +757,7 @@ impl PageCapture {
                 }
             }
         }
+        added
     }
 
     /// The request of a file of the page, by its url.

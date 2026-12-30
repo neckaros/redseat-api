@@ -90,6 +90,22 @@ pub(crate) async fn blocking<T: Send + 'static>(
     }
 }
 
+/// Runs `future`, which needs a tokio runtime, in `runtime`, or in the caller's when
+/// `runtime` is `None`: it can be awaited from any executor. `None` outside both.
+#[cfg(all(feature = "app", feature = "http", not(target_arch = "wasm32")))]
+pub(crate) async fn within<T>(
+    runtime: Option<tokio::runtime::Handle>,
+    future: impl Future<Output = T>,
+) -> Option<T> {
+    let runtime = runtime.or_else(|| tokio::runtime::Handle::try_current().ok())?;
+    let mut future = std::pin::pin!(future);
+    let output = std::future::poll_fn(|cx| {
+        let _in = runtime.enter();
+        future.as_mut().poll(cx)
+    });
+    Some(output.await)
+}
+
 /// A background task of the mirror. Dropping it leaves the task running.
 pub(crate) struct Task {
     abort: AbortHandle,
@@ -196,6 +212,19 @@ pub(crate) mod tests {
         .join()
         .unwrap();
         assert_eq!(slow, None);
+    }
+
+    #[cfg(all(feature = "app", feature = "http"))]
+    #[test]
+    fn tokio_work_runs_within_its_runtime_from_a_thread_outside_tokio() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let work = || async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            tokio::fs::metadata("Cargo.toml").await.is_ok()
+        };
+        let handle = Some(runtime.handle().clone());
+        assert_eq!(block_on(within(handle, work())), Some(true));
+        assert_eq!(block_on(within(None, work())), None);
     }
 
     #[tokio::test]
