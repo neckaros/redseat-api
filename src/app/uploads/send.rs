@@ -721,8 +721,26 @@ impl Shared {
         upload.total = length;
         upload.update();
         lock(&self.list).push(upload);
+        self.send(target, id, Given::File(Box::new(file)));
+    }
+
+    /// Lists a file this device downloads as `name`, and starts it. The id it is listed by.
+    #[cfg(feature = "http")]
+    pub(super) fn add_fetch(
+        self: &Arc<Self>,
+        target: &UploadTarget,
+        name: String,
+        link: super::fetch::Fetch,
+    ) -> String {
+        let id = new_id();
+        lock(&self.list).push(local(&id, &target.library, name, UploadStatus::Waiting));
+        self.send(target, id.clone(), Given::Link(link));
+        id
+    }
+
+    fn send(self: &Arc<Self>, target: &UploadTarget, id: String, given: Given) {
         let run = self.sending.run();
-        let task = send_one(Arc::downgrade(self), id.clone(), run, target.clone(), file);
+        let task = send_one(Arc::downgrade(self), id.clone(), run, target.clone(), given);
         self.sending.start(self, id, run, task);
     }
 }
@@ -755,14 +773,37 @@ fn local(id: &str, library: &str, filename: String, status: UploadStatus) -> Upl
     upload
 }
 
+/// What an add sends.
+enum Given {
+    File(Box<SentFile>),
+    /// Downloaded first.
+    #[cfg(feature = "http")]
+    Link(super::fetch::Fetch),
+}
+
+/// Sends what is `given` as `id`.
+async fn send_given(
+    shared: &Weak<Shared>,
+    id: &str,
+    target: &UploadTarget,
+    given: Given,
+) -> Result<Sent> {
+    #[cfg(feature = "http")]
+    let (file, _kept) = match given {
+        Given::File(file) => (*file, None),
+        Given::Link(link) => {
+            let (file, kept) = link.get(shared, id).await?;
+            (file, Some(kept))
+        }
+    };
+    #[cfg(not(feature = "http"))]
+    let Given::File(file) = given;
+    set_status(shared, id, UploadStatus::Preparing);
+    send_file(shared, id, target, &file).await
+}
+
 /// Reads, then sends one file, once its turn comes.
-async fn send_one(
-    shared: Weak<Shared>,
-    id: String,
-    run: u64,
-    target: UploadTarget,
-    file: SentFile,
-) {
+async fn send_one(shared: Weak<Shared>, id: String, run: u64, target: UploadTarget, given: Given) {
     let gate = match shared.upgrade() {
         Some(shared) => Arc::clone(&shared.sending.gate),
         None => return,
@@ -770,8 +811,7 @@ async fn send_one(
     let Ok(_turn) = gate.acquire_owned().await else {
         return;
     };
-    set_status(&shared, &id, UploadStatus::Preparing);
-    let result = send_file(&shared, &id, &target, &file).await;
+    let result = send_given(&shared, &id, &target, given).await;
     let Some(shared) = shared.upgrade() else {
         return;
     };
@@ -829,7 +869,8 @@ async fn send_file(
     let progress_of = shared.clone();
     let progress_id = id.to_owned();
     let sent = (sender.api).upload_media(&info, body, move |current, total| {
-        sent_bytes(&progress_of, &progress_id, current, total);
+        let status = UploadStatus::Uploading;
+        moved(&progress_of, &progress_id, status, current, Some(total));
     });
     match sent.await {
         // The server answers a file another device added since its hash was asked as if
@@ -1170,7 +1211,13 @@ fn encrypted_chunks(
 }
 
 /// A file's bytes sent: its progress, told at most every [`PROGRESS_EVERY`].
-fn sent_bytes(shared: &Weak<Shared>, id: &str, current: u64, total: u64) {
+pub(super) fn moved(
+    shared: &Weak<Shared>,
+    id: &str,
+    status: UploadStatus,
+    current: u64,
+    total: Option<u64>,
+) {
     let Some(shared) = shared.upgrade() else {
         return;
     };
@@ -1182,14 +1229,15 @@ fn sent_bytes(shared: &Weak<Shared>, id: &str, current: u64, total: u64) {
         if upload.status.ended() {
             return;
         }
-        upload.status = UploadStatus::Uploading;
+        upload.status = status;
         upload.current = Some(current);
-        upload.total = Some(total);
+        upload.total = total;
         upload.update();
     }
     let now = Instant::now();
     let mut told = lock(&shared.sending.told);
-    let due = told.is_none_or(|at| now.duration_since(at) >= PROGRESS_EVERY) || current >= total;
+    let due = told.is_none_or(|at| now.duration_since(at) >= PROGRESS_EVERY)
+        || total.is_some_and(|total| current >= total);
     if due {
         *told = Some(now);
         drop(told);
@@ -1204,6 +1252,8 @@ fn set_status(shared: &Weak<Shared>, id: &str, status: UploadStatus) {
     };
     if let Some(upload) = lock(&shared.list).iter_mut().find(|u| u.id == id) {
         upload.status = status;
+        // What was done of the step before.
+        upload.current = None;
         upload.update();
     }
     shared.tell();
@@ -1239,7 +1289,7 @@ fn files_in(paths: Vec<PathBuf>) -> Vec<(PathBuf, u64)> {
 }
 
 /// What a link is listed as until the server names its file: its last part.
-fn link_name(url: &str) -> String {
+pub(super) fn link_name(url: &str) -> String {
     let path = url.split(['?', '#']).next().unwrap_or(url);
     (path.trim_end_matches('/').rsplit('/').next())
         .filter(|last| !last.is_empty() && !last.contains(':'))
@@ -1268,7 +1318,7 @@ fn gone() -> Error {
     }
 }
 
-fn io_error(error: std::io::Error) -> Error {
+pub(super) fn io_error(error: std::io::Error) -> Error {
     Error::Storage {
         message: error.to_string(),
     }

@@ -78,9 +78,9 @@ pub fn picture_of(file: &FoundMedia) -> Option<&str> {
 
 impl PagePanel {
     /// The pictures of the album `at` whose links are to check before it is added, but
-    /// those `known` to be there: they may be guessed from their small ones'. Each that
-    /// [`exists`] refuses goes to [`PagePanel::preview_failed`], then the links are looked
-    /// at again.
+    /// those `known` to be there: they may be guessed from their small ones'. Each that is
+    /// [`refused`] goes to [`PagePanel::preview_failed`], then the links are looked at
+    /// again.
     pub fn unchecked(
         &self,
         at: usize,
@@ -98,6 +98,16 @@ impl PagePanel {
     }
 }
 
+/// Which of the pictures asked for their site doesn't have, by their name in `asks`.
+pub async fn refused(asks: Vec<(String, Ask)>) -> Vec<String> {
+    let answers = asks.into_iter().map(async |(url, ask)| {
+        let refused = exists(ask).await == Err(Refusal::NoPicture);
+        refused.then_some(url)
+    });
+    let answers = futures_util::future::join_all(answers).await;
+    answers.into_iter().flatten().collect()
+}
+
 /// Why there is no picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -110,7 +120,7 @@ pub enum Refusal {
 /// The picture of `ask`, as its site gives it.
 pub async fn read(ask: Ask) -> Result<Vec<u8>, Refusal> {
     let _turn = TURNS.acquire().await.map_err(|_| Refusal::Unknown)?;
-    let mut response = answer(ask).await?;
+    let mut response = answer(client(), ask).await?;
     let mut bytes = Vec::new();
     while let Some(part) = (response.chunk().await).map_err(|_| Refusal::Unknown)? {
         if bytes.len() + part.len() > MAX_BYTES {
@@ -124,7 +134,7 @@ pub async fn read(ask: Ask) -> Result<Vec<u8>, Refusal> {
 /// Whether the site has the picture of `ask`, its content left unread.
 pub async fn exists(ask: Ask) -> Result<(), Refusal> {
     let _turn = TURNS.acquire().await.map_err(|_| Refusal::Unknown)?;
-    answer(ask).await.map(|_| ())
+    answer(client(), ask).await.map(|_| ())
 }
 
 static TURNS: Semaphore = Semaphore::const_new(TOGETHER);
@@ -132,14 +142,27 @@ static TURNS: Semaphore = Semaphore::const_new(TOGETHER);
 /// How many times a site may send elsewhere.
 const REDIRECTS: usize = 5;
 
-async fn answer(ask: Ask) -> Result<reqwest::Response, Refusal> {
+fn client() -> Option<&'static reqwest::Client> {
     static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
-    // Redirects are followed here: what was meant for a site is not sent to another.
     let client = CLIENT.get_or_init(|| {
         let client = reqwest::Client::builder().timeout(TIMEOUT);
-        client.redirect(Policy::none()).build().ok()
+        without_redirects(client).build().ok()
     });
-    let client = client.as_ref().ok_or(Refusal::Unknown)?;
+    client.as_ref()
+}
+
+/// A client for [`answer`], which follows the redirects itself.
+pub(crate) fn without_redirects(client: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    client.redirect(Policy::none())
+}
+
+/// The answer to `ask`, once it is a file's. What was meant for a site is not sent to
+/// another it redirects to.
+pub(crate) async fn answer(
+    client: Option<&reqwest::Client>,
+    ask: Ask,
+) -> Result<reqwest::Response, Refusal> {
+    let client = client.ok_or(Refusal::Unknown)?;
     let mut url = Url::parse(&ask.url).map_err(|_| Refusal::Unknown)?;
     let mut headers = ask.headers;
     let mut left = REDIRECTS;

@@ -46,6 +46,10 @@ fn upload(id: &str, status: UploadStatus) -> Upload {
     }
 }
 
+fn page(view: &PagePanelView) -> &PageAdd {
+    view.page.as_ref().expect("the page's add")
+}
+
 fn names(section: &FoundSection) -> Vec<&str> {
     let files = section.files.iter();
     files.map(|file| file.media.name.as_str()).collect()
@@ -199,8 +203,8 @@ fn the_adds_say_where_they_stand() {
     let view = panel.view(&going);
     let mark = view.sections[0].files[0].mark.clone().expect("a mark");
     assert_eq!((mark.label.as_str(), mark.done), ("Adding…", false));
-    assert_eq!(view.page.label, "Downloading · 42%");
-    assert!(view.page.going && view.page.mark.is_none());
+    assert_eq!(page(&view).label, "Downloading · 42%");
+    assert!(page(&view).going && page(&view).mark.is_none());
     assert_eq!(view.summary.as_deref(), Some("Adding 2"));
     assert!(view.to_see.is_empty(), "not made here");
 
@@ -213,8 +217,8 @@ fn the_adds_say_where_they_stand() {
     let view = panel.view(&ended);
     let mark = view.sections[0].files[0].mark.clone().expect("a mark");
     assert_eq!((mark.label.as_str(), mark.done), ("In Library", true));
-    assert_eq!(view.page.label, "Add This Page");
-    assert_eq!(view.page.mark, Some(AddStand::Failed.into()));
+    assert_eq!(page(&view).label, "Add This Page");
+    assert_eq!(page(&view).mark, Some(AddStand::Failed.into()));
     let summary = view.summary.as_deref();
     assert_eq!(summary, Some("1 added · 1 already in the library"));
     let to_see: Vec<&str> = view.to_see.iter().map(|u| u.id.as_str()).collect();
@@ -222,7 +226,7 @@ fn the_adds_say_where_they_stand() {
 
     // Each page has its own.
     panel.opened("https://site.example/post/2");
-    assert_eq!(panel.view(&ended).page.mark, None);
+    assert_eq!(page(&panel.view(&ended)).mark, None);
 }
 
 #[test]
@@ -253,7 +257,7 @@ fn a_press_offers_what_is_under_it() {
         labels(&panel, Some(link), None),
         ["Add Link to “Photos” with Site Reader"]
     );
-    assert_eq!(panel.view(&[]).page.label, "Add This Page");
+    assert_eq!(page(&panel.view(&[])).label, "Add This Page");
     panel.opened(link);
     assert_eq!(
         labels(&panel, None, on_image),
@@ -262,11 +266,36 @@ fn a_press_offers_what_is_under_it() {
             "Add Page to “Photos” with Site Reader"
         ]
     );
-    let page = panel.view(&[]).page;
+    let add = page(&panel.view(&[])).clone();
     assert_eq!(
-        (page.label.as_str(), page.reads),
+        (add.label.as_str(), add.reads),
         ("Add with Site Reader", true)
     );
     panel.set_plugins(vec![plugin("A"), plugin("B")]);
-    assert_eq!(panel.view(&[]).page.label, "Add with 2 Plugins");
+    assert_eq!(page(&panel.view(&[])).label, "Add with 2 Plugins");
+}
+
+#[cfg(feature = "http")]
+#[test]
+fn an_encrypted_library_gets_files_only() {
+    let mut panel = panel();
+    panel.set_fetch("cache".into());
+    panel.set_plugins(vec![plugin("Site Reader")]);
+    for name in ["a.jpg", "b.jpg"] {
+        load(&mut panel, name, "image/jpeg", 300_000);
+    }
+    load(&mut panel, "main.m3u8", "application/vnd.apple.mpegurl", 7);
+    panel.pick_all(FoundKind::Image, true);
+    let view = panel.view(&[]);
+    assert_eq!((view.page, view.count), (None, 2), "no page, no playlist");
+    assert_eq!(view.show_small, "Show Small Files");
+    assert_eq!(view.add_picked.as_deref(), Some("Add 2"));
+    assert!(!view.album_of_picked);
+
+    let link = Some("https://site.example/post/2".to_owned());
+    let image = Some((FoundKind::Image, "https://site.example/a.jpg".to_owned()));
+    let offers = panel.offers("Photos", link.clone(), image);
+    let labels: Vec<&str> = offers.iter().map(|offer| offer.label.as_str()).collect();
+    assert_eq!(labels, ["Add Image to “Photos”"]);
+    assert!(panel.offers("Photos", link, None).is_empty());
 }

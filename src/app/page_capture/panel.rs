@@ -4,6 +4,7 @@
 //! ([`PageCapture::read_script`]) and gives the browser's cookies.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use rs_plugin_common_interfaces::domain::plugin::PagePlugin;
 
@@ -146,7 +147,8 @@ pub struct PagePanelView {
     /// "People: A, B".
     pub people: Option<String>,
     pub tags: Option<String>,
-    pub page: PageAdd,
+    /// `None` in an encrypted library ([`PagePanel::set_fetch`]).
+    pub page: Option<PageAdd>,
     pub albums: Vec<FoundAlbum>,
     pub sections: Vec<FoundSection>,
     /// How many files the page has to add, for the button showing the panel.
@@ -202,6 +204,8 @@ pub struct PagePanel {
     adds: HashSet<String>,
     /// The last add of each page itself, by the page's address.
     page_adds: HashMap<String, String>,
+    /// Where this device writes the files it downloads itself, for an encrypted library.
+    fetch: Option<PathBuf>,
 }
 
 impl PagePanel {
@@ -229,6 +233,14 @@ impl PagePanel {
     /// ([`LibraryApi::page_plugins`](crate::LibraryApi)).
     pub fn set_plugins(&mut self, plugins: Vec<PagePlugin>) {
         self.plugins = plugins;
+    }
+
+    /// The library is encrypted, so its server downloads nothing: this device does, to
+    /// `folder` (its cache), then sends the files. Then only images and videos can be added,
+    /// each apart.
+    #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+    pub fn set_fetch(&mut self, folder: PathBuf) {
+        self.fetch = Some(folder);
     }
 
     pub fn set_order(&mut self, order: FoundOrder) {
@@ -355,6 +367,8 @@ impl PagePanel {
     fn listed(&self) -> Vec<FoundMedia> {
         let mut files = self.capture.medias_by(self.order);
         files.retain(|file| self.show_small || !file.is_small());
+        // The server's yt-dlp makes a playlist's file.
+        files.retain(|file| self.fetch.is_none() || file.kind != FoundKind::Stream);
         files
     }
 
@@ -366,8 +380,9 @@ impl PagePanel {
         }
     }
 
-    /// Has the server add `pick` to `target`'s library, under the title shown. `uploads`
-    /// tells then where it stands.
+    /// Adds `pick` to `target`'s library, under the title shown: the server downloads it, or
+    /// this device ([`Self::set_fetch`]). `uploads` tells then where it stands, by the ids
+    /// returned.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn send(
         &mut self,
@@ -375,7 +390,14 @@ impl PagePanel {
         target: crate::app::uploads::send::UploadTarget,
         pick: &Pick,
         browser: &BrowserState,
-    ) {
+    ) -> Vec<String> {
+        self.picked.clear();
+        #[cfg(feature = "http")]
+        if let Some(folder) = self.fetch.clone() {
+            let added = self.fetch(uploads, target, pick, browser, &folder);
+            self.adds.extend(added.iter().cloned());
+            return added;
+        }
         let title = self.title().trim().to_owned();
         let info = PageInfo {
             title: (!title.is_empty()).then_some(title),
@@ -394,24 +416,53 @@ impl PagePanel {
         if let (Pick::Page, Some(id)) = (pick, added.first()) {
             (self.page_adds).insert(self.capture.url().to_owned(), id.clone());
         }
-        self.adds.extend(added);
-        self.picked.clear();
+        self.adds.extend(added.iter().cloned());
+        added
+    }
+
+    #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+    fn fetch(
+        &mut self,
+        uploads: &crate::app::uploads::Uploads,
+        target: crate::app::uploads::send::UploadTarget,
+        pick: &Pick,
+        browser: &BrowserState,
+        folder: &std::path::Path,
+    ) -> Vec<String> {
+        let Pick::Medias { urls, .. } = pick else {
+            return Vec::new();
+        };
+        let mut added = Vec::new();
+        for url in urls {
+            let file = Pick::Medias {
+                urls: vec![url.clone()],
+                album: false,
+            };
+            if let Some(ask) = super::pictures::Ask::of(&self.capture, &file, browser) {
+                let id = uploads.fetch(target.clone(), ask, folder);
+                self.capture.uploads.insert(url.clone(), id.clone());
+                added.push(id);
+            }
+        }
+        added
     }
 
     /// Chooses the file of an add holding several
     /// ([`Uploads::choose_file`](crate::app::uploads::Uploads)): all of them are each
-    /// their own add.
+    /// their own add, whose ids are returned.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn choose_file(
         &mut self,
         uploads: &crate::app::uploads::Uploads,
         id: &str,
         file: Option<&str>,
-    ) {
+    ) -> Vec<String> {
         let ids = || uploads.list().into_iter().map(|upload| upload.id);
         let before: HashSet<String> = ids().collect();
         uploads.choose_file(id, file);
-        self.adds.extend(ids().filter(|id| !before.contains(id)));
+        let added: Vec<String> = ids().filter(|id| !before.contains(id)).collect();
+        self.adds.extend(added.iter().cloned());
+        added
     }
 
     /// What can be added to the library called `library` of what the user pressed: an image
@@ -422,6 +473,8 @@ impl PagePanel {
         link: Option<String>,
         media: Option<(FoundKind, String)>,
     ) -> Vec<PageOffer> {
+        // This device downloads files only.
+        let link = link.filter(|_| self.fetch.is_none());
         // A player's `blob:` is no file, a script's link no page.
         let media = media
             .filter(|(_, url)| web_url(url, None).is_some())
@@ -442,7 +495,7 @@ impl PagePanel {
             .map(|url| ("Link", reads(&url), Pick::Link { url }));
         let mut picks: Vec<_> = media.into_iter().chain(link).collect();
         let read = reads(self.capture.url());
-        if picks.is_empty() || read.is_some() {
+        if self.fetch.is_none() && (picks.is_empty() || read.is_some()) {
             picks.push(("Page", read, Pick::Page));
         }
         (picks.into_iter())
@@ -466,10 +519,19 @@ impl PagePanel {
             .filter(|upload| self.adds.contains(&upload.id))
             .collect();
 
-        let all = self.capture.medias().len();
         let listed = self.listed();
-        let (count, small) = (listed.len(), all - listed.len());
-        let album_of_picked = self.picked.len() > 1
+        let count = listed.len();
+        let small = match self.show_small {
+            true => 0,
+            false => self
+                .capture
+                .medias()
+                .iter()
+                .filter(|f| f.is_small())
+                .count(),
+        };
+        let album_of_picked = self.fetch.is_none()
+            && self.picked.len() > 1
             && (listed.iter())
                 .filter(|file| self.picked.contains(&file.url))
                 .all(|file| file.kind == FoundKind::Image);
@@ -509,7 +571,7 @@ impl PagePanel {
             title: self.title().to_owned(),
             people: names("People", &info.people),
             tags: names("Tags", &info.tags),
-            page: self.page_add(uploads),
+            page: (self.fetch.is_none()).then(|| self.page_add(uploads)),
             count: match count {
                 0 => albums.iter().map(|album| album.files.len()).sum::<usize>() as u32,
                 count => count as u32,

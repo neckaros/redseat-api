@@ -804,7 +804,7 @@ pub(crate) mod live {
         let view = panel.view(&setup.uploads.list());
         assert_eq!(view.add_picked, None, "nothing is left chosen");
         assert_eq!(view.summary.as_deref(), Some("Adding 2"));
-        assert!(view.page.going);
+        assert!(view.page.expect("the page's add").going);
         let mark = view.sections[0].files[0].mark.clone().unwrap();
         assert_eq!(mark.stand, AddStand::Adding);
 
@@ -1332,6 +1332,74 @@ pub(crate) mod live {
         drop(held);
         until("named", async || setup.uploads.list()[0].media.is_some()).await;
         assert_eq!(setup.uploads.list()[0].media.as_deref(), Some("added"));
+    }
+
+    #[cfg(feature = "http")]
+    #[tokio::test]
+    async fn an_encrypted_library_gets_a_page_s_files_through_this_device() {
+        use crate::app::page_capture::panel::PagePanel;
+        use crate::app::page_capture::{BrowserState, PageParsers, Pick};
+        use std::io::{Read as _, Write as _};
+
+        // A site that has one picture, whose address doesn't say it is one.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut asked = [0; 4096];
+                let read = stream.read(&mut asked).unwrap_or_default();
+                let there = asked[..read].starts_with(b"GET /photo ");
+                let status = if there { "200 OK" } else { "404 Not Found" };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\nConnection: close\r\n\r\njpeg"
+                );
+            }
+        });
+        let setup = Setup::new(true, |_| None).await;
+        (setup.copy.mirror().set_passphrase("photos", "secret"))
+            .await
+            .unwrap();
+        let mut panel = PagePanel::new(PageParsers::default());
+        let folder = setup.files.0.join("fetched");
+        panel.set_fetch(folder.clone());
+        panel.opened(&format!("{site}/post"));
+        for name in ["photo", "gone"] {
+            let url = format!("{site}/{name}");
+            panel.told(&json!({"redseat": "media", "url": url, "tag": "image"}).to_string());
+        }
+        panel.pick_all(crate::app::page_capture::FoundKind::Image, true);
+        let (target, browser) = (UploadTarget::library("photos"), BrowserState::default());
+        let pick = panel.picked(false);
+        assert_eq!(
+            panel
+                .send(&setup.uploads, target.clone(), &pick, &browser)
+                .len(),
+            2
+        );
+        assert!(
+            panel
+                .send(&setup.uploads, target, &Pick::Page, &browser)
+                .is_empty()
+        );
+        setup.ended(2).await;
+
+        let list = setup.uploads.list();
+        assert_eq!(list[0].status, UploadStatus::Added);
+        let refused = UploadStatus::Failed("The site doesn’t give this file.".into());
+        assert_eq!(list[1].status, refused);
+        let view = panel.view(&list);
+        assert_eq!(view.summary.as_deref(), Some("1 added"));
+        assert_eq!(
+            view.sections[0].files[0].mark.as_ref().unwrap().label,
+            "Added"
+        );
+        let infos = sent_infos(&setup).await;
+        assert_eq!((infos.len(), &infos[0]["kind"]), (1, &json!("photo")));
+        assert_eq!(infos[0]["mimetype"], "image/jpeg");
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
+        let asked = (setup.fake.requests().iter()).any(|r| r.path.ends_with("/medias/download"));
+        assert!(!asked, "its server writes nothing");
     }
 
     #[tokio::test]

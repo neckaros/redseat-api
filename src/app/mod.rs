@@ -39,7 +39,7 @@
 //!   adding one, and signing in to one in a browser (its cookies as a credential).
 //! - [`tools`]: the programs a server downloads and runs (FFmpeg, yt-dlp, gallery-dl) in
 //!   its settings: their versions and their update.
-//! - [`browser`]: what an app's web browser opens: addresses, links, sign-in windows;
+//! - [`browser`]: what an app's web browser opens: addresses, links, sign-in windows.
 //! - [`page_capture`]: what a browser in the app finds in a page to add to a library: the
 //!   files it loads, what the user's page parsers read of it, and the downloads to ask.
 //! - [`text`]: what the screens say: durations, sizes, times ago, the sync's
