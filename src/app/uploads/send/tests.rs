@@ -765,6 +765,68 @@ pub(crate) mod live {
     }
 
     #[tokio::test]
+    async fn what_a_browser_s_panel_adds_is_followed_by_it() {
+        use crate::app::page_capture::panel::{AddStand, PagePanel};
+        use crate::app::page_capture::{BrowserState, PageParsers, Pick};
+
+        let setup = Setup::new(false, |request| {
+            (request.path == "/libraries/photos/medias/download")
+                .then(|| json!({"downloading": true, "medias": ["m"]}))
+        })
+        .await;
+        let target = || UploadTarget::library("photos");
+        // Not the browser's.
+        setup.uploads.add_link(target(), "https://other.example/x");
+        let mut panel = PagePanel::new(PageParsers::default());
+        panel.opened("https://site.example/post/9");
+        let url = "https://cdn.example/a.jpg";
+        let told = json!({"redseat": "media", "url": url, "tag": "image"});
+        panel.told(&told.to_string());
+        panel.set_title(" Mine ");
+        panel.pick(url);
+        let browser = BrowserState::default();
+        panel.send(&setup.uploads, target(), &panel.picked(false), &browser);
+        panel.send(&setup.uploads, target(), &Pick::Page, &browser);
+        let asked = || -> Vec<Value> {
+            (setup.fake.requests().into_iter())
+                .filter(|r| r.path == "/libraries/photos/medias/download")
+                .filter_map(|r| match r.body {
+                    Some(Body::Json(body)) => Some(body["requests"][0].clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        until("asked", async || asked().len() == 3).await;
+        let of = |url: &str| (asked().into_iter()).find(|r| r["url"] == url).unwrap();
+        assert_eq!(of(url)["title"], "Mine");
+        assert_eq!(of(url)["ignoreOriginDuplicate"], false);
+        assert_eq!(of("https://site.example/post/9")["title"], "Mine");
+        let view = panel.view(&setup.uploads.list());
+        assert_eq!(view.add_picked, None, "nothing is left chosen");
+        assert_eq!(view.summary.as_deref(), Some("Adding 2"));
+        assert!(view.page.going);
+        let mark = view.sections[0].files[0].mark.clone().unwrap();
+        assert_eq!(mark.stand, AddStand::Adding);
+
+        // The library had it: asked again, it is another file of this page.
+        let id = of(url)["uploadId"].as_str().unwrap().to_owned();
+        setup.fake.send_event(
+            "upload_progress",
+            "uploadProgress",
+            json!({"library": "photos", "progress": {"id": id, "type": {"duplicate": "m0"}}}),
+        );
+        let there = || panel.view(&setup.uploads.list()).summary;
+        until("there", async || {
+            there().as_deref() == Some("Adding 1 · 1 already in the library")
+        })
+        .await;
+        panel.pick(url);
+        panel.send(&setup.uploads, target(), &panel.picked(false), &browser);
+        until("asked again", async || asked().len() == 4).await;
+        assert_eq!(asked()[3]["ignoreOriginDuplicate"], true);
+    }
+
+    #[tokio::test]
     async fn all_the_files_of_a_link_are_each_their_own_add() {
         let setup = Setup::new(false, |request| {
             (request.path == "/libraries/photos/medias/download")

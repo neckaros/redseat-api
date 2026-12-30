@@ -1,0 +1,272 @@
+use serde_json::json;
+
+use super::*;
+
+const PAGE: &str = "https://site.example/post/1";
+
+fn panel() -> PagePanel {
+    let mut panel = PagePanel::new(PageParsers::default());
+    panel.opened(PAGE);
+    panel
+}
+
+fn plugin(name: &str) -> PagePlugin {
+    PagePlugin {
+        id: name.to_owned(),
+        name: name.to_owned(),
+        domains: vec!["site.example".to_owned()],
+    }
+}
+
+/// What the page posts as it loads a file.
+fn load(panel: &mut PagePanel, name: &str, mime: &str, size: u64) -> PageTold {
+    let told = json!({"redseat": "media", "url": format!("https://cdn.example/{name}"),
+        "status": 200, "type": mime, "size": size, "document": PAGE});
+    panel.told(&told.to_string())
+}
+
+fn read(panel: &mut PagePanel, url: &str, title: &str) -> bool {
+    panel.read(&json!({"url": url, "title": title, "values": {}}).to_string())
+}
+
+fn upload(id: &str, status: UploadStatus) -> Upload {
+    Upload {
+        id: id.to_owned(),
+        library: "photos".to_owned(),
+        filename: "File".to_owned(),
+        status,
+        media: None,
+        current: None,
+        total: None,
+        remaining: None,
+        status_text: "Downloading · 42%".to_owned(),
+        progress: None,
+        sent_here: true,
+        files: Vec::new(),
+    }
+}
+
+fn names(section: &FoundSection) -> Vec<&str> {
+    let files = section.files.iter();
+    files.map(|file| file.media.name.as_str()).collect()
+}
+
+#[test]
+fn the_files_are_listed_by_kind_without_the_small_ones() {
+    let mut panel = panel();
+    let empty = panel.view(&[]);
+    assert!(empty.empty.is_some() && empty.count == 0);
+
+    load(&mut panel, "icon.png", "image/png", 900);
+    let view = panel.view(&[]);
+    assert_eq!(view.empty.as_deref(), Some("Only small files so far."));
+    assert_eq!(view.show_small, "Show Small Files (1)");
+
+    load(
+        &mut panel,
+        "main.m3u8",
+        "application/vnd.apple.mpegurl",
+        700,
+    );
+    load(&mut panel, "c.mp4", "video/mp4", 9_000_000);
+    load(&mut panel, "a.jpg", "image/jpeg", 300_000);
+    load(&mut panel, "b.jpg", "image/jpeg", 400_000);
+    panel.set_order(FoundOrder::Size);
+    let view = panel.view(&[]);
+    let labels: Vec<&str> = view.sections.iter().map(|s| s.label.as_str()).collect();
+    assert_eq!(labels, ["Images (2)", "Videos (1)", "Playlists (1)"]);
+    assert_eq!(names(&view.sections[0]), ["b.jpg", "a.jpg"]);
+    assert_eq!((view.count, view.empty), (4, None));
+    let measured = |section: usize| view.sections[section].files[0].measured.clone();
+    assert_eq!(measured(0).as_deref(), Some("391 KB"));
+    assert_eq!(measured(2), None, "a playlist's size is not its video's");
+
+    panel.set_show_small(true);
+    let view = panel.view(&[]);
+    assert_eq!(names(&view.sections[0]), ["b.jpg", "a.jpg", "icon.png"]);
+    assert_eq!(view.show_small, "Show Small Files");
+}
+
+#[test]
+fn the_files_chosen_go_in_the_page_s_order() {
+    let mut panel = panel();
+    for name in ["a.jpg", "b.jpg"] {
+        load(&mut panel, name, "image/jpeg", 300_000);
+    }
+    load(&mut panel, "c.mp4", "video/mp4", 9_000_000);
+    load(&mut panel, "icon.png", "image/png", 900);
+    let url = |name: &str| format!("https://cdn.example/{name}");
+    assert_eq!(panel.view(&[]).add_picked, None);
+
+    panel.pick(&url("b.jpg"));
+    assert!(!panel.view(&[]).album_of_picked, "one picture is no album");
+    panel.pick(&url("a.jpg"));
+    let view = panel.view(&[]);
+    assert_eq!(view.add_picked.as_deref(), Some("Add 2"));
+    assert!(view.album_of_picked);
+    assert_eq!(view.sections[0].picked, 2);
+    assert_eq!(
+        panel.picked(true),
+        Pick::Medias {
+            urls: vec![url("a.jpg"), url("b.jpg")],
+            album: true
+        }
+    );
+    // A video is no album's.
+    panel.pick(&url("c.mp4"));
+    assert!(!panel.view(&[]).album_of_picked);
+
+    panel.pick_all(FoundKind::Image, false);
+    panel.pick(&url("c.mp4"));
+    assert_eq!(panel.view(&[]).add_picked, None);
+
+    // One no longer listed isn't chosen; nor is any on another page.
+    panel.set_show_small(true);
+    panel.pick_all(FoundKind::Image, true);
+    assert_eq!(panel.view(&[]).add_picked.as_deref(), Some("Add 3"));
+    panel.set_show_small(false);
+    assert_eq!(panel.view(&[]).add_picked.as_deref(), Some("Add 2"));
+    panel.opened("https://site.example/post/2");
+    assert_eq!(panel.view(&[]).add_picked, None);
+}
+
+#[test]
+fn a_title_the_user_wrote_stays_until_another_page() {
+    let mut panel = panel();
+    assert!(read(&mut panel, PAGE, "A post"));
+    assert_eq!(panel.view(&[]).title, "A post");
+    panel.set_title("Mine");
+    let visit = panel.visit();
+    read(&mut panel, PAGE, "A post (2)");
+    assert_eq!((panel.title(), panel.visit()), ("Mine", visit));
+    // Written back as the page's, it follows the page again.
+    panel.set_title("A post (2)");
+    read(&mut panel, PAGE, "A post (3)");
+    assert_eq!(panel.title(), "A post (3)");
+
+    // The address changed in place, as told or as read.
+    panel.set_title("Mine");
+    assert!(!panel.moved(PAGE));
+    assert!(panel.moved("https://site.example/post/2"));
+    assert!(panel.visit() > visit);
+    panel.set_title("Mine");
+    let visit = panel.visit();
+    read(&mut panel, "https://site.example/post/3", "Another");
+    assert_eq!(panel.title(), "Another");
+    assert!(panel.visit() > visit);
+}
+
+#[test]
+fn a_player_going_has_the_page_read_again() {
+    let mut panel = panel();
+    let (both, none) = (
+        PageTold {
+            found: true,
+            read: true,
+        },
+        PageTold::default(),
+    );
+    assert_eq!(load(&mut panel, "a", "image/jpeg", 300_000), both);
+    assert_eq!(load(&mut panel, "page.js", "text/javascript", 10), none);
+    let playlist = "application/vnd.apple.mpegurl";
+    load(&mut panel, "main.m3u8", playlist, 700);
+    let part = load(&mut panel, "1.ts", "video/mp2t", 700_000);
+    assert_eq!((part.found, part.read), (false, true));
+    // Anything can be posted.
+    for other in [
+        json!("touch"),
+        json!({"url": "https://cdn.example/2.ts"}),
+        json!(null),
+    ] {
+        assert_eq!(panel.told(&other.to_string()), none);
+    }
+}
+
+#[test]
+fn the_adds_say_where_they_stand() {
+    let mut panel = panel();
+    load(&mut panel, "a.jpg", "image/jpeg", 300_000);
+    let url = "https://cdn.example/a.jpg".to_owned();
+    (panel.capture.uploads).insert(url, "1".to_owned());
+    (panel.page_adds).insert(PAGE.to_owned(), "2".to_owned());
+    panel.adds = ["1", "2", "3", "4"].map(str::to_owned).into();
+
+    let going = [
+        upload("1", UploadStatus::Downloading),
+        upload("2", UploadStatus::Downloading),
+        upload("other", UploadStatus::Failed("no".into())),
+    ];
+    let view = panel.view(&going);
+    let mark = view.sections[0].files[0].mark.clone().expect("a mark");
+    assert_eq!((mark.label.as_str(), mark.done), ("Adding…", false));
+    assert_eq!(view.page.label, "Downloading · 42%");
+    assert!(view.page.going && view.page.mark.is_none());
+    assert_eq!(view.summary.as_deref(), Some("Adding 2"));
+    assert!(view.to_see.is_empty(), "not made here");
+
+    let ended = [
+        upload("1", UploadStatus::Duplicate("m".into())),
+        upload("2", UploadStatus::Failed("no".into())),
+        upload("3", UploadStatus::ChooseFile),
+        upload("4", UploadStatus::Added),
+    ];
+    let view = panel.view(&ended);
+    let mark = view.sections[0].files[0].mark.clone().expect("a mark");
+    assert_eq!((mark.label.as_str(), mark.done), ("In Library", true));
+    assert_eq!(view.page.label, "Add This Page");
+    assert_eq!(view.page.mark, Some(AddStand::Failed.into()));
+    let summary = view.summary.as_deref();
+    assert_eq!(summary, Some("1 added · 1 already in the library"));
+    let to_see: Vec<&str> = view.to_see.iter().map(|u| u.id.as_str()).collect();
+    assert_eq!(to_see, ["3", "2"]);
+
+    // Each page has its own.
+    panel.opened("https://site.example/post/2");
+    assert_eq!(panel.view(&ended).page.mark, None);
+}
+
+#[test]
+fn a_press_offers_what_is_under_it() {
+    let mut panel = panel();
+    panel.opened("https://other.example/list");
+    let (link, image) = ("https://site.example/post", "https://site.example/a.jpg");
+    let labels = |panel: &PagePanel, link: Option<&str>, media: Option<(FoundKind, &str)>| {
+        let media = media.map(|(kind, url)| (kind, url.to_owned()));
+        let offers = panel.offers("Photos", link.map(str::to_owned), media);
+        offers.into_iter().map(|o| o.label).collect::<Vec<_>>()
+    };
+    let on_image = Some((FoundKind::Image, image));
+    assert_eq!(
+        labels(&panel, Some(link), on_image),
+        ["Add Image to “Photos”", "Add Link to “Photos”"]
+    );
+    // A player's own address and a script's link are nothing to download.
+    let player = Some((FoundKind::Video, "blob:https://site.example/1"));
+    assert_eq!(
+        labels(&panel, Some("javascript:void(0)"), player),
+        ["Add Page to “Photos”"]
+    );
+
+    // A plugin reads the site: its links say so, and its pages are always offered.
+    panel.set_plugins(vec![plugin("Site Reader")]);
+    assert_eq!(
+        labels(&panel, Some(link), None),
+        ["Add Link to “Photos” with Site Reader"]
+    );
+    assert_eq!(panel.view(&[]).page.label, "Add This Page");
+    panel.opened(link);
+    assert_eq!(
+        labels(&panel, None, on_image),
+        [
+            "Add Image to “Photos”",
+            "Add Page to “Photos” with Site Reader"
+        ]
+    );
+    let page = panel.view(&[]).page;
+    assert_eq!(
+        (page.label.as_str(), page.reads),
+        ("Add with Site Reader", true)
+    );
+    panel.set_plugins(vec![plugin("A"), plugin("B")]);
+    assert_eq!(panel.view(&[]).page.label, "Add with 2 Plugins");
+}

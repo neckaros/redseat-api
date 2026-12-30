@@ -1221,7 +1221,7 @@ fn our_parsers_read_the_pages_they_are_for() {
 #[test]
 fn the_watching_script_posts_as_the_web_view_takes_it() {
     let script = watch_script("window.ipc.postMessage");
-    assert!(script.contains("window.ipc.postMessage(stringify(media))"));
+    assert!(script.contains("window.ipc.postMessage(text)"));
     assert!(!script.contains("__POST__"));
 }
 
