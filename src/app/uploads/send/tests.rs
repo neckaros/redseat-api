@@ -1390,7 +1390,7 @@ pub(crate) mod live {
         let refused = UploadStatus::Failed("The site doesn’t give this file.".into());
         assert_eq!(list[1].status, refused);
         let view = panel.view(&list);
-        assert_eq!(view.summary.as_deref(), Some("1 added"));
+        assert_eq!(view.summary.as_deref(), Some("1 added · 1 not added"));
         assert_eq!(
             view.sections[0].files[0].mark.as_ref().unwrap().label,
             "Added"
