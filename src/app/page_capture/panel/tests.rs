@@ -263,8 +263,10 @@ fn the_adds_say_where_they_stand() {
     assert_eq!((mark.label.as_str(), mark.done), ("In Library", true));
     assert_eq!(page(&view).label, "Add This Page");
     assert_eq!(page(&view).mark, Some(AddStand::Failed.into()));
-    let summary = view.summary.as_deref();
-    assert_eq!(summary, Some("1 added · 1 already in the library"));
+    assert_eq!(
+        view.summary.as_deref(),
+        Some("1 added · 1 already in the library · 1 with a file to choose · 1 not added")
+    );
     let to_see: Vec<&str> = view.to_see.iter().map(|u| u.id.as_str()).collect();
     assert_eq!(to_see, ["3", "2"]);
 

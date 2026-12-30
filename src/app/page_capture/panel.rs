@@ -161,7 +161,7 @@ pub struct PagePanelView {
     pub add_picked: Option<String>,
     /// They may be added as one album.
     pub album_of_picked: bool,
-    /// "Adding 3 · 12 added".
+    /// "Adding 3 · 12 added · 1 not added".
     pub summary: Option<String>,
     /// Those that failed, or hold several files to choose from ([`Upload::files`]).
     pub to_see: Vec<Upload>,
@@ -697,22 +697,26 @@ fn with(plugins: &[PagePlugin]) -> Option<String> {
     }
 }
 
-/// What became of the browser's adds, in a line: "Adding 3 · 12 added".
+/// What became of the browser's adds, in a line: "Adding 3 · 12 added · 1 not added".
 fn summary(uploads: &[&Upload]) -> Option<String> {
     let count = |stand: AddStand| {
         (uploads.iter())
             .filter(|upload| AddStand::of(&upload.status) == stand)
             .count()
     };
-    let (going, added, there) = (
+    let (going, added, there, choose, failed) = (
         count(AddStand::Adding),
         count(AddStand::Added),
         count(AddStand::There),
+        count(AddStand::Choose),
+        count(AddStand::Failed),
     );
     joined([
         (going > 0).then(|| format!("Adding {going}")),
         (added > 0).then(|| format!("{added} added")),
         (there > 0).then(|| format!("{there} already in the library")),
+        (choose > 0).then(|| format!("{choose} with a file to choose")),
+        (failed > 0).then(|| format!("{failed} not added")),
     ])
 }
 
@@ -730,7 +734,7 @@ fn measured(file: &FoundMedia) -> Option<String> {
     ])
 }
 
-fn joined(parts: [Option<String>; 3]) -> Option<String> {
+fn joined<const N: usize>(parts: [Option<String>; N]) -> Option<String> {
     let parts: Vec<String> = parts.into_iter().flatten().collect();
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
