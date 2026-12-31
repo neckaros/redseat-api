@@ -284,6 +284,17 @@ pub fn cloud_error(error: &Error) -> String {
     }
 }
 
+/// The pinned tabs of the browser could not be changed (`failed`, "Couldn’t pin the tab").
+pub fn pinned_tab_error(failed: &str, error: &Error) -> String {
+    match error.kind() {
+        ErrorKind::NotFound => format!("{failed}: The Redseat cloud doesn’t keep tabs yet."),
+        _ => format!("{failed}: {}", cloud_error(error)),
+    }
+}
+
+/// A tab of the browser with neither a title nor an address.
+pub const NEW_TAB: &str = "New Tab";
+
 /// Said when the cloud no longer knows the saved session.
 pub const SESSION_EXPIRED: &str = "Your session expired. Sign in again.";
 

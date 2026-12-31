@@ -1,6 +1,8 @@
 //! What the web browser of an app opens, the same in every app: what its address field
 //! means ([`url_for`]), what a page may open a window for ([`is_sign_in`]), and where a
-//! link that asks for one goes ([`links_script`]).
+//! link that asks for one goes ([`links_script`]). Its tabs are in [`tabs`].
+
+pub mod tabs;
 
 use std::sync::LazyLock;
 
