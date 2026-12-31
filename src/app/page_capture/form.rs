@@ -169,6 +169,15 @@ pub struct ParserFormView {
     pub changed: bool,
 }
 
+/// What to ask the page to try the parser there ([`ParserForm::try_script`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct ParserTry {
+    /// To give back with the answer.
+    pub number: u32,
+    pub script: String,
+}
+
 /// A text the parser changes into another.
 #[derive(Debug, Clone)]
 struct Change {
@@ -266,7 +275,9 @@ pub struct ParserForm {
     links: Vec<Change>,
     left_out: Vec<Line>,
     keys: Keys,
-    /// The form as the page is asked about it.
+    /// The number of the last try.
+    tries: u32,
+    /// The form as the page is asked about it, until that try is answered.
     trying: Option<PageParser>,
     tried: Option<ParserTried>,
     /// The form as it is being saved.
@@ -303,6 +314,7 @@ impl ParserForm {
             links,
             left_out,
             keys,
+            tries: 0,
             trying: None,
             tried: None,
             saving: None,
@@ -474,14 +486,21 @@ impl ParserForm {
 
     /// What to run in the page of `capture` to try the parser there; its answer goes to
     /// [`Self::tried`].
-    pub fn try_script(&mut self, capture: &PageCapture) -> String {
-        capture.try_script(self.trying.insert(self.draft()))
+    pub fn try_script(&mut self, capture: &PageCapture) -> ParserTry {
+        self.tries += 1;
+        ParserTry {
+            number: self.tries,
+            script: capture.try_script(self.trying.insert(self.draft())),
+        }
     }
 
-    /// Takes what the page answered to the last [`Self::try_script`], `None` when it didn't.
-    /// Whether the form shows otherwise: an answer about what it was before says nothing, and
-    /// it is to be tried again.
-    pub fn tried(&mut self, capture: &PageCapture, answer: Option<&str>) -> bool {
+    /// Takes what the page answered to the try of that `number`, `None` when it didn't.
+    /// Whether the form shows otherwise: an answer to an older try, or about what the form was
+    /// before, says nothing, and the form is to be tried again.
+    pub fn tried(&mut self, capture: &PageCapture, number: u32, answer: Option<&str>) -> bool {
+        if number != self.tries {
+            return false;
+        }
         let Some(parser) = (self.trying.take()).filter(|parser| *parser == self.draft()) else {
             return false;
         };

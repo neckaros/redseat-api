@@ -30,9 +30,9 @@ fn section(form: &ParserForm, title: &str) -> FormSection {
 /// The page answers the form's script with `values`.
 fn answered(form: &mut ParserForm, values: serde_json::Value) -> bool {
     let capture = capture();
-    form.try_script(&capture);
+    let ParserTry { number, .. } = form.try_script(&capture);
     let answer = json!({"url": PAGE, "title": "x", "values": {"p1": values}}).to_string();
-    form.tried(&capture, Some(&answer))
+    form.tried(&capture, number, Some(&answer))
 }
 
 #[test]
@@ -157,14 +157,32 @@ fn what_each_selector_finds_is_told_under_it() {
 
     // An answer about the form as it was says nothing.
     let capture = capture();
-    form.try_script(&capture);
+    let before = form.try_script(&capture).number;
     form.set_text(third, RowText::Main, "h2");
-    assert!(!form.tried(&capture, None));
+    assert!(!form.tried(&capture, before, None));
     assert_eq!(told(&form, "People")[1], nothing);
     // The page doesn't answer.
-    form.try_script(&capture);
-    assert!(form.tried(&capture, None));
+    let last = form.try_script(&capture).number;
+    assert!(form.tried(&capture, last, None));
     assert_eq!(form.view().reads, None);
+}
+
+#[test]
+fn an_answer_to_an_older_try_is_not_the_last_one_s() {
+    let mut form = ParserForm::new(parser());
+    let capture = capture();
+    let answer = |name: &str| {
+        let values = json!({"p1": {"person": [[name]]}});
+        json!({"url": PAGE, "title": "x", "values": values}).to_string()
+    };
+    let key = section(&form, "People").selectors[0].key;
+    let first = form.try_script(&capture).number;
+    form.set_text(key, RowText::Main, "h1");
+    let second = form.try_script(&capture).number;
+    assert!(!form.tried(&capture, first, Some(&answer("by Old"))));
+    assert!(form.tried(&capture, second, Some(&answer("by New"))));
+    let found = section(&form, "People").selectors[0].found.clone();
+    assert_eq!(found.unwrap().text, "New");
 }
 
 #[test]
