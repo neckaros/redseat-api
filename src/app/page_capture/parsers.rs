@@ -107,6 +107,8 @@ where
     Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
+const NO_PARSERS: &str = "This file holds no page parsers.";
+
 /// The property a list of elements is read by, when its selector names none.
 const HTML: &str = "innerHTML";
 
@@ -336,6 +338,25 @@ impl PageParsers {
         Ok(parsers)
     }
 
+    /// The user's, as an app kept them with [`Self::to_json`]. Unlike a file's, they are not
+    /// checked: one that can't be used (a newer app's) must not hide the others.
+    pub fn from_kept(text: &str) -> Result<PageParsers, String> {
+        let own = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        Ok(PageParsers::new(own))
+    }
+
+    /// The parsers of a file the user imports, to [`Self::merge`] with theirs, and what to
+    /// say once that is done: "2 page parsers imported.".
+    pub fn from_export(text: &str) -> Result<(PageParsers, String), String> {
+        let parsers = PageParsers::from_json(text)?;
+        let said = match parsers.own.len() {
+            0 => return Err(NO_PARSERS.to_owned()),
+            1 => "1 page parser imported.".to_owned(),
+            count => format!("{count} page parsers imported."),
+        };
+        Ok((parsers, said))
+    }
+
     /// The user's parsers as the extension exports them: to keep, or to a file.
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(&self.own).unwrap_or_else(|_| "[]".to_owned())
@@ -349,6 +370,25 @@ impl PageParsers {
     /// Adds a parser, or replaces the user's of the same id.
     pub fn put(&mut self, parser: PageParser) {
         self.put_all(vec![parser]);
+    }
+
+    /// The user's of that id.
+    pub fn get(&self, id: &str) -> Option<&PageParser> {
+        self.own.iter().find(|parser| parser.id == id)
+    }
+
+    /// The user's that `typed` looks for, by their name or their addresses: all when it is
+    /// empty.
+    pub fn search(&self, typed: &str) -> Vec<&PageParser> {
+        let typed = typed.trim().to_lowercase();
+        (self.own.iter())
+            .filter(|parser| parser.matches(&typed))
+            .collect()
+    }
+
+    /// Adds the user's of `more`, each replacing the one of its id.
+    pub fn merge(&mut self, more: &PageParsers) {
+        self.put_all(more.own.clone());
     }
 
     pub fn remove(&mut self, id: &str) {
@@ -370,7 +410,7 @@ impl PageParsers {
         let parsers = match serde_json::from_str(text) {
             Ok(File::List(parsers)) => parsers,
             Ok(File::One(parser)) => vec![*parser],
-            Err(_) => return Err("This file holds no page parsers.".to_owned()),
+            Err(_) => return Err(NO_PARSERS.to_owned()),
         };
         for parser in &parsers {
             if parser.id.is_empty() || parser.pattern.is_empty() {
@@ -472,6 +512,24 @@ impl PageParsers {
         }
         parsed
     }
+}
+
+/// The name of a file exporting the parser called `label`, or all of them.
+pub fn export_name(label: Option<&str>) -> String {
+    let Some(label) = label else {
+        return "page-parsers.json".to_owned();
+    };
+    let safe = |c: char| {
+        if c.is_alphanumeric() || "-_.".contains(c) {
+            c
+        } else {
+            '-'
+        }
+    };
+    format!(
+        "parser-{}.json",
+        label.chars().map(safe).collect::<String>()
+    )
 }
 
 /// What to ask the page's script for `parsers`, as JSON.
@@ -626,6 +684,15 @@ impl PageParser {
             reads_page: (compiled.pattern).is_some_and(|pattern| pattern.find(page).is_some()),
             found,
         }
+    }
+
+    /// Whether it has `typed`, in lower case, in its name or its addresses: written as an
+    /// address is, or as its regular expression.
+    fn matches(&self, typed: &str) -> bool {
+        let addresses = self.pattern.to_lowercase();
+        self.label().to_lowercase().contains(typed)
+            || addresses.contains(typed)
+            || addresses.replace('\\', "").contains(typed)
     }
 
     /// Its name, else its id.

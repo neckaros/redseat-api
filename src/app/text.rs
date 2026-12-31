@@ -288,7 +288,17 @@ pub fn cloud_error(error: &Error) -> String {
 pub fn pinned_tab_error(failed: &str, error: &Error) -> String {
     match error.kind() {
         ErrorKind::NotFound => format!("{failed}: The Redseat cloud doesn’t keep tabs yet."),
+        ErrorKind::Unauthorized => format!("{failed}: {SESSION_EXPIRED}"),
         _ => format!("{failed}: {}", cloud_error(error)),
+    }
+}
+
+/// The user's page parsers could not be read or changed.
+pub fn page_parsers_error(error: &Error) -> String {
+    match error.kind() {
+        ErrorKind::NotFound => "The Redseat cloud doesn’t keep page parsers yet.".to_owned(),
+        ErrorKind::Unauthorized => SESSION_EXPIRED.to_owned(),
+        _ => cloud_error(error),
     }
 }
 
@@ -347,6 +357,21 @@ mod tests {
     use super::*;
     #[cfg(feature = "mirror")]
     use crate::mirror::{ConnectionState, SyncProgress};
+
+    #[test]
+    fn a_session_ended_is_not_a_google_account_refused() {
+        let error = Error::Unauthorized {
+            message: SESSION_EXPIRED.to_owned(),
+            status: None,
+            path: None,
+        };
+        assert_eq!(page_parsers_error(&error), SESSION_EXPIRED);
+        let tab = pinned_tab_error("Couldn’t pin the tab", &error);
+        assert_eq!(
+            tab,
+            "Couldn’t pin the tab: Your session expired. Sign in again."
+        );
+    }
 
     #[test]
     fn times_ago_read_in_the_largest_unit() {

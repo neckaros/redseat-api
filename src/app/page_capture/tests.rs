@@ -752,6 +752,43 @@ fn a_parser_being_written_is_tried_on_the_open_page() {
 }
 
 #[test]
+fn the_parsers_are_searched_imported_and_named_for_export() {
+    let parser = |id: &str, name: &str, pattern: &str| PageParser {
+        id: id.into(),
+        name: Some(name.into()),
+        pattern: pattern.into(),
+        ..Default::default()
+    };
+    let mut parsers = PageParsers::new(vec![
+        parser("a", "A Site", r"^https?://www\.site\.example/"),
+        parser("b", "Another", "other"),
+    ]);
+    for typed in [" a site ", "SITE.example", r"site\.ex"] {
+        let ids: Vec<_> = parsers.search(typed).iter().map(|p| &p.id).collect();
+        assert_eq!(ids, ["a"], "{typed}");
+    }
+    assert_eq!(parsers.search(" ").len(), 2);
+    assert!(parsers.search("none").is_empty());
+
+    let file = r#"[{"id": "b", "name": "Newer", "pattern": "b"}, {"id": "c", "pattern": "c"}]"#;
+    let (imported, said) = PageParsers::from_export(file).unwrap();
+    assert_eq!(said, "2 page parsers imported.");
+    parsers.merge(&imported);
+    assert_eq!(parsers.own().len(), 3);
+    assert_eq!(parsers.get("b").unwrap().label(), "Newer");
+    assert!(PageParsers::from_export("[]").is_err());
+    assert!(PageParsers::from_export("a page").is_err());
+
+    // Kept by the app, one it can't use doesn't hide the others.
+    let kept = r#"[{"id": "a", "pattern": "("}, {"id": "b", "pattern": "site"}]"#;
+    assert!(PageParsers::from_export(kept).is_err());
+    assert_eq!(PageParsers::from_kept(kept).unwrap().own().len(), 2);
+
+    assert_eq!(export_name(None), "page-parsers.json");
+    assert_eq!(export_name(Some("A site: 1/2")), "parser-A-site--1-2.json");
+}
+
+#[test]
 fn a_new_parser_reads_the_site_it_is_made_on() {
     let parser = PageParser::of_site("n".into(), "https://www.site.example/post/1");
     assert_eq!(parser.label(), "site.example");

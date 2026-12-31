@@ -19,6 +19,7 @@
 //! anything: its messages only name files. Headers come from the web view's own answers,
 //! and cookies from the app ([`BrowserState`]), each sent for its site only.
 
+pub mod form;
 #[cfg(feature = "mirror")]
 pub mod panel;
 mod parsers;
@@ -39,6 +40,7 @@ use url::Url;
 use self::parsers::Values;
 pub use self::parsers::{
     PageParser, PageParsers, ParserField, ParserTried, Selector, SelectorTried, UrlReplacement,
+    export_name,
 };
 use crate::app::blockers::covers;
 use crate::app::sites::BrowserCookie;
@@ -348,6 +350,10 @@ impl PageCapture {
             parsers,
             ..Default::default()
         }
+    }
+
+    pub fn parsers(&self) -> &PageParsers {
+        &self.parsers
     }
 
     /// Other parsers, from now on: read the page again.
