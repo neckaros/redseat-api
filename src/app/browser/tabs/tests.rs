@@ -140,10 +140,10 @@ fn the_tabs_are_there_the_next_time_and_load_once_shown() {
 
     let second = tabs(Some(&first.kept()));
     assert_eq!(names(&second), ["A page", "[b.example]"]);
+    second.show(id(&second, 0));
     // Its page isn't there yet, then has no title yet.
     second.told(id(&second, 0), "", "");
     second.told(id(&second, 0), "https://a.example/there", "");
-    second.show(id(&second, 0));
     assert_eq!(names(&second), ["*[A page]", "b.example"]);
     second.told(id(&second, 0), "https://a.example/other", "");
     assert_eq!(names(&second), ["*[a.example]", "b.example"]);
@@ -161,7 +161,7 @@ fn the_tabs_are_there_the_next_time_and_load_once_shown() {
 fn what_is_not_a_kept_web_page_does_not_come_back() {
     assert_eq!(tabs(Some("no tabs")).view(), TabsView::default());
     let kept = json!({"tabs": [
-        {"url": "javascript:alert(1)"}, {"url": url("a")}, {"url": url("b")},
+        {"url": "javascript:alert(1)"}, {"url": "HTTPS://a.example"}, {"url": url("b")},
     ], "current": 2});
     let tabs = tabs(Some(&kept.to_string()));
     assert_eq!(names(&tabs), ["a.example", "[b.example]"]);
@@ -230,6 +230,7 @@ async fn the_pinned_tabs_are_those_of_the_account() {
         pin("p1", "one", "photos"),
         pin("p2", "two", "books"),
         pin("p3", "three", "photos"),
+        json!({"id": "p4", "server": "home", "library": "photos", "url": "javascript:alert(1)"}),
     ];
     let (account, cloud) = account(&pins).await;
     let tabs = tabs(None);
@@ -244,7 +245,7 @@ async fn the_pinned_tabs_are_those_of_the_account() {
     tabs.toggle_pin(&account, b).await.unwrap();
     let pinned = ["one.example", "three.example", "*[b.example]", "*a.example"];
     assert_eq!(names(&tabs), pinned);
-    assert_eq!(cloud.lock().unwrap()[3]["library"], "photos");
+    assert_eq!(cloud.lock().unwrap()[4]["library"], "photos");
     // Wherever its page goes, it is named the same and opens there again.
     tabs.told(b, "https://b.example/other", "Other");
     assert_eq!(tabs.view().rows[2].label, "b.example");
@@ -255,9 +256,11 @@ async fn the_pinned_tabs_are_those_of_the_account() {
 
     // Closed, only its page is; a tab in use shows.
     tabs.close(b);
+    tabs.told(b, "https://b.example/other", "Its page, a last time");
     let closed = ["one.example", "three.example", "b.example", "*[a.example]"];
     assert_eq!(names(&tabs), closed);
     assert_eq!(tabs.view().rows[2].url, url("b"));
+    assert!(!tabs.view().rows[2].used);
 
     // Its address pinned once more: that one shows, and this one closes.
     let a = id(&tabs, 3);
@@ -275,6 +278,29 @@ async fn the_pinned_tabs_are_those_of_the_account() {
     // None in use left: the browser is left, and the pinned ones stay.
     tabs.close_unpinned();
     assert_eq!(names(&tabs), ["[b.example]"]);
+    assert_eq!(tabs.view().shown, None);
+}
+
+#[tokio::test]
+async fn an_address_already_pinned_shows_only_in_place_of_the_tab_shown() {
+    let (account, _) = account(&[pin("p1", "one", "photos")]).await;
+    let tabs = tabs(None);
+    tabs.open(Some(&url("one")));
+    tabs.open(Some(&url("a")));
+    tabs.open(Some(&url("one")));
+    tabs.read_pins(&account).await.unwrap();
+    tabs.show(id(&tabs, 2));
+    // One behind.
+    tabs.toggle_pin(&account, id(&tabs, 1)).await.unwrap();
+    assert_eq!(
+        names(&tabs),
+        ["one.example", "*[a.example]", "*one.example"]
+    );
+    // The last one shown of a browser left.
+    tabs.show(id(&tabs, 2));
+    tabs.hide();
+    tabs.toggle_pin(&account, id(&tabs, 2)).await.unwrap();
+    assert_eq!(names(&tabs), ["[one.example]", "*a.example"]);
     assert_eq!(tabs.view().shown, None);
 }
 

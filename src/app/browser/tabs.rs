@@ -48,6 +48,9 @@ pub struct TabRow {
     pub current: bool,
     /// It has its page: the others load theirs when they are shown.
     pub open: bool,
+    /// It had its page since the app started, `open` still or not. Closing a pinned one
+    /// changes nothing otherwise: an app offers it for these.
+    pub used: bool,
 }
 
 /// The tabs, in the order they are listed.
@@ -251,6 +254,7 @@ impl BrowserTabs {
             kind: tab.kind(),
             current: state.current == Some(tab.id),
             open: tab.open,
+            used: tab.used,
         };
         TabsView {
             rows: state.tabs.iter().map(row).collect(),
@@ -309,10 +313,11 @@ impl BrowserTabs {
     }
 
     /// The page of the tab `id` is at `url`, titled `title`. Nothing changes for one that
-    /// isn't of the web: none loaded yet, or an error's, is no place to come back to.
+    /// isn't of the web (none loaded yet, or an error's, is no place to come back to), nor
+    /// once it is closed: a pinned tab is back where it was pinned.
     pub fn told(&self, id: u32, url: &str, title: &str) {
         let mut state = self.state();
-        let Some(tab) = state.tab_mut(id).filter(|_| is_web(url)) else {
+        let Some(tab) = state.tab_mut(id).filter(|tab| tab.open && is_web(url)) else {
             return;
         };
         // Until its page has one, the title it had when it was kept.
@@ -378,8 +383,9 @@ impl BrowserTabs {
             state.asked
         };
         let pins = account.pinned_tabs().await?;
-        let here =
-            |pin: &PinnedTab| pin.tab.server == self.server && pin.tab.library == self.library;
+        let here = |PinnedTab { tab, .. }: &PinnedTab| {
+            tab.server == self.server && tab.library == self.library && is_web(&tab.url)
+        };
         let pins = pins.into_iter().filter(here).map(Pin::from).collect();
         let mut state = self.state();
         if state.asked == asked {
@@ -399,11 +405,16 @@ impl BrowserTabs {
                 return Ok(());
             };
             let (pin, to_pin) = (tab.pin.clone(), self.to_pin(&tab.url, &tab.title));
-            // Pinned here already, by another tab: that one shows, in place of this one.
+            // Pinned here already, by another tab: that one takes the place of this one.
             let same = |tab: &&Tab| (tab.pin.as_ref()).is_some_and(|pin| pin.url == to_pin.url);
             let other = state.tabs.iter().find(same).map(|tab| tab.id);
             if let Some(other) = other.filter(|_| pin.is_none()) {
-                state.show(other);
+                if state.current == Some(id) {
+                    match state.visible {
+                        true => state.show(other),
+                        false => state.current = Some(other),
+                    }
+                }
                 state.close(id);
                 return Ok(());
             }
@@ -665,7 +676,10 @@ fn label(url: &str, title: &str) -> String {
 }
 
 fn is_web(url: &str) -> bool {
-    url.starts_with("https://") || url.starts_with("http://")
+    let starts = |scheme: &str| {
+        (url.get(..scheme.len())).is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    };
+    starts("https://") || starts("http://")
 }
 
 #[cfg(test)]
