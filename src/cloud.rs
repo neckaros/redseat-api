@@ -176,7 +176,7 @@ pub struct DeviceInfo {
     pub platform: String,
     /// The app's version.
     pub version: String,
-    /// The device's X25519 public key, base64url.
+    /// The device's public key (`redseat_crypto::device`), base64url.
     pub key: String,
 }
 

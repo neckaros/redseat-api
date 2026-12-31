@@ -650,7 +650,7 @@ async fn a_device_says_what_it_is_once_signed_in_and_changes_the_others() {
     assert_eq!(told["name"], "DESK");
     assert_eq!(told["kind"], "computer");
     assert_eq!(told["version"], "1.2.3");
-    assert_eq!(told["key"].as_str().unwrap().len(), 43);
+    assert_eq!(told["key"].as_str().unwrap().len(), 1622);
 
     assert!(account.devices().await.unwrap()[0].current);
     account.rename_device("t/v", " Living room ").await.unwrap();
