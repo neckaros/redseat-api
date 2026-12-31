@@ -1,6 +1,6 @@
 [package]
 name = "redseat-api"
-version = "0.104.0"
+version = "0.105.0"
 edition = "2024"
 rust-version = "1.98"
 description = "Rust client for Redseat media servers"
@@ -31,7 +31,7 @@ sqlite = ["mirror", "dep:rusqlite"]
 # targets the hash of a file as the server keeps it (`hash`, sha2). With `mirror`, also a
 # server through its local copy (`ServerCopy`: the connection, libraries, a library's count
 # and sync, changes by kind) and the files a device sends (`uploads`).
-app = ["dep:sha2", "dep:regress"]
+app = ["dep:sha2", "dep:regress", "redseat-crypto/device"]
 # Photos (native only, nothing on wasm): a decoder shared by the apps (bytes to RGBA or
 # BGRA pixels: EXIF orientation, Display P3 turned to sRGB, scaled down, JPEG encoding)
 # and, with `mirror`, `FullPhotos`, the full-size photo cache on disk.
@@ -73,7 +73,7 @@ uniffi = { version = "=0.31", default-features = false, optional = true }
 jiff = { version = "1.0", optional = true }
 # Shared with the server, so client and server compile against the same types and crypto.
 rs-plugin-common-interfaces = "0.81.0"
-redseat-crypto = { version = "0.2.2", default-features = false }
+redseat-crypto = { version = "0.2.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 async-trait = "0.1.89"
