@@ -338,6 +338,13 @@ impl PageParsers {
         Ok(parsers)
     }
 
+    /// The user's, as an app kept them with [`Self::to_json`]. Unlike a file's, they are not
+    /// checked: one that can't be used (a newer app's) must not hide the others.
+    pub fn from_kept(text: &str) -> Result<PageParsers, String> {
+        let own = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        Ok(PageParsers::new(own))
+    }
+
     /// The parsers of a file the user imports, to [`Self::merge`] with theirs, and what to
     /// say once that is done: "2 page parsers imported.".
     pub fn from_export(text: &str) -> Result<(PageParsers, String), String> {

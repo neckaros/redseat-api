@@ -186,6 +186,28 @@ fn an_answer_to_an_older_try_is_not_the_last_one_s() {
 }
 
 #[test]
+fn a_page_left_takes_what_was_found_with_it() {
+    let mut form = ParserForm::new(parser());
+    let capture = capture();
+    let values = json!({"p1": {"person": [["by Ann"]]}});
+    let answer = json!({"url": PAGE, "title": "x", "values": values}).to_string();
+    let number = form.try_script(&capture).number;
+    assert!(form.tried(&capture, number, Some(&answer)));
+    assert!(form.view().reads.is_some());
+
+    let number = form.try_script(&capture).number;
+    assert!(form.left());
+    assert_eq!(form.view().reads, None);
+    assert!(section(&form, "People").selectors[0].found.is_none());
+    assert!(
+        !form.tried(&capture, number, Some(&answer)),
+        "the last page's"
+    );
+    assert_eq!(form.view().reads, None);
+    assert!(!form.left());
+}
+
+#[test]
 fn a_form_says_why_it_is_not_saved() {
     let mut form = ParserForm::new(PageParser::default());
     assert_eq!(form.view().title, "Page Parser");

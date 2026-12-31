@@ -510,6 +510,13 @@ impl ParserForm {
         other
     }
 
+    /// The page is another one: what was found was in the last, and so is an answer still to
+    /// come. Whether the form shows otherwise.
+    pub fn left(&mut self) -> bool {
+        self.trying = None;
+        self.tried.take().is_some()
+    }
+
     /// The parser to save, without the rows left empty: it is being saved until
     /// [`Self::saved`] or [`Self::failed`]. `None` when it can't be, the form says why, or
     /// when one already is.

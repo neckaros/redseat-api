@@ -779,6 +779,11 @@ fn the_parsers_are_searched_imported_and_named_for_export() {
     assert!(PageParsers::from_export("[]").is_err());
     assert!(PageParsers::from_export("a page").is_err());
 
+    // Kept by the app, one it can't use doesn't hide the others.
+    let kept = r#"[{"id": "a", "pattern": "("}, {"id": "b", "pattern": "site"}]"#;
+    assert!(PageParsers::from_export(kept).is_err());
+    assert_eq!(PageParsers::from_kept(kept).unwrap().own().len(), 2);
+
     assert_eq!(export_name(None), "page-parsers.json");
     assert_eq!(export_name(Some("A site: 1/2")), "parser-A-site--1-2.json");
 }
