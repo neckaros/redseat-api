@@ -292,6 +292,14 @@ pub fn pinned_tab_error(failed: &str, error: &Error) -> String {
     }
 }
 
+/// The user's page parsers could not be read or changed.
+pub fn page_parsers_error(error: &Error) -> String {
+    match error.kind() {
+        ErrorKind::NotFound => "The Redseat cloud doesn’t keep page parsers yet.".to_owned(),
+        _ => cloud_error(error),
+    }
+}
+
 /// A tab of the browser with neither a title nor an address.
 pub const NEW_TAB: &str = "New Tab";
 
