@@ -639,7 +639,8 @@ impl PhotoBackup {
         })
     }
 
-    /// Follows what the server deletes and the library list.
+    /// Follows what the server deletes, the library list, and the encrypted libraries
+    /// unlocked: their photos to delete were not listed before.
     fn follow(&self) {
         let mut events = self.shared.copy.mirror().subscribe();
         let weak = Arc::downgrade(&self.shared);
@@ -647,9 +648,11 @@ impl PhotoBackup {
             use tokio::sync::broadcast::error::RecvError;
             loop {
                 let event = match events.recv().await {
-                    Ok(event @ (MirrorEvent::Photos { .. } | MirrorEvent::Libraries)) => {
-                        Some(event)
-                    }
+                    Ok(
+                        event @ (MirrorEvent::Photos { .. }
+                        | MirrorEvent::Unlocked { .. }
+                        | MirrorEvent::Libraries),
+                    ) => Some(event),
                     Ok(_) => continue,
                     Err(RecvError::Lagged(_)) => None,
                     Err(RecvError::Closed) => return,

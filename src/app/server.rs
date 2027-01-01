@@ -1882,7 +1882,8 @@ async fn follow(
                 | MirrorEvent::BackupFile(_)
                 | MirrorEvent::RequestProcessing(_)
                 | MirrorEvent::Blockers(_)
-                | MirrorEvent::Photos { .. },
+                | MirrorEvent::Photos { .. }
+                | MirrorEvent::Unlocked { .. },
             ) => continue,
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 // A lock may have been missed: nothing decrypted stays in memory.

@@ -245,8 +245,16 @@ async fn not_a_photo_of_a_locked_library() {
     mirror.forget_passphrase("photos");
     setup.delete("m-other", 30).await;
     assert_eq!(setup.to_delete().await, Vec::<String>::new());
+    let told = || {
+        let heard = setup.heard.lock().unwrap();
+        heard.contains(&PhotoBackupEvent::ToDelete)
+    };
+    until("told of the deletion", async || told()).await;
+    setup.heard.lock().unwrap().clear();
     mirror.set_passphrase("photos", "secret").await.unwrap();
     assert_eq!(setup.to_delete().await, ["a"]);
+    // The app read an empty list when it heard of the deletion: told again.
+    until("told once unlocked", async || told()).await;
 }
 
 /// The other media is no longer in the copy, but its deletion only waits.
