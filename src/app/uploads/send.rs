@@ -14,8 +14,9 @@
 //! shows comes from here. The size of a photo and a thumbnail of [`THUMB_SIDE`]
 //! (feature `photos`), and for a video what the app's [`VideoReader`] reads (its
 //! duration, size and a frame). The file is encrypted as it is sent, with the
-//! library's key and a new IV; its name with the library's text key. Durations are
-//! whole seconds ([`duration_seconds`]): the server's unit for every media.
+//! library's key and a new IV; its name, and the one in its origin, with the library's
+//! text key. Durations are whole seconds ([`duration_seconds`]): the server's unit for
+//! every media.
 //!
 //! What the app knows of a file goes with it ([`SentFile`], [`Uploads::send_with`]):
 //! all of it in an encrypted library, only what the server cannot read from the file
@@ -214,7 +215,8 @@ pub struct FileInfos {
     /// Where it was taken, in degrees: sent when both are given.
     pub lat: Option<f64>,
     pub long: Option<f64>,
-    /// What it is a copy of: a photo of a device by its platform, id and file name.
+    /// What it is a copy of: a photo of a device by its platform, id and file name (sent
+    /// encrypted to an encrypted library).
     pub origin: Option<RsLink>,
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -1054,6 +1056,11 @@ impl FileSender {
         });
         let encrypted_name = redseat_crypto::encrypt_text(&text_key, &name)?;
         info.name = Some(encrypted_name.clone());
+        // Never left out: without it, another device's photo with the same id would be
+        // taken for this one.
+        if let Some(file) = info.origin.as_mut().and_then(|origin| origin.file.as_mut()) {
+            *file = redseat_crypto::encrypt_text(&text_key, file)?;
+        }
         let thumb = (!thumb.is_empty()).then_some((thumb.as_slice(), "image/jpeg"));
         let encryptor = redseat_crypto::FileEncryptor::new(&key, &iv, Some(mime), thumb, None)?;
         let body = UploadFile {

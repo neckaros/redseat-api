@@ -60,9 +60,11 @@ impl std::fmt::Debug for HttpTransport {
 }
 
 fn http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .build()
-        .map_err(|e| Error::transport(format!("HTTP client: {e}")))
+    client_of(reqwest::Client::builder())
+}
+
+fn client_of(builder: reqwest::ClientBuilder) -> Result<reqwest::Client> {
+    (builder.build()).map_err(|e| Error::transport(format!("HTTP client: {e}")))
 }
 
 fn map_reqwest_error(error: reqwest::Error, path: &str) -> Error {
@@ -384,6 +386,61 @@ impl Transport for HttpTransport {
 mod tests {
     use super::*;
     use crate::test_support::serve_http as serve;
+
+    /// The data of the extension `kind` of a TLS ClientHello record.
+    fn extension(hello: &[u8], kind: u16) -> Option<&[u8]> {
+        let number = |at: usize| usize::from(u16::from_be_bytes([hello[at], hello[at + 1]]));
+        // The record and handshake headers, the version and the random bytes.
+        let session = 5 + 4 + 2 + 32;
+        let ciphers = session + 1 + usize::from(hello[session]);
+        let compressions = ciphers + 2 + number(ciphers);
+        let extensions = compressions + 1 + usize::from(hello[compressions]);
+        let (mut at, end) = (extensions + 2, extensions + 2 + number(extensions));
+        while at < end {
+            let (found, length) = (number(at), number(at + 2));
+            if found == usize::from(kind) {
+                return Some(&hello[at + 4..at + 4 + length]);
+            }
+            at += 4 + length;
+        }
+        None
+    }
+
+    /// A server that follows the client's order (rustls before 0.23.49) takes the first
+    /// group: the post-quantum hybrid, its key sent at once.
+    #[tokio::test]
+    async fn the_post_quantum_key_exchange_is_offered_first() {
+        use tokio::io::AsyncReadExt;
+        const X25519MLKEM768: [u8; 2] = [0x11, 0xEC];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        // As [`http_client`], but never through this machine's proxy.
+        let client = client_of(reqwest::Client::builder().no_proxy()).unwrap();
+        let request = tokio::spawn(client.get(url).send());
+        let read = async {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            let mut hello = vec![0; 5];
+            connection.read_exact(&mut hello).await.unwrap();
+            let length = usize::from(u16::from_be_bytes([hello[3], hello[4]]));
+            hello.resize(5 + length, 0);
+            connection.read_exact(&mut hello[5..]).await.unwrap();
+            hello
+        };
+        let hello = tokio::time::timeout(Duration::from_secs(10), read).await;
+        let hello = hello.expect("no ClientHello came");
+        request.abort();
+        // A handshake record holding a whole ClientHello.
+        assert_eq!((hello[0], hello[5]), (22, 1));
+        let length = u32::from_be_bytes([0, hello[6], hello[7], hello[8]]);
+        assert_eq!(length as usize, hello.len() - 9);
+
+        // Each is a list: its length, then its entries, a group first in both.
+        let (supported_groups, key_share) = (10, 51);
+        for kind in [supported_groups, key_share] {
+            let list = extension(&hello, kind).expect("the extension");
+            assert_eq!(list[2..4], X25519MLKEM768, "extension {kind}");
+        }
+    }
 
     /// At home (the LAN address answers), links to share use the public address.
     #[tokio::test]

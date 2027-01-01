@@ -1,6 +1,6 @@
 [package]
 name = "redseat-api"
-version = "0.105.0"
+version = "0.106.0"
 edition = "2024"
 rust-version = "1.98"
 description = "Rust client for Redseat media servers"
@@ -10,7 +10,7 @@ repository = "https://github.com/neckaros/redseat-api"
 [features]
 default = ["http", "desktop-auth"]
 # HTTP + SSE transport (reqwest with rustls), the cloud client and the server address choice.
-http = ["dep:reqwest", "dep:futures-timer", "js"]
+http = ["dep:reqwest", "dep:rustls", "dep:futures-timer", "js"]
 # On wasm32, the browser's clock and random numbers (through wasm-bindgen). Without it,
 # the app gives both: `set_clock`, and a getrandom backend (`getrandom_backend="custom"`).
 # No effect on other targets.
@@ -92,6 +92,8 @@ tokio = { version = "1.47", default-features = false, features = ["sync"], optio
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 futures-timer = { version = "3.0.3", optional = true }
+# reqwest's, only to require a version that offers the post-quantum key exchange first.
+rustls = { version = "0.23.49", default-features = false, optional = true }
 # tokio does not build `net` and `fs` for wasm, so a feature cannot enable them.
 tokio = { version = "1.47", default-features = false, features = ["net", "io-util", "time", "sync", "macros", "rt", "fs"], optional = true }
 sha2 = { version = "0.10.9", optional = true }

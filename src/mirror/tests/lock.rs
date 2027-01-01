@@ -83,6 +83,8 @@ async fn a_forgotten_passphrase_locks_every_handle_and_open_reader() {
 
     // Set again, all of them read again.
     mirror.set_passphrase("lib", "secret").await.unwrap();
+    let told = events.recv().await.unwrap();
+    assert!(matches!(told, MirrorEvent::Unlocked { library } if library == "lib"));
     assert_eq!(reader.read_at(0, 100).await.unwrap(), PLAIN);
     assert_eq!(mirror.thumb("lib", &e1).await.unwrap(), PLAIN);
 }

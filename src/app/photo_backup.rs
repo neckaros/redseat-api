@@ -639,7 +639,8 @@ impl PhotoBackup {
         })
     }
 
-    /// Follows what the server deletes and the library list.
+    /// Follows what the server deletes, the library list, and the encrypted libraries
+    /// unlocked: their photos to delete were not listed before.
     fn follow(&self) {
         let mut events = self.shared.copy.mirror().subscribe();
         let weak = Arc::downgrade(&self.shared);
@@ -647,9 +648,11 @@ impl PhotoBackup {
             use tokio::sync::broadcast::error::RecvError;
             loop {
                 let event = match events.recv().await {
-                    Ok(event @ (MirrorEvent::Photos { .. } | MirrorEvent::Libraries)) => {
-                        Some(event)
-                    }
+                    Ok(
+                        event @ (MirrorEvent::Photos { .. }
+                        | MirrorEvent::Unlocked { .. }
+                        | MirrorEvent::Libraries),
+                    ) => Some(event),
                     Ok(_) => continue,
                     Err(RecvError::Lagged(_)) => None,
                     Err(RecvError::Closed) => return,
@@ -895,13 +898,19 @@ impl PhotoBackup {
     /// the app to delete with the system's own dialog, then answer with
     /// [`Self::photos_deleted`] or [`Self::keep_photos`]. One with another media in the
     /// same library is linked to it instead. The same photo is there once per library.
+    /// Those of an encrypted library wait for its passphrase: whether it has another media
+    /// of a photo is not known before.
     pub async fn photos_to_delete(&self) -> Result<Vec<PhotoToDelete>> {
         let platform = self.shared.photos.platform();
         let mut list = Vec::new();
         let mut kept = Vec::new();
         for row in self.store().photos(PhotoFilter::ToDelete).await? {
             let mirror = self.shared.copy.mirror();
-            let other = (mirror.media_of_photo(&row.library, &platform, &row.photo)).await?;
+            let other = mirror.media_of_photo(&row.library, &platform, &row.photo);
+            let other = match other.await {
+                Err(Error::PassphraseRequired) => continue,
+                other => other?,
+            };
             match (other, row.media.clone()) {
                 (Some(media), _) => {
                     let linked = BackupPhoto {
@@ -1179,9 +1188,15 @@ impl PhotoBackup {
         let platform = self.shared.photos.platform();
         let mirror = self.shared.copy.mirror();
         let there = mirror.media_of_photo(&row.library, &platform, &row.photo);
-        if let Some(media) = there.await? {
-            self.done_as(row, media, true).await?;
-            return Ok(Step::Next);
+        match there.await {
+            Ok(Some(media)) => {
+                self.done_as(row, media, true).await?;
+                return Ok(Step::Next);
+            }
+            Ok(None) => {}
+            // Locked since the pass took the library.
+            Err(Error::PassphraseRequired) => return Ok(Step::Locked),
+            Err(error) => return Err(error),
         }
         lock(&self.shared.state).shown.current = Some(CurrentPhoto {
             library: row.library.clone(),

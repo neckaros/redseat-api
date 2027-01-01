@@ -296,6 +296,10 @@ pub enum MirrorEvent {
     Locked {
         library: String,
     },
+    /// The passphrase of an encrypted library was set ([`Mirror::set_passphrase`]).
+    Unlocked {
+        library: String,
+    },
     /// A library's sync state changed.
     Sync {
         library: String,
@@ -805,6 +809,9 @@ impl Mirror {
             },
         };
         keys.unlock(passphrase, check).await?;
+        self.inner.emit(MirrorEvent::Unlocked {
+            library: library.to_owned(),
+        });
         // Its actions wait for the key: their names are encrypted when sent.
         self.inner.replay();
         Ok(())
