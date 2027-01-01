@@ -13,6 +13,8 @@
 //! - [`TokenStore`]: the cloud session token between runs, and the stores the apps
 //!   share ([`MemoryTokenStore`], `FileTokenStore`, `KeyringTokenStore` with feature
 //!   `keyring`).
+//! - [`devices`]: the devices the user is signed in on: what each says in the list, and
+//!   what this one tells of itself.
 //! - [`details`]: a media's details panel: its info rows, dates, place, relations as
 //!   chips, what its "Add" field offers, its faces, what the user may change, and the
 //!   queue actions of its chips.
@@ -104,6 +106,7 @@ pub mod browser;
 pub mod catalog;
 pub mod convert;
 pub mod details;
+pub mod devices;
 #[cfg(all(feature = "mirror", not(target_arch = "wasm32")))]
 pub mod downloads;
 #[cfg(feature = "mirror")]

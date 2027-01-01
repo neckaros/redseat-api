@@ -34,11 +34,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use serde::{Deserialize, Serialize};
 
 use crate::app::TokenStore;
+use crate::app::devices::ThisDevice;
 use crate::app::page_capture::PageParsers;
 use crate::app::text;
 use crate::client::CloudTokenSource;
 use crate::cloud::{
-    CloudClient, CloudServer, CloudSession, CloudUser, PinnedTab, StoredPageParsers, TabToPin,
+    CloudClient, CloudServer, CloudSession, CloudUser, Device, PinnedTab, StoredPageParsers,
+    TabToPin,
 };
 use crate::error::{Error, ErrorKind, Result};
 
@@ -219,6 +221,7 @@ struct State {
     /// Raised by each listing: an older one sets nothing.
     listing: u64,
     warning: Option<String>,
+    device: Option<ThisDevice>,
     #[cfg(all(feature = "desktop-auth", not(target_arch = "wasm32")))]
     google: std::result::Result<GoogleDesktopConfig, String>,
     #[cfg(all(feature = "desktop-auth", not(target_arch = "wasm32")))]
@@ -318,6 +321,7 @@ impl Account {
                     epoch: 0,
                     listing: 0,
                     warning: None,
+                    device: None,
                     #[cfg(all(feature = "desktop-auth", not(target_arch = "wasm32")))]
                     google: Err(text::GOOGLE_NOT_CONFIGURED.to_owned()),
                     #[cfg(all(feature = "desktop-auth", not(target_arch = "wasm32")))]
@@ -334,6 +338,13 @@ impl Account {
     #[cfg(all(feature = "desktop-auth", not(target_arch = "wasm32")))]
     pub fn with_google(self, config: std::result::Result<GoogleDesktopConfig, String>) -> Self {
         self.lock().google = config;
+        self
+    }
+
+    /// What this device is: told to the cloud at each start and sign-in, so the user finds
+    /// it among their devices ([`Self::devices`]). Without it, the session has no name.
+    pub fn with_device(self, device: ThisDevice) -> Self {
+        self.lock().device = Some(device);
         self
     }
 
@@ -465,7 +476,7 @@ impl Account {
         let checked = self.checked(epoch, token, checked, false);
         unfinished.done();
         if let Some(Checked::In) = checked {
-            self.list_servers(epoch).await;
+            self.enter(epoch).await;
         }
     }
 
@@ -481,7 +492,7 @@ impl Account {
         };
         let checked = self.inner.cloud.get_session(&token).await;
         if let Some(Checked::In) = self.checked(epoch, token, checked, true) {
-            self.list_servers(epoch).await;
+            self.enter(epoch).await;
         }
     }
 
@@ -673,6 +684,43 @@ impl Account {
         self.inner.cloud.unpin_tab(id, &self.token()?).await
     }
 
+    /// Where the user is signed in, the last used first. `NotFound` from a cloud that
+    /// doesn't tell.
+    pub async fn devices(&self) -> Result<Vec<Device>> {
+        self.inner.cloud.devices(&self.token()?).await
+    }
+
+    /// Renames the user's device `id`, for all their devices.
+    pub async fn rename_device(&self, id: &str, name: &str) -> Result<()> {
+        (self.inner.cloud)
+            .rename_device(id, name.trim(), &self.token()?)
+            .await
+    }
+
+    /// Signs another device of the user out. This one signs out with [`Self::sign_out`],
+    /// which forgets its token too.
+    pub async fn sign_out_device(&self, id: &str) -> Result<()> {
+        self.inner.cloud.sign_out_device(id, &self.token()?).await
+    }
+
+    /// Signed in online: the servers are listed, then the cloud is told what this device
+    /// is ([`Self::with_device`]).
+    async fn enter(&self, epoch: u64) {
+        self.list_servers(epoch).await;
+        let (device, token) = {
+            let state = self.lock();
+            match (&state.device, &state.token) {
+                (Some(device), Some(token)) if state.epoch == epoch => {
+                    (device.info(), token.clone())
+                }
+                _ => return,
+            }
+        };
+        // Told again at the next start: nothing of the app waits on it, and an older cloud
+        // doesn't know it.
+        let _ = self.inner.cloud.register_device(&device, &token).await;
+    }
+
     fn token(&self) -> Result<String> {
         let session = self.session();
         (session.map(|session| session.token)).ok_or_else(|| Error::Unauthorized {
@@ -756,7 +804,7 @@ impl Account {
         let signed_in = self.signed_in(epoch, session.map_err(|e| text::cloud_error(&e)));
         unfinished.done();
         if signed_in {
-            self.list_servers(epoch).await;
+            self.enter(epoch).await;
         }
     }
 
@@ -843,7 +891,7 @@ impl Account {
         let signed_in = self.signed_in(epoch, session.map_err(|e| text::cloud_error(&e)));
         unfinished.done();
         if signed_in {
-            self.list_servers(epoch).await;
+            self.enter(epoch).await;
         }
     }
 

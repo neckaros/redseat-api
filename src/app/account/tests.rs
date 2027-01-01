@@ -515,7 +515,8 @@ async fn a_sign_out_during_a_restore_wins() {
         fixture.store.clone(),
         Remembered::default(),
         |_| {},
-    );
+    )
+    .with_device(this_device());
     let restore = tokio::spawn({
         let account = account.clone();
         async move { account.restore().await }
@@ -531,6 +532,10 @@ async fn a_sign_out_during_a_restore_wins() {
     assert_eq!(account.phase(), Phase::out());
     assert_eq!(account.servers(), Servers::None);
     assert_eq!(fixture.saved(), None);
+    assert!(
+        fixture.bearers("/api/devices").is_empty(),
+        "no device of a session signed out"
+    );
 }
 
 #[tokio::test]
@@ -592,6 +597,94 @@ async fn a_tab_is_pinned_and_unpinned_in_the_account() {
 
     account.unpin_tab("t/1").await.unwrap();
     assert!(account.pinned_tabs().await.unwrap().is_empty());
+}
+
+fn this_device() -> crate::app::devices::ThisDevice {
+    crate::app::devices::ThisDevice {
+        name: "DESK".into(),
+        kind: crate::cloud::DeviceKind::Computer,
+        version: "1.2.3".into(),
+        key: crate::app::devices::device_key(&MemoryTokenStore::default()).unwrap(),
+    }
+}
+
+/// An account on a saved session, on a cloud that keeps devices or an older one.
+async fn on_a_device(cloud_knows: bool) -> (Account, Arc<FakeTransport>) {
+    let fake = FakeTransport::new(move |request: &Request| {
+        match (request.path.as_str(), &request.method) {
+            ("/api/auth/get-session", _) => Ok(FakeTransport::json(serde_json::json!({
+                "session": {"expiresAt": "2027-01-01T00:00:00.000Z"}, "user": {"id": "ada"},
+            }))),
+            ("/api/servers", _) => Ok(FakeTransport::json(serde_json::json!([]))),
+            (path, _) if !cloud_knows => Err(Error::from_status(404, Some(path), b"")),
+            ("/api/devices", Method::Put) => Ok(FakeTransport::json(
+                serde_json::json!({"id": "me", "name": "Desk"}),
+            )),
+            ("/api/devices", Method::Get) => Ok(FakeTransport::json(serde_json::json!({
+                "devices": [{"id": "me", "signedIn": 1, "lastUsed": 2, "current": true}]
+            }))),
+            ("/api/devices/t%2Fv", Method::Patch | Method::Delete) => {
+                Ok(FakeTransport::bytes(Vec::new()))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+    let account = Account::new(
+        CloudClient::new(fake.clone()),
+        Arc::new(MemoryTokenStore::with_token("saved")),
+        Remembered::default(),
+        |_| {},
+    )
+    .with_device(this_device());
+    (account, fake)
+}
+
+#[tokio::test]
+async fn a_device_says_what_it_is_once_signed_in_and_changes_the_others() {
+    use crate::transport::Body;
+
+    let (account, fake) = on_a_device(true).await;
+    assert_eq!(
+        account.devices().await.unwrap_err().kind(),
+        ErrorKind::Unauthorized,
+        "not signed in yet"
+    );
+    account.restore().await;
+    let Some(Body::Json(told)) = fake.requests().pop().unwrap().body else {
+        panic!("nothing told");
+    };
+    assert_eq!(told["name"], "DESK");
+    assert_eq!(told["kind"], "computer");
+    assert_eq!(told["version"], "1.2.3");
+    assert_eq!(told["platform"], std::env::consts::OS);
+    assert_eq!(told["key"].as_str().unwrap().len(), 1622);
+
+    assert!(account.devices().await.unwrap()[0].current);
+    account.rename_device("t/v", " Living room ").await.unwrap();
+    account.sign_out_device("t/v").await.unwrap();
+    let sent = fake.requests();
+    let [.., rename, sign_out] = sent.as_slice() else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(
+        rename.body,
+        Some(Body::Json(serde_json::json!({"name": "Living room"})))
+    );
+    assert_eq!(sign_out.method, Method::Delete);
+    let signed = ("Authorization".to_owned(), "Bearer saved".to_owned());
+    for request in sent.iter().filter(|sent| sent.path.contains("/devices")) {
+        assert!(request.headers.contains(&signed), "{request:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_older_cloud_that_keeps_no_devices_signs_in_all_the_same() {
+    let (account, _) = on_a_device(false).await;
+    account.restore().await;
+    assert!(matches!(account.phase(), Phase::In { offline: false, .. }));
+    assert_eq!(account.warning(), None);
+    let refused = account.devices().await.unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::NotFound);
 }
 
 #[test]

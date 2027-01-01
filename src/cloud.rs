@@ -151,6 +151,58 @@ pub struct PinnedTab {
     pub tab: TabToPin,
 }
 
+/// What a device is, for its icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum DeviceKind {
+    Tv,
+    Phone,
+    Tablet,
+    Computer,
+    /// One a newer app names.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What an app tells the cloud of the device it runs on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    /// The device's own name (its model, the computer's). Only its first one: the user may
+    /// have renamed it since.
+    pub name: String,
+    pub kind: DeviceKind,
+    /// `windows`, `macos`, `linux`, `ios`, `android`.
+    pub platform: String,
+    /// The app's version.
+    pub version: String,
+    /// The device's public key (`redseat_crypto::device`), base64url.
+    pub key: String,
+}
+
+/// Where the user is signed in: an app that said what its device is ([`DeviceInfo`]), or
+/// a session known by its browser at most (the web site, an older app).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Device {
+    pub id: String,
+    pub name: Option<String>,
+    pub kind: Option<DeviceKind>,
+    pub platform: Option<String>,
+    pub version: Option<String>,
+    pub key: Option<String>,
+    /// Without a `name`: "Chrome", "Windows".
+    pub browser: Option<String>,
+    pub os: Option<String>,
+    /// Unix milliseconds.
+    pub signed_in: i64,
+    /// Unix milliseconds. A session without a name says it to the day.
+    pub last_used: i64,
+    /// The one that asked.
+    #[serde(default)]
+    pub current: bool,
+}
+
 /// Client of the Redseat cloud. Cheap to clone.
 #[derive(Clone)]
 pub struct CloudClient {
@@ -291,6 +343,31 @@ impl CloudClient {
         self.run(calls::unpin_tab(id, session_token)).await
     }
 
+    /// Where the user is signed in, the last used first. `NotFound` from a cloud that
+    /// doesn't tell.
+    pub async fn devices(&self, session_token: &str) -> Result<Vec<Device>> {
+        self.run(calls::devices(session_token)).await
+    }
+
+    /// Says what the device of this session is, and gives its name: the one it has, or
+    /// `info`'s the first time. An older session of the user with the same key ends.
+    pub async fn register_device(&self, info: &DeviceInfo, session_token: &str) -> Result<String> {
+        self.run(calls::register_device(info, session_token)).await
+    }
+
+    /// Renames the user's device `id`. `NotFound` when it is signed out, or never said
+    /// what it is.
+    pub async fn rename_device(&self, id: &str, name: &str, session_token: &str) -> Result<()> {
+        self.run(calls::rename_device(id, name, session_token))
+            .await
+    }
+
+    /// Ends the session of the user's device `id`; no error when it has. A server token it
+    /// already has works until it expires.
+    pub async fn sign_out_device(&self, id: &str, session_token: &str) -> Result<()> {
+        self.run(calls::sign_out_device(id, session_token)).await
+    }
+
     /// Runs `call` (one of [`calls`]): sends its request to the cloud and reads the
     /// answer.
     pub async fn run<T>(&self, call: Call<T>) -> Result<T> {
@@ -305,8 +382,8 @@ pub mod calls {
     use serde::Deserialize;
 
     use super::{
-        CloudServer, CloudSession, PinnedTab, ServerToken, StoredPageParsers, TabToPin,
-        parse_session, sign_in_error,
+        CloudServer, CloudSession, Device, DeviceInfo, PinnedTab, ServerToken, StoredPageParsers,
+        TabToPin, parse_session, sign_in_error,
     };
     use crate::call::Call;
     use crate::error::{Error, Result};
@@ -439,6 +516,46 @@ pub mod calls {
         let path = format!("/api/pinned-tabs/{}", path_segment(id));
         Call::empty(Request::delete(path).bearer(session_token))
     }
+
+    /// [`super::CloudClient::devices`].
+    pub fn devices(session_token: &str) -> Call<Vec<Device>> {
+        #[derive(Deserialize)]
+        struct Devices {
+            devices: Vec<Device>,
+        }
+        let request = Request::get("/api/devices").bearer(session_token);
+        Call::new(request, |result: Result<Response>| {
+            Ok(result?.json::<Devices>()?.devices)
+        })
+    }
+
+    /// [`super::CloudClient::register_device`].
+    pub fn register_device(info: &DeviceInfo, session_token: &str) -> Call<String> {
+        #[derive(Deserialize)]
+        struct Registered {
+            name: String,
+        }
+        let request = Request::put("/api/devices")
+            .bearer(session_token)
+            .json(serde_json::json!(info));
+        Call::new(request, |result: Result<Response>| {
+            Ok(result?.json::<Registered>()?.name)
+        })
+    }
+
+    /// [`super::CloudClient::rename_device`].
+    pub fn rename_device(id: &str, name: &str, session_token: &str) -> Call<()> {
+        let request = Request::patch(format!("/api/devices/{}", path_segment(id)))
+            .bearer(session_token)
+            .json(serde_json::json!({ "name": name }));
+        Call::empty(request)
+    }
+
+    /// [`super::CloudClient::sign_out_device`].
+    pub fn sign_out_device(id: &str, session_token: &str) -> Call<()> {
+        let path = format!("/api/devices/{}", path_segment(id));
+        Call::empty(Request::delete(path).bearer(session_token))
+    }
 }
 
 /// Refusals of the sign-in are sign-in errors; network problems stay what they are.
@@ -539,6 +656,28 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::SignIn);
         assert_eq!(error.to_string(), "Sign-in failed: Invalid token");
+    }
+
+    #[tokio::test]
+    async fn a_registered_device_gets_the_name_it_has() {
+        let fake = FakeTransport::new(|request| {
+            assert_eq!(
+                (request.method, request.path.as_str()),
+                (Method::Put, "/api/devices")
+            );
+            Ok(FakeTransport::json(
+                serde_json::json!({"id": "me", "name": "Office"}),
+            ))
+        });
+        let info = DeviceInfo {
+            name: "DESK".into(),
+            kind: DeviceKind::Computer,
+            platform: "windows".into(),
+            version: "1".into(),
+            key: "k".into(),
+        };
+        let name = CloudClient::new(fake).register_device(&info, "sess").await;
+        assert_eq!(name.unwrap(), "Office");
     }
 
     #[tokio::test]
