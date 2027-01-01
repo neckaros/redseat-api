@@ -2547,6 +2547,8 @@ dependencies = [
 [[package]]
 name = "redseat-crypto"
 version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5affdddfb559f2b1f6ab5f399d30a114f71e2823d65b7408602283958c97716"
 dependencies = [
  "aes",
  "base64 0.22.1",
