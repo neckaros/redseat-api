@@ -905,11 +905,12 @@ impl PhotoBackup {
         let mut list = Vec::new();
         let mut kept = Vec::new();
         for row in self.store().photos(PhotoFilter::ToDelete).await? {
-            if self.is_locked(&row.library) {
-                continue;
-            }
             let mirror = self.shared.copy.mirror();
-            let other = (mirror.media_of_photo(&row.library, &platform, &row.photo)).await?;
+            let other = mirror.media_of_photo(&row.library, &platform, &row.photo);
+            let other = match other.await {
+                Err(Error::PassphraseRequired) => continue,
+                other => other?,
+            };
             match (other, row.media.clone()) {
                 (Some(media), _) => {
                     let linked = BackupPhoto {
@@ -1187,9 +1188,15 @@ impl PhotoBackup {
         let platform = self.shared.photos.platform();
         let mirror = self.shared.copy.mirror();
         let there = mirror.media_of_photo(&row.library, &platform, &row.photo);
-        if let Some(media) = there.await? {
-            self.done_as(row, media, true).await?;
-            return Ok(Step::Next);
+        match there.await {
+            Ok(Some(media)) => {
+                self.done_as(row, media, true).await?;
+                return Ok(Step::Next);
+            }
+            Ok(None) => {}
+            // Locked since the pass took the library.
+            Err(Error::PassphraseRequired) => return Ok(Step::Locked),
+            Err(error) => return Err(error),
         }
         lock(&self.shared.state).shown.current = Some(CurrentPhoto {
             library: row.library.clone(),

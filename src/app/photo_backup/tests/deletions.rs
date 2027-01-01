@@ -235,7 +235,11 @@ async fn not_a_photo_of_a_locked_library() {
     mirror.forget_passphrase("photos");
     setup.delete("m-a", 20).await;
     assert_eq!(setup.to_delete().await, Vec::<String>::new());
-    assert_eq!(setup.state_of("a").await, Some(PhotoState::Deleted));
+    let row = setup.row("a").await.unwrap();
+    assert_eq!(row.state, PhotoState::Deleted);
+    // Never "there is none", which an app would delete the photo on.
+    let found = mirror.media_of_photo("photos", "ios", &row.photo).await;
+    assert!(matches!(found, Err(Error::PassphraseRequired)), "{found:?}");
 
     mirror.set_passphrase("photos", "secret").await.unwrap();
     assert_eq!(setup.to_delete().await, Vec::<String>::new());
