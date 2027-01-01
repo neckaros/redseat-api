@@ -218,6 +218,37 @@ async fn not_a_photo_with_another_media_in_the_library() {
     assert_eq!(setup.to_delete().await, ["a"]);
 }
 
+/// Locked, an encrypted library can't tell whether it has another media of the photo: its
+/// photos are not asked about before.
+#[tokio::test]
+async fn not_a_photo_of_a_locked_library() {
+    let setup = Setup::new(Phone::with(&[("a", 1000)]), &[("photos", true)]).await;
+    let mirror = setup.copy.mirror();
+    mirror.set_passphrase("photos", "secret").await.unwrap();
+    setup.run().await;
+    setup
+        .add_media("m-a", 10, encrypted_origin("a", "a.jpg"))
+        .await;
+    setup
+        .add_media("m-other", 11, encrypted_origin("a", "a.jpg"))
+        .await;
+    mirror.forget_passphrase("photos");
+    setup.delete("m-a", 20).await;
+    assert_eq!(setup.to_delete().await, Vec::<String>::new());
+    assert_eq!(setup.state_of("a").await, Some(PhotoState::Deleted));
+
+    mirror.set_passphrase("photos", "secret").await.unwrap();
+    assert_eq!(setup.to_delete().await, Vec::<String>::new());
+    let row = setup.row("a").await.unwrap();
+    assert_eq!(row.media.as_deref(), Some("m-other"));
+    // Without another one, asked once unlocked.
+    mirror.forget_passphrase("photos");
+    setup.delete("m-other", 30).await;
+    assert_eq!(setup.to_delete().await, Vec::<String>::new());
+    mirror.set_passphrase("photos", "secret").await.unwrap();
+    assert_eq!(setup.to_delete().await, ["a"]);
+}
+
 /// The other media is no longer in the copy, but its deletion only waits.
 #[tokio::test]
 async fn not_a_photo_whose_other_media_waits_to_be_deleted() {

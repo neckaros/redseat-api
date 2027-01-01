@@ -300,7 +300,8 @@ impl Inner {
 #[cfg(all(feature = "app", not(target_arch = "wasm32")))]
 impl Mirror {
     /// The media of `library` sent from `photo` of this device or of one with the same
-    /// ids ([`media_of`]), read from the copy; one whose deletion waits counts too.
+    /// ids ([`media_of`]), read from the copy; one whose deletion waits counts too. In an
+    /// encrypted library the file names are: locked, none is found by its name.
     pub(crate) async fn media_of_photo(
         &self,
         library: &str,
@@ -313,6 +314,14 @@ impl Mirror {
         for media in self.inner.queue.deletions_waiting(library) {
             if let Some(origin) = (media.item.origin.as_ref()).filter(|o| o.id == photo.id) {
                 found.push(MediaOrigin::of(media.item.id.clone(), origin));
+            }
+        }
+        if let Some(key) = self.text_key(library) {
+            for file in found.iter_mut().filter_map(|origin| origin.file.as_mut()) {
+                // One sent by an older app is in clear.
+                if let Ok(clear) = redseat_crypto::decrypt_text(&key, file) {
+                    *file = clear;
+                }
             }
         }
         Ok(media_of(&found, platform, photo).map(str::to_owned))

@@ -895,11 +895,16 @@ impl PhotoBackup {
     /// the app to delete with the system's own dialog, then answer with
     /// [`Self::photos_deleted`] or [`Self::keep_photos`]. One with another media in the
     /// same library is linked to it instead. The same photo is there once per library.
+    /// Those of an encrypted library wait for its passphrase: whether it has another media
+    /// of a photo is not known before.
     pub async fn photos_to_delete(&self) -> Result<Vec<PhotoToDelete>> {
         let platform = self.shared.photos.platform();
         let mut list = Vec::new();
         let mut kept = Vec::new();
         for row in self.store().photos(PhotoFilter::ToDelete).await? {
+            if self.is_locked(&row.library) {
+                continue;
+            }
             let mirror = self.shared.copy.mirror();
             let other = (mirror.media_of_photo(&row.library, &platform, &row.photo)).await?;
             match (other, row.media.clone()) {

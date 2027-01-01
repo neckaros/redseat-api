@@ -413,6 +413,14 @@ fn origin(id: &str) -> Value {
     json!({"platform": "ios", "type": null, "id": id, "file": format!("{id}.jpg")})
 }
 
+/// [`origin`] as an encrypted library has it: its file name encrypted.
+fn encrypted_origin(id: &str, file: &str) -> Value {
+    let key = redseat_crypto::derive_text_key("secret");
+    let mut origin = origin(id);
+    origin["file"] = redseat_crypto::encrypt_text(&key, file).unwrap().into();
+    origin
+}
+
 #[tokio::test]
 async fn photos_go_to_a_plain_library_the_oldest_first() {
     let setup = Setup::plain(&[("b", 2000), ("a", 1000)]).await;
@@ -500,10 +508,43 @@ async fn an_encrypted_library_is_sent_to_unlocked_and_in_the_foreground() {
     let info = &got[0].info;
     assert_eq!((&info["width"], &info["mp"]), (&json!(4000), &json!(12)));
     assert_eq!(info["model"], "Camera");
-    assert_eq!(info["origin"], origin("a"));
+    // Its name is nowhere in clear.
+    let (platform, id) = (&info["origin"]["platform"], &info["origin"]["id"]);
+    assert_eq!((platform, id), (&json!("ios"), &json!("a")));
+    let key = redseat_crypto::derive_text_key("secret");
+    let file = info["origin"]["file"].as_str().unwrap();
+    assert_eq!(redseat_crypto::decrypt_text(&key, file).unwrap(), "a.jpg");
+    assert!(!info.to_string().contains("a.jpg"), "{info}");
+    assert!(!holds(&got[0].body, b"a.jpg"));
     assert!(info["iv"].is_string());
-    assert_ne!(info["name"], "a.jpg");
     assert!(!holds(&got[0].body, b"bytes of a"));
+}
+
+/// Found by their encrypted names as by clear ones: a photo of another phone with the same
+/// id is never taken for this phone's, which would never be sent.
+#[tokio::test]
+async fn a_photo_an_encrypted_library_has_is_linked_by_its_name() {
+    let phone = Phone::with(&[("a", 1000), ("b", 2000), ("c", 3000)]);
+    let setup = Setup::new(phone, &[("photos", true)]).await;
+    setup
+        .add_media("m1", 10, encrypted_origin("a", "a.jpg"))
+        .await;
+    // Sent by an older app: its name in clear.
+    setup.add_media("m2", 20, origin("b")).await;
+    // Another phone's.
+    setup
+        .add_media("m3", 30, encrypted_origin("c", "other.jpg"))
+        .await;
+    let mirror = setup.copy.mirror();
+    mirror.set_passphrase("photos", "secret").await.unwrap();
+
+    let pass = setup.run().await;
+    assert_eq!((pass.sent, pass.already_there, pass.failed), (1, 2, 0));
+    for (photo, media) in [("a", "m1"), ("b", "m2"), ("c", "m-c")] {
+        let row = setup.row(photo).await.unwrap();
+        assert_eq!(row.media.as_deref(), Some(media), "{photo}");
+    }
+    assert_eq!(setup.site.ids(), ["c"]);
 }
 
 #[tokio::test]

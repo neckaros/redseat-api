@@ -6,9 +6,9 @@
 //!
 //! The fields are those the web app decrypts: a media's name (older clients appended
 //! `.bin`) and description; a person's, tag's or series' name and other names, and a
-//! tag's path (each name in it); a movie's or book's name; and a book's description, which
-//! the web app leaves as it is. A text that does not decrypt (stored in clear) stays as
-//! it is.
+//! tag's path (each name in it); a movie's or book's name. Two more it leaves as they are:
+//! a book's description, and the file name in a media's origin. A text that does not
+//! decrypt (stored in clear) stays as it is.
 
 use crate::crypto::Key;
 use crate::mirror::{Related, RelatedEpisode};
@@ -53,6 +53,9 @@ impl Reveal for Media {
         }
         if let Some(description) = &mut self.description {
             text(key, description);
+        }
+        if let Some(file) = self.origin.as_mut().and_then(|link| link.file.as_mut()) {
+            text(key, file);
         }
     }
 }
@@ -172,6 +175,8 @@ impl<T: Reveal> Reveal for Option<T> {
 
 #[cfg(test)]
 mod tests {
+    use rs_plugin_common_interfaces::url::RsLink;
+
     use super::Reveal;
     use crate::types::media::Media;
     use crate::types::tag::Tag;
@@ -183,9 +188,21 @@ mod tests {
         let mut media = Media {
             name: format!("{}.bin", encrypt("IMG_0001.HEIC")),
             description: Some(encrypt("At the beach")),
+            origin: Some(RsLink {
+                platform: "ios".into(),
+                id: "42".into(),
+                file: Some(encrypt("IMG_0001.HEIC")),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         media.reveal(&key);
+        let origin = media.origin.as_ref().unwrap();
+        assert_eq!(origin.file.as_deref(), Some("IMG_0001.HEIC"));
+        assert_eq!(
+            (origin.platform.as_str(), origin.id.as_str()),
+            ("ios", "42")
+        );
         assert_eq!(media.name, "IMG_0001.HEIC");
         assert_eq!(media.description.as_deref(), Some("At the beach"));
 
@@ -227,7 +244,6 @@ mod tests {
     #[test]
     fn decrypts_a_person_s_names_and_links() {
         use crate::types::person::Person;
-        use rs_plugin_common_interfaces::url::RsLink;
         let key = redseat_crypto::derive_text_key("secret");
         let encrypt = |text: &str| redseat_crypto::encrypt_text(&key, text).unwrap();
         let mut person = Person {
