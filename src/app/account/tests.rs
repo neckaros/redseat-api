@@ -515,7 +515,8 @@ async fn a_sign_out_during_a_restore_wins() {
         fixture.store.clone(),
         Remembered::default(),
         |_| {},
-    );
+    )
+    .with_device(this_device());
     let restore = tokio::spawn({
         let account = account.clone();
         async move { account.restore().await }
@@ -531,6 +532,10 @@ async fn a_sign_out_during_a_restore_wins() {
     assert_eq!(account.phase(), Phase::out());
     assert_eq!(account.servers(), Servers::None);
     assert_eq!(fixture.saved(), None);
+    assert!(
+        fixture.bearers("/api/devices").is_empty(),
+        "no device of a session signed out"
+    );
 }
 
 #[tokio::test]
@@ -594,11 +599,17 @@ async fn a_tab_is_pinned_and_unpinned_in_the_account() {
     assert!(account.pinned_tabs().await.unwrap().is_empty());
 }
 
+fn this_device() -> crate::app::devices::ThisDevice {
+    crate::app::devices::ThisDevice {
+        name: "DESK".into(),
+        kind: crate::cloud::DeviceKind::Computer,
+        version: "1.2.3".into(),
+        key: crate::app::devices::device_key(&MemoryTokenStore::default()).unwrap(),
+    }
+}
+
 /// An account on a saved session, on a cloud that keeps devices or an older one.
 async fn on_a_device(cloud_knows: bool) -> (Account, Arc<FakeTransport>) {
-    use crate::app::devices::{ThisDevice, device_key};
-    use crate::cloud::DeviceKind;
-
     let fake = FakeTransport::new(move |request: &Request| {
         match (request.path.as_str(), &request.method) {
             ("/api/auth/get-session", _) => Ok(FakeTransport::json(serde_json::json!({
@@ -624,12 +635,7 @@ async fn on_a_device(cloud_knows: bool) -> (Account, Arc<FakeTransport>) {
         Remembered::default(),
         |_| {},
     )
-    .with_device(ThisDevice {
-        name: "DESK".into(),
-        kind: DeviceKind::Computer,
-        version: "1.2.3".into(),
-        key: device_key(&MemoryTokenStore::default()).unwrap(),
-    });
+    .with_device(this_device());
     (account, fake)
 }
 
@@ -650,6 +656,7 @@ async fn a_device_says_what_it_is_once_signed_in_and_changes_the_others() {
     assert_eq!(told["name"], "DESK");
     assert_eq!(told["kind"], "computer");
     assert_eq!(told["version"], "1.2.3");
+    assert_eq!(told["platform"], std::env::consts::OS);
     assert_eq!(told["key"].as_str().unwrap().len(), 1622);
 
     assert!(account.devices().await.unwrap()[0].current);
@@ -664,6 +671,10 @@ async fn a_device_says_what_it_is_once_signed_in_and_changes_the_others() {
         Some(Body::Json(serde_json::json!({"name": "Living room"})))
     );
     assert_eq!(sign_out.method, Method::Delete);
+    let signed = ("Authorization".to_owned(), "Bearer saved".to_owned());
+    for request in sent.iter().filter(|sent| sent.path.contains("/devices")) {
+        assert!(request.headers.contains(&signed), "{request:?}");
+    }
 }
 
 #[tokio::test]

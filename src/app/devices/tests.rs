@@ -20,7 +20,9 @@ fn a_row_says_what_and_when_with_this_device_first() {
           "version": "0.42.0", "key": "k", "signedIn": 0, "lastUsed": 3 * MINUTE, "current": true },
         { "id": "old", "signedIn": 0, "lastUsed": 2 * MINUTE, "current": false },
         { "id": "new", "name": "Watch", "kind": "watch", "platform": "watchos", "version": "",
-          "key": "k", "signedIn": 0, "lastUsed": 0, "current": false }
+          "key": "k", "signedIn": 0, "lastUsed": 0, "current": false },
+        { "id": "page", "name": "Page", "kind": "computer", "platform": "unknown",
+          "version": "1", "key": "k", "signedIn": 0, "lastUsed": 0, "current": false }
     ]));
     let views = views(&listed, 10 * MINUTE);
     let said: Vec<_> = (views.iter())
@@ -34,6 +36,7 @@ fn a_row_says_what_and_when_with_this_device_first() {
             ("Chrome on Windows", "Used 6 minutes ago", false),
             ("Unknown device", "Used 8 minutes ago", false),
             ("Watch", "watchos · Used 10 minutes ago", true),
+            ("Page", "1 · Used 10 minutes ago", true),
         ]
     );
     assert!(views[0].current && !views[1].current);
@@ -43,6 +46,20 @@ fn a_row_says_what_and_when_with_this_device_first() {
         (DeviceKind::Tv, DeviceKind::Unknown)
     );
     assert_eq!(views[1].sign_out_question(), "Sign out “Living room”?");
+}
+
+#[test]
+fn only_a_rename_says_the_device_is_gone() {
+    let refused = |status| Error::from_status(status, Some("/api/devices/tv"), b"");
+    assert_eq!(
+        rename_failure(&refused(404)),
+        "Couldn’t rename the device: it isn’t signed in anymore."
+    );
+    assert!(!failure("sign out the device", &refused(404)).contains("signed in anymore"));
+    assert_eq!(
+        rename_failure(&refused(401)),
+        format!("Couldn’t rename the device: {}", text::SESSION_EXPIRED)
+    );
 }
 
 #[test]

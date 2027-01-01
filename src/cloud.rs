@@ -659,6 +659,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_registered_device_gets_the_name_it_has() {
+        let fake = FakeTransport::new(|request| {
+            assert_eq!(
+                (request.method, request.path.as_str()),
+                (Method::Put, "/api/devices")
+            );
+            Ok(FakeTransport::json(
+                serde_json::json!({"id": "me", "name": "Office"}),
+            ))
+        });
+        let info = DeviceInfo {
+            name: "DESK".into(),
+            kind: DeviceKind::Computer,
+            platform: "windows".into(),
+            version: "1".into(),
+            key: "k".into(),
+        };
+        let name = CloudClient::new(fake).register_device(&info, "sess").await;
+        assert_eq!(name.unwrap(), "Office");
+    }
+
+    #[tokio::test]
     async fn an_expired_session_is_none() {
         let fake = FakeTransport::new(|_| Err(Error::from_status(401, None, b"")));
         let cloud = CloudClient::new(fake);

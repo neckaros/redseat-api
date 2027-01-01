@@ -31,6 +31,9 @@ pub const DESCRIPTION: &str =
 pub const SIGN_OUT_DETAIL: &str =
     "It can still open your servers for up to 6 hours, then asks to sign in again.";
 
+/// The title of a device that says nothing of itself.
+const UNKNOWN_DEVICE: &str = "Unknown device";
+
 /// The device the app runs on.
 #[derive(Debug, Clone)]
 pub struct ThisDevice {
@@ -47,7 +50,7 @@ impl ThisDevice {
     /// What the cloud is told.
     pub fn info(&self) -> DeviceInfo {
         let name = match self.name.trim() {
-            "" => platform_name(std::env::consts::OS),
+            "" => known_platform(std::env::consts::OS).unwrap_or(UNKNOWN_DEVICE),
             name => name,
         };
         DeviceInfo {
@@ -95,7 +98,7 @@ impl DeviceView {
             true => "This device".to_owned(),
             false => format!("Used {}", text::ago(device.last_used, now)),
         };
-        let platform = device.platform.as_deref().map(platform_name);
+        let platform = device.platform.as_deref().and_then(known_platform);
         let detail: Vec<&str> = [platform, device.version.as_deref(), Some(&used)]
             .into_iter()
             .flatten()
@@ -127,14 +130,24 @@ pub fn views(devices: &[Device], now: i64) -> Vec<DeviceView> {
     views
 }
 
-/// Why something about the devices failed: "Couldn’t sign out the device: …".
+/// Why something about the devices failed: "Couldn’t sign out the device: …". For a rename,
+/// [`rename_failure`].
 pub fn failure(action: &str, error: &Error) -> String {
     let reason = match error.kind() {
-        ErrorKind::NotFound => "it isn’t signed in anymore.".to_owned(),
         ErrorKind::Unauthorized => text::SESSION_EXPIRED.to_owned(),
         _ => text::cloud_error(error),
     };
     format!("Couldn’t {action}: {reason}")
+}
+
+/// Why a device could not be renamed. Only a rename is refused for a device signed out
+/// meanwhile: signing it out again is no error.
+pub fn rename_failure(error: &Error) -> String {
+    let action = "rename the device";
+    match error.kind() {
+        ErrorKind::NotFound => format!("Couldn’t {action}: it isn’t signed in anymore."),
+        _ => failure(action, error),
+    }
 }
 
 fn title(device: &Device) -> String {
@@ -147,8 +160,13 @@ fn title(device: &Device) -> String {
         (Some(name), _, _) => name,
         (None, Some(browser), Some(os)) => format!("{browser} on {os}"),
         (None, Some(one), None) | (None, None, Some(one)) => one,
-        (None, None, None) => "Unknown device".to_owned(),
+        (None, None, None) => UNKNOWN_DEVICE.to_owned(),
     }
+}
+
+/// [`platform_name`], none for "unknown": what Rust calls the system of a web build.
+fn known_platform(platform: &str) -> Option<&str> {
+    (platform != "unknown").then(|| platform_name(platform))
 }
 
 /// A platform's own spelling; one unknown here as it is.
