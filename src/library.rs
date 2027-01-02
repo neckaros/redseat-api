@@ -16,6 +16,7 @@ use crate::encrypted::EncryptedMediaReader;
 use crate::error::{Error, Result};
 use crate::transport::{Body, BoxStream, EventRequest, MaybeSend, Request, StreamBody};
 use crate::types::ItemWithRelations;
+use crate::types::backup::RestoreStatus;
 use crate::types::book::{Book, BookForUpdate, BookQuery};
 use crate::types::channel::{Channel, ChannelQuery};
 use crate::types::deleted::{DeletedQuery, RsDeleted};
@@ -909,7 +910,7 @@ impl LibraryApi {
 
     /// Changes the library and returns it as it is now: only what `update` sets
     /// changes, `settings` merged into the stored ones. The password changes through
-    /// [`Self::set_password`]. Needs the admin role on the library.
+    /// [`Self::protect`]. Needs the admin role on the library.
     pub async fn update(&self, update: &ServerLibraryForUpdate) -> Result<ServerLibraryForRead> {
         self.client
             .run(calls::update_library(self.id(), update)?)
@@ -926,24 +927,48 @@ impl LibraryApi {
             .await
     }
 
-    /// Where the library's password protection stands. Needs the admin role.
+    /// Where the protection of the library's files stands. Needs the admin role.
     pub async fn encryption(&self) -> Result<LibraryEncryptionStatus> {
         self.client.run(calls::library_encryption(self.id())).await
     }
 
-    /// Protects the files the server stores for the library with `password`, or
-    /// changes it: the files are encrypted again in the background, and cannot be
-    /// read meanwhile (`library-status` events `encryption-*`). Needs the admin role.
-    pub async fn set_password(&self, password: &str) -> Result<LibraryEncryptionStatus> {
+    /// Hides the library's files from the storage they are on: the server encrypts them
+    /// with a key it makes and keeps, in the background (`library-status` events
+    /// `encryption-*`). The library stays usable, and nobody is asked for a password.
+    /// Asked again after a failure, it is tried again at once. Needs the admin role.
+    pub async fn protect(&self) -> Result<LibraryEncryptionStatus> {
+        self.client.run(calls::protect_library(self.id())).await
+    }
+
+    /// The opposite of [`Self::protect`], the same way.
+    pub async fn stop_protecting(&self) -> Result<LibraryEncryptionStatus> {
         self.client
-            .run(calls::set_library_password(self.id(), password)?)
+            .run(calls::stop_protecting_library(self.id()))
             .await
     }
 
-    /// Removes the password: the files are decrypted again in the background.
-    pub async fn remove_password(&self) -> Result<LibraryEncryptionStatus> {
+    /// The key that opens the files of a protected library without its server, as text to
+    /// keep apart. Needs the admin role.
+    pub async fn recovery_key(&self) -> Result<String> {
         self.client
-            .run(calls::remove_library_password(self.id()))
+            .run(calls::library_recovery_key(self.id()))
+            .await
+    }
+
+    /// Brings back from the library's backups its database, when it has none
+    /// ([`ServerLibraryForRead::to_restore`]), and the files that are no longer there.
+    /// Answers at once, the `restores` events tell how it goes; asked again after a stop
+    /// or a failure, it goes on with what is left. Needs the server's admin role.
+    pub async fn restore(&self) -> Result<RestoreStatus> {
+        self.client.run(calls::restore_library(self.id())).await
+    }
+
+    /// Stops the restore of the library. Without one at work, the library is taken as it
+    /// is, without the files left to bring back: refused (400) while it has no database.
+    /// Needs the server's admin role.
+    pub async fn stop_restore(&self) -> Result<()> {
+        self.client
+            .run(calls::stop_library_restore(self.id()))
             .await
     }
 
@@ -2302,6 +2327,7 @@ pub mod calls {
     use crate::transport::Method;
     use crate::transport::Request;
     use crate::types::ItemWithRelations;
+    use crate::types::backup::RestoreStatus;
     use crate::types::book::{Book, BookForUpdate, BookQuery};
     use crate::types::channel::{Channel, ChannelQuery};
     use crate::types::deleted::{DeletedQuery, RsDeleted};
@@ -2311,8 +2337,7 @@ pub mod calls {
     use crate::types::external_images::ImageType;
     use crate::types::image::ImageRequestOptions;
     use crate::types::library::{
-        LibraryEncryptionRequest, LibraryEncryptionStatus, ServerLibraryForRead,
-        ServerLibraryForUpdate,
+        LibraryEncryptionStatus, ServerLibraryForRead, ServerLibraryForUpdate,
     };
     use crate::types::library_stats::LibraryStats;
     use crate::types::media::{
@@ -2677,21 +2702,38 @@ pub mod calls {
         Call::json(Request::get(library_path(library, "/encryption")))
     }
 
-    /// [`super::LibraryApi::set_password`].
-    pub fn set_library_password(
-        library: &str,
-        password: &str,
-    ) -> Result<Call<LibraryEncryptionStatus>> {
-        let body = LibraryEncryptionRequest {
-            password: password.to_owned(),
-        };
-        let request = Request::new(Method::Put, library_path(library, "/encryption"));
-        Ok(Call::json(with_json(request, &body)?))
+    /// [`super::LibraryApi::protect`].
+    pub fn protect_library(library: &str) -> Call<LibraryEncryptionStatus> {
+        Call::json(Request::new(
+            Method::Put,
+            library_path(library, "/encryption"),
+        ))
     }
 
-    /// [`super::LibraryApi::remove_password`].
-    pub fn remove_library_password(library: &str) -> Call<LibraryEncryptionStatus> {
+    /// [`super::LibraryApi::stop_protecting`].
+    pub fn stop_protecting_library(library: &str) -> Call<LibraryEncryptionStatus> {
         Call::json(Request::delete(library_path(library, "/encryption")))
+    }
+
+    /// [`super::LibraryApi::recovery_key`].
+    pub fn library_recovery_key(library: &str) -> Call<String> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Key {
+            recovery_key: String,
+        }
+        let request = Request::get(library_path(library, "/encryption/key"));
+        Call::json(request).map(|key: Key| Ok(key.recovery_key))
+    }
+
+    /// [`super::LibraryApi::restore`].
+    pub fn restore_library(library: &str) -> Call<RestoreStatus> {
+        Call::json(Request::post(library_path(library, "/restore")))
+    }
+
+    /// [`super::LibraryApi::stop_restore`]. Its answer is not read.
+    pub fn stop_library_restore(library: &str) -> Call<()> {
+        Call::empty(Request::delete(library_path(library, "/restore")))
     }
 
     /// [`super::LibraryApi::refresh`]. Its answer is not read.
@@ -6126,6 +6168,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restores_a_library_and_reads_its_recovery_key() {
+        let fake = FakeTransport::new(|request| {
+            Ok(FakeTransport::json(if request.path.ends_with("/key") {
+                serde_json::json!({"recoveryKey": "abc"})
+            } else {
+                serde_json::json!({"library": "lib 1", "phase": "listing", "current": 0,
+                    "total": 0, "restored": 0, "missing": 0, "failed": 0})
+            }))
+        });
+        let api = LibraryApi::new(client(fake.clone()), library(false));
+        assert_eq!(api.recovery_key().await.unwrap(), "abc");
+        let status = api.restore().await.unwrap();
+        assert_eq!(status.library.as_deref(), Some("lib 1"));
+        api.stop_restore().await.unwrap();
+        let requests = fake.requests();
+        for (request, method, path) in [
+            (
+                &requests[0],
+                Method::Get,
+                "/libraries/lib%201/encryption/key",
+            ),
+            (&requests[1], Method::Post, "/libraries/lib%201/restore"),
+            (&requests[2], Method::Delete, "/libraries/lib%201/restore"),
+        ] {
+            assert_sent(request, method, path, &[], None);
+        }
+    }
+
+    #[tokio::test]
     async fn manages_a_library() {
         let fake = FakeTransport::new(|request| {
             Ok(match request.path.as_str() {
@@ -6164,9 +6235,9 @@ mod tests {
         };
         assert_eq!(api.update(&update).await.unwrap().name, "Family");
         api.remove(true).await.unwrap();
-        let status = api.set_password("pw").await.unwrap();
+        let status = api.protect().await.unwrap();
         assert_eq!(status.target_password_protected, Some(true));
-        api.remove_password().await.unwrap();
+        api.stop_protecting().await.unwrap();
         api.refresh().await.unwrap();
         assert_eq!(
             api.clean().await.unwrap(),
@@ -6198,13 +6269,7 @@ mod tests {
             &[("deleteMediaContent", "true")],
             None,
         );
-        sent(
-            2,
-            Method::Put,
-            "/libraries/lib%201/encryption",
-            &[],
-            Some(serde_json::json!({"password": "pw"})),
-        );
+        sent(2, Method::Put, "/libraries/lib%201/encryption", &[], None);
         sent(
             3,
             Method::Delete,

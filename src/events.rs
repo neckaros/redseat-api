@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::error::{Error, Result};
 use crate::transport::RawEvent;
 use crate::types::{
-    backup::{BackupFileProgress, BackupMessage},
+    backup::{BackupFileProgress, BackupMessage, RestoreStatus},
     blocker::BlockersMessage,
     book::BooksMessage,
     channel::ChannelMessage,
@@ -61,6 +61,8 @@ pub enum ServerEvent {
     Backups(Box<BackupMessage>),
     /// `backups-files`.
     BackupsFiles(BackupFileProgress),
+    /// `restores`: how the restore of a backup, or of a library from its backups, goes.
+    Restores(RestoreStatus),
     /// `watched`.
     Watched(Watched),
     /// `unwatched`.
@@ -110,6 +112,7 @@ pub mod names {
     pub const CHANNELS: &str = "channels";
     pub const BACKUPS: &str = "backups";
     pub const BACKUPS_FILES: &str = "backups-files";
+    pub const RESTORES: &str = "restores";
     pub const MEDIA_PROGRESS: &str = "media_progress";
     pub const MEDIA_RATING: &str = "media_rating";
     pub const WATCHED: &str = "watched";
@@ -142,6 +145,7 @@ impl ServerEvent {
             ServerEvent::Channels(_) => CHANNELS,
             ServerEvent::Backups(_) => BACKUPS,
             ServerEvent::BackupsFiles(_) => BACKUPS_FILES,
+            ServerEvent::Restores(_) => RESTORES,
             ServerEvent::Watched(_) => WATCHED,
             ServerEvent::Unwatched(_) => UNWATCHED,
             ServerEvent::ViewProgress(_) => VIEW_PROGRESS,
@@ -179,6 +183,7 @@ impl ServerEvent {
             ServerEvent::TaggingProgress(m) => Some(&m.library),
             ServerEvent::PersonFollows(m) => Some(&m.library),
             ServerEvent::PersonQueue(m) => Some(&m.library),
+            ServerEvent::Restores(m) => m.library.as_deref(),
             ServerEvent::Other { data, .. } => data.get("library").and_then(Value::as_str),
             _ => None,
         }
@@ -211,6 +216,7 @@ impl ServerEvent {
             CHANNELS => ServerEvent::Channels(typed(&raw.event, data)?),
             BACKUPS => ServerEvent::Backups(Box::new(typed(&raw.event, data)?)),
             BACKUPS_FILES => ServerEvent::BackupsFiles(typed(&raw.event, data)?),
+            RESTORES => ServerEvent::Restores(typed(&raw.event, data)?),
             WATCHED => ServerEvent::Watched(typed(&raw.event, data)?),
             UNWATCHED => ServerEvent::Unwatched(typed(&raw.event, data)?),
             VIEW_PROGRESS => ServerEvent::ViewProgress(typed(&raw.event, data)?),
@@ -249,6 +255,7 @@ fn wrapper_key(event: &str) -> Option<&'static str> {
         CHANNELS => "channels",
         BACKUPS => "backups",
         BACKUPS_FILES => "backupsFiles",
+        RESTORES => "restores",
         MEDIA_PROGRESS => "mediaProgress",
         MEDIA_RATING => "mediaRating",
         WATCHED => "watched",
@@ -426,6 +433,19 @@ mod tests {
         assert!(matches!(event, ServerEvent::PersonQueue(ref m) if m.items[0].item.id == "q1"));
         assert_eq!(event.name(), "person_queue");
         assert_eq!(event.library_id(), Some("lib1"));
+
+        for library in [Some("lib1"), None] {
+            let event = ServerEvent::from_raw(&raw(
+                "restores",
+                serde_json::json!({"restores": {"library": library, "phase": "files",
+                    "current": 1, "total": 2, "restored": 0, "missing": 0, "failed": 0}}),
+            ))
+            .unwrap()
+            .unwrap();
+            assert!(matches!(event, ServerEvent::Restores(ref status) if status.total == 2));
+            assert_eq!(event.name(), "restores");
+            assert_eq!(event.library_id(), library);
+        }
     }
 
     #[test]

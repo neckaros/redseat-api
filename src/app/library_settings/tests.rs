@@ -190,23 +190,55 @@ fn encryption_says_where_it_stands() {
     let view = EncryptionView(&status);
     assert_eq!(view.badge(), ("Off", Tone::Muted));
     assert!(view.can_change() && view.detail().is_none());
-    assert_eq!(view.change(), PasswordChange::Set);
+    assert_eq!(view.change(), ProtectionChange::On);
+    assert_eq!(view.retry(), None);
 
     status.phase = "running".into();
     status.processed_items = 3;
     status.total_items = 4;
     status.target_password_protected = Some(true);
     let view = EncryptionView(&status);
-    assert!(!view.can_change());
+    // It can go back meanwhile.
+    assert!(view.can_change() && view.is_on());
+    assert_eq!(view.change(), ProtectionChange::Off);
     assert_eq!(view.progress(), Some(0.75));
+    assert_eq!(view.badge(), ("Encrypting", Tone::Info));
     assert_eq!(
         view.detail().unwrap(),
-        "The files are being encrypted again to protect it with the password. They can’t be opened meanwhile. 3 of 4 items done."
+        "Encrypting the files: 3 of 4. The library stays usable."
     );
 
-    assert_eq!(password_error("a", "b"), Some("The passwords don’t match."));
-    assert_eq!(password_error("a", "a"), None);
+    status.password_protected = true;
+    status.target_password_protected = Some(false);
+    status.total_items = 0;
+    let view = EncryptionView(&status);
+    assert_eq!(view.badge(), ("Decrypting", Tone::Info));
+    assert_eq!(view.progress(), None);
+    assert_eq!(
+        view.detail().unwrap(),
+        "Decrypting the files: counting them. The library stays usable."
+    );
+
+    status.phase = "failed".into();
+    status.last_error = Some("2 files left.".into());
+    let view = EncryptionView(&status);
+    assert_eq!(view.retry(), Some(ProtectionChange::Off));
+    assert_eq!(view.change(), ProtectionChange::On);
+    assert_eq!(
+        view.detail().unwrap(),
+        "Some files couldn’t be decrypted yet; they can still be opened. 2 files left. The server tries again in a day."
+    );
     assert!(is_encryption_message("encryption-retry: disk full"));
+    for (message, said) in [
+        ("encryption-running", "Converting the files…"),
+        ("encryption-completed", "The files were converted."),
+        (
+            "encryption-retry: disk full",
+            "Some files couldn’t be converted yet: disk full",
+        ),
+    ] {
+        assert_eq!(status_text(message), said);
+    }
 }
 
 #[test]
@@ -280,23 +312,30 @@ fn a_new_library_is_checked_then_requested() {
     new.name = " Trips ".into();
     new.root = "/data/trips".into();
     assert!(new.is_valid());
-    new.password = "pw".into();
-    assert_eq!(new.password_error(), Some("Confirm the password."));
-    new.confirm = "pw".into();
-    let request = new.request();
+    assert_eq!(new.request().unwrap().password, None);
+    new.protect = true;
+    let request = new.request().unwrap();
     assert_eq!(
         (request.name.as_str(), request.source.as_str()),
         ("Trips", "PathProvider")
     );
-    assert_eq!(request.password.as_deref(), Some("pw"));
+    // The server makes the key: what it is only says to protect.
+    assert!(
+        request
+            .password
+            .is_some_and(|password| !password.is_empty())
+    );
 
     let tv = NewLibrary {
         name: "TV".into(),
         kind: LibraryType::Iptv,
         root: "https://example.org/list.m3u".into(),
+        protect: true,
         ..Default::default()
     };
-    assert_eq!(tv.request().source, "VirtualProvider");
+    let request = tv.request().unwrap();
+    assert_eq!(request.source, "VirtualProvider");
+    assert_eq!(request.password, None);
 
     let links = NewLibrary {
         name: "Links".into(),
@@ -304,7 +343,7 @@ fn a_new_library_is_checked_then_requested() {
         ..Default::default()
     };
     assert!(links.is_valid(), "no folder for a virtual library");
-    assert_eq!(links.request().root, None);
+    assert_eq!(links.request().unwrap().root, None);
 }
 
 #[test]
@@ -315,6 +354,16 @@ fn failures_say_why() {
         "Couldn’t refresh the library: you need to be an admin of this library."
     );
     assert!(LibraryRemoval::failure(&forbidden).contains("only the server's admins"));
-    let busy = crate::Error::from_status(409, None, br#"{"message":"busy"}"#);
-    assert!(failure("change the password", &busy).contains("another change"));
+    let busy = crate::Error::from_status(409, None, b"");
+    assert!(failure("protect the files", &busy).contains("another change"));
+    // One that doesn't end by itself is told as such.
+    let waits = br#"{"message":"The library is being restored"}"#;
+    let waits = crate::Error::from_status(409, None, waits);
+    assert_eq!(
+        failure("protect the files", &waits),
+        "Couldn’t protect the files: the library is being restored."
+    );
+    let missing = crate::Error::from_status(404, None, b"");
+    assert!(recovery_key_failure(&missing).contains("isn’t protected"));
+    assert!(recovery_key_failure(&busy).contains("another change"));
 }

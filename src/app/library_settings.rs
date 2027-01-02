@@ -3,8 +3,8 @@
 //! `DialogLibraryAdd.svelte`, and its `settings/ai` page (`EmbeddingsLibraryCard.svelte`),
 //! folded into one page per library. Its wording, the fields as typed and the changes
 //! they make ([`LibraryForm`], [`NewLibrary`]), the media embeddings
-//! ([`EmbeddingsView`]), the password protection ([`EncryptionView`],
-//! [`PasswordChange`]), the stats ([`stat_rows`]), the server's `library-status`
+//! ([`EmbeddingsView`]), the protection of its files ([`EncryptionView`],
+//! [`ProtectionChange`]), the stats ([`stat_rows`]), the server's `library-status`
 //! messages ([`status_text`]) and deleting a library ([`LibraryRemoval`]). Its AI
 //! tags (the image classification models and the tagging pass) are in [`tagging`],
 //! managing a model's tags in [`model_tags`].
@@ -52,7 +52,7 @@ pub fn kind_label(kind: &LibraryType) -> &'static str {
 }
 
 /// Whether the user administers the library: its settings, maintenance, embeddings
-/// and password. A library without roles is the server admin's view.
+/// and protection. A library without roles is the server admin's view.
 pub fn manages(library: &ServerLibraryForRead) -> bool {
     library
         .roles
@@ -356,12 +356,23 @@ pub fn failure(action: &str, error: &Error) -> String {
         }
         (crate::ErrorKind::Forbidden, _) => "you need to be an admin of this library.".to_owned(),
         (crate::ErrorKind::NotFound, _) => "this library no longer exists.".to_owned(),
-        (_, Some(409)) => {
+        // Another change under way, or a restore that someone has to ask.
+        (_, Some(409)) => model_tags::server_words(error).unwrap_or_else(|| {
             "another change to this library is under way. Try again once it ends.".to_owned()
-        }
+        }),
         _ => error.to_string(),
     };
     format!("Couldn’t {action}: {reason}")
+}
+
+/// Why the recovery key couldn't be shown.
+pub fn recovery_key_failure(error: &Error) -> String {
+    match error.kind() {
+        crate::ErrorKind::NotFound => {
+            "Couldn’t show the recovery key: this library isn’t protected, or its server needs an update.".to_owned()
+        }
+        _ => failure("show the recovery key", error),
+    }
 }
 
 // --- Media embeddings
@@ -533,21 +544,20 @@ pub fn process_notice(result: &MediaEmbeddingProcessResult) -> Option<&'static s
         .then_some("A pass is already running on the server. This library is next.")
 }
 
-// --- Password protection
+// --- Protection of the files
 
-/// What the Password group says.
-pub const ENCRYPTION_DESCRIPTION: &str = "A password encrypts the files the server stores for this library. Setting, changing or removing it encrypts them again in the background: the library's files can't be opened meanwhile.";
+/// What the Protection group says.
+pub const ENCRYPTION_DESCRIPTION: &str = "Hides the files from the storage they are on: the server encrypts them with a key it keeps, and nobody is asked for a password. Turned on or off, the files are converted in the background and the library stays usable.";
 
-/// How often the status is read again while the files are encrypted again.
+/// How often the status is read again while the files are converted.
 pub const ENCRYPTION_REFRESH: Duration = Duration::from_secs(2);
 
-/// Whether a `library-status` message is about the password protection: the status
-/// is read again.
+/// Whether a `library-status` message is about the protection: the status is read again.
 pub fn is_encryption_message(message: &str) -> bool {
     message.starts_with("encryption-")
 }
 
-/// A library's password protection, as last read.
+/// The protection of a library's files, as last read.
 #[derive(Debug, Clone, Copy)]
 pub struct EncryptionView<'a>(pub &'a LibraryEncryptionStatus);
 
@@ -560,64 +570,60 @@ impl EncryptionView<'_> {
         self.0.phase == "failed"
     }
 
-    /// Whether the password can be set, changed or removed now.
-    pub fn can_change(&self) -> bool {
-        matches!(self.0.phase.as_str(), "idle" | "completed")
+    /// Whether the protection is on, or being turned on: the switch.
+    pub fn is_on(&self) -> bool {
+        (self.0.target_password_protected).unwrap_or(self.0.password_protected)
     }
 
-    /// "Password protected", "Not password protected".
-    pub fn state(&self) -> &'static str {
-        if self.0.password_protected {
-            "Password protected"
-        } else {
-            "Not password protected"
-        }
+    /// Whether it can be turned on or off now, also back while the files are converted.
+    pub fn can_change(&self) -> bool {
+        matches!(
+            self.0.phase.as_str(),
+            "idle" | "completed" | "running" | "failed"
+        )
     }
 
     /// The badge: what is under way, or whether it is protected.
     pub fn badge(&self) -> (&'static str, Tone) {
-        if self.running() {
-            ("Encrypting", Tone::Info)
-        } else if self.failed() {
-            ("Retrying", Tone::Warning)
-        } else if self.0.password_protected {
-            ("On", Tone::Success)
-        } else {
-            ("Off", Tone::Muted)
+        match (self.running(), self.failed(), self.is_on()) {
+            (true, _, true) => ("Encrypting", Tone::Info),
+            (true, _, false) => ("Decrypting", Tone::Info),
+            (_, true, _) => ("Not finished", Tone::Warning),
+            (_, _, true) => ("On", Tone::Success),
+            (_, _, false) => ("Off", Tone::Muted),
         }
     }
 
-    /// What goes on, while the files are encrypted again or after a failure.
+    /// What goes on, while the files are converted or after a failure.
     pub fn detail(&self) -> Option<String> {
-        if self.running() || self.failed() {
-            let goal = match self.0.target_password_protected {
-                Some(true) => " to protect it with the password",
-                Some(false) => " to remove the password",
-                None => "",
-            };
+        let on = self.is_on();
+        if self.running() {
+            let doing = if on { "Encrypting" } else { "Decrypting" };
             let progress = if self.0.total_items > 0 {
                 format!(
-                    "{} of {} items done.",
+                    "{} of {}",
                     text::thousands(self.0.processed_items),
                     text::thousands(self.0.total_items)
                 )
             } else {
-                "Counting the items…".to_owned()
+                "counting them".to_owned()
             };
-            let mut detail = format!(
-                "The files are being encrypted again{goal}. They can’t be opened meanwhile. {progress}"
-            );
+            return Some(format!(
+                "{doing} the files: {progress}. The library stays usable."
+            ));
+        }
+        if self.failed() {
+            let done = if on { "encrypted" } else { "decrypted" };
+            let mut detail =
+                format!("Some files couldn’t be {done} yet; they can still be opened.");
             if let Some(error) = &self.0.last_error {
-                detail.push_str(&format!(" {error} The server will try again by itself."));
+                detail.push_str(&format!(" {}", error.trim()));
             }
+            detail.push_str(" The server tries again in a day.");
             return Some(detail);
         }
-        (!self.can_change()).then(|| {
-            format!(
-                "The password protection is in an unknown state ({}).",
-                self.0.phase
-            )
-        })
+        (!self.can_change())
+            .then(|| format!("The protection is in an unknown state ({}).", self.0.phase))
     }
 
     /// The share done, from 0 to 1, while running.
@@ -626,100 +632,84 @@ impl EncryptionView<'_> {
             .then(|| (self.0.processed_items as f64 / self.0.total_items as f64).min(1.))
     }
 
-    /// The change the main button makes.
-    pub fn change(&self) -> PasswordChange {
-        if self.0.password_protected {
-            PasswordChange::Change
+    /// The change the switch makes.
+    pub fn change(&self) -> ProtectionChange {
+        if self.is_on() {
+            ProtectionChange::Off
         } else {
-            PasswordChange::Set
+            ProtectionChange::On
         }
+    }
+
+    /// The change to ask again at once, after a failure.
+    pub fn retry(&self) -> Option<ProtectionChange> {
+        self.failed().then(|| {
+            if self.is_on() {
+                ProtectionChange::On
+            } else {
+                ProtectionChange::Off
+            }
+        })
     }
 }
 
-/// Setting, changing or removing a library's password.
+/// Turning a library's protection on or off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PasswordChange {
-    Set,
-    Change,
-    Remove,
+pub enum ProtectionChange {
+    On,
+    Off,
 }
 
-impl PasswordChange {
-    /// The button: "Set a password…".
-    pub fn button(self) -> &'static str {
-        match self {
-            PasswordChange::Set => "Set a password…",
-            PasswordChange::Change => "Change password…",
-            PasswordChange::Remove => "Remove password…",
-        }
-    }
-
+impl ProtectionChange {
     /// The dialog's title, naming the library.
     pub fn title(self, name: &str) -> String {
         match self {
-            PasswordChange::Set => format!("Protect “{name}” with a password?"),
-            PasswordChange::Change => format!("Change the password of “{name}”?"),
-            PasswordChange::Remove => format!("Remove the password of “{name}”?"),
+            ProtectionChange::On => format!("Protect the files of “{name}”?"),
+            ProtectionChange::Off => format!("Stop protecting the files of “{name}”?"),
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            PasswordChange::Set | PasswordChange::Change => {
-                "The library's files are encrypted again with it, in the background. They can’t be opened until it ends. Keep the password safe: without it, the files can’t be read."
+            ProtectionChange::On => {
+                "The server encrypts all the files of the library in the background, with a key it makes and keeps. They can be opened all along. The next backup sends them all again."
             }
-            PasswordChange::Remove => {
-                "The library's files are decrypted in the background. They can’t be opened until it ends."
+            ProtectionChange::Off => {
+                "The server decrypts all the files of the library in the background: their storage can then read them. They can be opened all along. The next backup sends them all again."
             }
         }
-    }
-
-    /// Whether the dialog asks the password, twice.
-    pub fn asks_password(self) -> bool {
-        self != PasswordChange::Remove
     }
 
     /// The dialog's button.
     pub fn confirm(self) -> &'static str {
         match self {
-            PasswordChange::Set => "Set password",
-            PasswordChange::Change => "Change password",
-            PasswordChange::Remove => "Remove password",
+            ProtectionChange::On => "Protect",
+            ProtectionChange::Off => "Stop protecting",
         }
     }
 
     /// Once the server took it.
     pub fn started(self) -> &'static str {
         match self {
-            PasswordChange::Set | PasswordChange::Change => {
-                "The files are being encrypted with the new password."
-            }
-            PasswordChange::Remove => "The files are being decrypted.",
+            ProtectionChange::On => "The files are being encrypted.",
+            ProtectionChange::Off => "The files are being decrypted.",
         }
     }
 
-    /// For [`failure`]: "change the password".
+    /// For [`failure`]: "protect the files".
     pub fn action(self) -> &'static str {
         match self {
-            PasswordChange::Set => "set the password",
-            PasswordChange::Change => "change the password",
-            PasswordChange::Remove => "remove the password",
+            ProtectionChange::On => "protect the files",
+            ProtectionChange::Off => "stop protecting the files",
         }
     }
 }
 
-/// What is wrong with a new password and its confirmation.
-pub fn password_error(password: &str, confirm: &str) -> Option<&'static str> {
-    if password.is_empty() {
-        Some("Enter a password.")
-    } else if confirm.is_empty() {
-        Some("Confirm the password.")
-    } else if password != confirm {
-        Some("The passwords don’t match.")
-    } else {
-        None
-    }
-}
+/// The key of a protected library ([`LibraryApi::recovery_key`]), shown when asked.
+///
+/// [`LibraryApi::recovery_key`]: crate::LibraryApi::recovery_key
+pub const RECOVERY_KEY: &str = "Recovery key";
+pub const RECOVERY_KEY_DESCRIPTION: &str = "Opens the files without this server, should it be lost. The library's backups have it too. Keep it where the files are not.";
 
 // --- The server's messages
 
@@ -734,13 +724,7 @@ pub fn status_text(message: &str) -> String {
         return format!("The deletion failed: {}", reason.trim());
     }
     if let Some(reason) = message.strip_prefix("encryption-retry:") {
-        return format!(
-            "Encrypting the files again failed, retrying: {}",
-            reason.trim()
-        );
-    }
-    if let Some(reason) = message.strip_prefix("encryption-failed:") {
-        return format!("Encrypting the files again failed: {}", reason.trim());
+        return format!("Some files couldn’t be converted yet: {}", reason.trim());
     }
     match message {
         "delete-started" => "Deleting the library…",
@@ -748,8 +732,8 @@ pub fn status_text(message: &str) -> String {
         "delete-cleaning-local-cache" => "Clearing the caches…",
         "delete-cleaning-database-files" => "Deleting the database…",
         "delete-completed" => "The library was deleted.",
-        "encryption-running" => "Encrypting the files again…",
-        "encryption-completed" => "The files were encrypted again.",
+        "encryption-running" => "Converting the files…",
+        "encryption-completed" => "The files were converted.",
         other => return other.to_owned(),
     }
     .to_owned()
@@ -1058,8 +1042,8 @@ pub struct NewLibrary {
     pub storage: Storage,
     /// The folder, or an IPTV library's playlist URL.
     pub root: String,
-    pub password: String,
-    pub confirm: String,
+    /// The server hides its files from their storage ([`ENCRYPTION_DESCRIPTION`]).
+    pub protect: bool,
 }
 
 impl Default for NewLibrary {
@@ -1069,8 +1053,7 @@ impl Default for NewLibrary {
             kind: LibraryType::Photos,
             storage: Storage::Folder,
             root: String::new(),
-            password: String::new(),
-            confirm: String::new(),
+            protect: false,
         }
     }
 }
@@ -1114,31 +1097,33 @@ impl NewLibrary {
         })
     }
 
-    /// Only when a password is typed: it is optional.
-    pub fn password_error(&self) -> Option<&'static str> {
-        if self.password.is_empty() && self.confirm.is_empty() {
-            return None;
-        }
-        password_error(&self.password, &self.confirm)
+    /// Whether its files can be protected: a virtual library has none.
+    pub fn can_protect(&self) -> bool {
+        self.storage() != Storage::Virtual
     }
 
     pub fn is_valid(&self) -> bool {
-        self.name_error().is_none()
-            && self.root_error().is_none()
-            && self.password_error().is_none()
+        self.name_error().is_none() && self.root_error().is_none()
     }
 
-    /// The library to create.
-    pub fn request(&self) -> ServerLibraryForAdd {
-        ServerLibraryForAdd {
+    /// The library to create. An error only when this device gives no random numbers.
+    pub fn request(&self) -> crate::Result<ServerLibraryForAdd> {
+        // The server makes its own key: a password only says that it is to.
+        let password = match self.protect && self.can_protect() {
+            true => Some(crate::app::backups::new_password().ok_or_else(|| {
+                Error::transport("this device gives no random numbers to protect the library")
+            })?),
+            false => None,
+        };
+        Ok(ServerLibraryForAdd {
             name: self.name.trim().to_owned(),
             source: self.storage().source().to_owned(),
             root: self.has_root().then(|| self.root.trim().to_owned()),
             settings: ServerLibrarySettings::default(),
             kind: self.kind.clone(),
-            password: (!self.password.is_empty()).then(|| self.password.clone()),
+            password,
             ..Default::default()
-        }
+        })
     }
 
     /// Why it could not be created.

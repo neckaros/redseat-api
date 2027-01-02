@@ -6,7 +6,9 @@ use std::time::Duration;
 use crate::client::RedseatClient;
 use crate::error::Result;
 use crate::library::LibraryApi;
-use crate::types::backup::{Backup, BackupForAdd, BackupForUpdate, BackupWithStatus};
+use crate::types::backup::{
+    Backup, BackupForAdd, BackupForUpdate, BackupRestoreRequest, BackupWithStatus, RestoreStatus,
+};
 use crate::types::blocker::{Blocker, SiteSession};
 use crate::types::credential::Credential;
 use crate::types::gallery_dl::GalleryDlSite;
@@ -95,6 +97,19 @@ impl ServerApi {
     /// Runs a backup now. The `backups` events tell how it goes.
     pub async fn start_backup(&self, backup: &str) -> Result<()> {
         self.client.run(calls::start_backup(backup)).await
+    }
+
+    /// Restores the backup at a place this server doesn't know: the whole server on one
+    /// without libraries, which then starts again, or a library, added to be restored
+    /// with [`LibraryApi::restore`]. Answers at once: the `restores` events tell how it
+    /// goes.
+    pub async fn restore_backup(&self, request: &BackupRestoreRequest) -> Result<RestoreStatus> {
+        self.client.run(calls::restore_backup(request)?).await
+    }
+
+    /// The restores made since the server started, of backups and of libraries.
+    pub async fn get_restores(&self) -> Result<Vec<RestoreStatus>> {
+        self.client.run(calls::get_restores()).await
     }
 
     // --- Tools (the server's admins)
@@ -248,7 +263,10 @@ pub mod calls {
     use crate::error::{Error, Result};
     use crate::library::path_segment;
     use crate::transport::{Body, Request};
-    use crate::types::backup::{Backup, BackupForAdd, BackupForUpdate, BackupWithStatus};
+    use crate::types::backup::{
+        Backup, BackupForAdd, BackupForUpdate, BackupRestoreRequest, BackupWithStatus,
+        RestoreStatus,
+    };
     use crate::types::blocker::{Blocker, SiteSession};
     use crate::types::credential::Credential;
     use crate::types::gallery_dl::GalleryDlSite;
@@ -333,6 +351,18 @@ pub mod calls {
             "/backups/{}/start",
             path_segment(backup)
         )))
+    }
+
+    /// [`super::ServerApi::restore_backup`].
+    pub fn restore_backup(request: &BackupRestoreRequest) -> Result<Call<RestoreStatus>> {
+        Ok(Call::json(
+            Request::post("/backups/restore").json(body(request)?),
+        ))
+    }
+
+    /// [`super::ServerApi::get_restores`].
+    pub fn get_restores() -> Call<Vec<RestoreStatus>> {
+        Call::json(Request::get("/backups/restore"))
     }
 
     /// [`super::ServerApi::get_tools`].
@@ -593,6 +623,47 @@ mod tests {
             "--redseat-plugin-upload\r\nContent-Disposition: form-data; name=\"file\"; filename=\"my _plugin_.wasm\"\r\n"
         ));
         assert!(data.ends_with("\0asm\r\n--redseat-plugin-upload--\r\n"));
+    }
+
+    #[tokio::test]
+    async fn restore_calls() {
+        use crate::types::backup::{BackupRestoreRequest, RestorePhase};
+        let status = serde_json::json!({"phase": "listing", "current": 0, "total": 0,
+            "restored": 0, "missing": 0, "failed": 0});
+        let fake = FakeTransport::new(move |request| {
+            Ok(FakeTransport::json(match request.method {
+                Method::Get => serde_json::json!([status]),
+                _ => status.clone(),
+            }))
+        });
+        let client = crate::RedseatClient::new(ClientOptions::new(fake.clone()));
+        client.set_token(ServerToken {
+            token: "t".into(),
+            expires: i64::MAX,
+        });
+        let server = ServerApi::new(client);
+        let request = BackupRestoreRequest {
+            source: "PathProvider".into(),
+            plugin: None,
+            credentials: None,
+            path: "/b".into(),
+            password: "kept".into(),
+            copy: false,
+        };
+        let started = server.restore_backup(&request).await.unwrap();
+        assert_eq!(started.phase, RestorePhase::Listing);
+        assert_eq!(server.get_restores().await.unwrap().len(), 1);
+        let requests = fake.requests();
+        assert_eq!(
+            (requests[0].method, requests[0].path.as_str()),
+            (Method::Post, "/backups/restore")
+        );
+        assert_eq!(
+            requests[0].body,
+            Some(Body::Json(
+                serde_json::json!({"source": "PathProvider", "path": "/b", "password": "kept"})
+            ))
+        );
     }
 
     #[tokio::test]

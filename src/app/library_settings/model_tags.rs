@@ -370,26 +370,12 @@ pub struct Confirm {
 /// won't take, the model's tag list it can't read), in its words; without words of the
 /// server's, the usual wording.
 pub fn failure(action: &str, error: &Error) -> String {
-    let server = |error: &Error| {
-        let message = error.to_string();
-        let message = message.trim();
-        let status = error.status().map(|status| format!("HTTP {status}"));
-        if message.is_empty() || Some(message) == status.as_deref() {
-            return None;
-        }
-        let message = lowercase_first_word(message);
-        Some(if message.ends_with('.') {
-            message
-        } else {
-            format!("{message}.")
-        })
-    };
     let reason = match (error.kind(), error.status()) {
         (crate::ErrorKind::NotFound, _) => {
             Some("the tag or the model no longer exists.".to_owned())
         }
         (crate::ErrorKind::Transport, Some(400 | 409)) => {
-            Some(server(error).unwrap_or_else(|| "the server refused it.".to_owned()))
+            Some(server_words(error).unwrap_or_else(|| "the server refused it.".to_owned()))
         }
         _ => None,
     };
@@ -397,6 +383,23 @@ pub fn failure(action: &str, error: &Error) -> String {
         Some(reason) => format!("Couldn’t {action}: {reason}"),
         None => super::failure(action, error),
     }
+}
+
+/// What the server says of a call it refused, to follow a colon: `None` when it says
+/// nothing but the status.
+pub(crate) fn server_words(error: &Error) -> Option<String> {
+    let message = error.to_string();
+    let message = message.trim();
+    let status = error.status().map(|status| format!("HTTP {status}"));
+    if message.is_empty() || Some(message) == status.as_deref() {
+        return None;
+    }
+    let message = lowercase_first_word(message);
+    Some(if message.ends_with('.') {
+        message
+    } else {
+        format!("{message}.")
+    })
 }
 
 /// `message` to follow a colon: its first word in lowercase when it is an ordinary

@@ -214,3 +214,151 @@ async fn a_library_is_read_again_after_the_sync_running() {
     mirror.wait_idle().await;
     assert!(mirror.media("lib", "m2").await.unwrap().is_none());
 }
+
+/// The server as its backup has it: `m1` as it was before its last change, without `m2`,
+/// sent since, and nothing that tells of either.
+fn restore(setup: &Setup, date: i64) {
+    setup.fake.edit("lib", |l| {
+        l.info["databaseRestored"] = json!(date);
+        l.medias.retain(|m| m["id"] != "m2");
+        l.medias[0]["name"] = json!("Backed up.jpg");
+        l.medias[0]["modified"] = json!(50);
+    });
+}
+
+/// The server's event, its files still to come.
+fn tell_restored(setup: &Setup, date: i64) {
+    let mut library = library_info("lib", false);
+    library["databaseRestored"] = json!(date);
+    library["toRestore"] = json!(true);
+    let message = json!({"action": "updated", "library": library});
+    setup.fake.send_event("library", "library", message);
+}
+
+async fn restored(mirror: &Mirror) -> bool {
+    let m1 = mirror.media("lib", "m1").await.unwrap().unwrap().item;
+    m1.name == "Backed up.jpg" && mirror.media("lib", "m2").await.unwrap().is_none()
+}
+
+#[tokio::test]
+async fn a_library_restored_while_the_app_was_closed_is_read_again() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.wait_idle().await;
+    mirror.disconnect();
+
+    restore(&setup, 5);
+    mirror.connect(server_api(setup.fake.clone()));
+    until("read again", async || restored(mirror).await).await;
+    mirror.wait_idle().await;
+
+    // Once for a restore: the next sync asks what is new.
+    setup.fake.clear_requests();
+    sync_again(mirror, "lib").await;
+    assert!(media_requests(&setup.fake, "lib")[0].page_key.is_some());
+}
+
+#[tokio::test]
+async fn a_change_waiting_on_a_restored_library_is_discarded_back_to_it() {
+    let rename = Action::MediaRename {
+        media: "m1".into(),
+        name: "Renamed.jpg".into(),
+    };
+    let tag = Action::TagUpdate {
+        tag: "animals".into(),
+        data: Box::new(crate::mirror::TagChange {
+            name: Some("Renamed".into()),
+            ..Default::default()
+        }),
+    };
+    for action in [rename, tag] {
+        let setup = setup(vec![sample_library("lib")], |_| {}).await;
+        let mirror = &setup.mirror;
+        mirror.connect(server_api(setup.fake.clone()));
+        synced(mirror, "lib", None).await;
+        mirror.wait_idle().await;
+        // Refused: it stays until the user discards it.
+        setup.fake.action_errors.lock().unwrap().extend([403]);
+        mirror.queue("lib", vec![action]).await.unwrap();
+        until("refused", async || mirror.pending(None).failed == 1).await;
+
+        restore(&setup, 5);
+        setup.fake.edit("lib", |l| {
+            l.tags[0]["name"] = json!("Backed up");
+            l.tags[0]["path"] = json!("/");
+            l.tags[0]["modified"] = json!(1);
+        });
+        tell_restored(&setup, 5);
+        until("read again", async || {
+            mirror.media("lib", "m2").await.unwrap().is_none()
+        })
+        .await;
+        mirror.wait_idle().await;
+        let names = async || {
+            let media = mirror.media("lib", "m1").await.unwrap().unwrap().item;
+            let tags = mirror.tags("lib").await.unwrap();
+            let tag = tags.into_iter().find(|t| t.id == "animals").unwrap();
+            (media.name, tag.name, tag.path)
+        };
+        let (media, tag, _) = names().await;
+        assert!(media == "Renamed.jpg" || tag == "Renamed", "it shows");
+        let waiting = mirror.actions(None);
+        assert_eq!(waiting.len(), 1);
+        mirror.discard(waiting[0].id).await.unwrap();
+        let restored = ["Backed up.jpg", "Backed up", "/"].map(str::to_owned);
+        assert_eq!(names().await, restored.into());
+    }
+}
+
+/// The tags under one whose change waits move with it, in the copy only: one the backup
+/// has not is gone all the same.
+#[tokio::test]
+async fn a_tag_gone_with_a_restore_is_not_kept_by_a_change_of_its_parent() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.wait_idle().await;
+    setup.fake.action_errors.lock().unwrap().extend([403]);
+    let rename = Action::TagUpdate {
+        tag: "animals".into(),
+        data: Box::new(crate::mirror::TagChange {
+            name: Some("Renamed".into()),
+            ..Default::default()
+        }),
+    };
+    mirror.queue("lib", vec![rename]).await.unwrap();
+    until("refused", async || mirror.pending(None).failed == 1).await;
+
+    restore(&setup, 5);
+    setup.fake.edit("lib", |l| {
+        l.tags[0]["parent"] = json!("zoo");
+        l.tags[0]["path"] = json!("/zoo/");
+        l.tags[0]["modified"] = json!(1);
+        l.tags[1] = tag("zoo", None, 1);
+    });
+    tell_restored(&setup, 5);
+    until("read again", async || restored(mirror).await).await;
+    mirror.wait_idle().await;
+    let tags = mirror.tags("lib").await.unwrap();
+    let mut ids: Vec<&str> = tags.iter().map(|tag| tag.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["animals", "zoo"]);
+}
+
+#[tokio::test]
+async fn a_library_restored_meanwhile_is_read_again_at_its_event() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.wait_idle().await;
+
+    restore(&setup, 5);
+    tell_restored(&setup, 5);
+    until("read again", async || restored(mirror).await).await;
+    let library = mirror.library("lib").await.unwrap().unwrap();
+    assert!(library.to_restore);
+}

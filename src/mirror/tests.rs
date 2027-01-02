@@ -5425,6 +5425,27 @@ async fn hands_on_backup_events() {
     assert_eq!(file.unwrap().progress, 5);
 }
 
+#[tokio::test]
+async fn hands_on_restores() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let mut events = mirror.subscribe();
+    setup.fake.send_event(
+        "restores",
+        "restores",
+        json!({"library": "lib", "phase": "files", "current": 1, "total": 2,
+            "restored": 0, "missing": 0, "failed": 0}),
+    );
+    loop {
+        if let MirrorEvent::Restore(status) = events.recv().await.unwrap() {
+            assert_eq!(status.total, 2);
+            break;
+        }
+    }
+}
+
 #[test]
 fn a_book_s_series_set_after_its_removal_does_not_replace_it() {
     let serie = |serie: Option<&str>, volume: Option<f64>| Action::BookSerie {

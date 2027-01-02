@@ -123,8 +123,9 @@ impl Inner {
     ) -> Result<()> {
         let key = self.text_key_of(library);
         let (mut changed, undos) = (self.queue).rebase(library, &mut changes, &[], key.as_ref());
-        self.repath(library, &mut changes, Vec::new()).await?;
-        let current = self.current(library, &changes, &undos).await?;
+        self.repath(library, generation, &mut changes, Vec::new())
+            .await?;
+        let current = self.current(library, generation, &changes, &undos).await?;
         changed.extend(self.queue.accept(&current, undos));
         let removals = changes.removed.clone();
         let mut written = Written::default();
@@ -167,6 +168,7 @@ impl Inner {
     pub(super) async fn repath(
         &self,
         library: &str,
+        generation: i64,
         changes: &mut Changes,
         mut renamed: Vec<String>,
     ) -> Result<()> {
@@ -178,8 +180,14 @@ impl Inner {
             return Ok(());
         }
         let mut tags = self.stored_tags(library).await?;
+        let sent = changes.tags.iter().map(|tag| tag.id.clone()).collect();
+        let older = (self.store)
+            .stamped_before(library, SyncKind::Tags, sent, generation)
+            .await?;
         for tag in &changes.tags {
-            if (tags.get(&tag.id)).is_none_or(|stored| tag.modified >= stored.modified) {
+            let taken = (tags.get(&tag.id))
+                .is_none_or(|stored| tag.modified >= stored.modified || older.contains(&tag.id));
+            if taken {
                 tags.insert(tag.id.clone(), tag.clone());
             }
         }
@@ -195,16 +203,18 @@ impl Inner {
                 moved.remove(&tag.id);
             }
         }
-        (changes.tags).extend(moved.iter().filter_map(|id| tags.remove(id)));
+        changes.moved_tags = moved.iter().filter_map(|id| tags.remove(id)).collect();
         Ok(())
     }
 
-    /// The items of `undos` that `changes` has not older than the copy's (or the copy
-    /// lacks): what the server sent for them is its current value, even when the copy
-    /// keeps its own item because it is the same once the actions are made again.
+    /// The items of `undos` that `changes`, written with `generation`, has not older than
+    /// the copy's (or the copy lacks, or read before that generation): what the server
+    /// sent for them is its current value, even when the copy keeps its own item because
+    /// it is the same once the actions are made again.
     pub(super) async fn current(
         &self,
         library: &str,
+        generation: i64,
         changes: &Changes,
         undos: &[RebasedUndo],
     ) -> Result<HashSet<ItemKey>> {
@@ -217,8 +227,13 @@ impl Inner {
         }
         let mut stored: HashMap<ItemKey, i64> = HashMap::new();
         for (kind, ids) in wanted {
+            let older = (self.store)
+                .stamped_before(library, kind, ids.clone(), generation)
+                .await?;
             of_kind!(kind, T => for item in self.stored::<T>(library, kind, ids).await? {
-                stored.insert((kind, item.key()), item.modified());
+                if !older.contains(&item.key()) {
+                    stored.insert((kind, item.key()), item.modified());
+                }
             });
         }
         Ok((sent.into_iter())

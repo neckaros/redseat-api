@@ -397,13 +397,16 @@ impl Inner {
     pub(super) async fn sync_library(&self, api: &LibraryApi) -> Result<Vec<SyncKind>> {
         let library = api.id();
         let reread = self.lock().reread.contains(library);
+        let database_restored = api.library().database_restored;
         let mut state = match self.store.sync_state(library).await? {
-            Some(state) if !reread => state,
+            Some(state) if !reread && state.database_restored == database_restored => state,
             before => {
-                // First sync, a lost state, or asked by the user: one full repair.
+                // First sync, a lost state, asked by the user, or a database restored: one
+                // full repair.
                 let before = before.map_or(0, |state| state.generation);
                 let state = SyncState {
                     generation: now_ms().max(before + 1),
+                    database_restored,
                     ..Default::default()
                 };
                 self.store.set_sync_state(library, state.clone()).await?;

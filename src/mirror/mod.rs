@@ -91,7 +91,7 @@ use crate::library::{
 };
 use crate::server::ServerApi;
 use crate::types::ItemWithRelations;
-use crate::types::backup::{BackupFileProgress, BackupMessage};
+use crate::types::backup::{BackupFileProgress, BackupMessage, RestoreStatus};
 use crate::types::blocker::BlockersMessage;
 use crate::types::book::Book;
 use crate::types::channel::Channel;
@@ -346,6 +346,9 @@ pub enum MirrorEvent {
     Backup(Box<BackupMessage>),
     /// A file of a backup's run moved on (the server's `backups-files` event).
     BackupFile(Box<BackupFileProgress>),
+    /// A restore moved on (the server's `restores` event, to its admins): the copy keeps
+    /// nothing of it.
+    Restore(Box<RestoreStatus>),
     /// A plugin's preparation of a source moved on (the server's `request_processing`
     /// event: added, updated, deleted once done): the copy keeps nothing of it. See
     /// [`app::readiness`](crate::app::readiness) (feature `app`).
@@ -1925,6 +1928,10 @@ impl Inner {
     async fn refresh_libraries(self: &Arc<Self>, server: &ServerApi, epoch: u64) -> Result<()> {
         let mut libraries = server.get_libraries().await?;
         libraries.retain(|l| self.options.libraries.keeps(l));
+        // Another connection took over: its list is newer.
+        if self.lock().epoch != epoch {
+            return Ok(());
+        }
         let removed = self.store.set_libraries(libraries.clone()).await?;
         {
             let mut state = self.lock();
@@ -1977,7 +1984,7 @@ impl Inner {
     /// Adds or updates one library (a live event).
     async fn put_library(&self, library: ServerLibraryForRead) -> Result<()> {
         self.store.put_library(library.clone()).await?;
-        let added = {
+        let sync = {
             let mut state = self.lock();
             let keys = state.keys_of(&library.id);
             if let Some(connection) = state.connection.as_mut() {
@@ -1986,8 +1993,10 @@ impl Inner {
             }
             match state.libraries.iter_mut().find(|l| l.id == library.id) {
                 Some(existing) => {
+                    // Restored: the sync reads it all again (`SyncState::database_restored`).
+                    let restored = existing.database_restored != library.database_restored;
                     *existing = library.clone();
-                    false
+                    restored
                 }
                 None => {
                     state
@@ -1999,7 +2008,7 @@ impl Inner {
             }
         };
         self.emit(MirrorEvent::Libraries);
-        if added {
+        if sync {
             self.enqueue(&library.id, false);
         }
         Ok(())
@@ -2204,6 +2213,9 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
                                 }
                                 Ok(ServerEvent::BackupsFiles(progress)) => {
                                     inner.emit(MirrorEvent::BackupFile(Box::new(progress)));
+                                }
+                                Ok(ServerEvent::Restores(status)) => {
+                                    inner.emit(MirrorEvent::Restore(Box::new(status)));
                                 }
                                 Ok(ServerEvent::RequestProcessing(message)) => {
                                     inner.emit(MirrorEvent::RequestProcessing(message));

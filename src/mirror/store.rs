@@ -165,6 +165,10 @@ pub struct SyncState {
     /// The same of the progress of medias.
     #[serde(default)]
     pub progress_read: Option<i64>,
+    /// [`ServerLibraryForRead::database_restored`] as the library was read with: another
+    /// one makes the next sync read it all again.
+    #[serde(default)]
+    pub database_restored: Option<i64>,
 }
 
 /// Whether the `field` of an item (as JSON) is `value`, or has it when it is a list,
@@ -203,6 +207,10 @@ pub struct Changes {
     pub ratings: Vec<TitleRating>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub channels: Vec<Channel>,
+    /// Tags of the copy whose path follows another's: written without a new stamp, as
+    /// the server didn't send them (not kept in JSON).
+    #[serde(skip)]
+    pub moved_tags: Vec<Tag>,
     /// Items to remove (not kept in JSON).
     #[serde(skip)]
     pub removed: Vec<Removal>,
@@ -246,6 +254,7 @@ impl Changes {
             && self.books.is_empty()
             && self.ratings.is_empty()
             && self.channels.is_empty()
+            && self.moved_tags.is_empty()
             && self.removed.is_empty()
     }
 
@@ -257,7 +266,10 @@ impl Changes {
                 kinds.push(kind);
             }
         };
-        add(SyncKind::Tags, !self.tags.is_empty());
+        add(
+            SyncKind::Tags,
+            !self.tags.is_empty() || !self.moved_tags.is_empty(),
+        );
         add(SyncKind::People, !self.people.is_empty());
         add(SyncKind::Series, !self.series.is_empty());
         add(SyncKind::Movies, !self.movies.is_empty());
@@ -407,6 +419,8 @@ pub trait MirrorStore: crate::transport::MaybeSend {
 
     /// Writes items, stamped with `generation`. An item older (by `modified`) than the
     /// stored one only gets the stamp: a live event may have brought a newer version.
+    /// Not when the stored one has an older stamp: read before the library was to be read
+    /// again in full, it may come from a database newer than the one restored since.
     /// A stamp never goes down: a write that read an older generation (a refresh that
     /// started before a full sync) must not leave a row for that sync to sweep.
     /// Returns the ids written and removed (not the ones only stamped).
@@ -534,6 +548,15 @@ pub trait MirrorStore: crate::transport::MaybeSend {
         kind: SyncKind,
         ids: Vec<String>,
     ) -> Result<Vec<serde_json::Value>>;
+    /// The `ids` of a kind stored with a stamp older than `generation`: what the server
+    /// sends for them is taken whatever its date ([`Self::apply`]).
+    async fn stamped_before(
+        &self,
+        library: &str,
+        kind: SyncKind,
+        ids: Vec<String>,
+        generation: i64,
+    ) -> Result<HashSet<String>>;
     /// The ids of the items of a kind (medias aside) whose `field` (its JSON name) is
     /// `value`; for a field that is a list, has it, details after a `|` aside. By
     /// default, every item is read.

@@ -1880,6 +1880,7 @@ async fn follow(
                 | MirrorEvent::PersonQueue(_)
                 | MirrorEvent::Backup(_)
                 | MirrorEvent::BackupFile(_)
+                | MirrorEvent::Restore(_)
                 | MirrorEvent::RequestProcessing(_)
                 | MirrorEvent::Blockers(_)
                 | MirrorEvent::Photos { .. }
