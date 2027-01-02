@@ -3,9 +3,10 @@
 //! [`PersonChange`], [`TagChange`]), how they change the item in the copy, and how that
 //! is undone: value by value, so another change made meanwhile stays.
 
+use redseat_crypto::v2::ItemType;
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::Key;
+use crate::library_keys::LibraryKeys;
 use crate::types::book::{Book, BookForUpdate, BookType};
 use crate::types::movie::{Movie, MovieForUpdate, MovieStatus};
 use crate::types::other_ids::OtherIds;
@@ -562,13 +563,14 @@ impl PersonChange {
     }
 
     /// Changes a person as the server does (a pasted URL aside: only the server reads
-    /// it), and says how to undo it. With `key` (an encrypted library), a name or a
+    /// it), and says how to undo it. With `keys` (an encrypted library), a name or a
     /// link removed or added matches the copy's encrypted ones by their text.
-    pub(super) fn apply(&self, person: &mut Person, key: Option<&Key>) -> PersonUndo {
+    pub(super) fn apply(&self, person: &mut Person, keys: Option<&LibraryKeys>) -> PersonUndo {
         let before = Box::new(person.clone());
         self.set(person);
-        let text = |stored: &String, wanted: &String| same_text(key, stored, wanted);
-        let link = |stored: &RsLink, wanted: &RsLink| same_link(key, stored, wanted);
+        let text =
+            |stored: &String, wanted: &String| same_text(keys, ItemType::Person, stored, wanted);
+        let link = |stored: &RsLink, wanted: &RsLink| same_link(keys, stored, wanted);
         let id = |stored: &String, wanted: &String| stored == wanted;
         PersonUndo {
             values: self.fields(),
@@ -686,13 +688,14 @@ impl TagChange {
     }
 
     /// Changes a tag as the server does (its path aside, which follows its parent:
-    /// [`super::items::repath`]), and says how to undo it. With `key` (an encrypted
+    /// [`super::items::repath`]), and says how to undo it. With `keys` (an encrypted
     /// library), other names match the copy's encrypted ones by their text.
-    pub(super) fn apply(&self, tag: &mut Tag, key: Option<&Key>) -> TagUndo {
+    pub(super) fn apply(&self, tag: &mut Tag, keys: Option<&LibraryKeys>) -> TagUndo {
         let before = Box::new(tag.clone());
         self.set(tag);
         tag.parent = tag.parent.take().filter(|parent| !parent.is_empty());
-        let text = |stored: &String, wanted: &String| same_text(key, stored, wanted);
+        let text =
+            |stored: &String, wanted: &String| same_text(keys, ItemType::Tag, stored, wanted);
         let same = |stored: &String, wanted: &String| stored == wanted;
         let mut ids = tag.otherids.take().map(OtherIds::into_vec);
         let undo = TagUndo {
@@ -799,21 +802,21 @@ pub(super) fn put_back<T: PartialEq>(
 
 /// Whether `stored` (as the copy keeps it: encrypted in an encrypted library, unless
 /// typed here) is the text `wanted`.
-fn same_text(key: Option<&Key>, stored: &str, wanted: &str) -> bool {
+fn same_text(keys: Option<&LibraryKeys>, of: ItemType, stored: &str, wanted: &str) -> bool {
     stored == wanted
-        || key.is_some_and(|key| {
-            redseat_crypto::decrypt_text(key, stored).is_ok_and(|clear| clear == wanted)
-        })
+        || keys
+            .and_then(|keys| keys.read_text(of, stored))
+            .is_some_and(|clear| clear == wanted)
 }
 
-/// Whether `stored` is the link `wanted`, its platform and id compared as texts
+/// Whether `stored` is the link `wanted` of a person, its platform and id compared as texts
 /// ([`same_text`]).
-fn same_link(key: Option<&Key>, stored: &RsLink, wanted: &RsLink) -> bool {
+fn same_link(keys: Option<&LibraryKeys>, stored: &RsLink, wanted: &RsLink) -> bool {
     stored == wanted
         || (stored.kind == wanted.kind
             && stored.file == wanted.file
             && stored.user == wanted.user
             && stored.plugin == wanted.plugin
-            && same_text(key, &stored.platform, &wanted.platform)
-            && same_text(key, &stored.id, &wanted.id))
+            && same_text(keys, ItemType::Person, &stored.platform, &wanted.platform)
+            && same_text(keys, ItemType::Person, &stored.id, &wanted.id))
 }

@@ -1132,7 +1132,7 @@ impl Inner {
         Ok(())
     }
 
-    /// A cached encrypted thumbnail of a library, with its media: to check a
+    /// A cached thumbnail encrypted in the first version, with its media: to check a
     /// passphrase offline.
     pub(super) async fn cached_sample(&self, library: &str) -> Result<Option<(Media, Vec<u8>)>> {
         let query = MediaQuery {
@@ -1141,7 +1141,7 @@ impl Inner {
         };
         for media in self.store.medias(library, query, 0).await? {
             let media = media.item;
-            if media.iv.is_none() {
+            if media.iv.is_none() || media.record.is_some() {
                 continue;
             }
             if let Some(data) =

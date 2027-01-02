@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use super::ServerCopy;
 use super::catalog::{EpisodeRow, Playable, ShowPage, WATCHED_AT};
 use crate::error::{Error, Result};
-use crate::library::MediaItem;
+use crate::library::{MediaItem, is_media_encrypted};
 
 /// A video file as a player reads it: which engine plays it, the display's refresh
 /// rate, its HDR and technical line, and its Version label. A summary, never the whole
@@ -68,7 +68,7 @@ impl PlayFile {
             vcodecs: item.vcodecs.clone().unwrap_or_default(),
             acodecs: item.acodecs.clone().unwrap_or_default(),
             achan: (item.achan.iter().flatten()).map(|c| *c as u32).collect(),
-            encrypted: crypt || item.iv.is_some(),
+            encrypted: crypt || is_media_encrypted(item),
             covers: covers(media, target),
         }
     }

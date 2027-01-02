@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use redseat_crypto::v2::KnownKeyring;
 use serde::{Deserialize, Serialize};
 
 use super::actions::QueuedAction;
@@ -142,6 +143,15 @@ impl TitleRating {
         let kind: ElementType = kind.parse().ok()?;
         Some((TitleRating::title_kind(&kind)?, title))
     }
+}
+
+/// Where a media was taken, read in its record ([`MirrorStore::set_hidden_places`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HiddenPlace {
+    /// The media's id.
+    pub media: String,
+    pub lat: f64,
+    pub long: f64,
 }
 
 /// Where the sync of one library stands. Saved after each step; a missing or
@@ -774,6 +784,27 @@ pub trait MirrorStore: crate::transport::MaybeSend {
     async fn photo_medias_deleted(&self, _library: &str, _medias: Vec<String>) -> Result<bool> {
         Ok(false)
     }
+    // --- The encrypted libraries.
+
+    /// What this device remembers of the keyring of a library, for an older one never to
+    /// be given back to it ([`crate::crypto::v2::KnownKeyring`]). It stays when the library
+    /// is removed.
+    async fn known_keyring(&self, library: &str) -> Result<Option<KnownKeyring>>;
+    async fn set_known_keyring(&self, library: &str, known: KnownKeyring) -> Result<()>;
+    /// The medias of a library that have a record, with it
+    /// ([`Media::record`](crate::types::media::Media::record)). By default, every media is
+    /// read.
+    async fn media_records(&self, library: &str) -> Result<Vec<(String, String)>> {
+        let medias = self.medias(library, MediaQuery::default(), 0).await?;
+        Ok((medias.into_iter())
+            .filter_map(|media| Some((media.item.id, media.item.record?)))
+            .collect())
+    }
+    /// Where the medias of a library whose place is in their record were taken, in place of
+    /// those given before: [`Self::media_geo`] and `gps_square` count them, but one the copy
+    /// has a position of. Never written to the disk. By default, they are left out.
+    fn set_hidden_places(&self, _library: &str, _places: Vec<HiddenPlace>) {}
+
     /// The medias of a library whose origin has the id `id`. By default, every media is
     /// read.
     async fn medias_of_origin(&self, library: &str, id: &str) -> Result<Vec<MediaOrigin>> {

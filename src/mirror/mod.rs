@@ -34,7 +34,9 @@
 mod actions;
 mod edits;
 mod elsewhere;
+mod hidden;
 mod items;
+mod keyring;
 pub mod photos;
 mod queue;
 mod reads;
@@ -60,6 +62,7 @@ use tokio::sync::{Notify, broadcast};
 
 pub use actions::{Action, ActionCounts, ActionStatus, MAX_ATTEMPTS, QueuedAction};
 pub use edits::{BookChange, MovieChange, PersonChange, SerieChange, TagChange};
+pub use keyring::KeyringState;
 pub use queue::BATCH;
 pub use reads::{Related, RelatedEpisode};
 #[cfg(not(target_arch = "wasm32"))]
@@ -67,12 +70,12 @@ pub use runtime::TokioRuntime;
 pub use runtime::{BoxFuture, Runtime};
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 #[cfg(test)]
-pub(crate) use sqlite::UNDO_MIGRATIONS_6_TO_13;
+pub(crate) use sqlite::UNDO_MIGRATIONS_6_TO_14;
 #[cfg(all(feature = "sqlite", not(target_arch = "wasm32")))]
 pub use sqlite::{SCHEMA_VERSION, SqliteStore, needs_update};
 pub use store::{
-    BookFile, Changes, EpisodeSpan, FileLinks, ItemIds, MEDIA_GEO_MAX_CELLS, MirrorStore, Removal,
-    SyncKind, SyncState, ThumbRecord, TitleRating, Written,
+    BookFile, Changes, EpisodeSpan, FileLinks, HiddenPlace, ItemIds, MEDIA_GEO_MAX_CELLS,
+    MirrorStore, Removal, SyncKind, SyncState, ThumbRecord, TitleRating, Written,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use thumbs::ThumbDir;
@@ -83,12 +86,12 @@ pub use titles::{
 };
 
 use crate::client::EventOptions;
-use crate::crypto::Key;
 use crate::error::{Error, Result};
 use crate::events::ServerEvent;
-use crate::library::{
-    KeyCell, LibraryApi, MediaItem, MediaPage, check_passphrase, decrypt_media_data,
-};
+use crate::library::{LibraryApi, MediaItem, MediaPage};
+use crate::library_keys::KeyCell;
+#[cfg(feature = "app")]
+use crate::library_keys::LibraryKeys;
 use crate::server::ServerApi;
 use crate::types::ItemWithRelations;
 use crate::types::backup::{BackupFileProgress, BackupMessage, RestoreStatus};
@@ -459,6 +462,10 @@ struct State {
     libraries: Vec<ServerLibraryForRead>,
     /// The keys of the encrypted libraries, shared with every handle that reads them.
     keys: HashMap<String, KeyCell>,
+    /// The libraries whose keyring is being changed here (`keyring.rs`).
+    changing_keyrings: HashSet<String>,
+    /// What the records of the unlocked libraries say (`hidden.rs`).
+    hidden: HashMap<String, hidden::HiddenCell>,
     /// The libraries to read again from scratch at their next sync
     /// ([`Mirror::reread_library`]).
     reread: HashSet<String>,
@@ -798,28 +805,6 @@ impl Mirror {
         self.inner.api(library)
     }
 
-    /// Sets the passphrase of an encrypted library. It is checked on a cached
-    /// thumbnail, or else with the server when connected; offline without a cached
-    /// thumbnail it is kept unchecked. [`Error::PassphraseRequired`] when it was
-    /// forgotten during that check ([`Self::forget_passphrase`]).
-    pub async fn set_passphrase(&self, library: &str, passphrase: &str) -> Result<()> {
-        let keys = self.inner.lock().keys_of(library);
-        let check = async |key: Key| match self.inner.cached_sample(library).await? {
-            Some((media, data)) => check_passphrase(&key, &media, &data),
-            None => match self.inner.api(library) {
-                Some(api) => api.check_key(key).await,
-                None => Ok(()),
-            },
-        };
-        keys.unlock(passphrase, check).await?;
-        self.inner.emit(MirrorEvent::Unlocked {
-            library: library.to_owned(),
-        });
-        // Its actions wait for the key: their names are encrypted when sent.
-        self.inner.replay();
-        Ok(())
-    }
-
     /// Forgets the passphrase of an encrypted library, set with
     /// [`Self::set_passphrase`]: it reads as locked at once, for every clone, every
     /// [`LibraryApi`] of it and every open
@@ -838,11 +823,7 @@ impl Mirror {
     /// - a file downloaded to be kept offline goes on: it is kept encrypted.
     pub fn forget_passphrase(&self, library: &str) {
         let keys = self.inner.lock().keys_of(library);
-        if keys.forget() {
-            self.inner.emit(MirrorEvent::Locked {
-                library: library.to_owned(),
-            });
-        }
+        self.inner.forget_keys(library, &keys);
     }
 
     /// Hides `library` from the user's lists (`hidden`), or shows it again, on the
@@ -930,6 +911,7 @@ impl Mirror {
         };
         query.page_key = cursor.clone();
         let limit = query.limit;
+        self.inner.place_hidden(library, &query).await?;
         let medias = self.inner.store.medias(library, query, offset).await?;
         let full = limit.is_some_and(|limit| limit > 0 && medias.len() >= limit);
         let next_page_key = full.then(|| {
@@ -959,6 +941,7 @@ impl Mirror {
             limit: Some(limit),
             ..query.clone()
         };
+        self.inner.place_hidden(library, &query).await?;
         self.inner.store.medias(library, query, offset).await
     }
 
@@ -969,6 +952,7 @@ impl Mirror {
             limit: None,
             ..query.clone()
         };
+        self.inner.place_hidden(library, &query).await?;
         self.inner.store.count_medias(library, query).await
     }
 
@@ -993,6 +977,8 @@ impl Mirror {
             limit: None,
             ..query.clone()
         };
+        // Those of an encrypted library with a keyring are in the records of its medias.
+        self.inner.hidden(library).await?;
         self.inner.store.media_geo(library, query, cell).await
     }
 
@@ -1012,6 +998,7 @@ impl Mirror {
             limit: None,
             ..query.clone()
         };
+        self.inner.place_hidden(library, &query).await?;
         self.inner.store.media_dates(library, query).await
     }
 
@@ -1024,6 +1011,7 @@ impl Mirror {
             limit: None,
             ..query.clone()
         };
+        self.inner.place_hidden(library, &query).await?;
         self.inner.store.media_shapes(library, query).await
     }
 
@@ -1048,6 +1036,7 @@ impl Mirror {
             limit: None,
             ..query.clone()
         };
+        self.inner.place_hidden(library, &query).await?;
         self.inner.store.media_position(library, query, id).await
     }
 
@@ -1066,6 +1055,7 @@ impl Mirror {
             limit: None,
             ..query.clone()
         };
+        self.inner.place_hidden(library, &query).await?;
         self.inner.store.medias_matching(library, query, ids).await
     }
 
@@ -1143,11 +1133,11 @@ impl Mirror {
         self.items(library, SyncKind::Channels, None).await
     }
 
-    /// The text key of an encrypted library whose passphrase is set: what decrypts
-    /// its names (see `app::reveal`).
+    /// The keys of an encrypted library that is unlocked: what reads its names
+    /// (`crate::texts`).
     #[cfg(feature = "app")]
-    pub(crate) fn text_key(&self, library: &str) -> Option<Key> {
-        self.inner.text_key_of(library)
+    pub(crate) fn keys(&self, library: &str) -> Option<Arc<LibraryKeys>> {
+        self.inner.keys_of(library)
     }
 
     /// The thumbnail of a media: from the disk cache, or fetched and cached. Decrypted
@@ -1156,11 +1146,11 @@ impl Mirror {
         let encrypted = self.inner.library(library).is_some_and(|l| l.is_crypted());
         let keys = encrypted.then(|| self.inner.lock().keys_of(library));
         // Locked, nothing is fetched.
-        keys.as_ref().map(KeyCell::file).transpose()?;
+        keys.as_ref().map(KeyCell::get).transpose()?;
         let data = self.inner.thumb_raw(library, media).await?;
         match keys {
             // Read again: the library may have been locked meanwhile.
-            Some(keys) => decrypt_media_data(&keys.file()?, media, &data),
+            Some(keys) => keys.get()?.read_thumb(media, &data),
             None => Ok(data),
         }
     }
@@ -1208,13 +1198,15 @@ impl Mirror {
         let encrypted = self.inner.library(library).is_some_and(|l| l.is_crypted());
         let keys = encrypted.then(|| self.inner.lock().keys_of(library));
         // Locked, nothing is fetched.
-        keys.as_ref().map(KeyCell::file).transpose()?;
+        keys.as_ref().map(KeyCell::get).transpose()?;
         let id = media.id.as_str();
-        let version = format!(
-            "{}:{}",
-            media.md5.as_deref().unwrap_or_default(),
-            media.size.unwrap_or(0)
-        );
+        let hash = media.md5.as_deref().unwrap_or_default();
+        // The size of one with a record is the encrypted file's or the plain one's, as it
+        // was read or not.
+        let version = match media.record {
+            Some(_) => hash.to_owned(),
+            None => format!("{hash}:{}", media.size.unwrap_or(0)),
+        };
         let data = (self.inner)
             .cached_image(
                 library,
@@ -1236,7 +1228,7 @@ impl Mirror {
             .await?;
         match keys {
             // Read again: the library may have been locked meanwhile.
-            Some(keys) => decrypt_media_data(&keys.file()?, media, &data),
+            Some(keys) => keys.get()?.read_file(media, &data),
             None => Ok(data),
         }
     }
@@ -1428,14 +1420,7 @@ impl Mirror {
     /// means none of those kinds changed in between, so what was read from them can be
     /// kept until the count moves (`ServerCopy::catalog`).
     pub fn write_count(&self, library: &str, kinds: &[SyncKind]) -> u64 {
-        let writes = self
-            .inner
-            .writes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        (writes.get(library)).map_or(0, |counts| {
-            (kinds.iter()).filter_map(|kind| counts.get(kind)).sum()
-        })
+        self.inner.write_count(library, kinds)
     }
 }
 
@@ -1669,6 +1654,14 @@ impl Inner {
         for kind in kinds {
             *counts.entry(*kind).or_default() += 1;
         }
+    }
+
+    /// [`Mirror::write_count`].
+    fn write_count(&self, library: &str, kinds: &[SyncKind]) -> u64 {
+        let writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        (writes.get(library)).map_or(0, |counts| {
+            (kinds.iter()).filter_map(|kind| counts.get(kind)).sum()
+        })
     }
 
     fn set_status(&self, library: &str, status: LibrarySyncState) {
@@ -1960,10 +1953,14 @@ impl Inner {
                 state.forget_keys(id);
                 state.pending.retain(|l| l != id);
             }
-            state.libraries = libraries;
+            state.libraries = libraries.clone();
         }
         for id in &removed {
+            self.forget_hidden(id);
             self.thumbs.remove_library(id).await;
+        }
+        for library in &libraries {
+            self.follow_keyring(&library.id).await?;
         }
         self.emit(MirrorEvent::Libraries);
         Ok(())
@@ -2007,6 +2004,7 @@ impl Inner {
                 }
             }
         };
+        self.follow_keyring(&library.id).await?;
         self.emit(MirrorEvent::Libraries);
         if sync {
             self.enqueue(&library.id, false);
@@ -2028,6 +2026,7 @@ impl Inner {
                 connection.apis.remove(library);
             }
         }
+        self.forget_hidden(library);
         self.thumbs.remove_library(library).await;
         self.emit(MirrorEvent::Libraries);
         Ok(())

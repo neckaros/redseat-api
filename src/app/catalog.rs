@@ -1650,7 +1650,7 @@ impl ServerCopy {
                 return Ok(None);
             }
         };
-        let unlocked = self.mirror().text_key(library).is_some();
+        let unlocked = self.mirror().has_passphrase(library);
         let written = || self.mirror().write_count(library, &CATALOG_KINDS);
         let before = written();
         let now = now_ms();

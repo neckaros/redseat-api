@@ -121,8 +121,9 @@ impl Inner {
         generation: i64,
         mut changes: Changes,
     ) -> Result<()> {
-        let key = self.text_key_of(library);
-        let (mut changed, undos) = (self.queue).rebase(library, &mut changes, &[], key.as_ref());
+        self.clean(library, &mut changes);
+        let keys = self.keys_of(library);
+        let (mut changed, undos) = (self.queue).rebase(library, &mut changes, &[], keys.as_deref());
         self.repath(library, generation, &mut changes, Vec::new())
             .await?;
         let current = self.current(library, generation, &changes, &undos).await?;

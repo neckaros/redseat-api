@@ -71,9 +71,9 @@ use super::ServerCopy;
 use super::catalog::{Playable, episode_label};
 use super::text;
 use crate::client::{AuthorizedUrl, now_ms};
-use crate::encrypted::EncryptedMediaReader;
+use crate::encrypted::{EncryptedMediaReader, MediaForm};
 use crate::error::{Error, Result};
-use crate::library::{LibraryApi, decode_iv};
+use crate::library::{LibraryApi, decode_iv, is_media_encrypted};
 use crate::mirror::MirrorEvent;
 use crate::transport::Request;
 use crate::types::episode::Episode;
@@ -589,6 +589,9 @@ struct OfflineRecord {
     /// The media's IV, in an encrypted library: the file stays encrypted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     iv: Option<String>,
+    /// The file is encrypted in the second version of the format, which has no IV here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    object: bool,
     /// Its size on the server, once a download gave it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     total: Option<u64>,
@@ -882,7 +885,7 @@ impl Downloads {
                 kept.wait_until = None;
             } else {
                 state.check_room(media.size, 0)?;
-                let encrypted = media.iv.is_some();
+                let encrypted = is_media_encrypted(media);
                 state.offline.push(Kept {
                     record: OfflineRecord {
                         library: library.to_owned(),
@@ -890,6 +893,7 @@ impl Downloads {
                         target: Target::of(target),
                         file: file_name(library, media, encrypted),
                         iv: media.iv.clone(),
+                        object: media.record.is_some(),
                         total: None,
                         expected: media.size,
                         transfer_run: None,
@@ -1135,12 +1139,17 @@ impl Downloads {
             });
             return Ok(None);
         }
-        let Some(iv) = record.iv else {
-            return Ok(Some(OfflineSource::File(path)));
+        let form = match record.iv {
+            _ if record.object => MediaForm::Second(record.media),
+            Some(iv) => MediaForm::First {
+                iv: decode_iv(&iv)?,
+                size: None,
+            },
+            None => return Ok(Some(OfflineSource::File(path))),
         };
         let keys = self.shared.copy.mirror().library_keys(library);
         let runtime = self.shared.runtime.clone();
-        let reader = EncryptedMediaReader::open_file(path, runtime, keys, decode_iv(&iv)?).await?;
+        let reader = EncryptedMediaReader::open_file(path, runtime, keys, form).await?;
         Ok(Some(OfflineSource::Encrypted(reader)))
     }
 

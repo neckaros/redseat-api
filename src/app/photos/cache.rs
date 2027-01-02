@@ -38,6 +38,7 @@ use super::{
 use crate::ErrorKind;
 use crate::app::ServerCopy;
 use crate::error::{Error, Result};
+use crate::library::is_media_encrypted;
 use crate::mirror::{Mirror, MirrorEvent, WeakMirror};
 use crate::types::media::Media;
 
@@ -135,10 +136,13 @@ pub fn version_key(media: &Media, mode: StoreMode) -> String {
         (false, true) => "+avif",
         (false, false) => "",
     };
+    // The size of one with a record is the encrypted file's or the plain one's, as it was
+    // read or not; its hash is enough.
+    let size = media.size.filter(|_| media.record.is_none());
     let text = format!(
         "{}|{}|{}|{}|{mode}{decoders}",
         media.md5.as_deref().unwrap_or(""),
-        media.size.unwrap_or(0),
+        size.unwrap_or(0),
         media.thumbv.unwrap_or(0),
         media.iv.as_deref().unwrap_or(""),
     );
@@ -178,8 +182,7 @@ struct Key {
 impl Key {
     fn new(server: &str, library: &str, media: &Media, version: String) -> Key {
         Key {
-            // Only an encrypted library's medias have an IV.
-            folder: folder(server, library, media.iv.is_some()),
+            folder: folder(server, library, is_media_encrypted(media)),
             media: file_name(&media.id),
             version,
         }
@@ -473,7 +476,7 @@ impl FullPhotos {
         medias: &[Media],
         can_download: bool,
     ) {
-        if medias.iter().any(|media| media.iv.is_some()) {
+        if medias.iter().any(is_media_encrypted) {
             self.follow_locks(server, copy.mirror());
         }
         let fetcher = Arc::new(FromCopy(copy.clone()));
@@ -497,7 +500,7 @@ impl FullPhotos {
             // Files kept over the bound while they were wanted go once they are not.
             let mut evicted = state.evict(self.shared.options.max_bytes);
             // Decrypted photos an older version of this crate kept with the others.
-            if medias.iter().any(|media| media.iv.is_some()) {
+            if medias.iter().any(is_media_encrypted) {
                 let before = folder(server, library, false);
                 let old: Vec<Key> = (state.files.keys())
                     .filter(|key| key.folder == before)

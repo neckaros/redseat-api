@@ -18,6 +18,8 @@ use super::{
 use crate::error::Result;
 #[cfg(all(feature = "app", not(target_arch = "wasm32")))]
 use crate::library::MediaItem;
+#[cfg(all(feature = "app", not(target_arch = "wasm32")))]
+use crate::texts::Texts;
 use rs_plugin_common_interfaces::url::RsLink;
 
 /// A photo or a video of the device.
@@ -312,18 +314,22 @@ impl Mirror {
         let mut found = (self.inner.store)
             .medias_of_origin(library, &photo.id)
             .await?;
-        for media in self.inner.queue.deletions_waiting(library) {
+        if let Some(hidden) = self.inner.hidden(library).await? {
+            found.extend(hidden.medias_of_origin(&photo.id));
+        }
+        for mut media in self.inner.queue.deletions_waiting(library) {
+            if let Some(keys) = (self.keys(library)).filter(|_| media.item.record.is_some()) {
+                media.item.reveal(&keys);
+            }
             if let Some(origin) = (media.item.origin.as_ref()).filter(|o| o.id == photo.id) {
                 found.push(MediaOrigin::of(media.item.id.clone(), origin));
             }
         }
         if self.is_encrypted(library) {
-            let key = self
-                .text_key(library)
-                .ok_or(crate::Error::PassphraseRequired)?;
+            let keys = (self.keys(library)).ok_or(crate::Error::PassphraseRequired)?;
             for file in found.iter_mut().filter_map(|origin| origin.file.as_mut()) {
-                // One sent by an older app is in clear.
-                if let Ok(clear) = redseat_crypto::decrypt_text(&key, file) {
+                // One sent by an older app is in clear, and one read in a record too.
+                if let Some(clear) = keys.read_first_text(file) {
                     *file = clear;
                 }
             }

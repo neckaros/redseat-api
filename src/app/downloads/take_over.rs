@@ -126,6 +126,7 @@ impl Downloads {
             target: Target::of(&file.target),
             file: name,
             iv: file.iv,
+            object: false,
             total: Some(size),
             expected: Some(size),
             transfer_run: None,

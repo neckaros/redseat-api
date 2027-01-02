@@ -33,6 +33,12 @@ pub enum ErrorKind {
     InvalidPassphrase,
     /// Encrypted data could not be decrypted.
     Crypto,
+    /// A restored encrypted library takes nothing until an admin confirms it
+    /// ([`Error::KeyringNotConfirmed`]).
+    KeyringNotConfirmed,
+    /// 409: what the change was made from has changed on the server since
+    /// ([`Error::ChangedSinceRead`]).
+    ChangedSinceRead,
     /// The local copy of a server (feature `mirror`) could not be read or written.
     Storage,
     /// 409 from a read of a media or a source that waits: for the user's choice, or
@@ -104,6 +110,25 @@ pub enum Error {
     InvalidPassphrase,
     #[error(transparent)]
     Crypto(#[from] redseat_crypto::Error),
+    /// The same, for the second version of the format.
+    #[error(transparent)]
+    CryptoV2(#[from] redseat_crypto::v2::Error),
+    /// A library encrypted by its clients, restored from a backup: its keys name the
+    /// library it was. It can be read; to write to it, an admin confirms it first
+    /// (`Mirror::confirm_library`).
+    #[error(
+        "This library was restored from a backup. Its admin has to confirm it before anything is added or changed in it."
+    )]
+    KeyringNotConfirmed,
+    /// A change the server refused with 409: another device changed the item first. Read
+    /// it again, and make the change from there.
+    #[error("{message}")]
+    ChangedSinceRead {
+        /// The media, or the library for a change of its keys.
+        id: String,
+        message: String,
+        path: Option<String>,
+    },
     #[error("{message}")]
     Storage { message: String },
     /// A read the server refused with 409 and a `MediaReadiness`: what the media or
@@ -155,7 +180,9 @@ impl Error {
             Error::SignIn { .. } => ErrorKind::SignIn,
             Error::PassphraseRequired => ErrorKind::PassphraseRequired,
             Error::InvalidPassphrase => ErrorKind::InvalidPassphrase,
-            Error::Crypto(_) => ErrorKind::Crypto,
+            Error::Crypto(_) | Error::CryptoV2(_) => ErrorKind::Crypto,
+            Error::KeyringNotConfirmed => ErrorKind::KeyringNotConfirmed,
+            Error::ChangedSinceRead { .. } => ErrorKind::ChangedSinceRead,
             Error::Storage { .. } => ErrorKind::Storage,
             Error::NotReady(_) => ErrorKind::NotReady,
             Error::Duplicate { .. } => ErrorKind::Duplicate,
@@ -171,7 +198,9 @@ impl Error {
             Error::Forbidden { .. } => Some(403),
             Error::NotFound { .. } => Some(404),
             Error::Server { status, .. } => Some(*status),
-            Error::NotReady(_) | Error::Duplicate { .. } => Some(409),
+            Error::NotReady(_) | Error::Duplicate { .. } | Error::ChangedSinceRead { .. } => {
+                Some(409)
+            }
             _ => None,
         }
     }
@@ -187,7 +216,8 @@ impl Error {
             | Error::Server { path, .. }
             | Error::MalformedResponse { path, .. }
             | Error::Transport { path, .. }
-            | Error::Duplicate { path, .. } => path.as_deref(),
+            | Error::Duplicate { path, .. }
+            | Error::ChangedSinceRead { path, .. } => path.as_deref(),
             _ => None,
         }
     }
@@ -241,9 +271,15 @@ impl Error {
         }
         let message = body_message(body).unwrap_or_else(|| format!("HTTP {status}"));
         if status == 409
-            && let Some(id) = duplicate_id(body)
+            && let Some(id) = refused_id(body, "DUPLICATE")
         {
             return Error::Duplicate { id, message, path };
+        }
+        if status == 409
+            && let Some(id) = refused_id(body, "CHANGED_SINCE_READ")
+        {
+            let message = "Another device changed it at the same time. Try again.".to_owned();
+            return Error::ChangedSinceRead { id, message, path };
         }
         match status {
             401 => Error::Unauthorized {
@@ -267,12 +303,13 @@ impl Error {
     }
 }
 
-/// The item a refused add names as already there: the server's `DUPLICATE` error
+/// The item a refused request names, when the server's error is this `kind`: `DUPLICATE`
+/// names the one already there
 /// (`{"error":{"value":{"type":"DUPLICATE","id":"..."}}}`).
-fn duplicate_id(body: &[u8]) -> Option<String> {
+fn refused_id(body: &[u8], kind: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let error = &value["error"]["value"];
-    (error["type"] == "DUPLICATE")
+    (error["type"] == kind)
         .then(|| error["id"].as_str().map(str::to_owned))
         .flatten()
 }

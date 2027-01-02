@@ -28,7 +28,8 @@ This file holds what every change needs. How each part works, and why, is in `do
 | `call` | none | `Call<T>`: one request and the reader of its answer, without I/O. See "Calls without I/O" below |
 | `client` | `api/src/client.ts` | `RedseatClient`: auth header, token refresh before expiry and after a 401, typed `/sse` stream |
 | `server`, `library` | `api/src/server.ts`, `api/src/library.ts` | `ServerApi`, `LibraryApi`: the calls the gallery apps use. See `docs/CALLS.md` |
-| `encrypted` | none (the TS client downloads encrypted files whole) | `EncryptedMediaReader`: the plaintext of an encrypted media by ranges, decrypting only the CBC blocks read, from the server or from a file kept offline (the data part as the server serves it) |
+| `encrypted` | none (the TS client downloads encrypted files whole) | `EncryptedMediaReader`: the plaintext of an encrypted media by ranges, decrypting only the blocks or chunks read, from the server or from a file kept offline (the bytes the server serves) |
+| `library_keys`, `record`, `texts` | none | Encrypted libraries: the keys of an unlocked one, a media's encrypted record, the encrypted texts of every item. See `docs/ENCRYPTION.md` |
 | `events` | `api/src/sse-types.ts` | `ServerEvent`, server event names |
 | `sse` | `api-http/src/sse-fetch.ts` | SSE parsing, transport-neutral |
 | `direct` | `api-http/src/direct.ts` | Server address candidates and probing |
@@ -46,6 +47,7 @@ Library code never unwraps (`deny(clippy::unwrap_used...)`). The crate needs Rus
 | `docs/FEATURES.md` | Cargo features, their targets and pinned versions, the types UniFFI marks and how to add one |
 | `docs/CALLS.md` | The calls of `ServerApi` and `LibraryApi` by subject, media files and uploads, search streams |
 | `docs/MIRROR.md` | The local copy: schema and migrations, sync, scheduling, connection, thumbnail cache, artwork, what the user watched, ratings, changes made on another device, the action queue, the photo backup's tables |
+| `docs/ENCRYPTION.md` | Encrypted libraries: keys and keyring, the record of a media, texts, files by ranges, the calls that encrypt, the map and the changes of a library locked or not |
 | `docs/APP_STATE.md` | `app` in general: its files and parts, what goes there, runtime, account, connection, library view, encrypted names |
 | `docs/CATALOG.md` | Movies and shows: catalog, combined catalog, home queries, edit forms (a tag's too) and what an item found online would change in them |
 | `docs/BOOKS.md` | Books, the album reader, lookup of new titles, reading and importing an EPUB |
@@ -65,7 +67,7 @@ Library code never unwraps (`deny(clippy::unwrap_used...)`). The crate needs Rus
 - **Wording** is English, in `app/text.rs` and the views; the apps show it as is.
 - **The mirror's engine** (`mirror/mod.rs`, `mirror/sync.rs`) never starts a task, waits or touches a file itself: it goes through `MirrorStore`, `ThumbStore` and `Runtime`, which is what lets it build on wasm.
 - **Schema**: a new server field needs no migration (items are kept as JSON); a new filtered or sorted column does.
-- **Encrypted libraries** are stored as sent, names included, and their files stay encrypted on disk. `ServerCopy` decrypts what it hands the apps.
+- **Encrypted libraries** are stored as sent, names included, and their files stay encrypted on disk. `ServerCopy` decrypts what it hands the apps. Never trust what the server says in clear of one with a keyring, and never send it anything in clear: a new field of a media goes on a side in `record::split`.
 - **`src/uniffi_remote.rs`** declares the shared crate's types that cross UniFFI again: check them when that crate changes.
 
 ## Calls without I/O

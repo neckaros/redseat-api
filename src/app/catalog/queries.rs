@@ -33,11 +33,13 @@ use super::{
 };
 use crate::app::ServerCopy;
 use crate::client::now_ms;
+use crate::crypto::v2::ItemType;
 use crate::error::{Error, Result};
 use crate::mirror::{
     EpisodeQuery, EpisodeRow, EpisodeSpan, FileLinks, Ranked, TitleCondition, TitleOrder,
     TitleQuery, TitleRow, TitleTable,
 };
+use crate::texts::reveal_text;
 use crate::types::ItemWithRelations;
 use crate::types::episode::Episode;
 use crate::types::library::LibraryType;
@@ -208,6 +210,17 @@ impl<'a> Source<'a> {
         }
     }
 
+    /// Decrypts the names of titles of this kind.
+    fn reveal_names<'n>(&self, names: impl Iterator<Item = &'n mut String>) {
+        let of = match self.kind {
+            CatalogKind::Movies => ItemType::Movie,
+            CatalogKind::Shows => ItemType::Serie,
+        };
+        if let Some(keys) = self.copy.mirror().keys(self.library) {
+            names.for_each(|name| reveal_text(&keys, of, name));
+        }
+    }
+
     fn query(&self, order: TitleOrder) -> TitleQuery {
         TitleQuery::new(self.table(), order)
     }
@@ -215,9 +228,10 @@ impl<'a> Source<'a> {
     /// The rows of a query, their names decrypted, each with its place in the copy's
     /// order.
     async fn rows(&self, query: TitleQuery) -> Result<(Vec<(OrderKey, TitleRow)>, bool)> {
-        let Ranked { rows, complete } = self.copy.mirror().title_rows(self.library, query).await?;
+        let Ranked { mut rows, complete } =
+            self.copy.mirror().title_rows(self.library, query).await?;
         let keys: Vec<OrderKey> = rows.iter().map(|r| order_key(&r.name, &r.id)).collect();
-        let rows = self.copy.reveal(self.library, rows);
+        self.reveal_names(rows.iter_mut().map(|row| &mut row.name));
         Ok((keys.into_iter().zip(rows).collect(), complete))
     }
 
@@ -385,11 +399,11 @@ impl<'a> Source<'a> {
         filter: WatchedFilter,
     ) -> Result<Vec<(GridKey, String)>> {
         let conditions = watched_condition(filter, self.now).into_iter().collect();
-        let keys = (self.copy.mirror())
+        let mut keys = (self.copy.mirror())
             .title_keys(self.library, self.table(), conditions)
             .await?;
         let places: Vec<OrderKey> = keys.iter().map(|k| order_key(&k.name, &k.id)).collect();
-        let keys = self.copy.reveal(self.library, keys);
+        self.reveal_names(keys.iter_mut().map(|key| &mut key.name));
         Ok((keys.into_iter().zip(places))
             .map(|(key, place)| {
                 let title = match self.kind {

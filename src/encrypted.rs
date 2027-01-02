@@ -1,7 +1,14 @@
 //! Random access to the files of encrypted (`crypt`) libraries, for players that
 //! stream and seek.
 //!
-//! A media file is stored as a header, the encrypted thumbnail, then the encrypted
+//! A file is in one of two versions of the format (redseat-crypto).
+//!
+//! In the second one (the media has a `record`), it is a header, then chunks of 64 KiB
+//! encrypted each on its own (AES-256-GCM): the whole object is served by ranges, a read
+//! takes the chunks it needs, and only bytes proved to be the file's come out. Its size is
+//! proved too, by its last chunk, read at the opening.
+//!
+//! In the first one, a media file is stored as a header, the encrypted thumbnail, then the encrypted
 //! data (redseat-crypto, AES-256-CBC with PKCS#7 padding and the media's IV). The
 //! server serves the data part with range requests (redseat_rust `docs/MEDIA_FILES.md`).
 //! CBC decrypts any block on its own: plaintext block `i` is `AES-decrypt(C[i]) XOR
@@ -13,13 +20,22 @@
 //! of the data get a padding block appended, encrypted from their last block with
 //! the key, so they decrypt to exactly their plaintext.
 
+use std::ops::Range;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use redseat_crypto::v2::{self, Layout, ObjectDecryptor, ObjectHeader, Subject};
+
 use crate::crypto::{Iv, Key};
 use crate::error::{Error, Result};
-use crate::library::{KeyCell, LibraryApi};
+use crate::library::LibraryApi;
+use crate::library_keys::KeyCell;
 use crate::transport::{Request, Response};
 
 /// AES block size.
 const BLOCK: u64 = 16;
+
+/// Bytes read first of an object: more than its header, which is about 100.
+const START: u64 = 1024;
 
 /// Reads the plaintext of an encrypted media by ranges. Get one with
 /// [`LibraryApi::open_encrypted_media`], or for a file kept on this device with
@@ -31,11 +47,38 @@ pub struct EncryptedMediaReader {
     source: DataSource,
     /// Read at each decryption: the library may have been locked since.
     keys: KeyCell,
-    iv: Iv,
-    /// Bytes of encrypted data, a multiple of 16.
-    data_len: u64,
+    form: Form,
     /// Bytes of plaintext.
     len: u64,
+}
+
+/// The version of the format a file is in.
+#[derive(Clone)]
+enum Form {
+    First {
+        iv: Iv,
+        /// Bytes of encrypted data, a multiple of 16.
+        data_len: u64,
+    },
+    Second(Arc<Object>),
+}
+
+/// A file of the second version.
+struct Object {
+    subject: Subject,
+    header: ObjectHeader,
+    layout: Layout,
+    /// The stored chunks the last read ended with, encrypted: a player that reads on
+    /// asks for the same chunk several times.
+    last: Mutex<Option<(u64, Vec<u8>)>>,
+}
+
+/// How to read a media's file.
+pub(crate) enum MediaForm {
+    /// The IV, and the size of the data when known.
+    First { iv: Iv, size: Option<u64> },
+    /// The media's id.
+    Second(String),
 }
 
 /// Where the encrypted data is read: from the server by range requests, or from a
@@ -149,26 +192,71 @@ impl EncryptedMediaReader {
         library: LibraryApi,
         media_id: String,
         keys: KeyCell,
-        iv: Iv,
-        size: Option<u64>,
+        form: MediaForm,
     ) -> Result<Self> {
         let source = DataSource::Server { library, media_id };
-        Self::open_source(source, keys, iv, size).await
+        Self::open_source(source, keys, form).await
     }
 
-    /// The data part of an encrypted media in a file of this device, as the server
-    /// serves it by ranges, read on `runtime`.
+    /// An encrypted media in a file of this device, as the server serves it by ranges,
+    /// read on `runtime`.
     #[cfg(all(feature = "app", feature = "mirror", not(target_arch = "wasm32")))]
     pub(crate) async fn open_file(
         path: std::path::PathBuf,
         runtime: tokio::runtime::Handle,
         keys: KeyCell,
-        iv: Iv,
+        form: MediaForm,
     ) -> Result<Self> {
-        Self::open_source(DataSource::File { path, runtime }, keys, iv, None).await
+        Self::open_source(DataSource::File { path, runtime }, keys, form).await
     }
 
-    async fn open_source(
+    async fn open_source(source: DataSource, keys: KeyCell, form: MediaForm) -> Result<Self> {
+        match form {
+            MediaForm::First { iv, size } => Self::open_first(source, keys, iv, size).await,
+            MediaForm::Second(media) => Self::open_object(source, keys, &media).await,
+        }
+    }
+
+    /// Opens a file of the second version: its header, then its last chunk, which proves
+    /// its size.
+    async fn open_object(source: DataSource, keys: KeyCell, media: &str) -> Result<Self> {
+        let (start, stored) = source.fetch(DataRange::Bytes(0, START - 1)).await?;
+        let length = ObjectHeader::length(&start)?;
+        let header = if length <= start.len() {
+            ObjectHeader::parse(&start)?
+        } else {
+            let whole = DataRange::Bytes(0, (length as u64).saturating_sub(1));
+            ObjectHeader::parse(&source.fetch(whole).await?.0)?
+        };
+        let layout = header.layout(stored)?;
+        let object = Object {
+            subject: Subject::media(media),
+            header,
+            layout,
+            last: Mutex::default(),
+        };
+        let last = layout.last_chunk();
+        let chunk = if stored <= start.len() as u64 {
+            (start.get(last.start as usize..last.end as usize))
+                .ok_or(v2::Error::Truncated)?
+                .to_vec()
+        } else {
+            source.fetch_exactly(&last).await?
+        };
+        let keys_now = keys.get()?;
+        let ring = keys_now.ring().ok_or(Error::PassphraseRequired)?;
+        let cipher = (object.header).cipher(std::slice::from_ref(&object.subject), ring.keys())?;
+        let len = cipher.check_size(&layout, &chunk)?;
+        *object.last() = Some((last.start, chunk));
+        Ok(EncryptedMediaReader {
+            source,
+            keys,
+            form: Form::Second(Arc::new(object)),
+            len,
+        })
+    }
+
+    async fn open_first(
         source: DataSource,
         keys: KeyCell,
         iv: Iv,
@@ -177,8 +265,7 @@ impl EncryptedMediaReader {
         let mut reader = EncryptedMediaReader {
             source,
             keys,
-            iv,
-            data_len: 0,
+            form: Form::First { iv, data_len: 0 },
             len: 0,
         };
         // The server writes no data for an empty file.
@@ -186,7 +273,7 @@ impl EncryptedMediaReader {
             return Ok(reader);
         }
         // The last two blocks: the data size, and the padding of the last one.
-        let (tail, data_len) = reader.fetch(DataRange::Suffix(2 * BLOCK)).await?;
+        let (tail, data_len) = (reader.source).fetch(DataRange::Suffix(2 * BLOCK)).await?;
         if data_len == 0 || !data_len.is_multiple_of(BLOCK) || tail.len() < BLOCK as usize {
             return Err(Error::malformed(
                 format!("encrypted data of {data_len} bytes is not made of whole blocks"),
@@ -195,10 +282,10 @@ impl EncryptedMediaReader {
         }
         let (prev, last) = match tail.len() {
             32 => (to_block(&tail[..16])?, &tail[16..]),
-            _ => (reader.iv, &tail[tail.len() - 16..]),
+            _ => (iv, &tail[tail.len() - 16..]),
         };
-        let last_plain = decrypt_blocks(&reader.keys.file()?, &prev, last, true)?;
-        reader.data_len = data_len;
+        let last_plain = decrypt_blocks(&reader.keys.first_file_key()?, &prev, last, true)?;
+        reader.form = Form::First { iv, data_len };
         reader.len = data_len - BLOCK + last_plain.len() as u64;
         Ok(reader)
     }
@@ -218,27 +305,21 @@ impl EncryptedMediaReader {
             return Ok(Vec::new());
         }
         let end = offset.saturating_add(len as u64).min(self.len);
+        let (iv, data_len) = match &self.form {
+            Form::First { iv, data_len } => (*iv, *data_len),
+            Form::Second(object) => return self.read_object(object, offset..end).await,
+        };
         let span = span(offset, end);
-        let (fetched, _) = self
-            .fetch(DataRange::Bytes(span.fetch.0, span.fetch.1))
+        let fetched = (self.source)
+            .fetch_exactly(&(span.fetch.0..span.fetch.1 + 1))
             .await?;
-        if fetched.len() as u64 != span.fetch.1 - span.fetch.0 + 1 {
-            return Err(Error::malformed(
-                format!(
-                    "asked for {} bytes of encrypted data, got {}",
-                    span.fetch.1 - span.fetch.0 + 1,
-                    fetched.len()
-                ),
-                None,
-            ));
-        }
         let (prev, blocks) = if span.first == 0 {
-            (self.iv, &fetched[..])
+            (iv, &fetched[..])
         } else {
             (to_block(&fetched[..16])?, &fetched[16..])
         };
-        let last_of_data = span.last == self.data_len / BLOCK - 1;
-        let plain = decrypt_blocks(&self.keys.file()?, &prev, blocks, last_of_data)?;
+        let last_of_data = span.last == data_len / BLOCK - 1;
+        let plain = decrypt_blocks(&self.keys.first_file_key()?, &prev, blocks, last_of_data)?;
         let skip = (offset - span.first * BLOCK) as usize;
         let take = (end - offset) as usize;
         plain
@@ -247,9 +328,62 @@ impl EncryptedMediaReader {
             .ok_or_else(|| Error::malformed("encrypted data shorter than expected", None))
     }
 
-    /// Fetches a range of the encrypted data; returns it and the data size.
+    /// Reads `plain` of a file of the second version: the chunks that hold it.
+    async fn read_object(&self, object: &Object, plain: Range<u64>) -> Result<Vec<u8>> {
+        let stored = object.layout.stored_range(plain.clone())?;
+        // The chunk kept is the first one of this read, or none of it.
+        let mut bytes = match &*object.last() {
+            Some((at, chunk)) if *at == stored.start => chunk.clone(),
+            _ => Vec::new(),
+        };
+        let left = stored.start + bytes.len() as u64..stored.end;
+        if !left.is_empty() {
+            bytes.extend(self.source.fetch_exactly(&left).await?);
+        }
+        // Read after the fetch: the library may have been locked meanwhile.
+        let keys = self.keys.get()?;
+        let ring = keys.ring().ok_or(Error::PassphraseRequired)?;
+        let cipher = (object.header).cipher(std::slice::from_ref(&object.subject), ring.keys())?;
+        let length = (plain.end - plain.start) as usize;
+        let mut decryptor = ObjectDecryptor::range(cipher, &object.layout, plain.clone())?;
+        let mut out = Vec::with_capacity(length);
+        decryptor.update_into(&bytes, &mut out)?;
+        decryptor.finish_into(&mut out)?;
+        // Its last chunk alone.
+        let last = object.layout.stored_range(plain.end - 1..plain.end)?;
+        let from = (last.start - stored.start) as usize;
+        *object.last() = Some((last.start, bytes.split_off(from)));
+        Ok(out)
+    }
+}
+
+impl Object {
+    fn last(&self) -> std::sync::MutexGuard<'_, Option<(u64, Vec<u8>)>> {
+        self.last.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl DataSource {
+    /// Fetches these bytes, all of them.
+    async fn fetch_exactly(&self, range: &Range<u64>) -> Result<Vec<u8>> {
+        let asked = range.end - range.start;
+        let last = range.end.saturating_sub(1);
+        let (bytes, _) = self.fetch(DataRange::Bytes(range.start, last)).await?;
+        if bytes.len() as u64 != asked {
+            return Err(Error::malformed(
+                format!(
+                    "asked for {asked} bytes of encrypted data, got {}",
+                    bytes.len()
+                ),
+                None,
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// Fetches a range of the stored bytes; returns it and their size.
     async fn fetch(&self, range: DataRange) -> Result<(Vec<u8>, u64)> {
-        let (library, media_id) = match &self.source {
+        let (library, media_id) = match self {
             DataSource::Server { library, media_id } => (library, media_id),
             #[cfg(all(feature = "app", feature = "mirror", not(target_arch = "wasm32")))]
             DataSource::File { path, runtime } => {
@@ -306,10 +440,11 @@ mod tests {
 
     use base64::Engine;
 
-    use super::span;
+    use super::{EncryptedMediaReader, MediaForm, span};
     use crate::client::{ClientOptions, RedseatClient};
     use crate::cloud::ServerToken;
     use crate::library::LibraryApi;
+    use crate::library_keys::LibraryKeys;
     use crate::test_support::FakeTransport;
     use crate::transport::{Request, Response};
     use crate::types::media::Media;
@@ -444,8 +579,12 @@ mod tests {
     #[tokio::test]
     async fn reads_a_downloaded_file_by_ranges() {
         let key = redseat_crypto::derive_key("secret");
-        let keys = crate::library::KeyCell::default();
-        (keys.unlock("secret", |_| std::future::ready(Ok(()))).await).unwrap();
+        let keys = super::KeyCell::default();
+        let unlock = || {
+            let secret = LibraryKeys::of_passphrase("lib", "secret");
+            keys.set(secret, keys.times_forgotten()).unwrap();
+        };
+        unlock();
         let iv = redseat_crypto::random_iv().unwrap();
         let path = std::env::temp_dir().join(format!(
             "redseat-encrypted-file-{}-{}",
@@ -459,7 +598,7 @@ mod tests {
                 path.clone(),
                 tokio::runtime::Handle::current(),
                 keys.clone(),
-                iv,
+                MediaForm::First { iv, size: None },
             )
             .await
             .unwrap();
@@ -472,7 +611,7 @@ mod tests {
             keys.forget();
             let error = reader.read_at(0, size).await.unwrap_err();
             assert_eq!(error.kind(), crate::ErrorKind::PassphraseRequired);
-            (keys.unlock("secret", |_| std::future::ready(Ok(()))).await).unwrap();
+            unlock();
         }
         std::fs::remove_file(&path).unwrap();
     }
@@ -512,5 +651,112 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Crypto);
+    }
+
+    // --- The second version
+
+    use crate::test_support::vault::{Vault, infos_of, ring};
+
+    fn bytes(size: usize) -> Vec<u8> {
+        (0..size).map(|i| (i * 7 % 251) as u8).collect()
+    }
+
+    #[tokio::test]
+    async fn reads_any_range_of_a_file_of_the_second_version() {
+        const CHUNK: usize = 65_536;
+        let ring = ring(false);
+        let vault = Vault::new(&ring);
+        for size in [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK + 10] {
+            let plain = bytes(size);
+            let infos = infos_of("a.mp4", &plain, Default::default());
+            let media = vault.add(&ring, &infos, &plain).await;
+            let (api, fake) = vault.api(&ring);
+            let reader = api.open_encrypted_media(&media).await.unwrap();
+            assert_eq!(reader.len(), size as u64);
+            for (offset, len) in [
+                (0, 5),
+                (0, size),
+                (CHUNK - 2, 4),
+                (CHUNK, CHUNK),
+                (CHUNK / 2, 2 * CHUNK),
+                (size.saturating_sub(3), 10),
+                (size, 10),
+            ] {
+                let got = reader.read_at(offset as u64, len).await.unwrap();
+                let end = (offset + len).min(size);
+                let expected = plain.get(offset..end).unwrap_or_default();
+                assert_eq!(got, expected, "size {size}, read {offset}+{len}");
+            }
+            // Read on by a player, a chunk is asked once.
+            let before = fake.requests().len();
+            for offset in (0..size.min(60_000)).step_by(5000) {
+                reader.read_at(offset as u64, 1000).await.unwrap();
+            }
+            assert!(fake.requests().len() <= before + 1, "size {size}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_cut_changed_or_of_another_media_is_refused() {
+        let ring = ring(false);
+        let vault = Vault::new(&ring);
+        let (one, two) = (bytes(200_000), bytes(100));
+        let infos = infos_of("one", &one, Default::default());
+        let first = vault.add(&ring, &infos, &one).await;
+        let infos = infos_of("two", &two, Default::default());
+        let second = vault.add(&ring, &infos, &two).await;
+        let (api, _) = vault.api(&ring);
+        let whole = vault.state().files[&first.id].clone();
+        let put = |data: Vec<u8>| vault.state().files.insert(first.id.clone(), data);
+
+        let mut changed = whole.clone();
+        changed[70_000] ^= 1;
+        put(changed);
+        let reader = api.open_encrypted_media(&first).await.unwrap();
+        assert!(reader.read_at(0, 10).await.is_ok());
+        let error = reader.read_at(65_536, 10).await.unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::Crypto, "{error}");
+
+        // Cut between two chunks, or anywhere.
+        let chunk = 65_536 + 16;
+        let header = whole.len() - 200_000 - 4 * 16;
+        for cut in [header, header + chunk, header + 2 * chunk, whole.len() - 1] {
+            put(whole[..cut].to_vec());
+            assert!(api.open_encrypted_media(&first).await.is_err(), "{cut}");
+        }
+        let other = vault.state().files[&second.id].clone();
+        put(other);
+        assert!(api.open_encrypted_media(&first).await.is_err());
+        // Nor is one of the first version taken for it.
+        let key = redseat_crypto::derive_key("secret");
+        put(encrypted_data(&key, &[1; 16], &one));
+        assert!(api.open_encrypted_media(&first).await.is_err());
+        put(whole);
+        assert!(api.open_encrypted_media(&first).await.is_ok());
+    }
+
+    #[cfg(all(feature = "app", feature = "mirror"))]
+    #[tokio::test]
+    async fn reads_a_downloaded_file_of_the_second_version_until_locked() {
+        let ring = ring(false);
+        let vault = Vault::new(&ring);
+        let plain = bytes(100_000);
+        let infos = infos_of("a", &plain, Default::default());
+        let media = vault.add(&ring, &infos, &plain).await;
+        let dir = crate::mirror::tests::TempDir::new();
+        let path = dir.0.join("file.enc");
+        std::fs::write(&path, &vault.state().files[&media.id]).unwrap();
+        let (api, _) = vault.api(&ring);
+        let open = async |media: &str| {
+            let form = MediaForm::Second(media.to_owned());
+            let runtime = tokio::runtime::Handle::current();
+            EncryptedMediaReader::open_file(path.clone(), runtime, api.keys().clone(), form).await
+        };
+        assert!(open("another").await.is_err());
+        let reader = open(&media.id).await.unwrap();
+        assert_eq!(reader.read_at(0, 100_000).await.unwrap(), plain);
+        api.clear_passphrase();
+        let error = reader.read_at(0, 10).await.unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::PassphraseRequired);
     }
 }

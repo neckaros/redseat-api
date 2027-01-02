@@ -410,3 +410,47 @@ async fn an_encrypted_file_taken_over_plays() {
     let kept_at = setup.folder().join("files").join("photos.e1.enc");
     assert_eq!(std::fs::read(kept_at).unwrap(), data);
 }
+
+/// With a keyring, the file is kept as the server has it, whole.
+#[tokio::test]
+async fn a_file_of_a_library_with_a_keyring_is_kept_and_plays() {
+    use crate::test_support::vault::{Vault, infos_of};
+
+    let library = FakeLibrary::empty(library_info("photos", true));
+    let setup = Setup::of(library, HashMap::new()).await;
+    let vault = Vault::empty("photos");
+    vault.serve(&setup.fake);
+    let mirror = setup.copy.mirror();
+    until("connected", async || mirror.library_api("photos").is_some()).await;
+    mirror.create_keyring("photos", "new words").await.unwrap();
+    let plain = bytes(CHUNK as usize + 5000);
+    let keys = mirror.keys("photos").unwrap();
+    let infos = infos_of("film.mp4", &plain, Default::default());
+    let media = vault.add(keys.ring().unwrap(), &infos, &plain).await;
+    let media = setup.copy.reveal("photos", media);
+    assert_eq!(media.name, "film.mp4");
+    let stored = vault.state().files[&media.id].clone();
+    (setup.fake.files.lock().unwrap()).insert(media.id.clone(), stored.clone());
+
+    let downloads = setup.downloads().await;
+    downloads.keep_offline("photos", &media, &film()).unwrap();
+    let id = OfflineId::new("photos", &media.id);
+    available(&downloads, &id).await;
+    let file = format!("photos.{}.enc", media.id);
+    let kept = std::fs::read(setup.folder().join("files").join(file)).unwrap();
+    assert_eq!(kept, stored);
+    // Opened again without the server.
+    drop(downloads);
+    setup.copy.disconnect();
+    let downloads = setup.downloads().await;
+    let Some(OfflineSource::Encrypted(reader)) =
+        downloads.source("photos", &media.id).await.unwrap()
+    else {
+        panic!("an encrypted file");
+    };
+    assert_eq!(reader.len(), plain.len() as u64);
+    assert_eq!(
+        reader.read_at(65_000, 2000).await.unwrap(),
+        plain[65_000..67_000]
+    );
+}

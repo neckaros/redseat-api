@@ -186,6 +186,58 @@ async fn an_encrypted_library_gets_an_encrypted_body() {
     assert_eq!(pass.await.unwrap().unwrap().sent, 1);
 }
 
+/// With a keyring, the server's word that it has a photo is not enough: the next try asks
+/// for the photo's hash and checks the record of the media it names.
+#[tokio::test]
+async fn a_library_with_a_keyring_proves_the_photos_it_says_it_has() {
+    use crate::test_support::vault::Vault;
+
+    let setup = NativeSetup::new(Phone::with(&[("a", 1000)]), true).await;
+    let vault = Vault::empty("photos");
+    vault.serve(&setup.fake);
+    let mirror = setup.copy.mirror();
+    mirror.create_keyring("photos", "new words").await.unwrap();
+    let pass = |setup: &NativeSetup| {
+        let backup = setup.backup.clone();
+        tokio::spawn(async move { backup.run(BackupMode::Foreground).await })
+    };
+    let running = pass(&setup);
+    let job = setup.started(1).await.remove(0);
+    let body = std::fs::read(&job.body).unwrap();
+    for clear in [&b"bytes of a"[..], b"a.jpg", b"ios"] {
+        assert!(!holds(&body, clear));
+    }
+    let there = json!({"error": {"value": {"type": "DUPLICATE", "id": "m9", "element": {}}}});
+    setup.ended(&job, answered(409, there)).await;
+    running.await.unwrap().unwrap();
+    let row = setup.row("a").await.unwrap();
+    assert_eq!(
+        (row.state, row.media.as_deref()),
+        (PhotoState::Waiting, None)
+    );
+    // Sent again, and this time taken.
+    setup.time_comes("a").await;
+    let running = pass(&setup);
+    let job = setup.started(1).await.remove(0);
+    let sent = Request {
+        body: Some(Body::Bytes {
+            content_type: job.content_type.clone(),
+            data: std::fs::read(&job.body).unwrap(),
+        }),
+        ..Request::post("/libraries/photos/medias")
+    };
+    let added = vault.answer(&sent).unwrap().unwrap();
+    let end = TransferEnd::Answered {
+        status: 200,
+        body: added.body,
+    };
+    setup.ended(&job, end).await;
+    running.await.unwrap().unwrap();
+    let row = setup.row("a").await.unwrap();
+    assert_eq!(row.state, PhotoState::Done);
+    assert_eq!(json!(row.media), vault.state().medias[0]["id"]);
+}
+
 #[tokio::test]
 async fn a_few_at_once() {
     let ids: Vec<String> = (0..TRANSFERS + 2).map(|n| format!("p{n}")).collect();

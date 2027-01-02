@@ -436,7 +436,13 @@ impl PhotoBackup {
             },
         };
         if let Error::Duplicate { id, .. } = error {
-            return self.done_as(row, id, true).await;
+            // With a keyring, only the record of that media says that it has this photo:
+            // the next try asks for the file's hash, and checks it.
+            let state = (self.shared.copy.mirror()).keyring_state(&row.library);
+            return match state.is_some_and(|state| state.created) {
+                true => self.failed_as(row, PhotoProblem::Server).await,
+                false => self.done_as(row, id, true).await,
+            };
         }
         if !matches!(self.not_sent(row.clone(), &error).await?, Step::Next) {
             // Not its fault: not counted, but not at once either.

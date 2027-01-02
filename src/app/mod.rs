@@ -144,7 +144,6 @@ pub mod player;
 pub mod plugins;
 pub mod readiness;
 #[cfg(feature = "mirror")]
-mod reveal;
 pub mod rows;
 #[cfg(feature = "mirror")]
 mod server;

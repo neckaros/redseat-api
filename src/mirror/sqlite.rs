@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
+use redseat_crypto::v2::KnownKeyring;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 use serde::Serialize;
@@ -21,8 +22,8 @@ use super::photos::{
     PhotoFilter, PhotoScan,
 };
 use super::store::{
-    BookFile, Changes, EpisodeSpan, FileLinks, ItemIds, MEDIA_GEO_MAX_CELLS, MirrorStore, SyncKind,
-    SyncState, ThumbRecord, TitleRating, Written,
+    BookFile, Changes, EpisodeSpan, FileLinks, HiddenPlace, ItemIds, MEDIA_GEO_MAX_CELLS,
+    MirrorStore, SyncKind, SyncState, ThumbRecord, TitleRating, Written,
 };
 use super::titles::{
     EpisodeQuery, EpisodeRow, NextUp, Ranked, TagCount, TitleCondition, TitleKey, TitleQuery,
@@ -388,12 +389,18 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX medias_rating_asc ON medias(library, rating, added DESC, id, type, shape);
     CREATE INDEX medias_duration_sort ON medias(library, IFNULL(duration, 0), id, type, shape);
     ",
+    // 14: what this device remembers of the keyrings of the encrypted libraries.
+    "
+    CREATE TABLE known_keyrings (library TEXT PRIMARY KEY NOT NULL, key_id TEXT NOT NULL,
+        revision INTEGER NOT NULL, v1_dropped INTEGER NOT NULL);
+    ",
 ];
 
-/// Takes migrations 6 to 13 back, for tests that make a copy of an older version from
+/// Takes migrations 6 to 14 back, for tests that make a copy of an older version from
 /// a new one (then `user_version` set back).
 #[cfg(test)]
-pub(crate) const UNDO_MIGRATIONS_6_TO_13: &str = "
+pub(crate) const UNDO_MIGRATIONS_6_TO_14: &str = "
+    DROP TABLE known_keyrings;
     DROP INDEX medias_duration_sort;
     DROP INDEX medias_modified;
     DROP INDEX medias_added;
@@ -588,6 +595,8 @@ pub struct SqliteStore {
     /// The reader a read waits for when every reader is busy, in turn.
     next_reader: Arc<AtomicUsize>,
     runtime: Option<tokio::runtime::Handle>,
+    /// What [`MirrorStore::set_hidden_places`] gave, by library.
+    places: Arc<Mutex<HashMap<String, Arc<Vec<HiddenPlace>>>>>,
 }
 
 /// A call of a closed [`SqliteStore`].
@@ -615,6 +624,12 @@ fn lock_any<'a>(conns: &'a [Conn], next: &AtomicUsize) -> MutexGuard<'a, Option<
 }
 
 impl SqliteStore {
+    /// Where the medias of a library whose record says it were taken.
+    fn places(&self, library: &str) -> Arc<Vec<HiddenPlace>> {
+        let held = self.places.lock().unwrap_or_else(PoisonError::into_inner);
+        held.get(library).cloned().unwrap_or_default()
+    }
+
     /// Opens (or creates) the database at `path`, with its folder, and migrates it.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -637,6 +652,7 @@ impl SqliteStore {
             readers: readers.into(),
             next_reader: Arc::default(),
             runtime: tokio::runtime::Handle::try_current().ok(),
+            places: Arc::default(),
         })
     }
 
@@ -651,6 +667,7 @@ impl SqliteStore {
             readers: conn,
             next_reader: Arc::default(),
             runtime: tokio::runtime::Handle::try_current().ok(),
+            places: Arc::default(),
         })
     }
 
@@ -1221,8 +1238,14 @@ fn sort_column(sort: &RsSort) -> &'static str {
 
 /// `WHERE` and its parameters for a media query, like the server's: tags include
 /// their child tags and are looked for on the media and on its people (`people_tags`),
-/// several tags, people or series must all match, types any.
-fn media_where(library: &str, query: &MediaQuery, with_page_key: bool) -> (String, Vec<SqlValue>) {
+/// several tags, people or series must all match, types any. `places`: where the medias
+/// whose record says it were taken.
+fn media_where(
+    library: &str,
+    query: &MediaQuery,
+    places: &[HiddenPlace],
+    with_page_key: bool,
+) -> (String, Vec<SqlValue>) {
     let mut clauses = vec!["m.library = ?".to_owned()];
     let mut values = vec![SqlValue::Text(library.to_owned())];
     let text = |s: &str| SqlValue::Text(s.to_owned());
@@ -1382,15 +1405,31 @@ fn media_where(library: &str, query: &MediaQuery, with_page_key: bool) -> (Strin
     if query.gps_square.iter().any(|value| !value.is_finite()) {
         clauses.push("0".to_owned());
     } else if let [west, south, east, north] = query.gps_square[..] {
-        clauses.push("m.lat BETWEEN ? AND ?".to_owned());
-        values.extend([SqlValue::Real(south), SqlValue::Real(north)]);
         // `m.long IS NOT NULL` lets SQLite read the index of the medias with a position.
-        clauses.push(if west <= east {
-            "m.long BETWEEN ? AND ?".to_owned()
+        let long = match west <= east {
+            true => "m.long BETWEEN ? AND ?",
+            false => "m.long IS NOT NULL AND (m.long >= ? OR m.long <= ?)",
+        };
+        let area = format!("m.lat BETWEEN ? AND ? AND {long}");
+        values.extend([south, north, west, east].map(SqlValue::Real));
+        let hidden: Vec<&str> = (places.iter())
+            .filter(|place| {
+                let inside = match west <= east {
+                    true => (west..=east).contains(&place.long),
+                    false => place.long >= west || place.long <= east,
+                };
+                inside && (south..=north).contains(&place.lat)
+            })
+            .map(|place| place.media.as_str())
+            .collect();
+        if hidden.is_empty() {
+            clauses.push(area);
         } else {
-            "m.long IS NOT NULL AND (m.long >= ? OR m.long <= ?)".to_owned()
-        });
-        values.extend([SqlValue::Real(west), SqlValue::Real(east)]);
+            clauses.push(format!(
+                "(({area}) OR (m.lat IS NULL AND m.id IN (SELECT value FROM json_each(?))))"
+            ));
+            values.push(SqlValue::Text(serde_json::json!(hidden).to_string()));
+        }
     }
     if let Some(key) = &query.uploadkey {
         clauses.push("json_extract(m.data, '$.uploadkey') = ?".to_owned());
@@ -1436,8 +1475,13 @@ fn media_order(query: &MediaQuery) -> String {
 }
 
 /// The SQL and parameters of a page of medias: `query.limit` medias from `offset`.
-fn medias_sql(library: &str, query: &MediaQuery, offset: usize) -> (String, Vec<SqlValue>) {
-    let (filter, mut values) = media_where(library, query, true);
+fn medias_sql(
+    library: &str,
+    query: &MediaQuery,
+    places: &[HiddenPlace],
+    offset: usize,
+) -> (String, Vec<SqlValue>) {
+    let (filter, mut values) = media_where(library, query, places, true);
     let limit = query
         .limit
         .and_then(|l| i64::try_from(l).ok())
@@ -1455,9 +1499,10 @@ fn read_medias(
     conn: &Connection,
     library: &str,
     query: &MediaQuery,
+    places: &[HiddenPlace],
     offset: usize,
 ) -> rusqlite::Result<Vec<MediaItem>> {
-    let (sql, values) = medias_sql(library, query, offset);
+    let (sql, values) = medias_sql(library, query, places, offset);
     let mut statement = conn.prepare_cached(&sql)?;
     let rows = statement.query_map(params_from_iter(values), |row| row.get::<_, String>(0))?;
     rows.map(|data| from_json(&data?)).collect()
@@ -1485,9 +1530,28 @@ fn read_media_geo(
     conn: &Connection,
     library: &str,
     query: &MediaQuery,
+    places: &[HiddenPlace],
     cell: f64,
 ) -> rusqlite::Result<Vec<MediaGeoCell>> {
-    let (filter, mut values) = media_where(library, query, false);
+    let (filter, filtered) = media_where(library, query, places, false);
+    // A place the copy has is the last one known: the user's, not sent yet.
+    let (hidden, join, lat, long) = match places.is_empty() {
+        true => ("", "", "m.lat", "m.long"),
+        false => (
+            "WITH hidden(id, lat, long) AS MATERIALIZED (SELECT json_extract(value, '$[0]'), \
+             json_extract(value, '$[1]'), json_extract(value, '$[2]') FROM json_each(?)) ",
+            "LEFT JOIN hidden h ON h.id = m.id",
+            "IFNULL(m.lat, h.lat)",
+            "IFNULL(m.long, h.long)",
+        ),
+    };
+    let mut values = Vec::new();
+    if !places.is_empty() {
+        let places = (places.iter()).map(|p| serde_json::json!([p.media, p.lat, p.long]));
+        let places = serde_json::Value::Array(places.collect());
+        values.push(SqlValue::Text(places.to_string()));
+    }
+    values.extend(filtered);
     // The last cell of each axis also holds latitude 90 and longitude 180, and a
     // position outside the world goes to the cell at its edge, as on the server.
     let last_lat = ((180.0 / cell).ceil() as i64 - 1).max(0);
@@ -1500,11 +1564,11 @@ fn read_media_geo(
     ]);
     // A media with neither date comes after every dated one.
     let sql = format!(
-        "SELECT AVG(m.lat), AVG(m.long), COUNT(*), m.id, \
+        "{hidden}SELECT AVG({lat}), AVG({long}), COUNT(*), m.id, \
          MAX(COALESCE(m.created, m.added, {min})) \
-         FROM medias m {filter} AND m.lat IS NOT NULL AND m.long IS NOT NULL \
-         GROUP BY MIN(MAX(CAST((m.lat + 90.0) / ? AS INTEGER), 0), ?), \
-         MIN(MAX(CAST((m.long + 180.0) / ? AS INTEGER), 0), ?) \
+         FROM medias m {join} {filter} AND {lat} IS NOT NULL AND {long} IS NOT NULL \
+         GROUP BY MIN(MAX(CAST(({lat} + 90.0) / ? AS INTEGER), 0), ?), \
+         MIN(MAX(CAST(({long} + 180.0) / ? AS INTEGER), 0), ?) \
          ORDER BY COUNT(*) DESC LIMIT {MEDIA_GEO_MAX_CELLS}",
         min = i64::MIN,
     );
@@ -1525,15 +1589,20 @@ fn read_media_dates(
     conn: &Connection,
     library: &str,
     query: &MediaQuery,
+    places: &[HiddenPlace],
 ) -> rusqlite::Result<Vec<Option<i64>>> {
-    let (sql, values) = media_dates_sql(library, query);
+    let (sql, values) = media_dates_sql(library, query, places);
     let mut statement = conn.prepare_cached(&sql)?;
     let rows = statement.query_map(params_from_iter(values), |row| row.get(0))?;
     rows.collect()
 }
 
-fn media_dates_sql(library: &str, query: &MediaQuery) -> (String, Vec<SqlValue>) {
-    let (filter, values) = media_where(library, query, false);
+fn media_dates_sql(
+    library: &str,
+    query: &MediaQuery,
+    places: &[HiddenPlace],
+) -> (String, Vec<SqlValue>) {
+    let (filter, values) = media_where(library, query, places, false);
     let sql = format!(
         "SELECT {} FROM medias m {filter} {}",
         sort_column(&query.sort),
@@ -1547,8 +1616,9 @@ fn read_media_shapes(
     conn: &Connection,
     library: &str,
     query: &MediaQuery,
+    places: &[HiddenPlace],
 ) -> rusqlite::Result<Vec<f32>> {
-    let (sql, values) = media_shapes_sql(library, query);
+    let (sql, values) = media_shapes_sql(library, query, places);
     let mut statement = conn.prepare_cached(&sql)?;
     let rows = statement.query_map(params_from_iter(values), |row| {
         let kind = row.get_ref(1)?.as_str_or_null()?.unwrap_or_default();
@@ -1557,8 +1627,12 @@ fn read_media_shapes(
     rows.collect()
 }
 
-fn media_shapes_sql(library: &str, query: &MediaQuery) -> (String, Vec<SqlValue>) {
-    let (filter, values) = media_where(library, query, false);
+fn media_shapes_sql(
+    library: &str,
+    query: &MediaQuery,
+    places: &[HiddenPlace],
+) -> (String, Vec<SqlValue>) {
+    let (filter, values) = media_where(library, query, places, false);
     let sql = format!(
         "SELECT m.shape, m.type FROM medias m {filter} {}",
         media_order(query)
@@ -1748,14 +1822,16 @@ impl MirrorStore for SqliteStore {
         offset: usize,
     ) -> Result<Vec<MediaItem>> {
         let library = library.to_owned();
-        self.read(move |conn| read_medias(conn, &library, &query, offset))
+        let places = self.places(&library);
+        self.read(move |conn| read_medias(conn, &library, &query, &places, offset))
             .await
     }
 
     async fn count_medias(&self, library: &str, query: MediaQuery) -> Result<u64> {
         let library = library.to_owned();
+        let places = self.places(&library);
         self.read(move |conn| {
-            let (filter, values) = media_where(&library, &query, false);
+            let (filter, values) = media_where(&library, &query, &places, false);
             let count: i64 = conn
                 .prepare_cached(&format!("SELECT COUNT(*) FROM medias m {filter}"))?
                 .query_row(params_from_iter(values), |row| row.get(0))?;
@@ -1778,19 +1854,22 @@ impl MirrorStore for SqliteStore {
     ) -> Result<Vec<MediaGeoCell>> {
         let cell = crate::library::media_geo_cell(cell)?;
         let library = library.to_owned();
-        self.read(move |conn| read_media_geo(conn, &library, &query, cell))
+        let places = self.places(&library);
+        self.read(move |conn| read_media_geo(conn, &library, &query, &places, cell))
             .await
     }
 
     async fn media_dates(&self, library: &str, query: MediaQuery) -> Result<Vec<Option<i64>>> {
         let library = library.to_owned();
-        self.read(move |conn| read_media_dates(conn, &library, &query))
+        let places = self.places(&library);
+        self.read(move |conn| read_media_dates(conn, &library, &query, &places))
             .await
     }
 
     async fn media_shapes(&self, library: &str, query: MediaQuery) -> Result<Vec<f32>> {
         let library = library.to_owned();
-        self.read(move |conn| read_media_shapes(conn, &library, &query))
+        let places = self.places(&library);
+        self.read(move |conn| read_media_shapes(conn, &library, &query, &places))
             .await
     }
 
@@ -1807,9 +1886,10 @@ impl MirrorStore for SqliteStore {
         id: &str,
     ) -> Result<Option<u64>> {
         let (library, id) = (library.to_owned(), id.to_owned());
+        let places = self.places(&library);
         self.read(move |conn| {
             // Numbered in the order the pages read them.
-            let (filter, mut values) = media_where(&library, &query, false);
+            let (filter, mut values) = media_where(&library, &query, &places, false);
             values.push(SqlValue::Text(id));
             let sql = format!(
                 "SELECT position FROM (SELECT m.id AS id, ROW_NUMBER() OVER ({}) - 1 AS position                  FROM medias m {filter}) WHERE id = ?",
@@ -1834,8 +1914,9 @@ impl MirrorStore for SqliteStore {
             return Ok(Vec::new());
         }
         let library = library.to_owned();
+        let places = self.places(&library);
         self.read(move |conn| {
-            let (filter, values) = media_where(&library, &query, false);
+            let (filter, values) = media_where(&library, &query, &places, false);
             let mut found = Vec::new();
             // Well under SQLite's limit on bound values.
             for chunk in ids.chunks(500) {
@@ -2471,6 +2552,70 @@ impl MirrorStore for SqliteStore {
             .await
     }
 
+    async fn known_keyring(&self, library: &str) -> Result<Option<KnownKeyring>> {
+        let library = library.to_owned();
+        let known = self
+            .read(move |conn| {
+                conn.query_row(
+                    "SELECT key_id, revision, v1_dropped FROM known_keyrings WHERE library = ?1",
+                    [&library],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get(2)?)),
+                )
+                .optional()
+            })
+            .await?;
+        known
+            .map(|(key_id, revision, v1_dropped)| {
+                Ok(KnownKeyring {
+                    key_id: key_id.parse()?,
+                    revision: revision.max(0) as u64,
+                    v1_dropped,
+                })
+            })
+            .transpose()
+    }
+
+    async fn set_known_keyring(&self, library: &str, known: KnownKeyring) -> Result<()> {
+        let library = library.to_owned();
+        self.write(move |tx| {
+            tx.execute(
+                "INSERT INTO known_keyrings (library, key_id, revision, v1_dropped) \
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT(library) DO UPDATE SET \
+                 key_id = excluded.key_id, revision = excluded.revision, \
+                 v1_dropped = excluded.v1_dropped",
+                params![
+                    library,
+                    known.key_id.to_string(),
+                    i64::try_from(known.revision).unwrap_or(i64::MAX),
+                    known.v1_dropped
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn media_records(&self, library: &str) -> Result<Vec<(String, String)>> {
+        let library = library.to_owned();
+        self.read(move |conn| {
+            let mut statement = conn.prepare_cached(
+                "SELECT id, json_extract(data, '$.record') FROM medias WHERE library = ?1 \
+                 AND json_type(data, '$.record') = 'text'",
+            )?;
+            let rows = statement.query_map([&library], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect()
+        })
+        .await
+    }
+
+    fn set_hidden_places(&self, library: &str, places: Vec<HiddenPlace>) {
+        let mut held = self.places.lock().unwrap_or_else(PoisonError::into_inner);
+        match places.is_empty() {
+            true => held.remove(library),
+            false => held.insert(library.to_owned(), Arc::new(places)),
+        };
+    }
+
     async fn medias_of_origin(&self, library: &str, id: &str) -> Result<Vec<MediaOrigin>> {
         let (library, id) = (library.to_owned(), id.to_owned());
         self.read(move |conn| photos::medias_of_origin(conn, &library, &id))
@@ -2666,7 +2811,7 @@ mod tests {
 
     /// The plan of a page query, one line per step.
     fn plan(conn: &Connection, query: &MediaQuery, offset: usize) -> Vec<String> {
-        let (sql, values) = medias_sql(LIB, query, offset);
+        let (sql, values) = medias_sql(LIB, query, &[], offset);
         let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         statement
             .query_map(params_from_iter(values), |row| row.get::<_, String>(3))
@@ -2689,14 +2834,14 @@ mod tests {
 
     /// Every query in full, then in pages of 7 by offset.
     fn read_all(conn: &Connection, query: &MediaQuery) -> (Vec<String>, Vec<String>) {
-        let full = ids(&read_medias(conn, LIB, query, 0).unwrap());
+        let full = ids(&read_medias(conn, LIB, query, &[], 0).unwrap());
         let mut paged = Vec::new();
         let page = MediaQuery {
             limit: Some(7),
             ..query.clone()
         };
         loop {
-            let medias = read_medias(conn, LIB, &page, paged.len()).unwrap();
+            let medias = read_medias(conn, LIB, &page, &[], paged.len()).unwrap();
             if medias.is_empty() {
                 break;
             }
@@ -2761,7 +2906,7 @@ mod tests {
             Sorting::by(crate::app::filter::SortKey::Name),
             utc_day_start,
         );
-        let mut found = ids(&read_medias(&conn, LIB, &query, 0).unwrap());
+        let mut found = ids(&read_medias(&conn, LIB, &query, &[], 0).unwrap());
         found.sort();
         assert_eq!(
             found,
@@ -2814,7 +2959,7 @@ mod tests {
                 min_duration,
                 ..Default::default()
             };
-            let mut found = ids(&read_medias(&conn, LIB, &query, 0).unwrap());
+            let mut found = ids(&read_medias(&conn, LIB, &query, &[], 0).unwrap());
             found.sort();
             found
         };
@@ -2918,7 +3063,7 @@ mod tests {
                 order: SqlOrder::ASC,
                 ..Default::default()
             };
-            ids(&read_medias(conn, LIB, &query, 0).unwrap())
+            ids(&read_medias(conn, LIB, &query, &[], 0).unwrap())
         };
         let changes = Changes {
             tags: vec![
@@ -3151,7 +3296,7 @@ mod tests {
                 max_duration,
                 ..Default::default()
             };
-            let mut found = ids(&read_medias(conn, LIB, &query, 0).unwrap());
+            let mut found = ids(&read_medias(conn, LIB, &query, &[], 0).unwrap());
             found.sort();
             found
         };
@@ -3211,7 +3356,7 @@ mod tests {
                 sort: RsSort::Duration,
                 ..Default::default()
             };
-            ids(&read_medias(conn, LIB, &query, 0).unwrap())
+            ids(&read_medias(conn, LIB, &query, &[], 0).unwrap())
         };
         assert_eq!(found(&conn, "h264"), ["two"]);
         assert_eq!(found(&conn, "mjpeg"), ["two"]);
@@ -3260,7 +3405,7 @@ mod tests {
             vcodec: Some("h264".to_owned()),
             ..Default::default()
         };
-        let (sql, values) = medias_sql(LIB, &query, 0);
+        let (sql, values) = medias_sql(LIB, &query, &[], 0);
         let plan = steps(&sql, values);
         assert!(plan.iter().any(|s| s.contains(index)), "{plan:?}");
     }
@@ -3301,7 +3446,7 @@ mod tests {
                 ..Default::default()
             };
             let mut found = Vec::new();
-            while let Some(media) = read_medias(&conn, LIB, &query, 0).unwrap().pop() {
+            while let Some(media) = read_medias(&conn, LIB, &query, &[], 0).unwrap().pop() {
                 query.page_key = crate::library::next_page_key(&query.sort, &media.item);
                 found.push(media.item.id);
                 assert!(found.len() <= expected.len(), "{found:?}");
@@ -3466,15 +3611,15 @@ mod tests {
                                 }
                                 let wanted: Vec<&str> =
                                     expected.iter().map(|m| m.id.as_str()).collect();
-                                let found = ids(&read_medias(&conn, LIB, &query, 0).unwrap());
+                                let found = ids(&read_medias(&conn, LIB, &query, &[], 0).unwrap());
                                 assert_eq!(found, wanted, "{query:?}");
                                 if sort == RsSort::Created {
-                                    let dates = read_media_dates(&conn, LIB, &query).unwrap();
+                                    let dates = read_media_dates(&conn, LIB, &query, &[]).unwrap();
                                     let wanted: Vec<_> =
                                         expected.iter().map(|m| m.created).collect();
                                     assert_eq!(dates, wanted, "{query:?}");
                                 }
-                                let shapes = read_media_shapes(&conn, LIB, &query).unwrap();
+                                let shapes = read_media_shapes(&conn, LIB, &query, &[]).unwrap();
                                 let wanted: Vec<_> = expected.iter().map(|m| m.shape()).collect();
                                 assert_eq!(shapes, wanted, "{query:?}");
                                 checked += found.len();
@@ -3503,7 +3648,7 @@ mod tests {
         ] {
             for order in &ORDERS {
                 let query = query(&sort, order, &[FileType::Photo]);
-                let plan = steps(media_dates_sql(LIB, &query));
+                let plan = steps(media_dates_sql(LIB, &query, &[]));
                 let index = format!("SEARCH m USING COVERING INDEX {index} (library=?)");
                 assert_eq!(plan, [index]);
             }
@@ -3517,7 +3662,7 @@ mod tests {
         let conn = database(SCHEMA_VERSION);
         insert_positions(&conn);
         let steps = |query: &MediaQuery| -> Vec<String> {
-            let (sql, values) = media_shapes_sql(LIB, query);
+            let (sql, values) = media_shapes_sql(LIB, query, &[]);
             let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let rows = statement.query_map(params_from_iter(values), |row| row.get(3));
             rows.unwrap().map(Result::unwrap).collect()
@@ -3818,7 +3963,7 @@ mod tests {
                             let mut best = Duration::MAX;
                             for _ in 0..3 {
                                 let begin = Instant::now();
-                                let read = read_medias(conn, LIB, &page, offset).unwrap();
+                                let read = read_medias(conn, LIB, &page, &[], offset).unwrap();
                                 best = best.min(begin.elapsed());
                                 assert_eq!(read.len(), 360);
                             }
@@ -3896,7 +4041,7 @@ mod tests {
     fn map_cells_group_the_medias_with_a_position() {
         let conn = database(SCHEMA_VERSION);
         insert_positions(&conn);
-        let cells = read_media_geo(&conn, LIB, &MediaQuery::default(), 1.0).unwrap();
+        let cells = read_media_geo(&conn, LIB, &MediaQuery::default(), &[], 1.0).unwrap();
         assert_eq!(cells.len(), 4, "{cells:?}");
         // The most crowded first, its cover the most recent media.
         assert_eq!((cells[0].count, cells[0].media.as_str()), (2, "paris-2"));
@@ -3908,7 +4053,7 @@ mod tests {
             types: vec![crate::types::media::FileType::Video],
             ..Default::default()
         };
-        let cells = read_media_geo(&conn, LIB, &videos, 1.0).unwrap();
+        let cells = read_media_geo(&conn, LIB, &videos, &[], 1.0).unwrap();
         assert_eq!(cells.len(), 1);
         assert_eq!(cells[0].media, "new-york");
     }
@@ -3923,19 +4068,19 @@ mod tests {
         };
         // West 170, east -160: across the Pacific.
         let pacific = area(vec![170.0, -30.0, -160.0, 0.0]);
-        let mut found = ids(&read_medias(&conn, LIB, &pacific, 0).unwrap());
+        let mut found = ids(&read_medias(&conn, LIB, &pacific, &[], 0).unwrap());
         found.sort();
         assert_eq!(found, ["fiji", "samoa"]);
-        let cells = read_media_geo(&conn, LIB, &pacific, 10.0).unwrap();
+        let cells = read_media_geo(&conn, LIB, &pacific, &[], 10.0).unwrap();
         assert_eq!(cells.iter().map(|c| c.count).sum::<u64>(), 2);
         // The same longitudes the other way round: everything else in those latitudes.
         let rest = area(vec![-160.0, 30.0, 170.0, 60.0]);
-        let mut found = ids(&read_medias(&conn, LIB, &rest, 0).unwrap());
+        let mut found = ids(&read_medias(&conn, LIB, &rest, &[], 0).unwrap());
         found.sort();
         assert_eq!(found, ["new-york", "paris-1", "paris-2"]);
         // A value that is not a finite number: nothing, not half the world.
         let broken = area(vec![f64::NAN, -90.0, 10.0, 90.0]);
-        assert!(read_medias(&conn, LIB, &broken, 0).unwrap().is_empty());
+        assert!(read_medias(&conn, LIB, &broken, &[], 0).unwrap().is_empty());
     }
 
     #[test]
@@ -3956,11 +4101,11 @@ mod tests {
             .unwrap();
             set_position(&conn, id, Some((lat, long)));
         }
-        let cells = read_media_geo(&conn, LIB, &MediaQuery::default(), 1.0).unwrap();
+        let cells = read_media_geo(&conn, LIB, &MediaQuery::default(), &[], 1.0).unwrap();
         let counts: Vec<u64> = cells.iter().map(|c| c.count).collect();
         assert_eq!(counts, [2, 2], "{cells:?}");
         // The largest cell, 180 degrees: the western and the eastern halves.
-        let cells = read_media_geo(&conn, LIB, &MediaQuery::default(), 180.0).unwrap();
+        let cells = read_media_geo(&conn, LIB, &MediaQuery::default(), &[], 180.0).unwrap();
         assert_eq!(cells.len(), 2, "{cells:?}");
     }
 
@@ -3985,7 +4130,7 @@ mod tests {
                 gps_square: gps_square.clone(),
                 ..Default::default()
             };
-            let (filter, values) = media_where(LIB, &query, false);
+            let (filter, values) = media_where(LIB, &query, &[], false);
             let plan = explain(
                 format!(
                     "SELECT AVG(m.lat), AVG(m.long), COUNT(*), m.id, MAX(COALESCE(m.created, m.added, 0)) \
@@ -4023,7 +4168,7 @@ mod tests {
         )
         .unwrap();
         migrate(&mut conn).unwrap();
-        let cells = read_media_geo(&conn, LIB, &MediaQuery::default(), 1.0).unwrap();
+        let cells = read_media_geo(&conn, LIB, &MediaQuery::default(), &[], 1.0).unwrap();
         assert_eq!(cells.len(), 4, "{cells:?}");
         assert_eq!((cells[0].count, cells[0].media.as_str()), (2, "paris-2"));
         assert_eq!(cells.iter().map(|c| c.count).sum::<u64>(), 5);
