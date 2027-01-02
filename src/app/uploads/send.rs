@@ -39,6 +39,7 @@ use crate::error::{Error, Result};
 use crate::library::{LibraryApi, MediaItem, UploadFile};
 use crate::mirror::Action;
 use crate::mirror::runtime::{Task, blocking, spawn};
+use crate::record::SealedFile;
 use crate::transport::BoxStream;
 use crate::types::Relations;
 use crate::types::media::{
@@ -1006,7 +1007,7 @@ impl FileSender {
         // Unknown, the server guesses it from the name.
         let known = (mime != DEFAULT_MIME).then_some(mime);
         let hash = on_disk(runtime.as_ref(), path, file_hash).await?;
-        if let Some(media) = api.get_media_by_hash(&hash).await? {
+        if let Some(media) = api.find_file(&hash).await? {
             return Ok(FileRead::There(Box::new(media)));
         }
         let modified = (metadata.modified().ok())
@@ -1026,13 +1027,14 @@ impl FileSender {
             let body = UploadFile {
                 filename: name,
                 mime: known.unwrap_or_default().to_owned(),
+                thumb: None,
                 length,
                 chunks: plain_chunks(runtime, opened),
             };
             return Ok(FileRead::New(Box::new(info), body));
         }
         // Both now: a library locked while the file is read still gets it, encrypted.
-        let (key, text_key) = (api.keys().file()?, api.keys().text()?);
+        let keys = api.keys().get()?;
         let kind = kind_of(mime);
         let reader = self.reader.clone();
         let mut read = read_here(runtime.clone(), path.to_owned(), kind.clone(), reader).await;
@@ -1043,6 +1045,14 @@ impl FileSender {
         }
         info.kind = Some(kind);
         file.infos.fill_encrypted(&mut info, &read);
+        // The server can't guess it from this name.
+        info.mimetype = Some(mime.to_owned());
+        if let Some(sealed) = SealedFile::new(&keys, &info, read.thumb.as_deref())? {
+            let (info, body) = sealed.upload(plain_chunks(runtime, opened));
+            return Ok(FileRead::New(Box::new(info), body));
+        }
+        info.mimetype = known.map(str::to_owned);
+        let first = keys.v1().ok_or(crate::crypto::v2::Error::WrongKey)?;
         let iv = redseat_crypto::random_iv()?;
         let thumb = read.thumb.unwrap_or_default();
         let sent = redseat_crypto::estimated_encrypted_size(length, thumb.len() as u64, 0);
@@ -1054,18 +1064,20 @@ impl FileSender {
             0 => 0,
             length => redseat_crypto::cbc_encrypted_size(length),
         });
-        let encrypted_name = redseat_crypto::encrypt_text(&text_key, &name)?;
+        let encrypted_name = keys.write_first_text(&name)?;
         info.name = Some(encrypted_name.clone());
         // Never left out: without it, another device's photo with the same id would be
         // taken for this one.
         if let Some(file) = info.origin.as_mut().and_then(|origin| origin.file.as_mut()) {
-            *file = redseat_crypto::encrypt_text(&text_key, file)?;
+            *file = keys.write_first_text(file)?;
         }
         let thumb = (!thumb.is_empty()).then_some((thumb.as_slice(), "image/jpeg"));
-        let encryptor = redseat_crypto::FileEncryptor::new(&key, &iv, Some(mime), thumb, None)?;
+        let encryptor =
+            redseat_crypto::FileEncryptor::new(&first.file, &iv, Some(mime), thumb, None)?;
         let body = UploadFile {
             filename: encrypted_name,
             mime: known.unwrap_or_default().to_owned(),
+            thumb: None,
             length: sent,
             chunks: encrypted_chunks(runtime, opened, encryptor),
         };

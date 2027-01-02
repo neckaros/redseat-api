@@ -57,9 +57,10 @@ use super::epub::{EpubError, EpubInfos, read_epub};
 use super::lookup::{LookupKind, in_copy, title_ids};
 use super::uploads::add_access;
 use super::uploads::send::{FileRead, FileSender, SentFile, new_id, relations_of};
-use crate::crypto::Key;
+use crate::crypto::v2::ItemType;
 use crate::error::{Error, Result};
 use crate::library::{LibraryApi, MediaItem};
+use crate::library_keys::LibraryKeys;
 use crate::mirror::Action;
 use crate::mirror::runtime::blocking;
 use crate::types::ItemWithRelations;
@@ -220,10 +221,10 @@ struct Done {
     result: Option<EpubImported>,
 }
 
-/// The library while its server answers, and its text key when it is encrypted.
+/// The library while its server answers, and its keys when it is encrypted.
 struct Library {
     api: LibraryApi,
-    key: Option<Key>,
+    keys: Option<Arc<LibraryKeys>>,
 }
 
 /// What the book is created with.
@@ -426,12 +427,11 @@ impl Shared {
             message: "Connect to the server to import a book.".to_owned(),
             path: None,
         })?;
-        let key = mirror.text_key(&self.library);
-        if api.is_encrypted() && (key.is_none() || !api.has_passphrase()) {
-            return Err(Error::PassphraseRequired);
-        }
-        let key = key.filter(|_| api.is_encrypted());
-        Ok(Library { api, key })
+        let keys = match api.is_encrypted() {
+            true => Some((mirror.keys(&self.library)).ok_or(Error::PassphraseRequired)?),
+            false => None,
+        };
+        Ok(Library { api, keys })
     }
 
     /// Steps 1 to 3: the file in the library, then the people and the series of the
@@ -486,7 +486,7 @@ impl Shared {
             name: Some(self.name.clone()),
             mimetype: Some(EPUB_MIME.to_owned()),
             thumbnail: (self.infos.cover.as_ref())
-                .filter(|_| library.key.is_some())
+                .filter(|_| library.keys.is_some())
                 .map(|cover| cover.data.clone()),
             ..SentFile::new(&self.path)
         };
@@ -545,7 +545,7 @@ impl Shared {
     /// The name to ask the server for. An encrypted library's names are encrypted, each
     /// time another way: its server cannot find one, and its list is read whole.
     fn asked(library: &Library, name: &str) -> Option<String> {
-        library.key.is_none().then(|| name.to_owned())
+        library.keys.is_none().then(|| name.to_owned())
     }
 
     /// The id of the person named `name`, created when there is none.
@@ -566,7 +566,7 @@ impl Shared {
                 ..Default::default()
             };
             let people = library.api.get_people(&query).await?;
-            found = named(self.copy.reveal(&self.library, people));
+            found = named(self.copy.reveal_answer(&self.library, people));
         }
         let id = match found {
             Some(id) => id,
@@ -593,7 +593,7 @@ impl Shared {
         if let Some(id) = done.series.get(&key) {
             return Ok(id.clone());
         }
-        let suggested = form.known_series().filter(|_| library.key.is_none());
+        let suggested = form.known_series().filter(|_| library.keys.is_none());
         let ids = (suggested.cloned()).map_or_else(Default::default, |s| title_ids(s.into()));
         let known = |series: Vec<ItemWithRelations<Serie>>| {
             (series.iter())
@@ -608,7 +608,7 @@ impl Shared {
                 ..Default::default()
             };
             let series = library.api.get_series(&query).await?;
-            found = known(self.copy.reveal(&self.library, series));
+            found = known(self.copy.reveal_answer(&self.library, series));
         }
         let id = match (found, suggested) {
             (Some(id), _) => id,
@@ -662,7 +662,7 @@ impl Shared {
         let mut cover_failed = false;
         // The poster of a book the library had stays.
         if let Some(cover) = &self.infos.cover
-            && library.key.is_none()
+            && library.keys.is_none()
             && outcome == EpubOutcome::Created
         {
             let saved = library.api.update_book_poster(&book, &cover.data).await;
@@ -686,8 +686,8 @@ impl Shared {
         parts: &Parts,
     ) -> Result<(String, EpubOutcome)> {
         let mut book = form.book(&parts.people, parts.serie.as_deref(), self.params(form));
-        if let Some(key) = &library.key {
-            book.item = encrypted(book.item, key)?;
+        if let Some(keys) = &library.keys {
+            book.item = encrypted(book.item, keys)?;
         }
         if let Some(left) = self.left(library, form, &book.item).await? {
             return Ok(left);
@@ -739,7 +739,7 @@ impl Shared {
         };
         // Asked of the server: the copy may lack a book just made.
         let books = library.api.get_books(&query).await?;
-        let books = self.copy.reveal(&self.library, books).into_iter();
+        let books = self.copy.reveal_answer(&self.library, books).into_iter();
         let same = books.map(|book| book.item).filter(|book| {
             folded(&book.name) == name
                 && book.kind == sent.kind
@@ -752,7 +752,7 @@ impl Shared {
             if !self.has_file(library, &book.id).await? {
                 return Ok(Some((book.id, EpubOutcome::Created)));
             }
-            if library.key.is_none() {
+            if library.keys.is_none() {
                 return Ok(Some((book.id, EpubOutcome::Joined)));
             }
         }
@@ -778,8 +778,8 @@ impl Shared {
 
 /// What an encrypted library gets of a book: its texts encrypted, and nothing in clear
 /// that names it.
-fn encrypted(book: Book, key: &Key) -> Result<Book> {
-    let encrypt = |text: &str| redseat_crypto::encrypt_text(key, text);
+fn encrypted(book: Book, keys: &LibraryKeys) -> Result<Book> {
+    let encrypt = |text: &str| keys.write_text(ItemType::Book, text);
     Ok(Book {
         name: encrypt(&book.name)?,
         kind: book.kind,

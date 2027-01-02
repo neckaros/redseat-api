@@ -2,8 +2,6 @@
 //! Redseat apps use; the next-page key follows the web app's `MediasList.svelte`.
 //! The server's routes are the reference for each call, not the TypeScript client.
 
-use std::sync::{Arc, Mutex, PoisonError};
-
 use base64::Engine;
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -12,8 +10,10 @@ use std::time::Duration;
 
 use crate::client::{AuthorizedUrl, RedseatClient, url_at};
 use crate::crypto::{Iv, Key};
-use crate::encrypted::EncryptedMediaReader;
+use crate::encrypted::{EncryptedMediaReader, MediaForm};
 use crate::error::{Error, Result};
+use crate::library_keys::{KeyCell, LibraryKeys, open_keyring, parse_keyring};
+use crate::record::{self, RecordChange, SealedFile};
 use crate::transport::{Body, BoxStream, EventRequest, MaybeSend, Request, StreamBody};
 use crate::types::ItemWithRelations;
 use crate::types::backup::RestoreStatus;
@@ -30,8 +30,8 @@ use crate::types::library::{
 };
 use crate::types::library_stats::LibraryStats;
 use crate::types::media::{
-    DetectedFaceResult, FaceEmbedding, Media, MediaFileQuery, MediaForUpdate, MediaGeoCell,
-    MediaQuery, RsSort,
+    DetectedFaceResult, FaceEmbedding, Media, MediaFileQuery, MediaFileReplacement, MediaForUpdate,
+    MediaGeoCell, MediaQuery, RsSort,
 };
 use crate::types::media_progress::RsMediaProgress;
 use crate::types::media_rating::RsMediaRating;
@@ -117,6 +117,12 @@ pub(crate) fn video_codec(codec: &str) -> Option<&'static (&'static str, &'stati
     (VIDEO_CODECS.iter()).find(|(_, all)| all.iter().any(|one| one.eq_ignore_ascii_case(codec)))
 }
 
+/// Whether a media's file is encrypted, in either version of the format: only an encrypted
+/// library's medias have an IV or a record.
+pub fn is_media_encrypted(media: &Media) -> bool {
+    media.iv.is_some() || media.record.is_some()
+}
+
 /// The size a media shows at before its file is read: its own, the sides swapped when its
 /// EXIF orientation turns it a quarter (5 to 8). An AVIF's is already turned: the server
 /// reads it from the decoded picture. (0, 0) without one.
@@ -167,101 +173,6 @@ pub struct MediaPage {
 
 /// Where a request URL streams from, in its library's path.
 const REQUEST_STREAM: &str = "/plugins/requests/url/stream";
-
-/// The keys a passphrase gives: a file's (and its thumbnail's), and the names'.
-#[derive(Clone, Copy)]
-struct LibraryKeys {
-    file: Key,
-    // Read by the copy only.
-    #[cfg_attr(not(feature = "mirror"), allow(dead_code))]
-    text: Key,
-}
-
-impl LibraryKeys {
-    fn derive(passphrase: &str) -> Self {
-        LibraryKeys {
-            file: redseat_crypto::derive_key(passphrase),
-            text: redseat_crypto::derive_text_key(passphrase),
-        }
-    }
-}
-
-/// Where the keys of an encrypted library are: one place shared by every handle that
-/// reads the library (the clones of a [`LibraryApi`], the copy and each connection it
-/// makes, the readers of its files), so forgetting them locks them all at once. A
-/// reader takes the key as it decrypts, after what it fetched arrived, never before.
-#[derive(Clone, Default)]
-pub(crate) struct KeyCell(Arc<Mutex<HeldKeys>>);
-
-#[derive(Default)]
-struct HeldKeys {
-    keys: Option<LibraryKeys>,
-    /// How many times they were forgotten: a passphrase whose check began before is
-    /// not kept.
-    forgotten: u64,
-}
-
-impl std::fmt::Debug for KeyCell {
-    // Never print the keys.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("KeyCell")
-            .field("set", &self.is_set())
-            .finish_non_exhaustive()
-    }
-}
-
-impl KeyCell {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HeldKeys> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub(crate) fn is_set(&self) -> bool {
-        self.lock().keys.is_some()
-    }
-
-    /// The files' key ([`Error::PassphraseRequired`] while locked).
-    pub(crate) fn file(&self) -> Result<Key> {
-        (self.lock().keys)
-            .map(|keys| keys.file)
-            .ok_or(Error::PassphraseRequired)
-    }
-
-    /// The names' key ([`Error::PassphraseRequired`] while locked).
-    #[cfg(any(
-        feature = "mirror",
-        all(feature = "photo-edit", not(target_arch = "wasm32"))
-    ))]
-    pub(crate) fn text(&self) -> Result<Key> {
-        (self.lock().keys)
-            .map(|keys| keys.text)
-            .ok_or(Error::PassphraseRequired)
-    }
-
-    /// Keeps the keys of `passphrase` once `check` accepts the files' one.
-    /// [`Error::PassphraseRequired`] when they were forgotten during the check.
-    pub(crate) async fn unlock<F: Future<Output = Result<()>>>(
-        &self,
-        passphrase: &str,
-        check: impl FnOnce(Key) -> F,
-    ) -> Result<()> {
-        let forgotten = self.lock().forgotten;
-        let keys = LibraryKeys::derive(passphrase);
-        check(keys.file).await?;
-        let mut held = self.lock();
-        if held.forgotten != forgotten {
-            return Err(Error::PassphraseRequired);
-        }
-        held.keys = Some(keys);
-        Ok(())
-    }
-
-    /// Forgets the keys. False when there were none.
-    pub(crate) fn forget(&self) -> bool {
-        let mut held = self.lock();
-        held.forgotten += 1;
-        held.keys.take().is_some()
-    }
-}
 
 /// Calls on one library. Cheap to clone; clones share the passphrase, set
 /// ([`Self::set_passphrase`]) and forgotten ([`Self::clear_passphrase`]) for all.
@@ -419,6 +330,9 @@ pub struct UploadFile {
     /// Its type: the file's, also in an encrypted library. Empty when unknown: the
     /// server guesses it from the name.
     pub mime: String,
+    /// Its thumbnail, encrypted: of a library with a keyring only, whose files don't hold
+    /// theirs.
+    pub thumb: Option<Vec<u8>>,
     /// The bytes `chunks` gives in all.
     pub length: u64,
     pub chunks: BoxStream<Result<Vec<u8>>>,
@@ -443,7 +357,8 @@ fn upload_boundary() -> Result<String> {
 }
 
 /// What goes before and after a file's `length` bytes in the body of
-/// [`LibraryApi::upload_media`]: an `info` part with `info` (JSON), then the `file` part.
+/// [`LibraryApi::upload_media`]: an `info` part with `info` (JSON), a `thumb` part with the
+/// file's `thumb` if any, then the `file` part.
 /// The server reads `info` only when it comes first, and the file's size from the
 /// part's `Content-Length` (its progress events) when given. The name is escaped as
 /// browsers do.
@@ -451,6 +366,7 @@ fn upload_boundary() -> Result<String> {
 fn upload_frame(
     boundary: &str,
     info: &str,
+    thumb: Option<&[u8]>,
     filename: &str,
     mime: &str,
     length: Option<u64>,
@@ -467,14 +383,27 @@ fn upload_frame(
     let length = length.map_or_else(String::new, |length| {
         format!("Content-Length: {length}\r\n")
     });
-    let head = format!(
+    let mut head = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"info\"\r\n\
-         Content-Type: application/json\r\n\r\n{info}\r\n\
-         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\
+         Content-Type: application/json\r\n\r\n{info}\r\n"
+    )
+    .into_bytes();
+    if let Some(thumb) = thumb {
+        let start = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"thumb\"; filename=\"thumb\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n"
+        );
+        head.extend_from_slice(start.as_bytes());
+        head.extend_from_slice(thumb);
+        head.extend_from_slice(b"\r\n");
+    }
+    let file = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\
          {mime}{length}\r\n"
     );
+    head.extend_from_slice(file.as_bytes());
     let tail = format!("\r\n--{boundary}--\r\n");
-    (head.into_bytes(), tail.into_bytes())
+    (head, tail.into_bytes())
 }
 
 pub(crate) fn decode_iv(iv: &str) -> Result<Iv> {
@@ -507,8 +436,10 @@ fn episode_path(library: &str, serie_id: &str, season: u32, number: u32, rest: &
     item_path(library, "series", serie_id, &rest)
 }
 
-/// Decrypts data of `media` (its thumbnail, or its file sent without `raw`) with `key`
-/// (from the library's passphrase, [`crate::crypto::derive_key`]) and the media's IV.
+/// Decrypts data of `media` (its thumbnail, or its file sent without `raw`), in the first
+/// version of the format, with `key` (from the library's passphrase,
+/// [`crate::crypto::derive_key`]) and the media's IV. In the second one (the media has a
+/// `record`), see `crypto::v2::decrypt_object`.
 pub fn decrypt_media_data(key: &Key, media: &Media, data: &[u8]) -> Result<Vec<u8>> {
     let iv = media
         .iv
@@ -536,6 +467,62 @@ fn looks_like_image(data: &[u8]) -> bool {
         || data.starts_with(b"GIF8")
         || (data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP"))
         || data.get(4..8) == Some(b"ftyp")
+}
+
+/// A change of a media of the first version, in an encrypted library: its texts encrypted.
+pub(crate) fn first_version_change(
+    keys: &LibraryKeys,
+    change: &MediaForUpdate,
+) -> Result<MediaForUpdate> {
+    let mut update = change.clone();
+    let origin = update.origin.as_mut().and_then(|link| link.file.as_mut());
+    let texts = (update.name.as_mut().into_iter())
+        .chain(update.description.as_mut())
+        .chain(origin);
+    for text in texts {
+        *text = keys.write_first_text(text)?;
+    }
+    Ok(update)
+}
+
+/// How many times a change of a record is tried on a media other devices change too.
+const RECORD_TRIES: u32 = 5;
+
+/// The plain file given to [`LibraryApi::replace_media_file`].
+pub struct PlainFile<'a> {
+    /// Its SHA-256, in hexadecimal.
+    pub hash: &'a str,
+    /// Its bytes in all.
+    pub size: u64,
+    /// A JPEG of it.
+    pub thumb: Option<&'a [u8]>,
+    pub chunks: BoxStream<Result<Vec<u8>>>,
+}
+
+/// `plain` encrypted as it comes: the header first.
+pub(crate) fn sealed_chunks(
+    encryptor: redseat_crypto::v2::ObjectEncryptor,
+    plain: BoxStream<Result<Vec<u8>>>,
+) -> BoxStream<Result<Vec<u8>>> {
+    let state = Some((plain, encryptor));
+    Box::pin(futures_util::stream::unfold(state, |state| async move {
+        let (mut plain, mut encryptor) = state?;
+        let mut out = Vec::new();
+        match plain.next().await {
+            Some(Ok(piece)) => {
+                out.reserve(piece.len() + 512);
+                match encryptor.update_into(&piece, &mut out) {
+                    Ok(()) => Some((Ok(out), Some((plain, encryptor)))),
+                    Err(error) => Some((Err(error.into()), None)),
+                }
+            }
+            Some(Err(error)) => Some((Err(error), None)),
+            None => match encryptor.finish_into(&mut out) {
+                Ok(()) => Some((Ok(out), None)),
+                Err(error) => Some((Err(error.into()), None)),
+            },
+        }
+    }))
 }
 
 impl LibraryApi {
@@ -629,12 +616,8 @@ impl LibraryApi {
         })))
     }
 
-    /// The keys of the passphrase, once set: files sent to the library are encrypted
-    /// with them (`app::uploads`, `app::photo_edit`).
-    #[cfg(all(
-        any(all(feature = "app", feature = "mirror"), feature = "photo-edit"),
-        not(target_arch = "wasm32")
-    ))]
+    /// The keys, once the library is unlocked: what is sent to it is encrypted with them.
+    #[cfg(any(feature = "mirror", feature = "photo-edit"))]
     pub(crate) fn keys(&self) -> &KeyCell {
         &self.keys
     }
@@ -642,7 +625,8 @@ impl LibraryApi {
     /// Sets the passphrase without a check.
     #[cfg(test)]
     pub(crate) fn set_unchecked(&self, passphrase: &str) {
-        self.keys.lock().keys = Some(LibraryKeys::derive(passphrase));
+        let keys = LibraryKeys::of_passphrase(self.id(), passphrase);
+        self.keys.set(keys, self.keys.times_forgotten()).unwrap();
     }
 
     /// Medias matching `query`. Timestamps are Unix milliseconds.
@@ -675,15 +659,13 @@ impl LibraryApi {
         self.decrypt_thumb(media, &data)
     }
 
-    /// Decrypts a thumbnail of `media` fetched with [`Self::get_thumb_raw`] (or its
-    /// file, fetched without `raw`: both are encrypted with the media's IV). Returns it
+    /// Decrypts a thumbnail of `media` fetched with [`Self::get_thumb_raw`]. Returns it
     /// unchanged when the library is not encrypted.
     pub fn decrypt_thumb(&self, media: &Media, data: &[u8]) -> Result<Vec<u8>> {
         if !self.is_encrypted() {
             return Ok(data.to_vec());
         }
-        let key = self.keys.file()?;
-        decrypt_media_data(&key, media, data)
+        self.keys.get()?.read_thumb(media, data)
     }
 
     /// The file of a media, whole: decrypted in an encrypted library (set the
@@ -698,7 +680,7 @@ impl LibraryApi {
         let call = calls::get_media_file(self.id(), &media.id, query);
         let data = self.client.run(call).await?;
         if decrypt {
-            self.decrypt_thumb(media, &data)
+            self.keys.get()?.read_file(media, &data)
         } else {
             Ok(data)
         }
@@ -738,19 +720,20 @@ impl LibraryApi {
             ));
         }
         // Locked, nothing is asked.
-        self.keys.file()?;
-        let iv = media
-            .iv
-            .as_deref()
-            .ok_or_else(|| Error::malformed("encrypted media without IV", None))?;
-        EncryptedMediaReader::open(
-            self.clone(),
-            media.id.clone(),
-            self.keys.clone(),
-            decode_iv(iv)?,
-            media.size,
-        )
-        .await
+        self.keys.get()?;
+        let form = if media.record.is_some() {
+            MediaForm::Second(media.id.clone())
+        } else {
+            let iv = media
+                .iv
+                .as_deref()
+                .ok_or_else(|| Error::malformed("encrypted media without IV", None))?;
+            MediaForm::First {
+                iv: decode_iv(iv)?,
+                size: media.size,
+            }
+        };
+        EncryptedMediaReader::open(self.clone(), media.id.clone(), self.keys.clone(), form).await
     }
 
     /// One media with its relations, its faces and its backups. `None` when the
@@ -781,7 +764,8 @@ impl LibraryApi {
     }
 
     /// Changes a media and returns it. Only the set fields change; `add_tags`,
-    /// `remove_tags`, `add_people`, `add_series`... change its relations.
+    /// `remove_tags`, `add_people`, `add_series`... change its relations. Sent as given: in
+    /// an encrypted library, see [`Self::change_media`].
     pub async fn update_media(&self, media_id: &str, update: &MediaForUpdate) -> Result<Media> {
         self.client
             .run(calls::update_media(self.id(), media_id, update)?)
@@ -1145,16 +1129,12 @@ impl LibraryApi {
             .await
     }
 
-    /// Encrypts a thumbnail of `media` as its file's is (the media's IV), for
-    /// [`Self::decrypt_thumb`]. Returns it unchanged when the library is not encrypted.
+    /// Encrypts a thumbnail of `media` as the library's are, for [`Self::decrypt_thumb`]. Returns it unchanged when the library is not encrypted.
     pub fn encrypt_thumb(&self, media: &Media, data: &[u8]) -> Result<Vec<u8>> {
         if !self.is_encrypted() {
             return Ok(data.to_vec());
         }
-        let key = self.keys.file()?;
-        let iv = (media.iv.as_deref())
-            .ok_or_else(|| Error::malformed("encrypted media without IV", None))?;
-        Ok(redseat_crypto::encrypt_buffer(&key, &decode_iv(iv)?, data))
+        self.keys.get()?.write_thumb(media, data)
     }
 
     /// Saves how far the user is in a media (a position in a video, a page of a
@@ -1252,7 +1232,9 @@ impl LibraryApi {
     /// kind, dates, what it goes with (`movie`, `add_series`, `add_tags`...), and `upload_id`
     /// to follow it in the server's `upload_progress` events. In an encrypted library it
     /// says all the server cannot read: `size`, `width`, `height`, `duration` (whole
-    /// seconds), `iv`, `thumbsize`, `md5`; the file is then sent already encrypted.
+    /// seconds), `iv`, `thumbsize`, `md5`; the file is then sent already encrypted. With a
+    /// keyring, it says it in its `record`; a media the server names instead is checked by
+    /// its own.
     /// `file` is sent as it is read; `progress` is told its bytes sent and their total.
     /// The server answers the media added, or the one with the same hash already there.
     /// Needs a transport that streams ([`crate::Transport::send_stream`]); a refused
@@ -1265,6 +1247,157 @@ impl LibraryApi {
     ) -> Result<Media> {
         let body = self.upload_body(info, file, progress)?;
         let request = Request::post(self.uploads_path());
+        let added: Media = match self.client.send_stream(request, body).await {
+            Ok(answer) => answer.json()?,
+            Err(error) => {
+                if let Error::Duplicate { id, .. } = &error {
+                    self.check_duplicate(info, id).await?;
+                }
+                return Err(error);
+            }
+        };
+        self.check_added(info, &added)?;
+        Ok(added)
+    }
+
+    /// Checks the media the server answers to a file sent encrypted with `info`: another
+    /// one than asked must have the same file, as its record proves. Else the file is
+    /// taken as not sent.
+    fn check_added(&self, info: &MediaForUpdate, added: &Media) -> Result<()> {
+        let (Some(id), Some(sent)) = (&info.id, &info.record) else {
+            return Ok(());
+        };
+        if *id == added.id {
+            return Ok(());
+        }
+        let keys = self.keys.get()?;
+        let sent = record::open(&keys, id, sent)?;
+        match record::sha256(&sent) {
+            Some(hash) if record::has_file(&keys, added, hash) => Ok(()),
+            _ => Err(Error::malformed(
+                "the server says it has this file, but the media it names has another one",
+                None,
+            )),
+        }
+    }
+
+    /// Checks the media the server names as having already the file sent with `info`
+    /// ([`Error::Duplicate`]), as [`Self::check_added`].
+    async fn check_duplicate(&self, info: &MediaForUpdate, id: &str) -> Result<()> {
+        if info.record.is_none() {
+            return Ok(());
+        }
+        match self.get_media_metadata(id).await? {
+            Some(media) => self.check_added(info, &media.item),
+            None => Err(Error::malformed(
+                "the server says it has this file, in a media it does not have",
+                None,
+            )),
+        }
+    }
+
+    /// The media that has the file of this SHA-256 (`hash`, in hexadecimal), as
+    /// [`Self::get_media_by_hash`]. An encrypted library with a keyring is asked for the
+    /// hash its server has instead, then for the plain one while files of the first
+    /// version may be left; a media whose record says another file is none.
+    pub async fn find_file(&self, hash: &str) -> Result<Option<MediaItem>> {
+        let keys = match self.is_encrypted() {
+            true => self.keys.get()?,
+            false => return self.get_media_by_hash(hash).await,
+        };
+        if keys.ring().is_none() {
+            return self.get_media_by_hash(hash).await;
+        }
+        let asked = record::keyed_hash(&keys, hash)?;
+        if let Some(media) = self.get_media_by_hash(&asked).await?
+            && record::has_file(&keys, &media.item, hash)
+        {
+            return Ok(Some(media));
+        }
+        match keys.v1() {
+            Some(_) => {
+                let media = self.get_media_by_hash(hash).await?;
+                Ok(media.filter(|media| {
+                    media.item.record.is_none() || record::has_file(&keys, &media.item, hash)
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Changes a media and returns it, as [`Self::update_media`], with `change` in clear:
+    /// in an encrypted library, its name, description, place... are encrypted here. With a
+    /// record, what it says is changed in the one the server has now, so what another
+    /// device changed meanwhile stays.
+    pub async fn change_media(&self, media_id: &str, change: &MediaForUpdate) -> Result<Media> {
+        if !self.is_encrypted() {
+            return self.update_media(media_id, change).await;
+        }
+        let keys = self.keys.get()?;
+        // Without a keyring no media has a record.
+        if keys.ring().is_none() {
+            let update = first_version_change(&keys, change)?;
+            return self.update_media(media_id, &update).await;
+        }
+        // A restored library is not written before an admin confirms it.
+        keys.writing_key()?;
+        let hidden = RecordChange::new(change.clone())?;
+        if !hidden.changes_record() {
+            return self.update_media(media_id, &hidden.in_clear).await;
+        }
+        let mut tries = 0;
+        loop {
+            let media = self.get_media_metadata(media_id).await?;
+            let media = media.ok_or_else(|| Error::NotFound {
+                message: format!("no media {media_id} on the server"),
+                path: None,
+            })?;
+            let update = match &media.item.record {
+                Some(_) => hidden.on(&keys, &media.item)?,
+                None => first_version_change(&keys, change)?,
+            };
+            tries += 1;
+            match self.update_media(media_id, &update).await {
+                // Changed by another device since it was read.
+                Err(Error::ChangedSinceRead { .. }) if tries < RECORD_TRIES => {}
+                answer => return answer,
+            }
+        }
+    }
+
+    /// Replaces the file of `media`, read in clear, by `file`, encrypted with the
+    /// library's current key: the same file (its SHA-256, `hash`, and its `size`) in the
+    /// second version of the format, or encrypted again with a new key. What is known of
+    /// the media stays. `thumb` is a JPEG of it; without one, a thumbnail of the second
+    /// version stays. `file` gives the plain bytes, and `progress` is told the bytes sent
+    /// and their total. [`Error::ChangedSinceRead`] when the media changed since it was
+    /// read: read it again. Needs the admin role, and a keyring.
+    pub async fn replace_media_file(
+        &self,
+        media: &Media,
+        file: PlainFile<'_>,
+        progress: impl Fn(u64, u64) + MaybeSend + 'static,
+    ) -> Result<Media> {
+        let PlainFile {
+            hash,
+            size,
+            thumb,
+            chunks,
+        } = file;
+        let sealed = {
+            let keys = self.keys.get()?;
+            SealedFile::replacing(&keys, media, hash, size, thumb)?
+        };
+        let missing = || Error::transport("the file was not encrypted");
+        let info = MediaFileReplacement {
+            modified: media.modified.unwrap_or(0),
+            record: sealed.infos.record.clone().ok_or_else(missing)?,
+            md5: sealed.infos.md5.clone().ok_or_else(missing)?,
+            original_hash: sealed.infos.original_hash.clone(),
+        };
+        let (_, file) = sealed.upload(chunks);
+        let body = self.form_body(&info, file, progress)?;
+        let request = Request::put(format!("{}/file", self.media_path(&media.id)));
         self.client.send_stream(request, body).await?.json()
     }
 
@@ -1280,13 +1413,29 @@ impl LibraryApi {
         file: UploadFile,
         progress: impl Fn(u64, u64) + MaybeSend + 'static,
     ) -> Result<StreamBody> {
+        self.form_body(info, file, progress)
+    }
+
+    fn form_body(
+        &self,
+        info: &impl serde::Serialize,
+        file: UploadFile,
+        progress: impl Fn(u64, u64) + MaybeSend + 'static,
+    ) -> Result<StreamBody> {
         let info = serde_json::to_string(info)
             .map_err(|e| Error::transport(format!("invalid media infos: {e}")))?;
         let boundary = upload_boundary()?;
         // In an encrypted library the server would keep the part's length as the media's
         // size, which there is its encrypted data's alone: left out, as browsers do.
         let part_length = (!self.is_encrypted()).then_some(file.length);
-        let (head, tail) = upload_frame(&boundary, &info, &file.filename, &file.mime, part_length);
+        let (head, tail) = upload_frame(
+            &boundary,
+            &info,
+            file.thumb.as_deref(),
+            &file.filename,
+            &file.mime,
+            part_length,
+        );
         let length = head.len() as u64 + file.length + tail.len() as u64;
         let total = file.length;
         let mut sent = 0u64;
@@ -2267,28 +2416,55 @@ impl LibraryApi {
             .await
     }
 
-    /// Sets the passphrase of an encrypted library. It is checked on the thumbnail of
-    /// one media when there is one: a wrong passphrase gives
-    /// [`Error::InvalidPassphrase`], and a failure to fetch that thumbnail its own error.
-    /// [`Error::PassphraseRequired`] when it was cleared during that check.
+    /// Sets the passphrase of an encrypted library: [`Error::InvalidPassphrase`] when it is
+    /// a wrong one. With a keyring, it opens it. Without one, it is checked on the
+    /// thumbnail of one media when there is one, and a failure to fetch that thumbnail
+    /// gives its own error. [`Error::PassphraseRequired`] when it was cleared meanwhile.
+    ///
+    /// Nothing is remembered here of the keyring: an app that keeps a copy unlocks its
+    /// libraries with `Mirror::set_passphrase`, which refuses an older one.
     pub async fn set_passphrase(&self, passphrase: &str) -> Result<()> {
-        (self.keys.unlock(passphrase, |key| self.check_key(key))).await
+        let forgotten = self.keys.times_forgotten();
+        let keys = match &self.library.keyring {
+            Some(keyring) => {
+                let ring = open_keyring(parse_keyring(keyring)?, passphrase).await?;
+                LibraryKeys::of_keyring(self.id(), ring)
+            }
+            None => {
+                let keys = LibraryKeys::of_passphrase(self.id(), passphrase);
+                if let Some(first) = keys.v1() {
+                    self.check_key(first.file).await?;
+                }
+                keys
+            }
+        };
+        self.keys.set(keys, forgotten)
     }
 
-    /// Checks the files' key of a passphrase on the thumbnail of one media, if any.
+    /// Sets the library's keyring, its first one or the one that follows
+    /// ([`crate::types::library::LibraryKeyringUpdate`]): [`Error::ChangedSinceRead`] when
+    /// another device did it first. Needs the admin role. `Mirror` has what changes a
+    /// keyring: `create_keyring`, `change_passphrase`...
+    pub async fn set_keyring(&self, keyring: &str) -> Result<ServerLibraryForRead> {
+        self.client
+            .run(calls::set_keyring(self.id(), keyring)?)
+            .await
+    }
+
+    /// Checks the files' key of a passphrase of the first version on the thumbnail of one
+    /// of the last medias, if any has one.
     pub(crate) async fn check_key(&self, key: Key) -> Result<()> {
         if !self.is_encrypted() {
             return Ok(());
         }
         let query = MediaQuery {
-            limit: Some(1),
+            limit: Some(50),
             ..Default::default()
         };
         let medias = self.get_medias(&query).await?;
-        let sample = medias
-            .first()
+        let sample = (medias.iter())
             .map(|m| &m.item)
-            .filter(|media| media.thumbsize.unwrap_or(0) > 0 && media.iv.is_some());
+            .find(|media| media.thumbsize.unwrap_or(0) > 0 && media.iv.is_some());
         if let Some(media) = sample {
             let data = self.get_thumb_raw(&media.id).await?;
             check_passphrase(&key, media, &data)?;
@@ -2312,7 +2488,8 @@ impl LibraryApi {
 ///
 /// Files come as the server sends them: in an encrypted library, decrypt a thumbnail
 /// ([`calls::get_thumb_raw`]) or a file ([`calls::get_media_file`] without `raw`) with
-/// [`decrypt_media_data`] and the key of the passphrase
+/// `crypto::v2::decrypt_object` and the keys of its keyring, or, of a media without a
+/// `record`, with [`decrypt_media_data`] and the key of the passphrase
 /// ([`crate::crypto::derive_key`]).
 pub mod calls {
     use serde_json::Value;
@@ -2337,7 +2514,7 @@ pub mod calls {
     use crate::types::external_images::ImageType;
     use crate::types::image::ImageRequestOptions;
     use crate::types::library::{
-        LibraryEncryptionStatus, ServerLibraryForRead, ServerLibraryForUpdate,
+        LibraryEncryptionStatus, LibraryKeyringUpdate, ServerLibraryForRead, ServerLibraryForUpdate,
     };
     use crate::types::library_stats::LibraryStats;
     use crate::types::media::{
@@ -2688,6 +2865,15 @@ pub mod calls {
             Request::patch(library_path(library, "")),
             update,
         )?))
+    }
+
+    /// [`super::LibraryApi::set_keyring`].
+    pub fn set_keyring(library: &str, keyring: &str) -> Result<Call<ServerLibraryForRead>> {
+        let update = LibraryKeyringUpdate {
+            keyring: keyring.to_owned(),
+        };
+        let request = Request::put(library_path(library, "/keyring"));
+        Ok(Call::json(with_json(request, &update)?))
     }
 
     /// [`super::LibraryApi::remove`]. Its answer is not read.
@@ -3832,7 +4018,7 @@ mod tests {
     /// The key is read once the file came: cleared meanwhile, nothing is decrypted.
     #[tokio::test]
     async fn a_passphrase_cleared_during_a_request_wins() {
-        let cleared: Arc<Mutex<Option<LibraryApi>>> = Arc::default();
+        let cleared: Arc<std::sync::Mutex<Option<LibraryApi>>> = Arc::default();
         let clears = cleared.clone();
         let server = encrypted_server("secret", b"\xff\xd8 a jpeg");
         let fake = FakeTransport::new(move |request| {
@@ -4408,6 +4594,7 @@ mod tests {
         let (head, tail) = upload_frame(
             "redseat-upload-x",
             r#"{"name":"a"}"#,
+            Some(b"thumb"),
             "a \"b\"\r\n.jpg",
             "",
             Some(data.len() as u64),
@@ -4422,6 +4609,10 @@ mod tests {
         let info = multipart.next_field().await.unwrap().unwrap();
         assert_eq!(info.name(), Some("info"));
         assert_eq!(info.text().await.unwrap(), r#"{"name":"a"}"#);
+        // Before the file: the server reads them in their order.
+        let thumb = multipart.next_field().await.unwrap().unwrap();
+        assert_eq!(thumb.name(), Some("thumb"));
+        assert_eq!(thumb.bytes().await.unwrap().to_vec(), b"thumb");
         let file = multipart.next_field().await.unwrap().unwrap();
         assert_eq!(file.name(), Some("file"));
         // Escaped as browsers do: the name cannot end the header.
@@ -6300,5 +6491,251 @@ mod tests {
             &[],
             None,
         );
+    }
+
+    // --- With a keyring
+
+    use crate::test_support::vault::{self, Vault, infos_of, pieces, read_record, ring, sha256};
+    use crate::texts::Texts;
+
+    fn file(size: usize) -> Vec<u8> {
+        (0..size).map(|i| (i * 7 % 251) as u8).collect()
+    }
+
+    #[tokio::test]
+    async fn a_file_sent_to_a_library_with_a_keyring_is_read_back() {
+        let ring = ring(true);
+        let vault = Vault::new(&ring);
+        let data = file(150_000);
+        let sent = MediaForUpdate {
+            lat: Some(48.85),
+            long: Some(2.35),
+            created: Some(7),
+            width: Some(4000),
+            height: Some(3000),
+            orientation: Some(6),
+            ..Default::default()
+        };
+        let sent = infos_of("IMG_1.jpg", &data, sent);
+        let mut media = vault.add(&ring, &sent, &data).await;
+        // Beside the record, the size it shows at.
+        assert_eq!((media.width, media.height), (Some(3000), Some(4000)));
+        let (api, _) = vault.api(&ring);
+        let read = api.get_media(&media, &MediaFileQuery::default()).await;
+        assert_eq!(read.unwrap(), data);
+        assert_eq!(api.get_thumb(&media).await.unwrap(), b"\xff\xd8 thumb");
+        let reader = api.open_encrypted_media(&media).await.unwrap();
+        assert_eq!(reader.len(), data.len() as u64);
+        assert_eq!(
+            reader.read_at(65_530, 20).await.unwrap(),
+            data[65_530..65_550]
+        );
+
+        media.reveal(&api.keys().get().unwrap());
+        assert_eq!(media.name, "IMG_1.jpg");
+        assert_eq!((media.lat, media.size), (Some(48.85), Some(150_000)));
+        // It is there now, and the server says so for its keyed hash only.
+        let found = api.find_file(&sha256(&data)).await.unwrap().unwrap();
+        assert_eq!(found.item.id, media.id);
+        assert!(api.find_file(&sha256(b"another")).await.unwrap().is_none());
+    }
+
+    /// A server that says it has a file it does not: the file would be lost.
+    #[tokio::test]
+    async fn a_file_the_server_wrongly_says_it_has_is_not_taken_as_sent() {
+        let ring = ring(false);
+        let vault = Vault::new(&ring);
+        let (one, two) = (file(100), file(200));
+        let sent = infos_of("one.jpg", &one, Default::default());
+        let first = vault.add(&ring, &sent, &one).await;
+        let (api, _) = vault.api(&ring);
+        let keys = api.keys().get().unwrap();
+        let again = async |name: &str, data: &[u8]| {
+            let infos = infos_of(name, data, Default::default());
+            let sealed = record::SealedFile::new(&keys, &infos, None)
+                .unwrap()
+                .unwrap();
+            let (infos, body) = sealed.upload(pieces(data));
+            api.upload_media(&infos, body, |_, _| {}).await
+        };
+        // Really there.
+        assert_eq!(again("one.jpg", &one).await.unwrap().id, first.id);
+        vault.state().duplicates_refused = true;
+        let error = again("one.jpg", &one).await.unwrap_err();
+        assert!(matches!(&error, Error::Duplicate { id, .. } if *id == first.id));
+
+        // Nor by its plain hash, while files of the first version may be left.
+        {
+            let ring = self::ring(true);
+            let vault = Vault::new(&ring);
+            let first = vault.add(&ring, &sent, &one).await;
+            let (api, _) = vault.api(&ring);
+            vault.state().medias[0]["md5"] = sha256(&two).into();
+            assert!(api.find_file(&sha256(&two)).await.unwrap().is_none());
+            vault.state().medias[0]["record"] = serde_json::Value::Null;
+            let found = api.find_file(&sha256(&two)).await.unwrap();
+            assert_eq!(found.unwrap().item.id, first.id);
+            // But one of the first version never has the keyed hash of a file sent now.
+            let keys = api.keys().get().unwrap();
+            vault.state().medias[0]["md5"] =
+                record::keyed_hash(&keys, &sha256(&two)).unwrap().into();
+            assert!(api.find_file(&sha256(&two)).await.unwrap().is_none());
+            let infos = infos_of("two.jpg", &two, Default::default());
+            let sealed = record::SealedFile::new(&keys, &infos, None).unwrap();
+            let (infos, body) = sealed.unwrap().upload(pieces(&two));
+            let error = api.upload_media(&infos, body, |_, _| {}).await.unwrap_err();
+            assert_eq!(error.kind(), crate::ErrorKind::MalformedResponse, "{error}");
+        }
+
+        // The hash of the second on the first.
+        vault.state().medias[0]["md5"] = record::keyed_hash(&keys, &sha256(&two)).unwrap().into();
+        assert!(api.find_file(&sha256(&two)).await.unwrap().is_none());
+        for refused in [false, true] {
+            vault.state().duplicates_refused = refused;
+            let error = again("two.jpg", &two).await.unwrap_err();
+            assert_eq!(error.kind(), crate::ErrorKind::MalformedResponse, "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_keeps_what_another_device_changed_meanwhile() {
+        let ring = ring(false);
+        let vault = Vault::new(&ring);
+        let data = file(10);
+        let sent = infos_of("a.jpg", &data, Default::default());
+        let media = vault.add(&ring, &sent, &data).await;
+        let (api, _) = vault.api(&ring);
+        let rename = |name: &str| MediaForUpdate {
+            name: Some(name.to_owned()),
+            ..Default::default()
+        };
+        // What another device makes of it.
+        let before = vault.media(&media.id);
+        let describe = MediaForUpdate {
+            description: Some("At sea".into()),
+            ..Default::default()
+        };
+        api.change_media(&media.id, &describe).await.unwrap();
+        let other = vault.media(&media.id)["record"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        vault.state().medias[0] = before;
+
+        vault.state().meanwhile = vec![other.clone()];
+        let changed = api.change_media(&media.id, &rename("b.jpg")).await.unwrap();
+        assert_eq!(changed.name, format!("{}.bin", media.id));
+        let record = read_record(&ring, &vault.media(&media.id));
+        assert_eq!(record["name"], "b.jpg");
+        assert_eq!(record["description"], "At sea");
+        assert_eq!(record["sha256"], sha256(&data));
+
+        // It gives up when that never ends.
+        vault.state().meanwhile = vec![other; 20];
+        let error = api
+            .change_media(&media.id, &rename("c.jpg"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::ChangedSinceRead { .. }), "{error}");
+        assert_eq!(vault.state().meanwhile.len(), 20 - RECORD_TRIES as usize);
+        vault.state().meanwhile.clear();
+
+        // What is not in the record goes alone.
+        let created = MediaForUpdate {
+            created: Some(42),
+            ..Default::default()
+        };
+        let revision = vault.media(&media.id)["recordRevision"].clone();
+        api.change_media(&media.id, &created).await.unwrap();
+        let after = vault.media(&media.id);
+        assert_eq!(
+            (&after["created"], &after["recordRevision"]),
+            (&42.into(), &revision)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restored_library_is_not_changed_before_it_is_confirmed() {
+        let ring = ring(true);
+        let vault = Vault::new(&ring);
+        let data = file(10);
+        let sent = infos_of("a.jpg", &data, Default::default());
+        let media = vault.add(&ring, &sent, &data).await;
+        let (api, _) = vault.api(&ring);
+        let former = crate::crypto::v2::OpenKeyring::create("former", "words", None).unwrap();
+        let keys = LibraryKeys::of_keyring("lib", former);
+        api.keys().set(keys, api.keys().times_forgotten()).unwrap();
+        let created = MediaForUpdate {
+            created: Some(42),
+            ..Default::default()
+        };
+        let error = api.change_media(&media.id, &created).await.unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::KeyringNotConfirmed);
+        assert_ne!(vault.media(&media.id)["created"], 42);
+    }
+
+    /// As the conversion does: read in clear, sent again in the second version.
+    #[tokio::test]
+    async fn a_file_of_the_first_version_is_replaced_by_one_of_the_second() {
+        let ring = ring(true);
+        let vault = Vault::new(&ring);
+        let (api, _) = vault.api(&ring);
+        let keys = api.keys().get().unwrap();
+        let data = file(70_000);
+        let name = keys.write_first_text("old.jpg").unwrap();
+        vault.state().medias.push(serde_json::json!({
+            "id": "old", "name": name, "type": "photo", "mimetype": "image/jpeg",
+            "iv": base64::engine::general_purpose::STANDARD.encode([1; 16]),
+            "md5": sha256(&data), "size": 70_016, "modified": 5, "created": 3, "lat": 1.5,
+            "long": 2.5, "model": "Phone", "originalHash": "d41d8cd98f00b204e9800998ecf8427e",
+        }));
+        // Changed before, as a media of the first version.
+        let rename = MediaForUpdate {
+            name: Some("older.jpg".into()),
+            ..Default::default()
+        };
+        let mut media = api.change_media("old", &rename).await.unwrap();
+        assert!(crate::texts::is_first_version_text(&media.name));
+        media.reveal(&keys);
+        assert_eq!(media.name, "older.jpg");
+
+        let hash = sha256(&data);
+        let plain = || PlainFile {
+            hash: &hash,
+            size: data.len() as u64,
+            thumb: Some(b"\xff\xd8 small"),
+            chunks: pieces(&data),
+        };
+        let stale = Media {
+            modified: Some(77),
+            ..media.clone()
+        };
+        let error = api.replace_media_file(&stale, plain(), |_, _| {}).await;
+        assert!(matches!(error, Err(Error::ChangedSinceRead { .. })));
+        let mut replaced = (api.replace_media_file(&media, plain(), |_, _| {}).await).unwrap();
+        assert_eq!((replaced.lat, replaced.iv.as_ref()), (None, None));
+        let read = api.get_media(&replaced, &MediaFileQuery::default()).await;
+        assert_eq!(read.unwrap(), data);
+        assert_eq!(api.get_thumb(&replaced).await.unwrap(), b"\xff\xd8 small");
+        replaced.reveal(&keys);
+        assert_eq!(replaced.name, "older.jpg");
+        assert_eq!((replaced.lat, replaced.long), (Some(1.5), Some(2.5)));
+        assert_eq!(replaced.model.as_deref(), Some("Phone"));
+        assert!(api.find_file(&hash).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_library_with_a_keyring_opens_with_its_passphrase_only() {
+        let ring = ring(true);
+        let (api, _) = Vault::new(&ring).api(&ring);
+        api.clear_passphrase();
+        let error = api
+            .set_passphrase(vault::FIRST_PASSPHRASE)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::InvalidPassphrase);
+        api.set_passphrase(vault::PASSPHRASE).await.unwrap();
+        let keys = api.keys().get().unwrap();
+        assert!(keys.ring().is_some() && keys.v1().is_some());
     }
 }

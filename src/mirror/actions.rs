@@ -13,8 +13,8 @@ use super::edits::{
 };
 use super::items::{Item, Listed, Title, TitleUndo, of_kind, take};
 use super::store::{Changes, SyncKind, TitleRating};
-use crate::crypto::Key;
 use crate::library::MediaItem;
+use crate::library_keys::LibraryKeys;
 use crate::types::book::{Book, BookForUpdate};
 use crate::types::channel::Channel;
 use crate::types::element_type::ElementType;
@@ -1007,9 +1007,9 @@ impl Action {
 
     /// Changes a tag as the action does, like [`Self::apply_person`]: its path, and its
     /// descendants', follow apart ([`super::items::repath`]).
-    pub(super) fn apply_tag(&self, tag: &mut Tag, key: Option<&Key>) -> Option<Undo> {
+    pub(super) fn apply_tag(&self, tag: &mut Tag, keys: Option<&LibraryKeys>) -> Option<Undo> {
         match self {
-            Action::TagUpdate { data, .. } => Some(Undo::Tag(data.apply(tag, key))),
+            Action::TagUpdate { data, .. } => Some(Undo::Tag(data.apply(tag, keys))),
             _ => None,
         }
     }
@@ -1095,11 +1095,15 @@ impl Action {
         }
     }
 
-    /// Changes a person as the action does, like [`Self::apply_movie`]; `key` is an
-    /// encrypted library's text key, when set ([`PersonChange::apply`]).
-    pub(super) fn apply_person(&self, person: &mut Person, key: Option<&Key>) -> Option<Undo> {
+    /// Changes a person as the action does, like [`Self::apply_movie`]; `keys` are an
+    /// encrypted library's, when unlocked ([`PersonChange::apply`]).
+    pub(super) fn apply_person(
+        &self,
+        person: &mut Person,
+        keys: Option<&LibraryKeys>,
+    ) -> Option<Undo> {
         match self {
-            Action::PersonUpdate { data, .. } => Some(Undo::Person(data.apply(person, key))),
+            Action::PersonUpdate { data, .. } => Some(Undo::Person(data.apply(person, keys))),
             _ => None,
         }
     }
@@ -1474,7 +1478,7 @@ pub(super) fn rebase<'a>(
     actions: impl IntoIterator<Item = &'a QueuedAction>,
     library: &str,
     changes: &mut Changes,
-    key: Option<&Key>,
+    keys: Option<&LibraryKeys>,
 ) -> Rebased {
     let actions: Vec<&QueuedAction> = (actions.into_iter())
         .filter(|a| a.library == library)
@@ -1521,7 +1525,7 @@ pub(super) fn rebase<'a>(
         let (kind, id) = queued.action.target();
         let undo = of_kind!(kind, T => (T::list_mut(changes).iter_mut())
             .find(|item| item.key() == id)
-            .and_then(|item| item.apply(&queued.action, queued.created, key)));
+            .and_then(|item| item.apply(&queued.action, queued.created, keys)));
         if let Some(undo) = undo {
             rebased.undos.push((queued.id, kind, id, undo));
         }
@@ -1969,8 +1973,8 @@ mod tests {
 
     #[test]
     fn an_encrypted_person_s_names_and_links_match_by_their_text() {
-        let key = redseat_crypto::derive_text_key("secret");
-        let encrypt = |text: &str| redseat_crypto::encrypt_text(&key, text).unwrap();
+        let keys = LibraryKeys::of_passphrase("lib", "secret");
+        let encrypt = |text: &str| keys.write_first_text(text).unwrap();
         let mut person = Person {
             id: "alice".into(),
             alt: Some(vec![encrypt("Al"), encrypt("Ally")]),
@@ -1983,10 +1987,10 @@ mod tests {
             remove_socials: Some(vec![link("instagram", "alice")]),
             ..Default::default()
         })
-        .apply_person(&mut person, Some(&key));
+        .apply_person(&mut person, Some(&keys));
         let alts = person.alt.unwrap();
         assert_eq!(alts.len(), 1, "added once, removed by its text");
-        assert_eq!(redseat_crypto::decrypt_text(&key, &alts[0]).unwrap(), "Al");
+        assert_eq!(keys.read_first_text(&alts[0]).as_deref(), Some("Al"));
         assert_eq!(person.socials, Some(Vec::new()));
     }
 

@@ -3,6 +3,7 @@
 //! or a book takes with it ([`Title`]).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -10,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use super::Inner;
 use super::actions::{Action, QueuedAction, Undo};
 use super::store::{Changes, Removal, SyncKind, TitleRating};
-use crate::crypto::Key;
 use crate::error::{Error, Result};
 use crate::library::MediaItem;
+use crate::library_keys::LibraryKeys;
 use crate::types::book::Book;
 use crate::types::channel::Channel;
 use crate::types::episode::Episode;
@@ -38,8 +39,8 @@ macro_rules! kinds {
             $($list: HashMap<String, $T>,)*
             changed: HashSet<ItemKey>,
             removed: Vec<Removal>,
-            /// The library's text key, when encrypted and set: names compared as texts.
-            key: Option<Key>,
+            /// The library's keys, when encrypted and unlocked: names compared as texts.
+            keys: Option<Arc<LibraryKeys>>,
         }
 
         $(impl Listed for $T {
@@ -136,7 +137,7 @@ pub(super) trait Item: Listed {
     fn key(&self) -> String;
     fn modified(&self) -> i64;
     /// Changes it as an action of `at` (Unix ms) does; returns how to undo it.
-    fn apply(&mut self, action: &Action, at: i64, key: Option<&Key>) -> Option<Undo>;
+    fn apply(&mut self, action: &Action, at: i64, keys: Option<&LibraryKeys>) -> Option<Undo>;
     /// Puts back what an action changed.
     fn undo(&mut self, undo: Undo);
 
@@ -422,7 +423,7 @@ impl Items {
         dropped: &HashSet<i64>,
     ) -> Result<Self> {
         let mut items = Items {
-            key: inner.text_key_of(library),
+            keys: inner.keys_of(library),
             ..Default::default()
         };
         for title in new.iter().filter_map(Action::deleted_title) {
@@ -581,9 +582,9 @@ impl Items {
             }
             _ => {}
         }
-        let key = self.key;
+        let keys = self.keys.clone();
         let undo = of_kind!(kind, T => {
-            T::map_mut(self).get_mut(&id)?.apply(action, at, key.as_ref())
+            T::map_mut(self).get_mut(&id)?.apply(action, at, keys.as_deref())
         });
         self.changed.insert((kind, id.clone()));
         if kind == SyncKind::Tags {
@@ -731,7 +732,7 @@ impl Item for MediaItem {
         self.item.modified.unwrap_or(0)
     }
 
-    fn apply(&mut self, action: &Action, _at: i64, _key: Option<&Key>) -> Option<Undo> {
+    fn apply(&mut self, action: &Action, _at: i64, _keys: Option<&LibraryKeys>) -> Option<Undo> {
         action.apply_media(self)
     }
 
@@ -797,7 +798,7 @@ impl Item for ItemWithRelations<Movie> {
         date(self.item.modified)
     }
 
-    fn apply(&mut self, action: &Action, at: i64, _key: Option<&Key>) -> Option<Undo> {
+    fn apply(&mut self, action: &Action, at: i64, _keys: Option<&LibraryKeys>) -> Option<Undo> {
         action.apply_movie(self, at)
     }
 
@@ -848,7 +849,7 @@ impl Item for ItemWithRelations<Serie> {
         date(self.item.modified)
     }
 
-    fn apply(&mut self, action: &Action, _at: i64, _key: Option<&Key>) -> Option<Undo> {
+    fn apply(&mut self, action: &Action, _at: i64, _keys: Option<&LibraryKeys>) -> Option<Undo> {
         action.apply_serie(self)
     }
 
@@ -874,7 +875,7 @@ impl Item for ItemWithRelations<Book> {
         date(self.item.modified)
     }
 
-    fn apply(&mut self, action: &Action, _at: i64, _key: Option<&Key>) -> Option<Undo> {
+    fn apply(&mut self, action: &Action, _at: i64, _keys: Option<&LibraryKeys>) -> Option<Undo> {
         action.apply_book(self)
     }
 
@@ -923,7 +924,7 @@ impl Item for Episode {
         date(self.modified)
     }
 
-    fn apply(&mut self, action: &Action, at: i64, _key: Option<&Key>) -> Option<Undo> {
+    fn apply(&mut self, action: &Action, at: i64, _keys: Option<&LibraryKeys>) -> Option<Undo> {
         action.apply_episode(self, at)
     }
 
@@ -951,8 +952,8 @@ impl Item for Tag {
         date(self.modified)
     }
 
-    fn apply(&mut self, action: &Action, _at: i64, key: Option<&Key>) -> Option<Undo> {
-        action.apply_tag(self, key)
+    fn apply(&mut self, action: &Action, _at: i64, keys: Option<&LibraryKeys>) -> Option<Undo> {
+        action.apply_tag(self, keys)
     }
 
     fn undo(&mut self, undo: Undo) {
@@ -969,8 +970,8 @@ impl Item for Person {
         date(self.modified)
     }
 
-    fn apply(&mut self, action: &Action, _at: i64, key: Option<&Key>) -> Option<Undo> {
-        action.apply_person(self, key)
+    fn apply(&mut self, action: &Action, _at: i64, keys: Option<&LibraryKeys>) -> Option<Undo> {
+        action.apply_person(self, keys)
     }
 
     fn undo(&mut self, undo: Undo) {
@@ -987,7 +988,7 @@ impl Item for TitleRating {
         self.modified
     }
 
-    fn apply(&mut self, action: &Action, _at: i64, _key: Option<&Key>) -> Option<Undo> {
+    fn apply(&mut self, action: &Action, _at: i64, _keys: Option<&LibraryKeys>) -> Option<Undo> {
         action.apply_rating(self)
     }
 
@@ -1007,7 +1008,7 @@ impl Item for Channel {
         self.modified.unwrap_or(0)
     }
 
-    fn apply(&mut self, action: &Action, _at: i64, _key: Option<&Key>) -> Option<Undo> {
+    fn apply(&mut self, action: &Action, _at: i64, _keys: Option<&LibraryKeys>) -> Option<Undo> {
         action.apply_channel(self)
     }
 

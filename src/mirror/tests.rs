@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 mod cache;
 mod edits;
 mod elsewhere;
+mod keyring;
 pub(crate) mod lock;
 
 use super::*;
@@ -1159,7 +1160,25 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        // The copy's database may still be open, which Windows refuses to remove: again
+        // once the test's thread, and its runtime before it, ended.
+        if std::fs::remove_dir_all(&self.0).is_err() {
+            LEFT.with_borrow_mut(|left| left.0.push(std::mem::take(&mut self.0)));
+        }
+    }
+}
+
+thread_local! {
+    static LEFT: std::cell::RefCell<LeftDirs> = const { std::cell::RefCell::new(LeftDirs(Vec::new())) };
+}
+
+struct LeftDirs(Vec<PathBuf>);
+
+impl Drop for LeftDirs {
+    fn drop(&mut self) {
+        for dir in &self.0 {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -2637,7 +2656,7 @@ async fn removes_the_unversioned_thumbnails_of_an_older_mirror_at_open() {
     let folder = path.parent().unwrap().join("thumbs").join("lib");
     std::fs::rename(folder.join("m1-0_10"), folder.join("m1")).unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch(super::sqlite::UNDO_MIGRATIONS_6_TO_13)
+    conn.execute_batch(super::sqlite::UNDO_MIGRATIONS_6_TO_14)
         .unwrap();
     conn.pragma_update(None, "user_version", 4).unwrap();
     drop(conn);

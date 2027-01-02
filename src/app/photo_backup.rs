@@ -210,8 +210,8 @@ pub struct BackupPass {
     pub total: u64,
     /// Transfers the system still makes ([`PhotoBackup::open_native`]).
     pub transferring: u64,
-    /// The encrypted libraries passed over: their passphrase is not set, or the pass
-    /// was in the background.
+    /// The encrypted libraries passed over: [`LibraryBackup::locked`], or the pass was in
+    /// the background.
     pub locked: Vec<String>,
     /// The device did not list all its photos (the user does not allow it...).
     pub unlisted: bool,
@@ -258,7 +258,9 @@ pub struct CurrentPhoto {
 pub struct LibraryBackup {
     pub library: String,
     pub enabled: bool,
-    /// Encrypted, its passphrase not set: nothing is sent until it is.
+    /// Encrypted, its passphrase not set, or restored and not confirmed yet
+    /// ([`KeyringState::to_confirm`](crate::mirror::KeyringState::to_confirm)): nothing is
+    /// sent until it is.
     pub locked: bool,
     pub counts: BackupCounts,
 }
@@ -472,7 +474,7 @@ enum Cause {
 
 fn cause(error: &Error) -> Cause {
     match error.kind() {
-        ErrorKind::PassphraseRequired => Cause::Locked,
+        ErrorKind::PassphraseRequired | ErrorKind::KeyringNotConfirmed => Cause::Locked,
         ErrorKind::Storage => Cause::Problem(PhotoProblem::Unreadable),
         _ => Cause::Problem(match error.status() {
             Some(401 | 403 | 408 | 409 | 429) => PhotoProblem::Server,
@@ -1029,10 +1031,11 @@ impl PhotoBackup {
         shown.pass.clone()
     }
 
-    /// An encrypted library whose passphrase is not set.
+    /// An encrypted library that can't be written: its passphrase is not set, or it was
+    /// restored and is not confirmed yet.
     fn is_locked(&self, library: &str) -> bool {
-        let mirror = self.shared.copy.mirror();
-        mirror.is_encrypted(library) && !mirror.has_passphrase(library)
+        let keyring = self.shared.copy.mirror().keyring_state(library);
+        keyring.is_some_and(|state| !state.unlocked || state.to_confirm)
     }
 
     async fn pass(&self, mode: BackupMode) -> Result<Option<PassStop>> {

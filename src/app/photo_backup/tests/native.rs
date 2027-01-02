@@ -186,6 +186,139 @@ async fn an_encrypted_library_gets_an_encrypted_body() {
     assert_eq!(pass.await.unwrap().unwrap().sent, 1);
 }
 
+/// With a keyring, the server's word that it has a photo is not enough: the next try asks
+/// for the photo's hash and checks the record of the media it names.
+#[tokio::test]
+async fn a_library_with_a_keyring_proves_the_photos_it_says_it_has() {
+    use crate::test_support::vault::Vault;
+
+    let setup = NativeSetup::new(Phone::with(&[("a", 1000)]), true).await;
+    let vault = Vault::empty("photos");
+    vault.serve(&setup.fake);
+    let mirror = setup.copy.mirror();
+    mirror.create_keyring("photos", "new words").await.unwrap();
+    let pass = |setup: &NativeSetup| {
+        let backup = setup.backup.clone();
+        tokio::spawn(async move { backup.run(BackupMode::Foreground).await })
+    };
+    let running = pass(&setup);
+    let job = setup.started(1).await.remove(0);
+    let body = std::fs::read(&job.body).unwrap();
+    for clear in [&b"bytes of a"[..], b"a.jpg", b"ios"] {
+        assert!(!holds(&body, clear));
+    }
+    let there = json!({"error": {"value": {"type": "DUPLICATE", "id": "m9", "element": {}}}});
+    setup.ended(&job, answered(409, there)).await;
+    running.await.unwrap().unwrap();
+    let row = setup.row("a").await.unwrap();
+    assert_eq!(
+        (row.state, row.media.as_deref()),
+        (PhotoState::Waiting, None)
+    );
+    // Sent again, and this time taken.
+    setup.time_comes("a").await;
+    let running = pass(&setup);
+    let job = setup.started(1).await.remove(0);
+    let sent = Request {
+        body: Some(Body::Bytes {
+            content_type: job.content_type.clone(),
+            data: std::fs::read(&job.body).unwrap(),
+        }),
+        ..Request::post("/libraries/photos/medias")
+    };
+    let added = vault.answer(&sent).unwrap().unwrap();
+    let end = TransferEnd::Answered {
+        status: 200,
+        body: added.body,
+    };
+    setup.ended(&job, end).await;
+    running.await.unwrap().unwrap();
+    let row = setup.row("a").await.unwrap();
+    assert_eq!(row.state, PhotoState::Done);
+    assert_eq!(json!(row.media), vault.state().medias[0]["id"]);
+}
+
+/// The same of an answer that it took the photo: the media it names is the one sent, or
+/// one whose record says so, the app opened again since or not.
+#[tokio::test]
+async fn a_library_with_a_keyring_proves_the_photos_it_says_it_took() {
+    use crate::test_support::vault::{Vault, infos_of};
+
+    let setup = NativeSetup::new(Phone::with(&[("a", 1000)]), true).await;
+    let vault = Vault::empty("photos");
+    vault.serve(&setup.fake);
+    let mirror = setup.copy.mirror();
+    mirror.create_keyring("photos", "new words").await.unwrap();
+    let ring = mirror.keys("photos").unwrap().ring().unwrap().clone();
+    let infos = infos_of("b.jpg", b"another", Default::default());
+    let other = vault.add(&ring, &infos, b"another").await.id;
+    let given = async |setup: &NativeSetup| {
+        let backup = setup.backup.clone();
+        let pass = tokio::spawn(async move { backup.run(BackupMode::Foreground).await });
+        (setup.started(1).await.remove(0), pass)
+    };
+    let waits = async |setup: &NativeSetup, attempts: u32| {
+        let row = setup.row("a").await.unwrap();
+        assert_eq!((row.state, row.media), (PhotoState::Waiting, None));
+        assert_eq!(row.attempts, attempts);
+    };
+    for (attempts, answer) in [vault.media(&other), json!({"id": "m9"})]
+        .into_iter()
+        .enumerate()
+    {
+        let (job, pass) = given(&setup).await;
+        setup.ended(&job, answered(200, answer)).await;
+        pass.await.unwrap().unwrap();
+        waits(&setup, attempts as u32 + 1).await;
+        setup.time_comes("a").await;
+    }
+
+    // The app is closed during the transfer: the record of the answer tells.
+    let (job, pass) = given(&setup).await;
+    let sent = Request {
+        body: Some(Body::Bytes {
+            content_type: job.content_type.clone(),
+            data: std::fs::read(&job.body).unwrap(),
+        }),
+        ..Request::post("/libraries/photos/medias")
+    };
+    let added = vault.answer(&sent).unwrap().unwrap();
+    pass.abort();
+    let setup = setup.restart().await;
+    let mirror = setup.copy.mirror();
+    mirror.set_passphrase("photos", "new words").await.unwrap();
+    let end = TransferEnd::Answered {
+        status: 200,
+        body: added.body,
+    };
+    setup.ended(&job, end).await;
+    let row = setup.row("a").await.unwrap();
+    assert_eq!(row.state, PhotoState::Done);
+    assert_eq!(json!(row.media), vault.state().medias[1]["id"]);
+}
+
+/// Restored and not confirmed yet, a library can't be written: no photo is read for it.
+#[tokio::test]
+async fn a_restored_library_waits_to_be_confirmed() {
+    use crate::crypto::v2::OpenKeyring;
+    use crate::test_support::vault::Vault;
+
+    let setup = NativeSetup::new(Phone::with(&[("a", 1000)]), true).await;
+    let ring = OpenKeyring::create("former", "new words", None).unwrap();
+    let vault = Vault::empty("photos");
+    vault.state().keyring = Some(crate::library_keys::keyring_text(ring.keyring()));
+    vault.serve(&setup.fake);
+    setup.copy.disconnect();
+    connect(&setup.copy, &setup.fake).await;
+    let mirror = setup.copy.mirror();
+    mirror.set_passphrase("photos", "new words").await.unwrap();
+    assert!(mirror.keyring_state("photos").unwrap().to_confirm);
+    let pass = setup.run().await;
+    assert_eq!(pass.locked, ["photos"]);
+    assert!(setup.backup.state().libraries[0].locked);
+    assert!(setup.jobs.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn a_few_at_once() {
     let ids: Vec<String> = (0..TRANSFERS + 2).map(|n| format!("p{n}")).collect();

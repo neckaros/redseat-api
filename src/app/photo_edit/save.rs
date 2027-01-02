@@ -9,6 +9,8 @@ use crate::app::hash::bytes_hash;
 use crate::app::photos::{DecodedPhoto, encode_jpeg};
 use crate::error::Result;
 use crate::library::{LibraryApi, MediaItem, UploadFile};
+use crate::record::SealedFile;
+use crate::transport::BoxStream;
 use crate::types::media::{FileEpisode, FileType, MediaForUpdate, MediaItemReference};
 
 /// The JPEG quality edited photos are saved with.
@@ -56,32 +58,47 @@ impl EditedPhoto {
         let mut info = infos(&self, original);
         info.md5 = Some(bytes_hash(&self.jpeg));
         let mime = "image/jpeg";
+        let chunks = |bytes: Vec<u8>| -> BoxStream<Result<Vec<u8>>> {
+            let chunks: Vec<_> = (bytes.chunks(CHUNK))
+                .map(|chunk| Ok(chunk.to_vec()))
+                .collect();
+            Box::pin(futures_util::stream::iter(chunks))
+        };
         let (filename, bytes) = if api.is_encrypted() {
+            let keys = api.keys().get()?;
+            info.size = Some(self.jpeg.len() as u64);
+            info.name = Some(name.clone());
+            if let Some(sealed) = SealedFile::new(&keys, &info, Some(&self.thumbnail))? {
+                let (info, body) = sealed.upload(chunks(self.jpeg));
+                return Ok(api.upload_media(&info, body, |_, _| {}).await?.id);
+            }
+            let first = keys.v1().ok_or(crate::crypto::v2::Error::WrongKey)?;
             let iv = redseat_crypto::random_iv()?;
-            let key = api.keys().file()?;
             let thumb = Some((self.thumbnail.as_slice(), mime));
-            let sealed =
-                redseat_crypto::encrypt_file_bytes(&key, &iv, &self.jpeg, Some(mime), thumb, None)?;
+            let sealed = redseat_crypto::encrypt_file_bytes(
+                &first.file,
+                &iv,
+                &self.jpeg,
+                Some(mime),
+                thumb,
+                None,
+            )?;
             info.iv = Some(base64::engine::general_purpose::STANDARD.encode(iv));
             let thumbsize = redseat_crypto::cbc_encrypted_size(self.thumbnail.len() as u64);
             info.thumbsize = Some(thumbsize as usize);
             info.size = Some(redseat_crypto::cbc_encrypted_size(self.jpeg.len() as u64));
-            let name = redseat_crypto::encrypt_text(&api.keys().text()?, &name)?;
-            (name, sealed)
+            (keys.write_first_text(&name)?, sealed)
         } else {
             info.size = Some(self.jpeg.len() as u64);
             (name, self.jpeg)
         };
         info.name = Some(filename.clone());
-        let length = bytes.len() as u64;
-        let chunks: Vec<Result<Vec<u8>>> = (bytes.chunks(CHUNK))
-            .map(|chunk| Ok(chunk.to_vec()))
-            .collect();
         let body = UploadFile {
             filename,
             mime: mime.to_owned(),
-            length,
-            chunks: Box::pin(futures_util::stream::iter(chunks)),
+            thumb: None,
+            length: bytes.len() as u64,
+            chunks: chunks(bytes),
         };
         Ok(api.upload_media(&info, body, |_, _| {}).await?.id)
     }
@@ -160,7 +177,10 @@ mod tests {
     use super::{EditedPhoto, edited_name, infos};
     use crate::client::{ClientOptions, RedseatClient};
     use crate::cloud::ServerToken;
+    use crate::crypto::v2::OpenKeyring;
     use crate::library::{LibraryApi, MediaItem};
+    use crate::library_keys::LibraryKeys;
+    use crate::test_support::vault::{read_record, ring};
     use crate::transport::{Request, Response, StreamBody, Transport};
 
     /// Keeps the bodies sent, and answers the media `new`.
@@ -194,6 +214,18 @@ mod tests {
 
     /// Sends `edited` to a library, encrypted or not: the infos and the file received.
     async fn sent(edited: EditedPhoto, crypt: bool) -> (serde_json::Value, Vec<u8>) {
+        let mut parts = sent_parts(edited, crypt, None).await;
+        assert_eq!(parts.len(), 2);
+        let file = parts.pop().unwrap();
+        (serde_json::from_slice(&parts[0]).unwrap(), file)
+    }
+
+    /// The parts of the form sent, with the keys of a keyring when there is one.
+    async fn sent_parts(
+        edited: EditedPhoto,
+        crypt: bool,
+        ring: Option<&OpenKeyring>,
+    ) -> Vec<Vec<u8>> {
         let server = Arc::new(Server::default());
         let client = RedseatClient::new(ClientOptions::new(server.clone()));
         client.set_token(ServerToken {
@@ -209,22 +241,58 @@ mod tests {
         if crypt {
             api.set_unchecked("secret");
         }
+        if let Some(ring) = ring {
+            let keys = LibraryKeys::of_keyring("lib", ring.clone());
+            (api.keys().set(keys, api.keys().times_forgotten())).unwrap();
+        }
         let original: MediaItem = serde_json::from_value(serde_json::json!({
             "id": "m1", "name": "a.jpg", "type": "photo", "mimetype": "image/jpeg",
         }))
         .unwrap();
-        let id = edited.add_beside(&api, &original).await.unwrap();
-        assert_eq!(id, "new");
+        let added = edited.add_beside(&api, &original).await;
+        match ring {
+            // The server answers another media than the one sent, without the file.
+            Some(_) => assert!(added.is_err()),
+            None => assert_eq!(added.unwrap(), "new"),
+        }
         let (kind, body) = server.0.lock().unwrap().pop().unwrap();
         let boundary = multer::parse_boundary(kind).unwrap();
         let stream = futures_util::stream::iter([Ok::<_, std::convert::Infallible>(body)]);
         let mut parts = multer::Multipart::new(stream, boundary);
-        let info = parts.next_field().await.unwrap().unwrap().text().await;
-        let file = parts.next_field().await.unwrap().unwrap().bytes().await;
-        (
-            serde_json::from_str(&info.unwrap()).unwrap(),
-            file.unwrap().to_vec(),
-        )
+        let mut all = Vec::new();
+        while let Some(part) = parts.next_field().await.unwrap() {
+            all.push(part.bytes().await.unwrap().to_vec());
+        }
+        all
+    }
+
+    #[tokio::test]
+    async fn in_a_library_with_a_keyring_the_new_photo_is_in_its_record() {
+        let ring = ring(false);
+        let edited = EditedPhoto {
+            jpeg: vec![7; 600_000],
+            width: 40,
+            height: 30,
+            thumbnail: vec![9; 50],
+        };
+        let parts = sent_parts(edited.clone(), true, Some(&ring)).await;
+        let [info, thumb, file] = &parts[..] else {
+            panic!("{} parts", parts.len());
+        };
+        let info: serde_json::Value = serde_json::from_slice(info).unwrap();
+        assert!(info["name"].is_null() && info["originalId"].is_null());
+        let record = read_record(&ring, &info);
+        assert_eq!(record["name"], "a (edited).jpg");
+        assert_eq!(record["originalId"], "m1");
+        assert_eq!(record["size"], 600_000);
+        let media = crate::types::media::Media {
+            id: info["id"].as_str().unwrap().into(),
+            record: Some(String::new()),
+            ..Default::default()
+        };
+        let keys = LibraryKeys::of_keyring("lib", ring);
+        assert_eq!(keys.read_file(&media, file).unwrap(), edited.jpeg);
+        assert_eq!(keys.read_thumb(&media, thumb).unwrap(), edited.thumbnail);
     }
 
     #[tokio::test]

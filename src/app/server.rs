@@ -11,10 +11,10 @@ use futures_util::future::{AbortHandle, Either, abortable, select};
 use tokio::sync::{Notify, broadcast};
 
 use super::details::{Names, RelationKind, sort_by_name};
-use super::reveal::Reveal;
 use super::text;
 use super::timeline::Timeline;
 use crate::client::AuthorizedUrl;
+use crate::crypto::v2::ItemType;
 use crate::error::{Error, Result};
 use crate::library::MediaItem;
 use crate::mirror::runtime::{Task, spawn, timeout};
@@ -23,6 +23,7 @@ use crate::mirror::{
     LibrarySyncState, Mirror, MirrorEvent, QueuedAction, Related, Runtime, SyncKind,
 };
 use crate::server::ServerApi;
+use crate::texts::Texts;
 use crate::types::ItemWithRelations;
 use crate::types::book::Book;
 use crate::types::element_type::ElementType;
@@ -1492,7 +1493,7 @@ impl ServerCopy {
     /// kept until one of them changes or the library is unlocked (its passphrase set:
     /// they come decrypted). A failure is not kept: the next call reads them again.
     pub async fn names(&self, library: &str) -> Result<Arc<Names>> {
-        let unlocked = self.shared.mirror.text_key(library).is_some();
+        let unlocked = self.shared.mirror.has_passphrase(library);
         let generation = {
             let cache = lock(&self.shared.names);
             if let Some(names) = cache.get(library, unlocked) {
@@ -1515,9 +1516,8 @@ impl ServerCopy {
     /// [`super::details::can_create`]) and returns its id; then queue
     /// [`super::details::add_action`] to link it. Online only: an
     /// [`ErrorKind::Network`](crate::ErrorKind::Network) error while the server cannot
-    /// be reached. In an encrypted library the name is encrypted with the library's
-    /// text key, as the web app does ([`Error::PassphraseRequired`] while locked). The
-    /// copy gets the item from the server's event, or the next sync.
+    /// be reached. In an encrypted library the name goes encrypted
+    /// ([`Error::PassphraseRequired`] while locked). The copy gets the item from the server's event, or the next sync.
     pub async fn create_relation(
         &self,
         library: &str,
@@ -1533,8 +1533,15 @@ impl ServerCopy {
             path: None,
         })?;
         let name = if api.is_encrypted() {
-            let key = (self.shared.mirror.text_key(library)).ok_or(Error::PassphraseRequired)?;
-            redseat_crypto::encrypt_text(&key, name)?
+            let of = match kind {
+                RelationKind::Person => ItemType::Person,
+                RelationKind::Tag => ItemType::Tag,
+                RelationKind::Serie => ItemType::Serie,
+                RelationKind::Movie => ItemType::Movie,
+                RelationKind::Book => ItemType::Book,
+            };
+            let keys = (self.shared.mirror.keys(library)).ok_or(Error::PassphraseRequired)?;
+            keys.write_text(of, name)?
         } else {
             name.to_owned()
         };
@@ -1591,8 +1598,8 @@ impl ServerCopy {
     /// account ([`super::details::OriginAccount::person`]), for which the server tags
     /// the medias of their links' accounts. Online only, like [`Self::create_relation`].
     /// In an encrypted library their names and their links' platform and id are
-    /// encrypted with the library's text key ([`Error::PassphraseRequired`] while
-    /// locked), as a person's update sends them. The copy gets the person from the
+    /// encrypted ([`Error::PassphraseRequired`] while locked), as a person's update sends
+    /// them. The copy gets the person from the
     /// server's event, or the next sync.
     pub async fn create_person(&self, library: &str, person: &PersonForAdd) -> Result<String> {
         let mut person = person.clone();
@@ -1605,8 +1612,8 @@ impl ServerCopy {
             path: None,
         })?;
         if api.is_encrypted() {
-            let key = (self.shared.mirror.text_key(library)).ok_or(Error::PassphraseRequired)?;
-            let encrypt = |text: &str| redseat_crypto::encrypt_text(&key, text);
+            let keys = (self.shared.mirror.keys(library)).ok_or(Error::PassphraseRequired)?;
+            let encrypt = |text: &str| keys.write_text(ItemType::Person, text);
             person.name = encrypt(&person.name)?;
             for alt in person.alt.iter_mut().flatten() {
                 *alt = encrypt(alt)?;
@@ -1619,13 +1626,21 @@ impl ServerCopy {
         Ok(api.create_person(&person).await?.id)
     }
 
-    /// `value` with the names of an encrypted library decrypted, once its passphrase is
-    /// set (see [`Reveal`]); as stored otherwise.
-    pub(super) fn reveal<T: Reveal>(&self, library: &str, mut value: T) -> T {
-        if let Some(key) = self.shared.mirror.text_key(library) {
-            value.reveal(&key);
+    /// `value` with the texts of an encrypted library decrypted, once it is unlocked (see
+    /// [`Texts`]); as stored otherwise.
+    pub(super) fn reveal<T: Texts>(&self, library: &str, mut value: T) -> T {
+        if let Some(keys) = self.shared.mirror.keys(library) {
+            value.reveal(&keys);
         }
         value
+    }
+
+    /// What the server just answered of an encrypted library, as [`Self::reveal`]: nothing
+    /// of it went through the copy, which takes out what it says in clear and should not.
+    #[cfg(feature = "epub")]
+    pub(super) fn reveal_answer<T: Texts>(&self, library: &str, mut value: T) -> T {
+        self.shared.mirror.clean_answer(library, &mut value);
+        self.reveal(library, value)
     }
 
     /// The server's base URL (no trailing slash) and a token, once connected: where

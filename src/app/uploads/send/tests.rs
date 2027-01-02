@@ -1301,6 +1301,64 @@ pub(crate) mod live {
         assert_eq!(updates(&setup), [json!({"book": "tome"})]);
     }
 
+    /// With a keyring, the server learns neither the name, the type, nor the hash.
+    #[cfg(feature = "photos")]
+    #[tokio::test]
+    async fn a_library_with_a_keyring_gets_files_it_says_nothing_of() {
+        use crate::test_support::vault::Vault;
+        use crate::types::media::MediaFileQuery;
+
+        let setup = Setup::new(true, |_| None).await;
+        let vault = Vault::empty("photos");
+        vault.serve(&setup.fake);
+        let mirror = setup.copy.mirror();
+        mirror.create_keyring("photos", "new words").await.unwrap();
+        let photo = png(1200, 800);
+        let path = setup.file("IMG_1.png", &photo);
+        let target = UploadTarget::library("photos");
+        setup.uploads.send_files(target.clone(), vec![path.clone()]);
+        setup.ended(1).await;
+        let [request] = &setup.sent()[..] else {
+            panic!("one file sent");
+        };
+        let parts = parts(request.body.as_ref().unwrap()).await;
+        let names: Vec<&str> = parts.iter().map(|(name, ..)| name.as_str()).collect();
+        assert_eq!(names, ["info", "thumb", "file"]);
+        let clear: Value = serde_json::from_slice(&parts[0].2).unwrap();
+        assert_eq!(
+            (&clear["width"], &clear["height"]),
+            (&json!(1200), &json!(800))
+        );
+        for (_, headers, data) in &parts {
+            let all = format!("{headers:?}{}", String::from_utf8_lossy(data));
+            for secret in ["IMG_1", "image/png", &sha256(&photo)] {
+                assert!(!all.contains(secret), "{secret}");
+            }
+        }
+        let sent = setup.uploads.list().remove(0);
+        assert_eq!(sent.filename, "IMG_1.png");
+        assert_eq!(sent.status, UploadStatus::Added, "{sent:?}");
+
+        // Read back.
+        let stored = serde_json::from_value(vault.state().medias[0].clone()).unwrap();
+        let media: crate::types::media::Media = setup.copy.reveal("photos", stored);
+        assert_eq!(
+            (media.name.as_str(), media.mimetype.as_str()),
+            ("IMG_1.png", "image/png")
+        );
+        assert_eq!(media.size, Some(photo.len() as u64));
+        let api = mirror.library_api("photos").unwrap();
+        let read = api.get_media(&media, &MediaFileQuery::default()).await;
+        assert_eq!(read.unwrap(), photo);
+        let thumb = image::load_from_memory(&api.get_thumb(&media).await.unwrap()).unwrap();
+        assert_eq!(thumb.width().max(thumb.height()), super::super::THUMB_SIDE);
+
+        // There already: not sent again.
+        setup.uploads.send_files(target, vec![path]);
+        setup.ended(2).await;
+        assert_eq!(setup.sent().len(), 1);
+    }
+
     #[tokio::test]
     async fn an_encrypted_library_locked_sends_nothing() {
         let setup = Setup::new(true, |_| None).await;

@@ -1,9 +1,13 @@
 //! A fake transport for the unit tests.
 
+pub mod vault;
+
 use std::sync::{Arc, Mutex};
 
 use crate::error::Result;
-use crate::transport::{EventRequest, RawEvent, RawEventStream, Request, Response, Transport};
+use crate::transport::{
+    Body, EventRequest, RawEvent, RawEventStream, Request, Response, StreamBody, Transport,
+};
 
 type Handler = dyn Fn(&Request) -> Result<Response> + Send + Sync;
 
@@ -142,6 +146,23 @@ impl Transport for FakeTransport {
             requests.push(request);
         }
         response
+    }
+
+    /// A streamed body (a file sent) is read whole, then answered as a request with it as
+    /// its bytes.
+    async fn send_stream(&self, mut request: Request, body: StreamBody) -> Result<Response> {
+        use futures_util::StreamExt as _;
+        let mut data = Vec::new();
+        let mut chunks = body.chunks;
+        while let Some(chunk) = chunks.next().await {
+            data.extend(chunk?);
+        }
+        assert_eq!(data.len() as u64, body.length, "the length sent");
+        request.body = Some(Body::Bytes {
+            content_type: body.content_type,
+            data,
+        });
+        self.request(request).await
     }
 
     async fn subscribe(&self, request: EventRequest) -> Result<RawEventStream> {

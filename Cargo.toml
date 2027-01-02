@@ -1,6 +1,6 @@
 [package]
 name = "redseat-api"
-version = "0.107.0"
+version = "0.108.0"
 edition = "2024"
 rust-version = "1.98"
 description = "Rust client for Redseat media servers"
@@ -73,7 +73,7 @@ uniffi = { version = "=0.31", default-features = false, optional = true }
 jiff = { version = "1.0", optional = true }
 # Shared with the server, so client and server compile against the same types and crypto.
 rs-plugin-common-interfaces = "0.85.0"
-redseat-crypto = { version = "0.2.3", default-features = false }
+redseat-crypto = { version = "0.3.0", default-features = false, features = ["v2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 async-trait = "0.1.89"
@@ -91,6 +91,8 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls", 
 tokio = { version = "1.47", default-features = false, features = ["sync"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The keys of a library are opened on a thread of their own.
+futures-channel = { version = "0.3.31", default-features = false, features = ["std"] }
 futures-timer = { version = "3.0.3", optional = true }
 # reqwest's, only to require a version that offers the post-quantum key exchange first.
 rustls = { version = "0.23.49", default-features = false, optional = true }

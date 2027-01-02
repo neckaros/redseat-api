@@ -1042,6 +1042,9 @@ async fn finds_the_authors_and_series_the_library_has() {
             "openlibraryWorkId": "OL9W"}),
     ];
     let setup = Setup::of(library).await;
+    // The copy has them: a series is found there by its ids, and by its name only on the
+    // server.
+    setup.copy.mirror().wait_idle().await;
     let mut form = form();
     form.series = "Lookup Series".into();
     form.suggested_series = Some(serie(

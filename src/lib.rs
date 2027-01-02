@@ -68,10 +68,27 @@ pub mod encrypted;
 pub mod error;
 pub mod events;
 pub mod library;
+// The app with the local copy uses all of them, other builds a part.
+#[cfg_attr(
+    not(all(feature = "app", feature = "mirror", not(target_arch = "wasm32"))),
+    allow(dead_code, unused_imports)
+)]
+mod library_keys;
 #[cfg(feature = "mirror")]
 pub mod mirror;
+#[cfg_attr(
+    not(all(feature = "app", feature = "mirror", not(target_arch = "wasm32"))),
+    allow(dead_code, unused_imports)
+)]
+mod record;
 pub mod server;
 pub mod sse;
+#[cfg(any(feature = "app", feature = "mirror"))]
+#[cfg_attr(
+    not(all(feature = "app", feature = "mirror", not(target_arch = "wasm32"))),
+    allow(dead_code, unused_imports)
+)]
+mod texts;
 pub mod transport;
 
 #[cfg(feature = "http")]

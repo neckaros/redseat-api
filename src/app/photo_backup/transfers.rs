@@ -27,9 +27,10 @@ use crate::app::ServerCopy;
 use crate::client::{AuthorizedUrl, now_ms};
 use crate::error::{Error, Result};
 use crate::library::{LibraryApi, UploadFile};
-use crate::mirror::photos::PhotoFilter;
+use crate::mirror::photos::{MediaOrigin, PhotoFilter, media_of};
+use crate::record;
 use crate::transport::StreamBody;
-use crate::types::media::MediaForUpdate;
+use crate::types::media::{Media, MediaForUpdate};
 
 /// How many transfers the system is given at once.
 pub const TRANSFERS: usize = 4;
@@ -119,6 +120,8 @@ pub(super) struct Transfer {
     row: BackupPhoto,
     /// `None` for one given before the app started.
     job: Option<TransferJob>,
+    /// The id its media was sent with, in a library with a keyring.
+    media: Option<String>,
     /// The app reported its end: here until what came of it is stored.
     ended: bool,
 }
@@ -181,6 +184,7 @@ impl PhotoBackup {
                     run,
                     row: row.clone(),
                     job: None,
+                    media: None,
                     ended: false,
                 };
                 state.transfers.insert(PhotoId::of(&row), transfer);
@@ -216,6 +220,7 @@ impl PhotoBackup {
             state.last_run
         };
         let id = PhotoId::of(&row);
+        let media = info.id.clone();
         let body = api.upload_body(info, file, |_, _| {})?;
         let (content_type, length) = (body.content_type.clone(), body.length);
         let path = native.body(run);
@@ -255,6 +260,7 @@ impl PhotoBackup {
                 run,
                 row: sending,
                 job: Some(job.clone()),
+                media,
                 ended: false,
             };
             let mut state = lock(&this.shared.state);
@@ -377,7 +383,7 @@ impl PhotoBackup {
             return Ok(());
         };
         let body = native.body(run);
-        let row = {
+        let (row, sent) = {
             let mut state = lock(&self.shared.state);
             // Kept until its row is stored: a pass waits for that, not for the answer.
             let transfer = state.transfers.get_mut(id);
@@ -385,19 +391,19 @@ impl PhotoBackup {
                 return Ok(());
             };
             transfer.ended = true;
-            let row = transfer.row.clone();
+            let (row, sent) = (transfer.row.clone(), transfer.media.clone());
             // No longer the one shown as sent.
             state
                 .shown
                 .current
                 .take_if(|current| current.photo.id == id.photo && current.library == id.library);
-            row
+            (row, sent)
         };
         let (this, id) = (self.clone(), id.clone());
         // Whole even if the caller stops waiting.
         let task = self.shared.runtime.spawn(async move {
             drop(Removed(Some(body)));
-            let stored = this.answered(row, end).await;
+            let stored = this.answered(row, sent, end).await;
             {
                 let transfers = &mut lock(&this.shared.state).transfers;
                 if transfers.get(&id).is_some_and(|t| t.run == run) {
@@ -415,9 +421,50 @@ impl PhotoBackup {
         })
     }
 
-    /// Stores what came of a transfer.
-    async fn answered(&self, row: BackupPhoto, end: TransferEnd) -> Result<()> {
+    /// Whether the media a server with a keyring answers to a photo is the photo's: the one
+    /// `sent`, when it is still known, or one whose record says that it was sent from it.
+    /// `None` when that can't be read, the library being locked.
+    fn is_of_photo(&self, row: &BackupPhoto, sent: Option<&str>, media: &Media) -> Option<bool> {
+        if sent == Some(media.id.as_str()) {
+            return Some(true);
+        }
+        let keys = self.shared.copy.mirror().keys(&row.library)?;
+        let record = (media.record.as_deref())
+            .and_then(|record| record::open(&keys, &media.id, record).ok());
+        let origin = (record.as_ref().and_then(record::origin))
+            .filter(|origin| origin.id == row.photo.id)
+            .map(|origin| MediaOrigin::of(media.id.clone(), &origin));
+        let platform = self.shared.photos.platform();
+        Some(media_of(origin.as_slice(), &platform, &row.photo).is_some())
+    }
+
+    /// Stores what came of a transfer, `sent` as the media of this id.
+    async fn answered(
+        &self,
+        row: BackupPhoto,
+        sent: Option<String>,
+        end: TransferEnd,
+    ) -> Result<()> {
+        // With a keyring, only the record of a media says that it has this photo.
+        let keyring = (self.shared.copy.mirror().keyring_state(&row.library))
+            .is_some_and(|state| state.created);
         let error = match end {
+            TransferEnd::Answered { status, body } if (200..300).contains(&status) && keyring => {
+                let media = serde_json::from_slice::<Media>(&body).ok();
+                let ours = media
+                    .as_ref()
+                    .map(|media| self.is_of_photo(&row, sent.as_deref(), media));
+                return match (media, ours) {
+                    (Some(media), Some(Some(true))) => self.done_as(row, media.id, false).await,
+                    // Once unlocked, the next pass finds it, if it is there.
+                    (_, Some(None)) => {
+                        self.store().update_photos(vec![due_again(row)]).await?;
+                        Ok(())
+                    }
+                    // The next try asks for the file's hash, and checks it.
+                    _ => self.failed_as(row, PhotoProblem::Server).await,
+                };
+            }
             TransferEnd::Answered { status, body } if (200..300).contains(&status) => {
                 #[derive(serde::Deserialize)]
                 struct Added {
@@ -436,7 +483,11 @@ impl PhotoBackup {
             },
         };
         if let Error::Duplicate { id, .. } = error {
-            return self.done_as(row, id, true).await;
+            // As above.
+            return match keyring {
+                true => self.failed_as(row, PhotoProblem::Server).await,
+                false => self.done_as(row, id, true).await,
+            };
         }
         if !matches!(self.not_sent(row.clone(), &error).await?, Step::Next) {
             // Not its fault: not counted, but not at once either.

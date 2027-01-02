@@ -30,11 +30,15 @@ use super::items::{Item, ItemKey, Items, Listed, of_kind, touched};
 use super::store::{Changes, Removal, SyncKind, TitleRating, Written, has_value};
 use super::{Inner, MAX_RETRY_DELAY, Mirror, MirrorEvent, RETRY_DELAY};
 use crate::client::now_ms;
-use crate::crypto::Key;
 use crate::error::{Error, ErrorKind, Result};
-use crate::library::{LibraryApi, MediaItem};
+use crate::library::{LibraryApi, MediaItem, first_version_change};
+use crate::library_keys::LibraryKeys;
+use crate::record::{self, RecordChange};
+use crate::texts::Texts;
+use crate::types::media::{Media, MediaForUpdate};
 use crate::types::person::PersonForUpdate;
 use crate::types::tag::TagForUpdate;
+use redseat_crypto::v2::ItemType;
 use rs_plugin_common_interfaces::url::RsLink;
 
 /// Actions sent in one request at most: deletions, or one change of several medias.
@@ -81,18 +85,18 @@ impl Queue {
     /// media whose deletion waits becomes what discarding the deletion puts back, when
     /// newer than the one kept: the sync goes past it meanwhile; so does what the
     /// deletion of a title deletes with it. Returns the deletions changed, to store, and the other actions' undo against what the server sent: to
-    /// keep for the items the copy takes ([`Queue::accept`]). `key`: the library's
-    /// text key, when encrypted and set.
+    /// keep for the items the copy takes ([`Queue::accept`]). `keys`: the library's,
+    /// when encrypted and unlocked.
     pub(super) fn rebase(
         &self,
         library: &str,
         changes: &mut Changes,
         sent: &[i64],
-        key: Option<&Key>,
+        keys: Option<&LibraryKeys>,
     ) -> (Vec<QueuedAction>, Vec<RebasedUndo>) {
         let mut state = self.lock();
         let waiting = state.actions.iter().filter(|a| !sent.contains(&a.id));
-        let rebased = rebase(waiting, library, changes, key);
+        let rebased = rebase(waiting, library, changes, keys);
         let mut changed = Vec::new();
         for (id, media) in rebased.left_out {
             let Some(action) = state.actions.iter_mut().find(|a| a.id == id) else {
@@ -426,7 +430,9 @@ fn failure(error: &Error) -> Failure {
         | Error::Timeout { .. }
         | Error::Unauthorized { .. }
         | Error::Cancelled { .. }
+        // The library is to unlock, or to confirm by an admin.
         | Error::PassphraseRequired
+        | Error::KeyringNotConfirmed
         | Error::Transport { status: None, .. } => Failure::Offline,
         Error::Forbidden { .. }
         | Error::Duplicate { .. }
@@ -814,13 +820,14 @@ impl Inner {
         }));
     }
 
-    /// The library's connection when its actions can be sent: connected, and its
-    /// passphrase set if it is encrypted (names are encrypted when sent).
+    /// The library's connection when its actions can be sent: connected, and its keys
+    /// there to write with if it is encrypted (names are encrypted when sent).
     fn ready_api(&self, library: &str) -> Option<LibraryApi> {
         let state = self.lock();
         let api = state.connection.as_ref()?.apis.get(library)?.clone();
         let crypt = state.libraries.iter().find(|l| l.id == library)?.crypt == Some(true);
-        (!crypt || api.has_passphrase()).then_some(api)
+        let writes = || (api.keys().get()).is_ok_and(|keys| keys.writing_key().is_ok());
+        (!crypt || writes()).then_some(api)
     }
 
     /// The next actions to send, marked as being sent: the first pending one not
@@ -874,8 +881,12 @@ impl Inner {
             .action
             .media_update()
             .and_then(|u| serde_json::to_value(u).ok());
+        // Each goes in the record of its media, in a request of its own: one that fails
+        // is not to hold the others.
+        let alone =
+            (lead.action.media_update()).is_some_and(|update| self.goes_in_records(&api, &update));
         let mut batch = vec![lead.clone()];
-        if delete || update.is_some() {
+        if delete || (update.is_some() && !alone) {
             // Each the oldest of its media: no action in between changes it.
             for action in pending[index + 1..]
                 .iter()
@@ -1038,10 +1049,10 @@ impl Inner {
             | Action::BookUpdate { book, .. } => {
                 let mut update = action.book_update().ok_or_else(unknown)?;
                 if let Some(name) = update.name.take() {
-                    update.name = Some(self.text_to_send(api, name)?);
+                    update.name = Some(self.text_to_send(api, ItemType::Book, name)?);
                 }
                 if let Some(overview) = update.overview.take() {
-                    update.overview = Some(self.text_to_send(api, overview)?);
+                    update.overview = Some(self.text_to_send(api, ItemType::Book, overview)?);
                 }
                 return Ok(Changes {
                     books: vec![api.update_book(book, &update).await?],
@@ -1055,7 +1066,7 @@ impl Inner {
             | Action::MovieRemoveSeries { movie, .. } => {
                 let mut update = action.movie_update().ok_or_else(unknown)?;
                 if let Some(name) = update.name.take() {
-                    update.name = Some(self.text_to_send(api, name)?);
+                    update.name = Some(self.text_to_send(api, ItemType::Movie, name)?);
                 }
                 return Ok(Changes::movie(api.update_movie(movie, &update).await?));
             }
@@ -1064,10 +1075,11 @@ impl Inner {
             | Action::SerieRemoveTags { serie, .. } => {
                 let mut update = action.serie_update().ok_or_else(unknown)?;
                 if let Some(name) = update.name.take() {
-                    update.name = Some(self.text_to_send(api, name)?);
+                    update.name = Some(self.text_to_send(api, ItemType::Serie, name)?);
                 }
                 if let Some(alt) = update.alt.take() {
-                    let alt = alt.into_iter().map(|alt| self.text_to_send(api, alt));
+                    let alt =
+                        (alt.into_iter()).map(|alt| self.text_to_send(api, ItemType::Serie, alt));
                     update.alt = Some(alt.collect::<Result<_>>()?);
                 }
                 return Ok(Changes {
@@ -1128,14 +1140,8 @@ impl Inner {
                 });
             }
             action => {
-                let mut update = action.media_update().ok_or_else(unknown)?;
-                if let Some(name) = update.name.take() {
-                    update.name = Some(self.text_to_send(api, name)?);
-                }
-                if let Some(description) = update.description.take() {
-                    update.description = Some(self.text_to_send(api, description)?);
-                }
-                let medias = api.update_medias(&medias(), &update).await?;
+                let update = action.media_update().ok_or_else(unknown)?;
+                let medias = self.update_medias(api, &medias(), &update).await?;
                 return Ok(Changes {
                     medias: (medias.into_iter())
                         .map(|item| MediaItem {
@@ -1150,22 +1156,52 @@ impl Inner {
         Ok(Changes::default())
     }
 
-    /// A name or a description as the server keeps it: encrypted with the library's
-    /// text key in an encrypted library. Empty text goes as it is: it hides nothing,
-    /// and read back it must stay empty (an encrypted empty text is not revealed).
-    fn text_to_send(&self, api: &LibraryApi, name: String) -> Result<String> {
-        if !api.is_encrypted() || name.is_empty() {
-            return Ok(name);
-        }
-        let key = self
-            .text_key_of(api.id())
-            .ok_or(Error::PassphraseRequired)?;
-        Ok(redseat_crypto::encrypt_text(&key, &name)?)
+    /// Whether a change of medias goes in their records.
+    fn goes_in_records(&self, api: &LibraryApi, update: &MediaForUpdate) -> bool {
+        let keyring = || self.keys_of(api.id()).is_some_and(|k| k.ring().is_some());
+        api.is_encrypted()
+            && keyring()
+            && RecordChange::new(update.clone()).is_ok_and(|change| change.changes_record())
     }
 
-    /// The text key of `library`, when it is encrypted and its passphrase set.
-    pub(super) fn text_key_of(&self, library: &str) -> Option<Key> {
-        self.lock().keys.get(library)?.text().ok()
+    /// The same change of several medias: in one request, but for what an encrypted
+    /// library with a keyring keeps in the record of each ([`LibraryApi::change_media`]). One of those no
+    /// longer on the server is left out.
+    async fn update_medias(
+        &self,
+        api: &LibraryApi,
+        medias: &[String],
+        update: &MediaForUpdate,
+    ) -> Result<Vec<Media>> {
+        if !api.is_encrypted() || !RecordChange::new(update.clone())?.changes_record() {
+            return api.update_medias(medias, update).await;
+        }
+        let keys = self.held_keys(api.id())?;
+        if keys.ring().is_none() {
+            let update = first_version_change(&keys, update)?;
+            return api.update_medias(medias, &update).await;
+        }
+        let mut changed = Vec::with_capacity(medias.len());
+        for media in medias {
+            match api.change_media(media, update).await {
+                Ok(media) => changed.push(media),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(changed)
+    }
+
+    /// A text of an item (`of`) as the server keeps it: encrypted in an encrypted library.
+    fn text_to_send(&self, api: &LibraryApi, of: ItemType, text: String) -> Result<String> {
+        match api.is_encrypted() {
+            true => self.held_keys(api.id())?.write_text(of, &text),
+            false => Ok(text),
+        }
+    }
+
+    fn held_keys(&self, library: &str) -> Result<Arc<LibraryKeys>> {
+        self.keys_of(library).ok_or(Error::PassphraseRequired)
     }
 
     /// A person's update as the server takes it. In an encrypted library the server
@@ -1184,10 +1220,8 @@ impl Inner {
         if !api.is_encrypted() {
             return Ok(update);
         }
-        let key = self
-            .text_key_of(api.id())
-            .ok_or(Error::PassphraseRequired)?;
-        let encrypt = |text: &str| -> Result<String> { self.text_to_send(api, text.to_owned()) };
+        let keys = self.held_keys(api.id())?;
+        let encrypt = |text: &str| keys.write_text(ItemType::Person, text);
         if let Some(name) = update.name.take() {
             update.name = Some(encrypt(&name)?);
         }
@@ -1213,7 +1247,7 @@ impl Inner {
             let link = api.parse_url(&url).await?;
             change.add_socials.get_or_insert_with(Vec::new).push(link);
         }
-        let added = change.apply(&mut person, Some(&key));
+        let added = change.apply(&mut person, Some(&keys));
         if alts {
             let replaced = change.alt.is_some();
             let alt = (person.alt.unwrap_or_default().into_iter())
@@ -1254,25 +1288,36 @@ impl Inner {
             return Ok(update);
         }
         if let Some(name) = update.name.take() {
-            update.name = Some(self.text_to_send(api, name)?);
+            update.name = Some(self.text_to_send(api, ItemType::Tag, name)?);
         }
         if update.add_alts.take().is_none() & update.remove_alts.take().is_none() {
             return Ok(update);
         }
-        let key = (self.text_key_of(api.id())).ok_or(Error::PassphraseRequired)?;
+        let keys = self.held_keys(api.id())?;
         let mut tag = api.get_tag(id).await?.ok_or_else(|| Error::NotFound {
             message: format!("no tag {id} on the server"),
             path: None,
         })?;
-        let added = change.apply(&mut tag, Some(&key)).added_alts;
+        let added = change.apply(&mut tag, Some(&keys)).added_alts;
         let alt = (tag.alt.unwrap_or_default().into_iter())
             .map(|alt| match added.contains(&alt) {
-                true => self.text_to_send(api, alt),
+                true => self.text_to_send(api, ItemType::Tag, alt),
                 false => Ok(alt),
             })
             .collect::<Result<_>>()?;
         update.alt = Some(alt);
         Ok(update)
+    }
+
+    /// Takes out of what the server sent of a library with a keyring what should be
+    /// encrypted and is not ([`Texts::clean`]): then a text in clear in the copy is one the
+    /// user typed, and waits to be sent.
+    pub(super) fn clean(&self, library: &str, changes: &mut Changes) {
+        match self.keyring_kept(library) {
+            Some(kept) => changes.clean(kept.first_version),
+            // Only a library with a keyring has records, whatever the server says of it.
+            None => (changes.medias.iter_mut()).for_each(|media| record::clean(&mut media.item)),
+        }
     }
 
     /// Removes actions the server has, and writes the items it answered to the copy: the
@@ -1285,6 +1330,7 @@ impl Inner {
         let written = {
             let _write = self.viewing.write.lock().await;
             let mut changes = answer;
+            self.clean(library, &mut changes);
             let all = changes.keys();
             // A media whose deletion was queued meanwhile is not in the copy: the
             // deletion's stands in, and `rebase` makes the answer what discarding the
@@ -1293,9 +1339,9 @@ impl Inner {
             let missing = self.keep(library, &mut changes, ids, true, &all).await?;
             (changes.medias).retain(|m| !missing.contains(&(SyncKind::Medias, m.key())));
             let renamed: Vec<String> = changes.tags.iter().map(|tag| tag.id.clone()).collect();
-            let key = self.text_key_of(library);
+            let keys = self.keys_of(library);
             let (mut changed, undos) =
-                (self.queue).rebase(library, &mut changes, ids, key.as_ref());
+                (self.queue).rebase(library, &mut changes, ids, keys.as_deref());
             let generation = self.generation(library).await?;
             self.repath(library, generation, &mut changes, renamed)
                 .await?;
