@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::error::{Error, Result};
 use crate::transport::RawEvent;
 use crate::types::{
-    backup::{BackupFileProgress, BackupMessage},
+    backup::{BackupFileProgress, BackupMessage, RestoreStatus},
     blocker::BlockersMessage,
     book::BooksMessage,
     channel::ChannelMessage,
@@ -61,6 +61,8 @@ pub enum ServerEvent {
     Backups(Box<BackupMessage>),
     /// `backups-files`.
     BackupsFiles(BackupFileProgress),
+    /// `restores`: how the restore of a backup, or of a library from its backups, goes.
+    Restores(RestoreStatus),
     /// `watched`.
     Watched(Watched),
     /// `unwatched`.
@@ -110,6 +112,7 @@ pub mod names {
     pub const CHANNELS: &str = "channels";
     pub const BACKUPS: &str = "backups";
     pub const BACKUPS_FILES: &str = "backups-files";
+    pub const RESTORES: &str = "restores";
     pub const MEDIA_PROGRESS: &str = "media_progress";
     pub const MEDIA_RATING: &str = "media_rating";
     pub const WATCHED: &str = "watched";
@@ -142,6 +145,7 @@ impl ServerEvent {
             ServerEvent::Channels(_) => CHANNELS,
             ServerEvent::Backups(_) => BACKUPS,
             ServerEvent::BackupsFiles(_) => BACKUPS_FILES,
+            ServerEvent::Restores(_) => RESTORES,
             ServerEvent::Watched(_) => WATCHED,
             ServerEvent::Unwatched(_) => UNWATCHED,
             ServerEvent::ViewProgress(_) => VIEW_PROGRESS,
@@ -211,6 +215,7 @@ impl ServerEvent {
             CHANNELS => ServerEvent::Channels(typed(&raw.event, data)?),
             BACKUPS => ServerEvent::Backups(Box::new(typed(&raw.event, data)?)),
             BACKUPS_FILES => ServerEvent::BackupsFiles(typed(&raw.event, data)?),
+            RESTORES => ServerEvent::Restores(typed(&raw.event, data)?),
             WATCHED => ServerEvent::Watched(typed(&raw.event, data)?),
             UNWATCHED => ServerEvent::Unwatched(typed(&raw.event, data)?),
             VIEW_PROGRESS => ServerEvent::ViewProgress(typed(&raw.event, data)?),
@@ -249,6 +254,7 @@ fn wrapper_key(event: &str) -> Option<&'static str> {
         CHANNELS => "channels",
         BACKUPS => "backups",
         BACKUPS_FILES => "backupsFiles",
+        RESTORES => "restores",
         MEDIA_PROGRESS => "mediaProgress",
         MEDIA_RATING => "mediaRating",
         WATCHED => "watched",

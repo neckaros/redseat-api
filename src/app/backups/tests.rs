@@ -1,4 +1,5 @@
 use super::*;
+use crate::types::backup::{RestoreFailure, RestorePhase, RestoreStatus};
 
 fn backup(id: &str, name: &str) -> Backup {
     Backup {
@@ -168,10 +169,133 @@ fn a_new_backup_s_request() {
         (None, None)
     );
 
-    form.encrypt = true;
+    // A password is proposed, or typed.
+    form.set_encrypt(true);
+    let proposed = form.password.clone();
+    assert_eq!(proposed.len(), 29);
+    assert_ne!(new_password(), Some(proposed.clone()));
+    assert_eq!(form.request().password, Some(proposed));
+    form.password = String::new();
     assert_eq!(form.error(Field::Password), Some("Type a password."));
     form.password = "secret".to_owned();
     assert_eq!(form.request().password.as_deref(), Some("secret"));
+
+    // The server makes the one of a library.
+    form.set_scope(Scope::Library);
+    form.max_versions = "3".to_owned();
+    assert!(!form.shows(Field::Password));
+    assert!(form.is_valid());
+    let request = form.request();
+    assert_eq!((request.password, request.encrypt), (None, true));
+}
+
+#[test]
+fn an_encrypted_backup_stays_so() {
+    let mut saved = backup("b", "NAS");
+    let mut form = BackupForm::of(&saved);
+    form.set_encrypt(true);
+    assert!(!form.shows(Field::Password));
+    let update = form.update(&saved).unwrap();
+    assert_eq!((update.password, update.encrypt), (None, true));
+    assert!(form.resend_note(&saved).is_some());
+
+    saved.password = Some("made".to_owned());
+    let mut form = BackupForm::of(&saved);
+    assert!(form.encryption_locked() && form.shows(Field::Password));
+    form.set_encrypt(false);
+    assert!(form.encrypt);
+    assert!(form.update(&saved).is_none());
+    form.name = "Cloud".to_owned();
+    assert_eq!(form.resend_note(&saved), None);
+    form.password = "typed".to_owned();
+    let update = form.update(&saved).unwrap();
+    assert_eq!(update.password.as_deref(), Some("typed"));
+    assert!(form.resend_note(&saved).is_some());
+}
+
+#[test]
+fn a_backup_warns_of_what_would_be_lost_or_read() {
+    let listed = |backup: Backup| BackupWithStatus {
+        backup,
+        status: None,
+    };
+    let server = Backup {
+        library: None,
+        ..backup("s", "Server")
+    };
+    let clear = backup("b", "NAS");
+    let encrypted = Backup {
+        password: Some("made".to_owned()),
+        ..clear.clone()
+    };
+    let library = |password_protected| ServerLibraryForRead {
+        id: clear.library.clone().unwrap(),
+        password_protected,
+        ..Default::default()
+    };
+    let alone = Backups::new(vec![listed(clear.clone())]);
+    assert!(alone.warnings(&clear, &[library(false)]).is_empty());
+    assert_eq!(alone.warnings(&clear, &[library(true)]).len(), 1);
+    let lost = alone.warnings(&encrypted, &[library(true)]);
+    assert_eq!(lost.len(), 1);
+    assert_ne!(lost, alone.warnings(&clear, &[library(true)]));
+    let both = Backups::new(vec![listed(clear.clone()), listed(server.clone())]);
+    assert!(both.warnings(&encrypted, &[]).is_empty());
+    assert_eq!(both.warnings(&server, &[]).len(), 1);
+}
+
+#[test]
+fn a_backup_to_restore_is_given_by_its_place() {
+    use restore::{RestoreForm, RestoreView, Restores};
+    let mut form = RestoreForm {
+        plugin: Some("p".to_owned()),
+        ..Default::default()
+    };
+    assert!(!form.is_valid());
+    form.password = " kept ".to_owned();
+    assert!(form.is_valid());
+    let request = form.request();
+    assert_eq!(
+        (request.source.as_str(), request.plugin),
+        (FOLDER_SOURCE, None)
+    );
+    assert_eq!(request.password, " kept ");
+    form.destination = Destination::Plugin;
+    assert_eq!(form.request().plugin.as_deref(), Some("p"));
+    form.plugin = None;
+    assert!(!form.is_valid());
+
+    let status = |library: Option<&str>, phase| RestoreStatus {
+        library: library.map(str::to_owned),
+        phase,
+        ..Default::default()
+    };
+    let mut restores = Restores::new(vec![status(None, RestorePhase::Listing)]);
+    restores.apply(RestoreStatus {
+        current: 3,
+        total: 12,
+        restored: 1,
+        missing: 2,
+        ..status(Some("lib"), RestorePhase::Files)
+    });
+    let view = RestoreView(restores.place().unwrap());
+    assert!(view.running() && !view.can_stop());
+    assert_eq!(view.detail(), "Looking for the backup…");
+    let view = RestoreView(restores.library("lib").unwrap());
+    assert!(view.can_stop());
+    assert_eq!(view.progress(), Some(0.25));
+    assert_eq!(
+        view.detail(),
+        "3 of 12 medias checked. 1 file brought back. 2 files are in no backup."
+    );
+    restores.apply(RestoreStatus {
+        failure: Some(RestoreFailure::WrongPassword),
+        ..status(None, RestorePhase::Failed)
+    });
+    let view = RestoreView(restores.place().unwrap());
+    assert_eq!(view.badge(), ("Failed", Tone::Danger));
+    assert_eq!(view.detail(), "This password doesn’t open the backup.");
+    assert_eq!(view.progress(), None);
 }
 
 #[test]
@@ -285,4 +409,5 @@ fn a_card_says_how_it_goes() {
     assert!(view.error().is_some());
     assert_eq!(view.progress(), None);
     assert_eq!(view.encryption(false), "Encrypted");
+    assert_eq!(view.password(), Some("x"));
 }

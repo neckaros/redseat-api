@@ -5425,6 +5425,55 @@ async fn hands_on_backup_events() {
     assert_eq!(file.unwrap().progress, 5);
 }
 
+#[tokio::test]
+async fn hands_on_restores_and_reads_a_restored_library_again() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    let mut events = mirror.subscribe();
+    setup.fake.send_event(
+        "restores",
+        "restores",
+        json!({"library": "lib", "phase": "files", "current": 1, "total": 2,
+            "restored": 0, "missing": 0, "failed": 0}),
+    );
+    loop {
+        if let MirrorEvent::Restore(status) = events.recv().await.unwrap() {
+            assert_eq!(status.total, 2);
+            break;
+        }
+    }
+
+    let library = |to_restore| {
+        let mut library = sample_library("lib").info;
+        if to_restore {
+            library["toRestore"] = json!(true);
+        }
+        json!({"action": "updated", "library": library})
+    };
+    let generation = async || {
+        let state = mirror.inner.store.sync_state("lib").await.unwrap();
+        state.unwrap().generation
+    };
+    let before = generation().await;
+    for (to_restore, read_again) in [(true, false), (false, true)] {
+        (setup.fake).send_event("library", "library", library(to_restore));
+        // It syncs again at each step.
+        let mut syncing = false;
+        loop {
+            if let MirrorEvent::Sync { state, .. } = events.recv().await.unwrap() {
+                match state {
+                    LibrarySyncState::Syncing(_) | LibrarySyncState::Queued => syncing = true,
+                    _ if syncing => break,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(generation().await > before, read_again);
+    }
+}
+
 #[test]
 fn a_book_s_series_set_after_its_removal_does_not_replace_it() {
     let serie = |serie: Option<&str>, volume: Option<f64>| Action::BookSerie {

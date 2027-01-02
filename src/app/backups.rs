@@ -2,7 +2,7 @@
 //! with `BackupCard.svelte`, `DialogBackupAdd.svelte` and `BackupSchedule.svelte`.
 //! The backups as the server's events keep them ([`Backups`]), what a backup's card
 //! says ([`BackupView`]), when it runs ([`Schedule`]), and the form that creates or
-//! changes one ([`BackupForm`]).
+//! changes one ([`BackupForm`]). Restoring one is in [`restore`].
 //!
 //! Only the server's admins have backups: the server refuses the others
 //! ([`for_admins_only`]).
@@ -17,9 +17,12 @@ use crate::types::backup::{
     BackupStatus, BackupWithStatus,
 };
 use crate::types::credential::Credential;
+use crate::types::library::ServerLibraryForRead;
 use crate::types::plugin::Plugin;
 use crate::{Error, ErrorKind};
 use rs_plugin_common_interfaces::PluginType;
+
+pub mod restore;
 
 #[cfg(test)]
 mod tests;
@@ -146,6 +149,31 @@ impl Backups {
         }
     }
 
+    /// What the admin should know about `backup`: when it, or the library it copies, can't
+    /// be read once the server is lost, or is given to its storage with its key.
+    pub fn warnings(
+        &self,
+        backup: &Backup,
+        libraries: &[ServerLibraryForRead],
+    ) -> Vec<&'static str> {
+        let encrypted = is_encrypted(backup);
+        let Some(library) = &backup.library else {
+            return if encrypted {
+                Vec::new()
+            } else {
+                vec![UNENCRYPTED_SERVER]
+            };
+        };
+        let protected =
+            (libraries.iter()).any(|known| &known.id == library && known.password_protected);
+        let saved = (self.list.iter()).any(|known| known.backup.library.is_none());
+        match encrypted {
+            true if !saved => vec![PASSWORD_LOST_WITH_SERVER],
+            false if protected => vec![KEY_IN_BACKUP],
+            _ => Vec::new(),
+        }
+    }
+
     /// The latest files of `backup`'s run, the latest first: their name and how far
     /// each went ("12 MB", "Failed").
     pub fn files(&self, backup: &str) -> Vec<(String, String)> {
@@ -171,6 +199,15 @@ impl Backups {
             })
             .collect()
     }
+}
+
+/// What [`Backups::warnings`] says.
+const UNENCRYPTED_SERVER: &str = "It isn’t encrypted: a lost server can’t be restored from it, and the passwords it holds can be read where it is stored. Turn its encryption on.";
+const PASSWORD_LOST_WITH_SERVER: &str = "This server has no backup of its own: if it is lost, the password of this backup is lost with it. Add a server backup, or keep the password elsewhere.";
+const KEY_IN_BACKUP: &str = "It isn’t encrypted and holds the key of the library: whoever stores it can open the library's files. Turn its encryption on.";
+
+fn is_encrypted(backup: &Backup) -> bool {
+    backup.password.as_deref().is_some_and(|p| !p.is_empty())
 }
 
 // --- A backup's card
@@ -215,18 +252,20 @@ impl<'a> BackupView<'a> {
     /// Whether its files are encrypted: by the backup's password, or as the
     /// library's are (`library_encrypted`).
     pub fn encryption(&self, library_encrypted: bool) -> &'static str {
-        if self
-            .backup
-            .password
-            .as_deref()
-            .is_some_and(|p| !p.is_empty())
-        {
+        if is_encrypted(self.backup) {
             "Encrypted"
         } else if library_encrypted {
             "Library encrypted"
         } else {
             "Not encrypted"
         }
+    }
+
+    /// The password that opens it, for an admin to copy: needed to restore the backup
+    /// without this server.
+    pub fn password(&self) -> Option<&str> {
+        let password = self.backup.password.as_deref();
+        password.filter(|password| !password.is_empty())
     }
 
     /// Where it goes: "Folder on the server", or the plugin's name.
@@ -322,8 +361,7 @@ pub fn removal_title(name: &str) -> String {
 }
 
 /// What deleting a backup does.
-pub const REMOVAL_DESCRIPTION: &str =
-    "Its settings are deleted. The files it already stored stay where they are.";
+pub const REMOVAL_DESCRIPTION: &str = "Its settings are deleted, with its password. The files it already stored stay where they are: if it is encrypted, copy the password first to read them later.";
 
 /// What a run started says.
 pub fn started(name: &str) -> String {
@@ -678,6 +716,30 @@ impl Field {
     }
 }
 
+/// The letters and digits of a proposed password, none that looks like another.
+const PASSWORD_LETTERS: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
+
+/// A password to propose for a backup: 24 random letters and digits by groups of 4, for a
+/// password manager. `None` when the device gives no random numbers.
+pub fn new_password() -> Option<String> {
+    let bytes = [
+        redseat_crypto::random_iv().ok()?,
+        redseat_crypto::random_iv().ok()?,
+    ]
+    .concat();
+    let letters: Vec<char> = (bytes.iter().take(24))
+        .map(|byte| char::from(PASSWORD_LETTERS[usize::from(byte % 32)]))
+        .collect();
+    let groups: Vec<String> = letters
+        .chunks(4)
+        .map(|group| group.iter().collect())
+        .collect();
+    Some(groups.join("-"))
+}
+
+/// The button that proposes another password.
+pub const NEW_PASSWORD: &str = "Propose another";
+
 /// A backup as the form shows it: a new one, or one to change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupForm {
@@ -691,9 +753,12 @@ pub struct BackupForm {
     pub schedule: Schedule,
     pub max_versions: String,
     pub max_database_versions: String,
-    /// Encrypts its files with [`Self::password`].
+    /// Encrypts its files: with [`Self::password`], or for a library with one the server
+    /// makes ([`Self::set_encrypt`] changes it).
     pub encrypt: bool,
     pub password: String,
+    /// It has a password already, which stays: see [`Self::encryption_locked`].
+    encrypted: bool,
 }
 
 impl Default for BackupForm {
@@ -711,6 +776,7 @@ impl Default for BackupForm {
             max_database_versions: "3".to_owned(),
             encrypt: false,
             password: String::new(),
+            encrypted: false,
         }
     }
 }
@@ -744,8 +810,65 @@ impl BackupForm {
             max_versions: backup.max_versions.max(1).to_string(),
             max_database_versions: backup.max_database_versions.max(1).to_string(),
             encrypt: !password.is_empty(),
+            encrypted: !password.is_empty(),
             password,
         }
+    }
+
+    /// Turns the encryption on or off. Nothing to type: the server makes the password of
+    /// a library's backup, and one is proposed for the server's own.
+    pub fn set_encrypt(&mut self, encrypt: bool) {
+        self.encrypt = encrypt || self.encrypted;
+        self.propose_password();
+    }
+
+    pub fn set_scope(&mut self, scope: Scope) {
+        self.scope = scope;
+        self.propose_password();
+    }
+
+    fn propose_password(&mut self) {
+        if self.encrypt && self.scope == Scope::Server && self.password.is_empty() {
+            self.password = new_password().unwrap_or_default();
+        }
+    }
+
+    /// Whether the switch can't be turned off: an encrypted backup stays so.
+    pub fn encryption_locked(&self) -> bool {
+        self.encrypted
+    }
+
+    /// What the encryption switch says.
+    pub fn encryption_help(&self) -> &'static str {
+        match self.scope {
+            Scope::Library if self.encrypted => {
+                "An encrypted backup stays encrypted. Its password is also in the server's own backup."
+            }
+            Scope::Library => {
+                "Nothing to type: the server makes a password and keeps it, also in its own backup."
+            }
+            Scope::Server => {
+                "With this one password, a lost server comes back with its libraries and their backups."
+            }
+        }
+    }
+
+    /// What the password field says.
+    pub fn password_help(&self) -> &'static str {
+        match self.scope {
+            Scope::Library => Field::Password.description(),
+            Scope::Server => {
+                "Keep it outside this server, in a password manager: without it, a lost server can't be restored."
+            }
+        }
+    }
+
+    /// What saving costs, when the files will be encrypted otherwise than those of
+    /// `saved`.
+    pub fn resend_note(&self, saved: &Backup) -> Option<&'static str> {
+        let update = self.update(saved)?;
+        (update.encrypt || update.password.is_some())
+            .then_some("The next run sends every file again, encrypted anew. It can take long.")
     }
 
     pub fn value(&self, field: Field) -> &str {
@@ -770,11 +893,11 @@ impl BackupForm {
     }
 
     /// Whether the field applies: media versions to a library's backup, the password
-    /// when it encrypts.
+    /// when it encrypts, unless the server is to make it.
     pub fn shows(&self, field: Field) -> bool {
         match field {
             Field::MaxVersions => self.scope == Scope::Library,
-            Field::Password => self.encrypt,
+            Field::Password => self.encrypt && !self.server_makes_password(),
             _ => true,
         }
     }
@@ -834,8 +957,13 @@ impl BackupForm {
             .flatten()
     }
 
+    /// Whether the server makes the password when this is saved.
+    fn server_makes_password(&self) -> bool {
+        self.encrypt && self.scope == Scope::Library && !self.encrypted
+    }
+
     fn password(&self) -> Option<String> {
-        (self.encrypt && !self.password.is_empty()).then(|| self.password.clone())
+        (self.shows(Field::Password) && !self.password.is_empty()).then(|| self.password.clone())
     }
 
     /// The new backup, once [`Self::is_valid`].
@@ -854,6 +982,7 @@ impl BackupForm {
             filter: None,
             last: None,
             password: self.password(),
+            encrypt: self.server_makes_password(),
             max_versions: Self::versions(&self.max_versions).unwrap_or(1),
             max_database_versions: Self::versions(&self.max_database_versions).unwrap_or(3),
         }
@@ -875,6 +1004,7 @@ impl BackupForm {
             path: (new.path != saved.path).then_some(new.path),
             schedule: (new.schedule != saved.schedule).then_some(new.schedule),
             password: changed(&new.password, &saved.password),
+            encrypt: new.encrypt,
             max_versions: (self.scope == Scope::Library && new.max_versions != saved.max_versions)
                 .then_some(new.max_versions),
             max_database_versions: (new.max_database_versions != saved.max_database_versions)
@@ -888,6 +1018,7 @@ impl BackupForm {
             && update.path.is_none()
             && update.schedule.is_none()
             && update.password.is_none()
+            && !update.encrypt
             && update.max_versions.is_none()
             && update.max_database_versions.is_none();
         (!empty).then_some(update)

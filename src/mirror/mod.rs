@@ -91,7 +91,7 @@ use crate::library::{
 };
 use crate::server::ServerApi;
 use crate::types::ItemWithRelations;
-use crate::types::backup::{BackupFileProgress, BackupMessage};
+use crate::types::backup::{BackupFileProgress, BackupMessage, RestoreStatus};
 use crate::types::blocker::BlockersMessage;
 use crate::types::book::Book;
 use crate::types::channel::Channel;
@@ -346,6 +346,9 @@ pub enum MirrorEvent {
     Backup(Box<BackupMessage>),
     /// A file of a backup's run moved on (the server's `backups-files` event).
     BackupFile(Box<BackupFileProgress>),
+    /// A restore moved on (the server's `restores` event, to its admins): the copy keeps
+    /// nothing of it.
+    Restore(Box<RestoreStatus>),
     /// A plugin's preparation of a source moved on (the server's `request_processing`
     /// event: added, updated, deleted once done): the copy keeps nothing of it. See
     /// [`app::readiness`](crate::app::readiness) (feature `app`).
@@ -474,6 +477,13 @@ struct State {
 }
 
 impl State {
+    /// Whether `library` was being restored and is now whole. Its database is then as old
+    /// as its backup: what the copy has since is only found by reading it all again.
+    fn is_restored(&self, library: &ServerLibraryForRead) -> bool {
+        !library.to_restore
+            && (self.libraries.iter()).any(|known| known.id == library.id && known.to_restore)
+    }
+
     /// Where the keys of `library` are, set or not.
     fn keys_of(&mut self, library: &str) -> KeyCell {
         if let Some(keys) = self.keys.get(library) {
@@ -1947,6 +1957,11 @@ impl Inner {
                     .entry(library.id.clone())
                     .or_insert(LibrarySyncState::Idle);
             }
+            let restored: Vec<String> = (libraries.iter())
+                .filter(|library| state.is_restored(library))
+                .map(|library| library.id.clone())
+                .collect();
+            state.reread.extend(restored);
             for id in &removed {
                 self.queue.forget(id);
                 state.statuses.remove(id);
@@ -1977,8 +1992,12 @@ impl Inner {
     /// Adds or updates one library (a live event).
     async fn put_library(&self, library: ServerLibraryForRead) -> Result<()> {
         self.store.put_library(library.clone()).await?;
-        let added = {
+        let sync = {
             let mut state = self.lock();
+            let restored = state.is_restored(&library);
+            if restored {
+                state.reread.insert(library.id.clone());
+            }
             let keys = state.keys_of(&library.id);
             if let Some(connection) = state.connection.as_mut() {
                 let api = connection.server.library(library.clone()).sharing(keys);
@@ -1987,7 +2006,8 @@ impl Inner {
             match state.libraries.iter_mut().find(|l| l.id == library.id) {
                 Some(existing) => {
                     *existing = library.clone();
-                    false
+                    // One being restored tells when its database is there.
+                    restored || library.to_restore
                 }
                 None => {
                     state
@@ -1999,7 +2019,7 @@ impl Inner {
             }
         };
         self.emit(MirrorEvent::Libraries);
-        if added {
+        if sync {
             self.enqueue(&library.id, false);
         }
         Ok(())
@@ -2204,6 +2224,9 @@ async fn run_connection(inner: Arc<Inner>, server: ServerApi, epoch: u64) {
                                 }
                                 Ok(ServerEvent::BackupsFiles(progress)) => {
                                     inner.emit(MirrorEvent::BackupFile(Box::new(progress)));
+                                }
+                                Ok(ServerEvent::Restores(status)) => {
+                                    inner.emit(MirrorEvent::Restore(Box::new(status)));
                                 }
                                 Ok(ServerEvent::RequestProcessing(message)) => {
                                     inner.emit(MirrorEvent::RequestProcessing(message));
