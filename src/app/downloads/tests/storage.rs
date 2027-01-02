@@ -7,6 +7,7 @@ use crate::app::downloads::{
     DownloadSettings, DownloadStorage, ExistingFile, OfflineFile, TakeOver,
 };
 use crate::mirror::tests::{library_info, media};
+use crate::transport::Response;
 
 /// The sample library's medias, their size as the library says it.
 async fn sized(sizes: [(&str, Option<usize>); 3]) -> Setup {
@@ -500,4 +501,123 @@ async fn a_file_replaced_on_the_server_starts_again() {
         panic!("an encrypted file");
     };
     assert_eq!(reader.read_at(0, 9000).await.unwrap(), plain);
+}
+
+/// The same when it only goes on: an encrypted file begins as no other.
+#[tokio::test]
+async fn a_download_goes_on_with_the_same_encrypted_file_only() {
+    use crate::crypto::v2::{Subject, encrypt_object};
+    use crate::test_support::vault::{Vault, infos_of};
+
+    let library = FakeLibrary::empty(library_info("photos", true));
+    let setup = Setup::of(library, HashMap::new()).await;
+    let vault = Vault::empty("photos");
+    vault.serve(&setup.fake);
+    let mirror = setup.copy.mirror();
+    until("connected", async || mirror.library_api("photos").is_some()).await;
+    mirror.create_keyring("photos", "new words").await.unwrap();
+    let plain = bytes(9000);
+    let keys = mirror.keys("photos").unwrap();
+    let ring = keys.ring().unwrap();
+    let infos = infos_of("film.mp4", &plain, Default::default());
+    let media = vault.add(ring, &infos, &plain).await;
+    let id = OfflineId::new("photos", &media.id);
+    let path = (setup.folder().join("files")).join(format!("photos.{}.enc", media.id));
+    let first = Media {
+        id: media.id.clone(),
+        iv: Some(base64::engine::general_purpose::STANDARD.encode([1; 16])),
+        ..Default::default()
+    };
+    for asked in [media.clone(), first] {
+        // As long, and encrypted again.
+        let again = || {
+            let key = &ring.keys().current;
+            encrypt_object(&Subject::media(&media.id), key, &plain).unwrap()
+        };
+        let (old, new) = (again(), again());
+        assert_eq!(old.len(), new.len());
+        let serve = |data: &[u8]| {
+            vault.state().files.insert(media.id.clone(), data.to_vec());
+        };
+        serve(&old);
+        let mut downloads = setup.downloads().await;
+        downloads.keep_offline("photos", &asked, &film()).unwrap();
+        available(&downloads, &id).await;
+        for (cut, served) in [(4000, &old), (4000, &new), (20, &old), (old.len(), &new)] {
+            drop(downloads);
+            // Whole, it is missing for its size alone: one byte more.
+            let mut here = std::fs::read(&path).unwrap();
+            here.truncate(cut);
+            here.resize(cut + usize::from(cut == old.len()), 0);
+            std::fs::write(&path, &here).unwrap();
+            downloads = setup.downloads().await;
+            let missing = downloads.offline_file("photos", &media.id).unwrap();
+            assert_eq!(missing.state, OfflineState::Missing);
+            serve(served);
+            downloads.resume(&id).unwrap();
+            available(&downloads, &id).await;
+            assert_eq!(&std::fs::read(&path).unwrap(), served, "cut at {cut}");
+            let source = downloads.source("photos", &media.id).await.unwrap();
+            let Some(OfflineSource::Encrypted(reader)) = source else {
+                panic!("an encrypted file");
+            };
+            assert_eq!(reader.read_at(0, 9000).await.unwrap(), plain);
+        }
+        // Sent by the system: where it is told to begin.
+        for (served, offset) in [(&new, 4000), (&old, 0)] {
+            drop(downloads);
+            std::fs::write(&path, &new[..4000]).unwrap();
+            serve(served);
+            let transfers;
+            (downloads, transfers) = setup.native_downloads().await;
+            downloads.resume(&id).unwrap();
+            until("given", async || !transfers.lock().unwrap().is_empty()).await;
+            let TransferEvent::Start(job) = transfers.lock().unwrap().remove(0) else {
+                panic!("a start");
+            };
+            assert_eq!(job.offset, offset);
+            downloads.pause(&id);
+        }
+        downloads.remove(&id).await.unwrap();
+    }
+}
+
+/// Replaced between two parts of a download, a file starts over.
+#[tokio::test]
+async fn a_file_replaced_during_its_download_starts_over() {
+    let setup = Setup::of(sample_library("photos"), HashMap::new()).await;
+    let size = CHUNK as usize + 1000;
+    let (old, new) = (vec![1; size], vec![2; size]);
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let file = new.clone();
+    *setup.fake.plugins.lock().unwrap() = Some(Arc::new(move |request: &Request| {
+        if request.path != "/libraries/photos/medias/m1" {
+            return None;
+        }
+        let first = asked.fetch_add(1, Ordering::Relaxed) == 0;
+        let (data, version) = if first { (&old, "a") } else { (&file, "b") };
+        let range = request.headers.iter().find(|(name, _)| name == "Range");
+        let (from, to) = (range.unwrap().1.strip_prefix("bytes="))
+            .and_then(|range| range.split_once('-'))
+            .unwrap();
+        let from: usize = from.parse().unwrap();
+        let to = (to.parse::<usize>().unwrap() + 1).min(size);
+        Some(Ok(Response {
+            status: 206,
+            headers: vec![
+                ("etag".into(), format!("\"{version}\"")),
+                (
+                    "content-range".into(),
+                    format!("bytes {from}-{}/{size}", to - 1),
+                ),
+            ],
+            body: data[from..to].to_vec(),
+        }))
+    }));
+    let downloads = setup.downloads().await;
+    keep(&setup, &downloads, "m1").await.unwrap();
+    available(&downloads, &OfflineId::new("photos", "m1")).await;
+    let kept = std::fs::read_dir(setup.folder().join("files")).unwrap();
+    let path = kept.map(|file| file.unwrap().path()).next().unwrap();
+    assert!(std::fs::read(path).unwrap() == new);
 }

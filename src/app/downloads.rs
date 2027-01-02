@@ -71,6 +71,7 @@ use super::ServerCopy;
 use super::catalog::{Playable, episode_label};
 use super::text;
 use crate::client::{AuthorizedUrl, now_ms};
+use crate::crypto::v2::is_object;
 use crate::encrypted::{EncryptedMediaReader, MediaForm};
 use crate::error::{Error, Result};
 use crate::library::{LibraryApi, decode_iv, is_media_encrypted};
@@ -618,6 +619,11 @@ impl OfflineRecord {
     fn id(&self) -> OfflineId {
         OfflineId::new(&self.library, &self.media)
     }
+
+    /// Whether its file is encrypted, in either version of the format.
+    fn encrypted(&self) -> bool {
+        self.object || self.iv.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1138,16 +1144,15 @@ impl Downloads {
         };
         let path = self.files_dir().join(&record.file);
         // On the runtime: the player may await this on its own executor.
-        let len = {
+        let (len, start) = {
             let path = path.clone();
-            (self
-                .shared
-                .runtime
-                .spawn_blocking(move || std::fs::metadata(path)))
-            .await
-            .ok()
-            .and_then(|metadata| metadata.ok())
-            .map(|metadata| metadata.len())
+            (self.shared.runtime)
+                .spawn_blocking(move || {
+                    let len = std::fs::metadata(&path).ok().map(|file| file.len());
+                    (len, file_start(&path).unwrap_or_default())
+                })
+                .await
+                .unwrap_or_default()
         };
         if len.is_none() || len != record.total {
             self.set_status(&id, Stored::Missing, |kept| {
@@ -1157,6 +1162,8 @@ impl Downloads {
         }
         let form = match record.iv {
             _ if record.object => MediaForm::Second(record.media),
+            // Encrypted again on the server since it was asked for.
+            Some(_) if is_object(&start) => MediaForm::Second(record.media),
             Some(iv) => MediaForm::First {
                 iv: decode_iv(&iv)?,
                 size: None,
@@ -1593,7 +1600,7 @@ impl Downloads {
                         kept.record.library.clone(),
                         kept.record.media.clone(),
                         kept.record.file.clone(),
-                        kept.record.total,
+                        (kept.record.total, kept.record.encrypted()),
                         Arc::clone(&kept.received),
                         match &kept.active {
                             Some(Active::Native(job)) => Some(job.source.token.clone()),
@@ -1602,7 +1609,7 @@ impl Downloads {
                     )
                 })
         };
-        let Some((library, media, file, total, received, refused)) = info else {
+        let Some((library, media, file, (total, encrypted), received, refused)) = info else {
             return Ok(false);
         };
         let api = (self.shared.copy.mirror())
@@ -1677,7 +1684,7 @@ impl Downloads {
         let settled = settled_offset(
             &api,
             &self.shared.runtime,
-            &media,
+            (&media, encrypted),
             &path,
             &writer,
             total,
@@ -1862,7 +1869,8 @@ impl Downloads {
                     let task = self.shared.runtime.spawn(async move {
                         let id = record.id();
                         let file = (&api, record.media.as_str(), path.as_path(), writer);
-                        let result = fetch_to_file(file, &received, &weak, {
+                        let encrypted = record.encrypted();
+                        let result = fetch_to_file(file, encrypted, &received, &weak, {
                             let weak = weak.clone();
                             let id = id.clone();
                             move |total| {
@@ -2176,7 +2184,7 @@ enum OffsetState {
 async fn settled_offset(
     api: &LibraryApi,
     runtime: &tokio::runtime::Handle,
-    media: &str,
+    (media, encrypted): (&str, bool),
     path: &Path,
     writer: &Arc<AsyncMutex<()>>,
     total: Option<u64>,
@@ -2202,6 +2210,19 @@ async fn settled_offset(
         }
     };
     let mut new_total = None;
+    if encrypted
+        && offset > 0
+        && let Some(remote) = replaced(api, media, runtime, path).await?
+    {
+        let writing = Arc::new(Arc::clone(writer).lock_owned().await);
+        if !still_owned() {
+            return Ok(OffsetState::Cancelled);
+        }
+        truncate(runtime, path, &writing).await?;
+        offset = 0;
+        received.store(0, Ordering::Relaxed);
+        new_total = Some(remote);
+    }
     if offset > 0 && total.is_none_or(|expected| offset == expected) {
         let remote = remote_len(api, media).await?;
         if !still_owned() {
@@ -2242,7 +2263,7 @@ async fn prepare_transfer(
     let (offset, new_total) = match settled_offset(
         api,
         &runtime,
-        &record.media,
+        (&record.media, record.encrypted()),
         &path,
         &writer,
         record.total,
@@ -2285,12 +2306,15 @@ type FileToFetch<'a> = (&'a LibraryApi, &'a str, &'a Path, Arc<AsyncMutex<()>>);
 
 /// Downloads a media's file (its data part in an encrypted library, as the server
 /// serves it by ranges) to a file, going on from what the file already holds.
-/// `received` follows the bytes on disk; `on_total` hears the size once known.
+/// `received` follows the bytes on disk; `on_total` hears the size once known. Starts
+/// over when the server's file is another one than what is there: an `encrypted` one by
+/// its start, any by its `ETag` between two parts.
 ///
 /// Holds the file's writer lock until its last write is on disk, even once aborted:
 /// each write runs on the blocking pool with the lock and the file.
 async fn fetch_to_file(
     (api, media, path, writer): FileToFetch<'_>,
+    encrypted: bool,
     received: &AtomicU64,
     shared: &Weak<Shared>,
     on_total: impl Fn(u64),
@@ -2313,7 +2337,12 @@ async fn fetch_to_file(
             message: format!("cannot write the file: {error}"),
         })?
         .map_err(storage("cannot write the file"))?;
+    if encrypted && offset > 0 && (replaced(api, media, &runtime, path).await?).is_some() {
+        truncate(&runtime, path, &writing).await?;
+        offset = 0;
+    }
     received.store(offset, Ordering::Relaxed);
+    let mut version: Option<String> = None;
     loop {
         let range = format!("bytes={}-{}", offset, offset + CHUNK - 1);
         let request = Request::get(api.media_path(media)).header("Range", range);
@@ -2353,6 +2382,15 @@ async fn fetch_to_file(
                 ));
             }
         };
+        let now = response.header("etag").map(str::to_owned);
+        if version.is_some() && now.is_some() && version != now {
+            // Replaced since the last part.
+            truncate(&runtime, path, &writing).await?;
+            (offset, version) = (0, None);
+            received.store(0, Ordering::Relaxed);
+            continue;
+        }
+        version = now;
         on_total(total);
         if response.body.is_empty() && offset < total {
             return Err(Error::malformed("the server sent an empty part", None));
@@ -2379,6 +2417,46 @@ async fn remote_len(api: &LibraryApi, media: &str) -> Result<u64> {
             .ok_or_else(|| Error::malformed("a part of the file came without its size", None)),
         _ => Ok(response.body.len() as u64),
     }
+}
+
+/// How many bytes tell an encrypted file from another: the fixed part of the header of the
+/// second version, which ends with a salt that each encryption draws.
+const START: usize = 56;
+
+/// The first bytes of a file, [`START`] at most.
+fn file_start(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut start = Vec::with_capacity(START);
+    (std::fs::File::open(path)?.take(START as u64)).read_to_end(&mut start)?;
+    Ok(start)
+}
+
+/// The size of the encrypted file of a media on the server when it is not the one the file
+/// at `path` is the beginning of: encrypted again since, its other bytes don't go with
+/// those. `None` while it is the same.
+async fn replaced(
+    api: &LibraryApi,
+    media: &str,
+    runtime: &tokio::runtime::Handle,
+    path: &Path,
+) -> Result<Option<u64>> {
+    let here = {
+        let path = path.to_owned();
+        runtime.spawn_blocking(move || file_start(&path)).await
+    };
+    let here = here
+        .map_err(|error| Error::storage(format!("cannot read the file: {error}")))?
+        .map_err(storage("cannot read the file"))?;
+    let range = format!("bytes=0-{}", START - 1);
+    let request = Request::get(api.media_path(media)).header("Range", range);
+    let response = api.client().request(request).await?;
+    let total = match response.status {
+        206 => content_range_total(response.header("content-range"))
+            .ok_or_else(|| Error::malformed("a part of the file came without its size", None))?,
+        _ => response.body.len() as u64,
+    };
+    let there = &response.body[..response.body.len().min(START)];
+    Ok((here != there).then_some(total))
 }
 
 /// Empties the file at `path` on the blocking pool, holding `writing` until done.
@@ -2462,7 +2540,7 @@ async fn save_media(
             file.flush().await.map_err(storage("cannot write the file"))
         } else {
             let file = (api, media.id.as_str(), part.path.as_path(), Arc::default());
-            fetch_to_file(file, received, shared, |_| {}).await
+            fetch_to_file(file, false, received, shared, |_| {}).await
         }
     }
     .await;
