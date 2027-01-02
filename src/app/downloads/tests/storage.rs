@@ -492,6 +492,12 @@ async fn a_file_replaced_on_the_server_starts_again() {
     assert_eq!(missing.state, OfflineState::Missing);
 
     let media = setup.copy.reveal("photos", media.clone());
+    // Refused, it stays as it is.
+    limit(&downloads, Some(5000));
+    let refused = downloads.keep_offline("photos", &media, &film());
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::StorageLimit);
+    assert_eq!(std::fs::read(&path).unwrap().len(), 4000);
+    limit(&downloads, None);
     downloads.keep_offline("photos", &media, &film()).unwrap();
     available(&downloads, &id).await;
     assert_eq!(std::fs::read(&path).unwrap(), stored);

@@ -1317,7 +1317,9 @@ impl LibraryApi {
         match keys.v1() {
             Some(_) => {
                 let media = self.get_media_by_hash(hash).await?;
-                Ok(media.filter(|media| record::has_file(&keys, &media.item, hash)))
+                Ok(media.filter(|media| {
+                    media.item.record.is_none() || record::has_file(&keys, &media.item, hash)
+                }))
             }
             None => Ok(None),
         }
@@ -6573,6 +6575,16 @@ mod tests {
             vault.state().medias[0]["record"] = serde_json::Value::Null;
             let found = api.find_file(&sha256(&two)).await.unwrap();
             assert_eq!(found.unwrap().item.id, first.id);
+            // But one of the first version never has the keyed hash of a file sent now.
+            let keys = api.keys().get().unwrap();
+            vault.state().medias[0]["md5"] =
+                record::keyed_hash(&keys, &sha256(&two)).unwrap().into();
+            assert!(api.find_file(&sha256(&two)).await.unwrap().is_none());
+            let infos = infos_of("two.jpg", &two, Default::default());
+            let sealed = record::SealedFile::new(&keys, &infos, None).unwrap();
+            let (infos, body) = sealed.unwrap().upload(pieces(&two));
+            let error = api.upload_media(&infos, body, |_, _| {}).await.unwrap_err();
+            assert_eq!(error.kind(), crate::ErrorKind::MalformedResponse, "{error}");
         }
 
         // The hash of the second on the first.

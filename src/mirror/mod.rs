@@ -498,6 +498,15 @@ impl State {
         keys
     }
 
+    /// Keeps what the store remembers of a keyring, never an older reading of it.
+    fn know_keyring(&mut self, library: &str, known: KnownKeyring) {
+        let held = self.known_keyrings.get(library);
+        let order = |known: &KnownKeyring| (known.revision, known.v1_dropped);
+        if held.is_none_or(|held| order(held) <= order(&known)) {
+            self.known_keyrings.insert(library.to_owned(), known);
+        }
+    }
+
     /// Forgets the keys of a library that is gone, for its handles too.
     fn forget_keys(&mut self, library: &str) {
         if let Some(keys) = self.keys.remove(library) {
@@ -573,13 +582,7 @@ impl Mirror {
             thumbs,
             runtime,
         } = parts;
-        // Those the filter leaves out (it changed since the last run) go with their data.
         let mut libraries = store.libraries().await?;
-        for library in libraries.iter().filter(|l| !options.libraries.keeps(l)) {
-            store.remove_library(&library.id).await?;
-            thumbs.remove_library(&library.id).await;
-        }
-        libraries.retain(|l| options.libraries.keeps(l));
         let mut known_keyrings = HashMap::new();
         for library in &mut libraries {
             if let Some(known) = store.known_keyring(&library.id).await? {
@@ -587,6 +590,12 @@ impl Mirror {
                 known_keyrings.insert(library.id.clone(), known);
             }
         }
+        // Those the filter leaves out (it changed since the last run) go with their data.
+        for library in libraries.iter().filter(|l| !options.libraries.keeps(l)) {
+            store.remove_library(&library.id).await?;
+            thumbs.remove_library(&library.id).await;
+        }
+        libraries.retain(|l| options.libraries.keeps(l));
         let actions = store.actions().await?;
         // A cache holding no bytes is emptied whole: files no record describes (an
         // older mirror's, named without their version, whose records a migration
@@ -1932,10 +1941,10 @@ impl Inner {
     /// Updates the library list from the server.
     async fn refresh_libraries(self: &Arc<Self>, server: &ServerApi, epoch: u64) -> Result<()> {
         let mut libraries = server.get_libraries().await?;
-        libraries.retain(|l| self.options.libraries.keeps(l));
         for library in &mut libraries {
             self.recall_keyring(library).await?;
         }
+        libraries.retain(|l| self.options.libraries.keeps(l));
         // Another connection took over: its list is newer.
         if self.lock().epoch != epoch {
             return Ok(());
@@ -1983,7 +1992,8 @@ impl Inner {
 
     /// Adds or updates one library, or removes it (and its data) when the filter
     /// leaves it out now.
-    async fn keep_library(self: &Arc<Self>, library: ServerLibraryForRead) -> Result<()> {
+    async fn keep_library(self: &Arc<Self>, mut library: ServerLibraryForRead) -> Result<()> {
+        self.recall_keyring(&mut library).await?;
         if self.options.libraries.keeps(&library) {
             self.put_library(library).await
         } else if self.library(&library.id).is_some() {
@@ -1994,8 +2004,7 @@ impl Inner {
     }
 
     /// Adds or updates one library (a live event).
-    async fn put_library(self: &Arc<Self>, mut library: ServerLibraryForRead) -> Result<()> {
-        self.recall_keyring(&mut library).await?;
+    async fn put_library(self: &Arc<Self>, library: ServerLibraryForRead) -> Result<()> {
         self.store.put_library(library.clone()).await?;
         let sync = {
             let mut state = self.lock();

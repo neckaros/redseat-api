@@ -609,14 +609,11 @@ impl SealedFile {
 
 /// Whether `media`, which the server says has the file of this hash, really has it: its
 /// record says so. A server that lies must not have a file forgotten that it never got.
+/// One of the first version has nothing that proves it.
 pub(crate) fn has_file(keys: &LibraryKeys, media: &Media, hash: &str) -> bool {
-    match &media.record {
-        Some(record) => {
-            open(keys, &media.id, record).is_ok_and(|record| sha256(&record) == Some(hash))
-        }
-        // Of the first version, which has nothing to check.
-        None => keys.v1().is_some(),
-    }
+    (media.record.as_deref())
+        .and_then(|record| open(keys, &media.id, record).ok())
+        .is_some_and(|record| sha256(&record) == Some(hash))
 }
 
 #[cfg(test)]

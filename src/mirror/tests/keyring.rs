@@ -736,3 +736,65 @@ async fn a_passphrase_is_checked_on_any_recent_thumbnail() {
     assert_eq!(kind(wrong), ErrorKind::InvalidPassphrase);
     api.set_passphrase(FIRST_PASSPHRASE).await.unwrap();
 }
+
+/// Another device gives the library a new key while its passphrase is changed here: this
+/// one fails, and the library is locked as it would have been.
+#[tokio::test]
+async fn a_keyring_changed_elsewhere_during_a_change_is_followed_after() {
+    let ring = ring(false);
+    let (vault, setup) = with_keyring(&ring).await;
+    let mirror = &setup.mirror;
+    let other = ring.with_new_master_key("theirs").unwrap();
+    let (changed, ()) = tokio::join!(mirror.change_passphrase("lib", "mine"), async {
+        let text = keyring_text(other.keyring());
+        vault.state().keyring = Some(text.clone());
+        setup
+            .fake
+            .edit("lib", |library| library.info["keyring"] = json!(text));
+        library_changed(&setup.fake);
+    });
+    assert_eq!(kind(changed), ErrorKind::ChangedSinceRead);
+    until("locked", async || !mirror.has_passphrase("lib")).await;
+    mirror.set_passphrase("lib", "theirs").await.unwrap();
+}
+
+/// The same key may open the keyring of a restored copy of the library: given here, it
+/// would stop every write.
+#[tokio::test]
+async fn the_keyring_of_another_library_is_not_followed() {
+    let ring = ring(false);
+    let (_vault, setup) = with_keyring(&ring).await;
+    let mirror = &setup.mirror;
+    let other = ring.with_library("other", PASSPHRASE).unwrap();
+    let mut events = mirror.subscribe();
+    setup.fake.edit("lib", |library| {
+        library.info["keyring"] = json!(keyring_text(other.keyring()));
+    });
+    library_changed(&setup.fake);
+    until("listed", async || {
+        matches!(events.try_recv(), Ok(MirrorEvent::Libraries))
+    })
+    .await;
+    assert!(state(mirror).unlocked && !state(mirror).to_confirm);
+}
+
+/// An app that leaves the encrypted libraries out is not given one by a server that says
+/// it is plain.
+#[tokio::test]
+async fn a_library_with_a_keyring_is_left_out_as_an_encrypted_one() {
+    let ring = ring(false);
+    let (_vault, setup) = with_keyring(&ring).await;
+    setup.mirror.close().await;
+    setup.fake.edit("lib", |library| {
+        library.info["crypt"] = json!(false);
+        library.info["keyring"] = json!(null);
+    });
+    let mut options = MirrorOptions::new(&setup.path);
+    options.libraries.skip_crypt = true;
+    let mirror = Mirror::open(options).await.unwrap();
+    assert!(mirror.libraries().await.unwrap().is_empty());
+    mirror.connect(server_api(setup.fake.clone()));
+    until("connected", async || setup.fake.has_event_stream()).await;
+    mirror.wait_idle().await;
+    assert!(mirror.libraries().await.unwrap().is_empty());
+}

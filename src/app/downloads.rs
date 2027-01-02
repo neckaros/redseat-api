@@ -881,9 +881,15 @@ impl Downloads {
                 if !state.offline[ix].stopped_short() {
                     return Ok(());
                 }
-                let kept = &mut state.offline[ix];
+                let kept = &state.offline[ix];
                 let object = media.record.is_some();
-                if kept.record.object != object || kept.record.iv != media.iv {
+                let replaced = kept.record.object != object || kept.record.iv != media.iv;
+                // The server's size, once known, is what counts, as for `resume`.
+                let expected = media.size.or(kept.record.expected);
+                let total = kept.record.total.filter(|_| !replaced);
+                state.check_room(total.or(expected), kept.on_disk())?;
+                let kept = &mut state.offline[ix];
+                if replaced {
                     // Its file was replaced on the server, encrypted another way: what is
                     // here is not the beginning of the new one.
                     let path = self.files_dir().join(&kept.record.file);
@@ -894,15 +900,11 @@ impl Downloads {
                         _ => {}
                     }
                     kept.received.store(0, Ordering::Relaxed);
-                    kept.record.total = None;
                     kept.record.iv = media.iv.clone();
                     kept.record.object = object;
                 }
-                // The server's size, once known, is what counts, as for `resume`.
-                kept.record.expected = media.size.or(kept.record.expected);
-                let (size, on_disk) = (kept.size(), kept.on_disk());
-                state.check_room(size, on_disk)?;
-                let kept = &mut state.offline[ix];
+                kept.record.total = total;
+                kept.record.expected = expected;
                 kept.record.status = Stored::Queued;
                 kept.wait_until = None;
             } else {

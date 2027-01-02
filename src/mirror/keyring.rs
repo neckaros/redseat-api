@@ -50,7 +50,7 @@ pub(super) struct KeyringKept {
 }
 
 /// A library whose keyring this device is changing: what the server tells of it
-/// meanwhile is not followed.
+/// meanwhile is not followed, or only once this failed ([`Inner::changing_keyring`]).
 struct Changing<'a> {
     inner: &'a Inner,
     library: &'a str,
@@ -177,9 +177,13 @@ impl Mirror {
     /// library is to be unlocked with it first ([`Error::PassphraseRequired`]), but for an
     /// empty one. Other devices ask for the new passphrase. Needs the admin role.
     pub async fn create_keyring(&self, library: &str, passphrase: &str) -> Result<()> {
+        let making = self.make_first_keyring(library, passphrase);
+        self.inner.changing_keyring(library, making).await
+    }
+
+    async fn make_first_keyring(&self, library: &str, passphrase: &str) -> Result<()> {
         let inner = &self.inner;
         let api = inner.api(library).ok_or_else(not_connected)?;
-        let _changing = Changing::begin(inner, library)?;
         let cell = inner.lock().keys_of(library);
         let forgotten = cell.times_forgotten();
         let known = inner.store.known_keyring(library).await?.is_some();
@@ -239,10 +243,19 @@ impl Mirror {
         passphrase: &str,
         change: impl FnOnce(&OpenKeyring, String) -> v2::Result<OpenKeyring> + Send + 'static,
     ) -> Result<()> {
+        let making = self.make_next_keyring(library, passphrase, change);
+        self.inner.changing_keyring(library, making).await
+    }
+
+    async fn make_next_keyring(
+        &self,
+        library: &str,
+        passphrase: &str,
+        change: impl FnOnce(&OpenKeyring, String) -> v2::Result<OpenKeyring> + Send + 'static,
+    ) -> Result<()> {
         let inner = &self.inner;
         let api = inner.api(library).ok_or_else(not_connected)?;
         let passphrase = chosen(passphrase)?;
-        let _changing = Changing::begin(inner, library)?;
         let cell = inner.lock().keys_of(library);
         let forgotten = cell.times_forgotten();
         let keys = inner.keys_of(library).ok_or(Error::PassphraseRequired)?;
@@ -380,18 +393,35 @@ impl Inner {
         text.as_deref().map(parse_keyring).transpose()
     }
 
+    /// Runs `change`, which changes the keyring of a library. When it fails, what the server
+    /// told of the library meanwhile is followed then: another device may have changed it.
+    async fn changing_keyring(
+        self: &Arc<Self>,
+        library: &str,
+        change: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
+        let changed = {
+            let _changing = Changing::begin(self, library)?;
+            change.await
+        };
+        if changed.is_err() {
+            // What failed first is what the caller is to know.
+            let _ = self.follow_keyring(library).await;
+        }
+        changed
+    }
+
     /// Checks a keyring opened against what this device knows of the library's, then
     /// remembers it.
     async fn remember_keyring(&self, library: &str, ring: &OpenKeyring) -> Result<()> {
         let known = self.store.known_keyring(library).await?;
-        match check_known(ring, known.as_ref(), library)? {
-            Some(now) if known.as_ref() != Some(&now) => {
+        if let Some(now) = check_known(ring, known.as_ref(), library)? {
+            if known.as_ref() != Some(&now) {
                 self.store.set_known_keyring(library, now).await?;
-                self.lock().known_keyrings.insert(library.to_owned(), now);
-                Ok(())
             }
-            _ => Ok(()),
+            self.lock().know_keyring(library, now);
         }
+        Ok(())
     }
 
     /// Before keeping `library` as the server lists it: one this device knows a keyring of
@@ -399,7 +429,7 @@ impl Inner {
     pub(super) async fn recall_keyring(&self, library: &mut ServerLibraryForRead) -> Result<()> {
         if let Some(known) = self.store.known_keyring(&library.id).await? {
             library.crypt = Some(true);
-            (self.lock().known_keyrings).insert(library.id.clone(), known);
+            self.lock().know_keyring(&library.id, known);
         }
         Ok(())
     }
@@ -461,6 +491,10 @@ impl Inner {
         };
         match listed.open_with_key(&keys.current) {
             Ok(newer) if newer.check_known(&open).is_err() => Ok(()),
+            // Once confirmed, it never takes the one of another library with its key.
+            Ok(newer) if held.writing_key().is_ok() && newer.writing_key(library).is_err() => {
+                Ok(())
+            }
             Ok(newer) => match self.remember_keyring(library, &newer).await {
                 Ok(()) => {
                     let newer = LibraryKeys::of_keyring(library, newer);
