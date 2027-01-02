@@ -208,9 +208,18 @@ fn encryption_says_where_it_stands() {
         "Encrypting the files: 3 of 4. The library stays usable."
     );
 
-    status.phase = "failed".into();
     status.password_protected = true;
     status.target_password_protected = Some(false);
+    status.total_items = 0;
+    let view = EncryptionView(&status);
+    assert_eq!(view.badge(), ("Decrypting", Tone::Info));
+    assert_eq!(view.progress(), None);
+    assert_eq!(
+        view.detail().unwrap(),
+        "Decrypting the files: counting them. The library stays usable."
+    );
+
+    status.phase = "failed".into();
     status.last_error = Some("2 files left.".into());
     let view = EncryptionView(&status);
     assert_eq!(view.retry(), Some(ProtectionChange::Off));
@@ -220,6 +229,16 @@ fn encryption_says_where_it_stands() {
         "Some files couldn’t be decrypted yet; they can still be opened. 2 files left. The server tries again in a day."
     );
     assert!(is_encryption_message("encryption-retry: disk full"));
+    for (message, said) in [
+        ("encryption-running", "Converting the files…"),
+        ("encryption-completed", "The files were converted."),
+        (
+            "encryption-retry: disk full",
+            "Some files couldn’t be converted yet: disk full",
+        ),
+    ] {
+        assert_eq!(status_text(message), said);
+    }
 }
 
 #[test]
@@ -335,6 +354,16 @@ fn failures_say_why() {
         "Couldn’t refresh the library: you need to be an admin of this library."
     );
     assert!(LibraryRemoval::failure(&forbidden).contains("only the server's admins"));
-    let busy = crate::Error::from_status(409, None, br#"{"message":"busy"}"#);
+    let busy = crate::Error::from_status(409, None, b"");
     assert!(failure("protect the files", &busy).contains("another change"));
+    // One that doesn't end by itself is told as such.
+    let waits = br#"{"message":"The library is being restored"}"#;
+    let waits = crate::Error::from_status(409, None, waits);
+    assert_eq!(
+        failure("protect the files", &waits),
+        "Couldn’t protect the files: the library is being restored."
+    );
+    let missing = crate::Error::from_status(404, None, b"");
+    assert!(recovery_key_failure(&missing).contains("isn’t protected"));
+    assert!(recovery_key_failure(&busy).contains("another change"));
 }

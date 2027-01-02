@@ -356,12 +356,23 @@ pub fn failure(action: &str, error: &Error) -> String {
         }
         (crate::ErrorKind::Forbidden, _) => "you need to be an admin of this library.".to_owned(),
         (crate::ErrorKind::NotFound, _) => "this library no longer exists.".to_owned(),
-        (_, Some(409)) => {
+        // Another change under way, or a restore that someone has to ask.
+        (_, Some(409)) => model_tags::server_words(error).unwrap_or_else(|| {
             "another change to this library is under way. Try again once it ends.".to_owned()
-        }
+        }),
         _ => error.to_string(),
     };
     format!("Couldn’t {action}: {reason}")
+}
+
+/// Why the recovery key couldn't be shown.
+pub fn recovery_key_failure(error: &Error) -> String {
+    match error.kind() {
+        crate::ErrorKind::NotFound => {
+            "Couldn’t show the recovery key: this library isn’t protected, or its server needs an update.".to_owned()
+        }
+        _ => failure("show the recovery key", error),
+    }
 }
 
 // --- Media embeddings

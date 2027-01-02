@@ -165,6 +165,10 @@ pub struct SyncState {
     /// The same of the progress of medias.
     #[serde(default)]
     pub progress_read: Option<i64>,
+    /// [`ServerLibraryForRead::database_restored`] as the library was read with: another
+    /// one makes the next sync read it all again.
+    #[serde(default)]
+    pub database_restored: Option<i64>,
 }
 
 /// Whether the `field` of an item (as JSON) is `value`, or has it when it is a list,
@@ -407,6 +411,8 @@ pub trait MirrorStore: crate::transport::MaybeSend {
 
     /// Writes items, stamped with `generation`. An item older (by `modified`) than the
     /// stored one only gets the stamp: a live event may have brought a newer version.
+    /// Not when the stored one has an older stamp: read before the library was to be read
+    /// again in full, it may come from a database newer than the one restored since.
     /// A stamp never goes down: a write that read an older generation (a refresh that
     /// started before a full sync) must not leave a row for that sync to sweep.
     /// Returns the ids written and removed (not the ones only stamped).

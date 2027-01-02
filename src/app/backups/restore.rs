@@ -3,7 +3,7 @@
 //! own backups, and how each restore goes ([`Restores`], [`RestoreView`]).
 
 use super::{Destination, Field};
-use crate::app::library_settings::Tone;
+use crate::app::library_settings::{Tone, model_tags::server_words};
 use crate::app::text;
 use crate::types::backup::{BackupRestoreRequest, RestoreFailure, RestorePhase, RestoreStatus};
 use crate::{Error, ErrorKind};
@@ -26,7 +26,8 @@ pub const TO_RESTORE_DESCRIPTION: &str = "This library comes from a backup and i
 pub const RESTORE_LIBRARY: &str = "Restore missing files…";
 pub const RESTORE_LIBRARY_DESCRIPTION: &str = "Brings back from the library's backups the files that are no longer there. The others are left alone.";
 
-/// Taking a library as it is, without the files left to restore.
+/// Taking a library as it is, without the files left to restore: only once it has its
+/// database, so after a restore stopped or failed. The server refuses it before.
 pub const KEEP_AS_IS: &str = "Use it as it is…";
 pub const KEEP_AS_IS_DESCRIPTION: &str =
     "The files that are still missing are not brought back. They can be later, from its backups.";
@@ -242,8 +243,12 @@ pub fn restore_failure(action: &str, error: &Error) -> String {
         (ErrorKind::Forbidden | ErrorKind::Unauthorized, _) => {
             "only the server's admins restore backups.".to_owned()
         }
-        (_, Some(404 | 405)) => "update the server first.".to_owned(),
-        (_, Some(409)) => "it is being restored already.".to_owned(),
+        (_, Some(404)) => "the library no longer exists, or the server needs an update.".to_owned(),
+        (_, Some(405)) => "update the server first.".to_owned(),
+        // Also a library being deleted, or whose files are being converted.
+        (_, Some(409)) => {
+            server_words(error).unwrap_or_else(|| "it is being restored already.".to_owned())
+        }
         _ => error.to_string(),
     };
     format!("Couldn’t {action}: {reason}")

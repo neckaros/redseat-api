@@ -477,13 +477,6 @@ struct State {
 }
 
 impl State {
-    /// Whether `library` was being restored and is now whole. Its database is then as old
-    /// as its backup: what the copy has since is only found by reading it all again.
-    fn is_restored(&self, library: &ServerLibraryForRead) -> bool {
-        !library.to_restore
-            && (self.libraries.iter()).any(|known| known.id == library.id && known.to_restore)
-    }
-
     /// Where the keys of `library` are, set or not.
     fn keys_of(&mut self, library: &str) -> KeyCell {
         if let Some(keys) = self.keys.get(library) {
@@ -1935,6 +1928,10 @@ impl Inner {
     async fn refresh_libraries(self: &Arc<Self>, server: &ServerApi, epoch: u64) -> Result<()> {
         let mut libraries = server.get_libraries().await?;
         libraries.retain(|l| self.options.libraries.keeps(l));
+        // Another connection took over: its list is newer.
+        if self.lock().epoch != epoch {
+            return Ok(());
+        }
         let removed = self.store.set_libraries(libraries.clone()).await?;
         {
             let mut state = self.lock();
@@ -1957,11 +1954,6 @@ impl Inner {
                     .entry(library.id.clone())
                     .or_insert(LibrarySyncState::Idle);
             }
-            let restored: Vec<String> = (libraries.iter())
-                .filter(|library| state.is_restored(library))
-                .map(|library| library.id.clone())
-                .collect();
-            state.reread.extend(restored);
             for id in &removed {
                 self.queue.forget(id);
                 state.statuses.remove(id);
@@ -1994,10 +1986,6 @@ impl Inner {
         self.store.put_library(library.clone()).await?;
         let sync = {
             let mut state = self.lock();
-            let restored = state.is_restored(&library);
-            if restored {
-                state.reread.insert(library.id.clone());
-            }
             let keys = state.keys_of(&library.id);
             if let Some(connection) = state.connection.as_mut() {
                 let api = connection.server.library(library.clone()).sharing(keys);
@@ -2005,9 +1993,10 @@ impl Inner {
             }
             match state.libraries.iter_mut().find(|l| l.id == library.id) {
                 Some(existing) => {
+                    // Restored: the sync reads it all again (`SyncState::database_restored`).
+                    let restored = existing.database_restored != library.database_restored;
                     *existing = library.clone();
-                    // One being restored tells when its database is there.
-                    restored || library.to_restore
+                    restored
                 }
                 None => {
                     state

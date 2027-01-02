@@ -214,3 +214,58 @@ async fn a_library_is_read_again_after_the_sync_running() {
     mirror.wait_idle().await;
     assert!(mirror.media("lib", "m2").await.unwrap().is_none());
 }
+
+/// The server as its backup has it: `m1` as it was before its last change, without `m2`,
+/// sent since, and nothing that tells of either.
+fn restore(setup: &Setup, date: i64) {
+    setup.fake.edit("lib", |l| {
+        l.info["databaseRestored"] = json!(date);
+        l.medias.retain(|m| m["id"] != "m2");
+        l.medias[0]["name"] = json!("Backed up.jpg");
+        l.medias[0]["modified"] = json!(50);
+    });
+}
+
+async fn restored(mirror: &Mirror) -> bool {
+    let m1 = mirror.media("lib", "m1").await.unwrap().unwrap().item;
+    m1.name == "Backed up.jpg" && mirror.media("lib", "m2").await.unwrap().is_none()
+}
+
+#[tokio::test]
+async fn a_library_restored_while_the_app_was_closed_is_read_again() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.wait_idle().await;
+    mirror.disconnect();
+
+    restore(&setup, 5);
+    mirror.connect(server_api(setup.fake.clone()));
+    until("read again", async || restored(mirror).await).await;
+    mirror.wait_idle().await;
+
+    // Once for a restore: the next sync asks what is new.
+    setup.fake.clear_requests();
+    sync_again(mirror, "lib").await;
+    assert!(media_requests(&setup.fake, "lib")[0].page_key.is_some());
+}
+
+#[tokio::test]
+async fn a_library_restored_meanwhile_is_read_again_at_its_event() {
+    let setup = setup(vec![sample_library("lib")], |_| {}).await;
+    let mirror = &setup.mirror;
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(mirror, "lib", None).await;
+    mirror.wait_idle().await;
+
+    restore(&setup, 5);
+    let mut library = library_info("lib", false);
+    library["databaseRestored"] = json!(5);
+    library["toRestore"] = json!(true);
+    let message = json!({"action": "updated", "library": library});
+    setup.fake.send_event("library", "library", message);
+    until("read again", async || restored(mirror).await).await;
+    let library = mirror.library("lib").await.unwrap().unwrap();
+    assert!(library.to_restore);
+}

@@ -736,7 +736,8 @@ enum Upsert {
 
 /// Writes an item unless the stored one is newer or the same (a sync's pages overlap,
 /// a repair sync reads everything again); the stored one then only gets the stamp, and
-/// is not reported as updated.
+/// is not reported as updated. One with an older stamp is never newer: see
+/// [`MirrorStore::apply`].
 fn upsert(
     tx: &Transaction<'_>,
     table: &str,
@@ -762,7 +763,8 @@ fn upsert(
     let sql = format!(
         "INSERT INTO {table} ({}) VALUES ({}) ON CONFLICT(library, id) DO UPDATE SET {} \
          WHERE excluded.modified > {table}.modified \
-         OR (excluded.modified = {table}.modified AND excluded.data IS NOT {table}.data)",
+         OR (excluded.data IS NOT {table}.data \
+             AND (excluded.modified = {table}.modified OR excluded.gen > {table}.gen))",
         columns.join(", "),
         placeholders.join(", "),
         updates.join(", ")

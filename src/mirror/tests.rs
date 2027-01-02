@@ -5426,7 +5426,7 @@ async fn hands_on_backup_events() {
 }
 
 #[tokio::test]
-async fn hands_on_restores_and_reads_a_restored_library_again() {
+async fn hands_on_restores() {
     let setup = setup(vec![sample_library("lib")], |_| {}).await;
     let mirror = &setup.mirror;
     mirror.connect(server_api(setup.fake.clone()));
@@ -5443,34 +5443,6 @@ async fn hands_on_restores_and_reads_a_restored_library_again() {
             assert_eq!(status.total, 2);
             break;
         }
-    }
-
-    let library = |to_restore| {
-        let mut library = sample_library("lib").info;
-        if to_restore {
-            library["toRestore"] = json!(true);
-        }
-        json!({"action": "updated", "library": library})
-    };
-    let generation = async || {
-        let state = mirror.inner.store.sync_state("lib").await.unwrap();
-        state.unwrap().generation
-    };
-    let before = generation().await;
-    for (to_restore, read_again) in [(true, false), (false, true)] {
-        (setup.fake).send_event("library", "library", library(to_restore));
-        // It syncs again at each step.
-        let mut syncing = false;
-        loop {
-            if let MirrorEvent::Sync { state, .. } = events.recv().await.unwrap() {
-                match state {
-                    LibrarySyncState::Syncing(_) | LibrarySyncState::Queued => syncing = true,
-                    _ if syncing => break,
-                    _ => {}
-                }
-            }
-        }
-        assert_eq!(generation().await > before, read_again);
     }
 }
 

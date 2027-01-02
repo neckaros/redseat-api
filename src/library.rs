@@ -964,7 +964,8 @@ impl LibraryApi {
     }
 
     /// Stops the restore of the library. Without one at work, the library is taken as it
-    /// is, without the files left to bring back. Needs the server's admin role.
+    /// is, without the files left to bring back: refused (400) while it has no database.
+    /// Needs the server's admin role.
     pub async fn stop_restore(&self) -> Result<()> {
         self.client
             .run(calls::stop_library_restore(self.id()))

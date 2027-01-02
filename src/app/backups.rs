@@ -897,7 +897,7 @@ impl BackupForm {
     pub fn shows(&self, field: Field) -> bool {
         match field {
             Field::MaxVersions => self.scope == Scope::Library,
-            Field::Password => self.encrypt && !self.server_makes_password(),
+            Field::Password => self.encrypted || (self.encrypt && self.scope == Scope::Server),
             _ => true,
         }
     }

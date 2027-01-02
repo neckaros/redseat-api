@@ -204,6 +204,10 @@ fn an_encrypted_backup_stays_so() {
     assert!(form.encryption_locked() && form.shows(Field::Password));
     form.set_encrypt(false);
     assert!(form.encrypt);
+    // The field set alone doesn't hide what stays.
+    form.encrypt = false;
+    assert!(form.shows(Field::Password));
+    form.encrypt = true;
     assert!(form.update(&saved).is_none());
     form.name = "Cloud".to_owned();
     assert_eq!(form.resend_note(&saved), None);
@@ -211,6 +215,20 @@ fn an_encrypted_backup_stays_so() {
     let update = form.update(&saved).unwrap();
     assert_eq!(update.password.as_deref(), Some("typed"));
     assert!(form.resend_note(&saved).is_some());
+}
+
+#[test]
+fn a_server_s_backup_is_encrypted_with_the_password_proposed() {
+    let saved = Backup {
+        library: None,
+        ..backup("s", "Server")
+    };
+    let mut form = BackupForm::of(&saved);
+    form.set_encrypt(true);
+    let proposed = form.password.clone();
+    assert!(form.shows(Field::Password) && !proposed.is_empty());
+    let update = form.update(&saved).unwrap();
+    assert_eq!((update.password, update.encrypt), (Some(proposed), false));
 }
 
 #[test]
@@ -242,6 +260,11 @@ fn a_backup_warns_of_what_would_be_lost_or_read() {
     let both = Backups::new(vec![listed(clear.clone()), listed(server.clone())]);
     assert!(both.warnings(&encrypted, &[]).is_empty());
     assert_eq!(both.warnings(&server, &[]).len(), 1);
+    let safe = Backup {
+        password: Some("typed".to_owned()),
+        ..server
+    };
+    assert!(both.warnings(&safe, &[]).is_empty());
 }
 
 #[test]
@@ -296,6 +319,56 @@ fn a_backup_to_restore_is_given_by_its_place() {
     assert_eq!(view.badge(), ("Failed", Tone::Danger));
     assert_eq!(view.detail(), "This password doesn’t open the backup.");
     assert_eq!(view.progress(), None);
+
+    let detail = |library, phase, failure| {
+        let status = RestoreStatus {
+            restored: 2,
+            failed: 3,
+            failure,
+            ..status(library, phase)
+        };
+        RestoreView(&status).detail()
+    };
+    let failed = |library, failure| detail(library, RestorePhase::Failed, Some(failure));
+    let (place, library) = (None, Some("lib"));
+    for (said, part) in [
+        (
+            detail(place, RestorePhase::Restarting, None),
+            "starts again",
+        ),
+        (detail(place, RestorePhase::Done, None), "was added"),
+        (
+            detail(library, RestorePhase::Done, None),
+            "2 files brought back.",
+        ),
+        (detail(library, RestorePhase::Stopped, None), "where it was"),
+        (failed(library, RestoreFailure::Files), "(3)"),
+        (failed(library, RestoreFailure::NothingFound), "no database"),
+        (failed(place, RestoreFailure::NothingFound), "found there"),
+        (failed(place, RestoreFailure::NewerServer), "newer version"),
+        (failed(place, RestoreFailure::AlreadyThere), "already has"),
+        (failed(place, RestoreFailure::Other), "logs"),
+    ] {
+        assert!(said.contains(part), "{said}");
+    }
+}
+
+#[test]
+fn a_restore_refused_says_why() {
+    use restore::restore_failure;
+    let said = |status, body: &str| {
+        let error = crate::Error::from_status(status, None, body.as_bytes());
+        restore_failure("restore the library", &error)
+    };
+    assert!(said(403, "").contains("only the server's admins"));
+    assert!(said(404, "").contains("no longer exists"));
+    assert!(said(405, "").contains("update the server first"));
+    assert!(said(409, "").contains("being restored already"));
+    let deleting = r#"{"message":"Library deletion already in progress"}"#;
+    assert_eq!(
+        said(409, deleting),
+        "Couldn’t restore the library: library deletion already in progress."
+    );
 }
 
 #[test]
