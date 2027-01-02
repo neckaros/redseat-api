@@ -540,6 +540,15 @@ pub trait MirrorStore: crate::transport::MaybeSend {
         kind: SyncKind,
         ids: Vec<String>,
     ) -> Result<Vec<serde_json::Value>>;
+    /// The `ids` of a kind stored with a stamp older than `generation`: what the server
+    /// sends for them is taken whatever its date ([`Self::apply`]).
+    async fn stamped_before(
+        &self,
+        library: &str,
+        kind: SyncKind,
+        ids: Vec<String>,
+        generation: i64,
+    ) -> Result<HashSet<String>>;
     /// The ids of the items of a kind (medias aside) whose `field` (its JSON name) is
     /// `value`; for a field that is a list, has it, details after a `|` aside. By
     /// default, every item is read.

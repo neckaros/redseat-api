@@ -1296,10 +1296,11 @@ impl Inner {
             let key = self.text_key_of(library);
             let (mut changed, undos) =
                 (self.queue).rebase(library, &mut changes, ids, key.as_ref());
-            self.repath(library, &mut changes, renamed).await?;
-            let current = self.current(library, &changes, &undos).await?;
-            changed.extend(self.queue.accept(&current, undos));
             let generation = self.generation(library).await?;
+            self.repath(library, generation, &mut changes, renamed)
+                .await?;
+            let current = self.current(library, generation, &changes, &undos).await?;
+            changed.extend(self.queue.accept(&current, undos));
             let written = (self.store)
                 .remove_actions(library, generation, ids.to_vec(), changes)
                 .await?;

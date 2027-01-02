@@ -6,7 +6,7 @@
 //! does. Media relations (tags, people, series, movies, books) also go in link tables
 //! for the filters. The schema version is SQLite's `user_version`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
@@ -1861,6 +1861,32 @@ impl MirrorStore for SqliteStore {
                 .query_row(params![library, id], |row| row.get(0))
                 .optional()?;
             data.map(|data| from_json(&data)).transpose()
+        })
+        .await
+    }
+
+    async fn stamped_before(
+        &self,
+        library: &str,
+        kind: SyncKind,
+        ids: Vec<String>,
+        generation: i64,
+    ) -> Result<HashSet<String>> {
+        let Some(table) = table(kind).filter(|_| !ids.is_empty()) else {
+            return Ok(HashSet::new());
+        };
+        let library = library.to_owned();
+        self.read(move |conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT 1 FROM {table} WHERE library = ?1 AND id = ?2 AND gen < ?3"
+            ))?;
+            let mut found = HashSet::new();
+            for id in ids {
+                if statement.exists(params![library, id, generation])? {
+                    found.insert(id);
+                }
+            }
+            Ok(found)
         })
         .await
     }
