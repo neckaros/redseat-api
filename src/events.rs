@@ -183,6 +183,7 @@ impl ServerEvent {
             ServerEvent::TaggingProgress(m) => Some(&m.library),
             ServerEvent::PersonFollows(m) => Some(&m.library),
             ServerEvent::PersonQueue(m) => Some(&m.library),
+            ServerEvent::Restores(m) => m.library.as_deref(),
             ServerEvent::Other { data, .. } => data.get("library").and_then(Value::as_str),
             _ => None,
         }
@@ -432,6 +433,19 @@ mod tests {
         assert!(matches!(event, ServerEvent::PersonQueue(ref m) if m.items[0].item.id == "q1"));
         assert_eq!(event.name(), "person_queue");
         assert_eq!(event.library_id(), Some("lib1"));
+
+        for library in [Some("lib1"), None] {
+            let event = ServerEvent::from_raw(&raw(
+                "restores",
+                serde_json::json!({"restores": {"library": library, "phase": "files",
+                    "current": 1, "total": 2, "restored": 0, "missing": 0, "failed": 0}}),
+            ))
+            .unwrap()
+            .unwrap();
+            assert!(matches!(event, ServerEvent::Restores(ref status) if status.total == 2));
+            assert_eq!(event.name(), "restores");
+            assert_eq!(event.library_id(), library);
+        }
     }
 
     #[test]
