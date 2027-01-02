@@ -589,7 +589,7 @@ impl Inner {
     }
 
     /// Applies a live event of a mirrored library.
-    pub(super) async fn apply_event(&self, event: ServerEvent) -> Result<()> {
+    pub(super) async fn apply_event(self: &Arc<Self>, event: ServerEvent) -> Result<()> {
         // The event may be older than a change of the user's made since it came.
         let started = self.viewing.started();
         fn split<T>(

@@ -311,13 +311,27 @@ impl Mirror {
         platform: &str,
         photo: &DevicePhoto,
     ) -> Result<Option<String>> {
-        let mut found = (self.inner.store)
-            .medias_of_origin(library, &photo.id)
-            .await?;
+        let keys = match self.is_encrypted(library) {
+            true => Some(self.keys(library).ok_or(crate::Error::PassphraseRequired)?),
+            false => None,
+        };
+        // An origin out of a record proves nothing, once no media is without one.
+        let in_clear = keys.is_none_or(|keys| keys.v1().is_some());
+        let mut found = match in_clear {
+            true => {
+                (self.inner.store)
+                    .medias_of_origin(library, &photo.id)
+                    .await?
+            }
+            false => Vec::new(),
+        };
         if let Some(hidden) = self.inner.hidden(library).await? {
             found.extend(hidden.medias_of_origin(&photo.id));
         }
         for mut media in self.inner.queue.deletions_waiting(library) {
+            if media.item.record.is_none() && !in_clear {
+                continue;
+            }
             if let Some(keys) = (self.keys(library)).filter(|_| media.item.record.is_some()) {
                 media.item.reveal(&keys);
             }

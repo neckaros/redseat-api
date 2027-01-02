@@ -113,6 +113,7 @@ use crate::types::request_processing::RequestProcessingMessage;
 use crate::types::serie::Serie;
 use crate::types::tag::Tag;
 use crate::types::tagging::TaggingProgressMessage;
+use redseat_crypto::v2::KnownKeyring;
 use runtime::Task;
 use thumbs::Thumbs;
 
@@ -464,6 +465,9 @@ struct State {
     keys: HashMap<String, KeyCell>,
     /// The libraries whose keyring is being changed here (`keyring.rs`).
     changing_keyrings: HashSet<String>,
+    /// What this device remembers of the keyrings of the libraries
+    /// ([`MirrorStore::known_keyring`]).
+    known_keyrings: HashMap<String, KnownKeyring>,
     /// What the records of the unlocked libraries say (`hidden.rs`).
     hidden: HashMap<String, hidden::HiddenCell>,
     /// The libraries to read again from scratch at their next sync
@@ -576,6 +580,13 @@ impl Mirror {
             thumbs.remove_library(&library.id).await;
         }
         libraries.retain(|l| options.libraries.keeps(l));
+        let mut known_keyrings = HashMap::new();
+        for library in &mut libraries {
+            if let Some(known) = store.known_keyring(&library.id).await? {
+                library.crypt = Some(true);
+                known_keyrings.insert(library.id.clone(), known);
+            }
+        }
         let actions = store.actions().await?;
         // A cache holding no bytes is emptied whole: files no record describes (an
         // older mirror's, named without their version, whose records a migration
@@ -598,6 +609,7 @@ impl Mirror {
             state: Mutex::new(State {
                 libraries,
                 statuses,
+                known_keyrings,
                 ..Default::default()
             }),
             queue_changed: Notify::new(),
@@ -1921,6 +1933,9 @@ impl Inner {
     async fn refresh_libraries(self: &Arc<Self>, server: &ServerApi, epoch: u64) -> Result<()> {
         let mut libraries = server.get_libraries().await?;
         libraries.retain(|l| self.options.libraries.keeps(l));
+        for library in &mut libraries {
+            self.recall_keyring(library).await?;
+        }
         // Another connection took over: its list is newer.
         if self.lock().epoch != epoch {
             return Ok(());
@@ -1968,7 +1983,7 @@ impl Inner {
 
     /// Adds or updates one library, or removes it (and its data) when the filter
     /// leaves it out now.
-    async fn keep_library(&self, library: ServerLibraryForRead) -> Result<()> {
+    async fn keep_library(self: &Arc<Self>, library: ServerLibraryForRead) -> Result<()> {
         if self.options.libraries.keeps(&library) {
             self.put_library(library).await
         } else if self.library(&library.id).is_some() {
@@ -1979,7 +1994,8 @@ impl Inner {
     }
 
     /// Adds or updates one library (a live event).
-    async fn put_library(&self, library: ServerLibraryForRead) -> Result<()> {
+    async fn put_library(self: &Arc<Self>, mut library: ServerLibraryForRead) -> Result<()> {
+        self.recall_keyring(&mut library).await?;
         self.store.put_library(library.clone()).await?;
         let sync = {
             let mut state = self.lock();

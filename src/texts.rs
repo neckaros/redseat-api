@@ -49,9 +49,10 @@ pub(crate) trait Texts {
 
     /// Of a library with a keyring, as the server sends it: takes out what is in clear
     /// where it should be encrypted, which anyone who holds the server can write.
+    /// `first_version`: something in it may still be in the first version of the format.
     #[cfg(feature = "mirror")]
-    fn clean(&mut self) {
-        self.visit(&mut Cleaner);
+    fn clean(&mut self, first_version: bool) {
+        self.visit(&mut Cleaner { first_version });
     }
 }
 
@@ -84,9 +85,8 @@ impl Visitor for Reader<'_> {
         }
         // None left that can be read.
         if self.0.v1().is_none() {
+            record::hide(media);
             media.name = UNREADABLE.to_owned();
-            media.description = None;
-            media.origin = None;
             return;
         }
         let clear = |text: &str| {
@@ -106,7 +106,9 @@ impl Visitor for Reader<'_> {
 }
 
 #[cfg(feature = "mirror")]
-struct Cleaner;
+struct Cleaner {
+    first_version: bool,
+}
 
 #[cfg(feature = "mirror")]
 impl Visitor for Cleaner {
@@ -117,6 +119,12 @@ impl Visitor for Cleaner {
     }
 
     fn media(&mut self, media: &mut Media) {
+        if media.record.is_none() && !self.first_version {
+            // No media is without a record any more.
+            record::hide(media);
+            media.name = UNREADABLE.to_owned();
+            return;
+        }
         record::clean(media);
     }
 }
@@ -396,7 +404,7 @@ mod tests {
             vec![of_a_person, of_before, "in clear".into(), String::new()],
             format!("/in clear/{}", encrypt("Holidays")),
         );
-        sent.clean();
+        sent.clean(false);
         // Typed since, and not sent yet.
         sent.alt.as_mut().unwrap().push("Typed here".into());
         sent.reveal(&keys);

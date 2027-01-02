@@ -1315,7 +1315,10 @@ impl LibraryApi {
             return Ok(Some(media));
         }
         match keys.v1() {
-            Some(_) => self.get_media_by_hash(hash).await,
+            Some(_) => {
+                let media = self.get_media_by_hash(hash).await?;
+                Ok(media.filter(|media| record::has_file(&keys, &media.item, hash)))
+            }
             None => Ok(None),
         }
     }
@@ -1334,6 +1337,8 @@ impl LibraryApi {
             let update = first_version_change(&keys, change)?;
             return self.update_media(media_id, &update).await;
         }
+        // A restored library is not written before an admin confirms it.
+        keys.writing_key()?;
         let hidden = RecordChange::new(change.clone())?;
         if !hidden.changes_record() {
             return self.update_media(media_id, &hidden.in_clear).await;
@@ -2445,20 +2450,19 @@ impl LibraryApi {
     }
 
     /// Checks the files' key of a passphrase of the first version on the thumbnail of one
-    /// media, if any.
+    /// of the last medias, if any has one.
     pub(crate) async fn check_key(&self, key: Key) -> Result<()> {
         if !self.is_encrypted() {
             return Ok(());
         }
         let query = MediaQuery {
-            limit: Some(1),
+            limit: Some(50),
             ..Default::default()
         };
         let medias = self.get_medias(&query).await?;
-        let sample = medias
-            .first()
+        let sample = (medias.iter())
             .map(|m| &m.item)
-            .filter(|media| media.thumbsize.unwrap_or(0) > 0 && media.iv.is_some());
+            .find(|media| media.thumbsize.unwrap_or(0) > 0 && media.iv.is_some());
         if let Some(media) = sample {
             let data = self.get_thumb_raw(&media.id).await?;
             check_passphrase(&key, media, &data)?;
@@ -6558,6 +6562,19 @@ mod tests {
         let error = again("one.jpg", &one).await.unwrap_err();
         assert!(matches!(&error, Error::Duplicate { id, .. } if *id == first.id));
 
+        // Nor by its plain hash, while files of the first version may be left.
+        {
+            let ring = self::ring(true);
+            let vault = Vault::new(&ring);
+            let first = vault.add(&ring, &sent, &one).await;
+            let (api, _) = vault.api(&ring);
+            vault.state().medias[0]["md5"] = sha256(&two).into();
+            assert!(api.find_file(&sha256(&two)).await.unwrap().is_none());
+            vault.state().medias[0]["record"] = serde_json::Value::Null;
+            let found = api.find_file(&sha256(&two)).await.unwrap();
+            assert_eq!(found.unwrap().item.id, first.id);
+        }
+
         // The hash of the second on the first.
         vault.state().medias[0]["md5"] = record::keyed_hash(&keys, &sha256(&two)).unwrap().into();
         assert!(api.find_file(&sha256(&two)).await.unwrap().is_none());
@@ -6625,6 +6642,26 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_restored_library_is_not_changed_before_it_is_confirmed() {
+        let ring = ring(true);
+        let vault = Vault::new(&ring);
+        let data = file(10);
+        let sent = infos_of("a.jpg", &data, Default::default());
+        let media = vault.add(&ring, &sent, &data).await;
+        let (api, _) = vault.api(&ring);
+        let former = crate::crypto::v2::OpenKeyring::create("former", "words", None).unwrap();
+        let keys = LibraryKeys::of_keyring("lib", former);
+        api.keys().set(keys, api.keys().times_forgotten()).unwrap();
+        let created = MediaForUpdate {
+            created: Some(42),
+            ..Default::default()
+        };
+        let error = api.change_media(&media.id, &created).await.unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::KeyringNotConfirmed);
+        assert_ne!(vault.media(&media.id)["created"], 42);
+    }
+
     /// As the conversion does: read in clear, sent again in the second version.
     #[tokio::test]
     async fn a_file_of_the_first_version_is_replaced_by_one_of_the_second() {
@@ -6638,7 +6675,7 @@ mod tests {
             "id": "old", "name": name, "type": "photo", "mimetype": "image/jpeg",
             "iv": base64::engine::general_purpose::STANDARD.encode([1; 16]),
             "md5": sha256(&data), "size": 70_016, "modified": 5, "created": 3, "lat": 1.5,
-            "long": 2.5, "model": "Phone",
+            "long": 2.5, "model": "Phone", "originalHash": "d41d8cd98f00b204e9800998ecf8427e",
         }));
         // Changed before, as a media of the first version.
         let rename = MediaForUpdate {

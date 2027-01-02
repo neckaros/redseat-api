@@ -33,7 +33,7 @@ use crate::client::now_ms;
 use crate::error::{Error, ErrorKind, Result};
 use crate::library::{LibraryApi, MediaItem, first_version_change};
 use crate::library_keys::LibraryKeys;
-use crate::record::RecordChange;
+use crate::record::{self, RecordChange};
 use crate::texts::Texts;
 use crate::types::media::{Media, MediaForUpdate};
 use crate::types::person::PersonForUpdate;
@@ -881,8 +881,12 @@ impl Inner {
             .action
             .media_update()
             .and_then(|u| serde_json::to_value(u).ok());
+        // Each goes in the record of its media, in a request of its own: one that fails
+        // is not to hold the others.
+        let alone =
+            (lead.action.media_update()).is_some_and(|update| self.goes_in_records(&api, &update));
         let mut batch = vec![lead.clone()];
-        if delete || update.is_some() {
+        if delete || (update.is_some() && !alone) {
             // Each the oldest of its media: no action in between changes it.
             for action in pending[index + 1..]
                 .iter()
@@ -1152,6 +1156,14 @@ impl Inner {
         Ok(Changes::default())
     }
 
+    /// Whether a change of medias goes in their records.
+    fn goes_in_records(&self, api: &LibraryApi, update: &MediaForUpdate) -> bool {
+        let keyring = || self.keys_of(api.id()).is_some_and(|k| k.ring().is_some());
+        api.is_encrypted()
+            && keyring()
+            && RecordChange::new(update.clone()).is_ok_and(|change| change.changes_record())
+    }
+
     /// The same change of several medias: in one request, but for what an encrypted
     /// library with a keyring keeps in the record of each ([`LibraryApi::change_media`]). One of those no
     /// longer on the server is left out.
@@ -1301,10 +1313,10 @@ impl Inner {
     /// encrypted and is not ([`Texts::clean`]): then a text in clear in the copy is one the
     /// user typed, and waits to be sent.
     pub(super) fn clean(&self, library: &str, changes: &mut Changes) {
-        let listed = self.library(library).is_some_and(|l| l.keyring.is_some());
-        // A server that says no longer that it has one changes nothing of it.
-        if listed || (self.keys_of(library)).is_some_and(|keys| keys.ring().is_some()) {
-            changes.clean();
+        match self.keyring_kept(library) {
+            Some(kept) => changes.clean(kept.first_version),
+            // Only a library with a keyring has records, whatever the server says of it.
+            None => (changes.medias.iter_mut()).for_each(|media| record::clean(&mut media.item)),
         }
     }
 

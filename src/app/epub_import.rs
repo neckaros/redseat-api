@@ -566,7 +566,7 @@ impl Shared {
                 ..Default::default()
             };
             let people = library.api.get_people(&query).await?;
-            found = named(self.copy.reveal(&self.library, people));
+            found = named(self.copy.reveal_answer(&self.library, people));
         }
         let id = match found {
             Some(id) => id,
@@ -608,7 +608,7 @@ impl Shared {
                 ..Default::default()
             };
             let series = library.api.get_series(&query).await?;
-            found = known(self.copy.reveal(&self.library, series));
+            found = known(self.copy.reveal_answer(&self.library, series));
         }
         let id = match (found, suggested) {
             (Some(id), _) => id,
@@ -739,7 +739,7 @@ impl Shared {
         };
         // Asked of the server: the copy may lack a book just made.
         let books = library.api.get_books(&query).await?;
-        let books = self.copy.reveal(&self.library, books).into_iter();
+        let books = self.copy.reveal_answer(&self.library, books).into_iter();
         let same = books.map(|book| book.item).filter(|book| {
             folded(&book.name) == name
                 && book.kind == sent.kind

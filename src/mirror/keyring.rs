@@ -13,7 +13,7 @@
 
 use std::sync::Arc;
 
-use redseat_crypto::v2::{self, Keyring, MasterKeys, OpenKeyring, V1Keys};
+use redseat_crypto::v2::{self, Keyring, KnownKeyring, MasterKeys, OpenKeyring, V1Keys};
 
 use super::{Inner, Mirror, MirrorEvent, not_connected};
 use crate::error::{Error, Result};
@@ -22,6 +22,7 @@ use crate::library_keys::{
     KeyCell, LibraryKeys, check_known, keyring_text, off_thread, open_keyring, parse_keyring,
 };
 use crate::texts::{Texts, Visitor, is_first_version_text};
+use crate::types::library::ServerLibraryForRead;
 use crate::types::media::{Media, MediaQuery};
 use crate::types::person::PeopleQuery;
 use crate::types::tag::TagQuery;
@@ -40,6 +41,12 @@ pub struct KeyringState {
     pub to_confirm: bool,
     /// Unlocked, and something in it may still be in the first version.
     pub first_version: bool,
+}
+
+/// What is known of a library with a keyring, locked or not ([`Inner::keyring_kept`]).
+pub(super) struct KeyringKept {
+    /// Something in it may still be in the first version.
+    pub(super) first_version: bool,
 }
 
 /// A library whose keyring this device is changing: what the server tells of it
@@ -141,15 +148,23 @@ impl Mirror {
         Ok(())
     }
 
+    /// Takes out of an answer of the server what should be encrypted and is not
+    /// ([`Texts::clean`]), as the copy does of what it keeps.
+    #[cfg(feature = "epub")]
+    pub(crate) fn clean_answer(&self, library: &str, answer: &mut impl Texts) {
+        if let Some(kept) = self.inner.keyring_kept(library) {
+            answer.clean(kept.first_version);
+        }
+    }
+
     /// Where an encrypted library is with its keyring; `None` for a library that is not
     /// encrypted, or that the copy does not have.
     pub fn keyring_state(&self, library: &str) -> Option<KeyringState> {
-        let listed = (self.inner.library(library)).filter(|l| l.is_crypted())?;
+        (self.inner.library(library)).filter(|l| l.is_crypted())?;
         let keys = self.inner.keys_of(library);
         let keys = keys.as_ref();
-        let ring = keys.and_then(|keys| keys.ring());
         Some(KeyringState {
-            created: listed.keyring.is_some() || ring.is_some(),
+            created: self.inner.keyring_kept(library).is_some(),
             unlocked: keys.is_some(),
             to_confirm: keys.is_some_and(|keys| keys.writing_key().is_err()),
             first_version: keys.is_some_and(|keys| keys.v1().is_some()),
@@ -165,6 +180,8 @@ impl Mirror {
         let inner = &self.inner;
         let api = inner.api(library).ok_or_else(not_connected)?;
         let _changing = Changing::begin(inner, library)?;
+        let cell = inner.lock().keys_of(library);
+        let forgotten = cell.times_forgotten();
         let known = inner.store.known_keyring(library).await?.is_some();
         if known || inner.keyring(library)?.is_some() {
             return Err(Error::ChangedSinceRead {
@@ -184,7 +201,7 @@ impl Mirror {
         };
         let (id, chosen) = (library.to_owned(), chosen(passphrase)?);
         let ring = off_thread(move || OpenKeyring::create(&id, &chosen, first)).await??;
-        self.keep_keyring(&api, ring).await
+        self.keep_keyring(&api, ring, &cell, forgotten).await
     }
 
     /// Changes the passphrase of an unlocked library: the other devices that have it
@@ -226,6 +243,8 @@ impl Mirror {
         let api = inner.api(library).ok_or_else(not_connected)?;
         let passphrase = chosen(passphrase)?;
         let _changing = Changing::begin(inner, library)?;
+        let cell = inner.lock().keys_of(library);
+        let forgotten = cell.times_forgotten();
         let keys = inner.keys_of(library).ok_or(Error::PassphraseRequired)?;
         let changed = off_thread(move || {
             let ring = keys.ring().ok_or(v2::Error::NotEncryptedV2)?;
@@ -236,14 +255,22 @@ impl Mirror {
             Err(v2::Error::WrongPassphrase) => return Err(Error::InvalidPassphrase),
             ring => ring?,
         };
-        self.keep_keyring(&api, ring).await
+        self.keep_keyring(&api, ring, &cell, forgotten).await
     }
 
-    /// Gives `ring` to the server, then keeps it here.
-    async fn keep_keyring(&self, api: &LibraryApi, ring: OpenKeyring) -> Result<()> {
+    /// Gives `ring` to the server, then keeps it here. The library had been locked
+    /// `forgotten` times when `ring` began to be made: locked since, nothing is changed.
+    async fn keep_keyring(
+        &self,
+        api: &LibraryApi,
+        ring: OpenKeyring,
+        cell: &KeyCell,
+        forgotten: u64,
+    ) -> Result<()> {
         let (inner, library) = (&self.inner, api.id());
-        let cell = inner.lock().keys_of(library);
-        let forgotten = cell.times_forgotten();
+        if cell.times_forgotten() != forgotten {
+            return Err(Error::PassphraseRequired);
+        }
         let listed = api.set_keyring(&keyring_text(ring.keyring())).await?;
         // Locked meanwhile, it stays so.
         let keys = LibraryKeys::of_keyring(library, ring.clone());
@@ -359,14 +386,49 @@ impl Inner {
         let known = self.store.known_keyring(library).await?;
         match check_known(ring, known.as_ref(), library)? {
             Some(now) if known.as_ref() != Some(&now) => {
-                self.store.set_known_keyring(library, now).await
+                self.store.set_known_keyring(library, now).await?;
+                self.lock().known_keyrings.insert(library.to_owned(), now);
+                Ok(())
             }
             _ => Ok(()),
         }
     }
 
+    /// Before keeping `library` as the server lists it: one this device knows a keyring of
+    /// stays encrypted, whatever the server says of it now. Nothing is sent to it in clear.
+    pub(super) async fn recall_keyring(&self, library: &mut ServerLibraryForRead) -> Result<()> {
+        if let Some(known) = self.store.known_keyring(&library.id).await? {
+            library.crypt = Some(true);
+            (self.lock().known_keyrings).insert(library.id.clone(), known);
+        }
+        Ok(())
+    }
+
+    /// What is known of the keyring of a library, if it has one: as its keys say, as this
+    /// device remembers it, or as the server lists it.
+    pub(super) fn keyring_kept(&self, library: &str) -> Option<KeyringKept> {
+        let state = self.lock();
+        let keys = state.keys.get(library).and_then(|keys| keys.get().ok());
+        if let Some(keys) = keys.filter(|keys| keys.ring().is_some()) {
+            return Some(KeyringKept {
+                first_version: keys.v1().is_some(),
+            });
+        }
+        if let Some(known) = state.known_keyrings.get(library) {
+            return Some(KeyringKept {
+                first_version: !known.v1_dropped,
+            });
+        }
+        let listed = state.libraries.iter().find(|l| l.id == library);
+        listed
+            .is_some_and(|l| l.keyring.is_some())
+            .then_some(KeyringKept {
+                first_version: true,
+            })
+    }
+
     /// Takes the keyring the server lists now for a library unlocked here.
-    pub(super) async fn follow_keyring(&self, library: &str) -> Result<()> {
+    pub(super) async fn follow_keyring(self: &Arc<Self>, library: &str) -> Result<()> {
         let cell = {
             let state = self.lock();
             if state.changing_keyrings.contains(library) {
@@ -391,11 +453,26 @@ impl Inner {
             return self.remember_keyring(library, ring).await;
         }
         let keys = ring.keys();
+        // What opens the library: nothing else remembers that of a restored one.
+        let open = KnownKeyring {
+            key_id: ring.keyring().key_id(),
+            revision: ring.keyring().revision(),
+            v1_dropped: keys.v1.is_none(),
+        };
         match listed.open_with_key(&keys.current) {
+            Ok(newer) if newer.check_known(&open).is_err() => Ok(()),
             Ok(newer) => match self.remember_keyring(library, &newer).await {
-                // Locked meanwhile, it stays so.
                 Ok(()) => {
-                    let _ = cell.set(LibraryKeys::of_keyring(library, newer), forgotten);
+                    let newer = LibraryKeys::of_keyring(library, newer);
+                    let confirmed = held.writing_key().is_err() && newer.writing_key().is_ok();
+                    // Locked meanwhile, it stays so.
+                    if cell.set(newer, forgotten).is_ok() && confirmed {
+                        // By an admin, on another device: its actions waited for that.
+                        self.emit(MirrorEvent::Unlocked {
+                            library: library.to_owned(),
+                        });
+                        self.replay();
+                    }
                     Ok(())
                 }
                 // An older one: what opens the library stays.

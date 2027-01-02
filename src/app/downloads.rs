@@ -875,8 +875,24 @@ impl Downloads {
                 if !state.offline[ix].stopped_short() {
                     return Ok(());
                 }
-                // The server's size, once known, is what counts, as for `resume`.
                 let kept = &mut state.offline[ix];
+                let object = media.record.is_some();
+                if kept.record.object != object || kept.record.iv != media.iv {
+                    // Its file was replaced on the server, encrypted another way: what is
+                    // here is not the beginning of the new one.
+                    let path = self.files_dir().join(&kept.record.file);
+                    match std::fs::remove_file(path) {
+                        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                            return Err(storage("cannot remove a file kept offline")(error));
+                        }
+                        _ => {}
+                    }
+                    kept.received.store(0, Ordering::Relaxed);
+                    kept.record.total = None;
+                    kept.record.iv = media.iv.clone();
+                    kept.record.object = object;
+                }
+                // The server's size, once known, is what counts, as for `resume`.
                 kept.record.expected = media.size.or(kept.record.expected);
                 let (size, on_disk) = (kept.size(), kept.on_disk());
                 state.check_room(size, on_disk)?;

@@ -285,6 +285,12 @@ pub(crate) fn sha256(record: &Record) -> Option<&str> {
     record.get("sha256")?.as_str()
 }
 
+/// Where the file of a media comes from, from its record.
+#[cfg(all(feature = "app", feature = "mirror", not(target_arch = "wasm32")))]
+pub(crate) fn origin(record: &Record) -> Option<RsLink> {
+    serde_json::from_value(record.get("origin")?.clone()).ok()
+}
+
 /// The name in clear of a media whose real one is in its record.
 fn hidden_name(media: &str) -> String {
     format!("{media}.bin")
@@ -293,10 +299,15 @@ fn hidden_name(media: &str) -> String {
 /// A media with a record as the server should send it: what it has beside the record that
 /// the record says is taken out, as none of it can be trusted. So a value there in the
 /// local copy is one the user typed, not sent yet: it wins ([`reveal`]).
+#[cfg(feature = "mirror")]
 pub(crate) fn clean(media: &mut Media) {
-    if media.record.is_none() {
-        return;
+    if media.record.is_some() {
+        hide(media);
     }
+}
+
+/// Takes out of a media all that a record says.
+pub(crate) fn hide(media: &mut Media) {
     media.name = hidden_name(&media.id);
     media.mimetype = HIDDEN_MIME.to_owned();
     let Media {
@@ -462,6 +473,14 @@ pub(crate) fn keyed_hash(keys: &LibraryKeys, sha256: &str) -> Result<String> {
     Ok(v2::keyed_hash(writing_key(keys)?, &from_hex(sha256)?))
 }
 
+/// The keyed hash of the file a media was made from. One that is no SHA-256, as an old
+/// media may have, stays in the record only.
+fn keyed_original(keys: &LibraryKeys, hash: Option<&str>) -> Result<Option<String>> {
+    (hash.filter(|hash| from_hex(hash).is_ok()))
+        .map(|hash| keyed_hash(keys, hash))
+        .transpose()
+}
+
 fn from_hex(sha256: &str) -> Result<[u8; 32]> {
     let malformed = || Error::malformed("not a SHA-256 in hexadecimal", None);
     if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -519,9 +538,7 @@ impl SealedFile {
         let original = infos.original_hash.clone();
         let (record, mut infos) = split(infos)?;
         infos.id = Some(id.clone());
-        infos.original_hash = (original.as_deref())
-            .map(|hash| keyed_hash(keys, hash))
-            .transpose()?;
+        infos.original_hash = keyed_original(keys, original.as_deref())?;
         Self::seal(keys, &id, infos, record, &sha256, size, thumb).map(Some)
     }
 
@@ -545,7 +562,7 @@ impl SealedFile {
         };
         let original = record.get("originalHash").and_then(Value::as_str);
         let infos = MediaForUpdate {
-            original_hash: original.map(|hash| keyed_hash(keys, hash)).transpose()?,
+            original_hash: keyed_original(keys, original)?,
             ..Default::default()
         };
         Self::seal(keys, &media.id, infos, record, sha256, size, thumb)

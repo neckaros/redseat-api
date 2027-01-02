@@ -507,3 +507,232 @@ async fn a_photo_is_linked_to_its_media_by_the_record() {
     let locked = mirror.media_of_photo("lib", "ios", &photo("photo-1")).await;
     assert_eq!(kind(locked), ErrorKind::PassphraseRequired);
 }
+
+/// The library as the server lists it now, told live.
+fn library_changed(fake: &FakeServer) {
+    let mut library = Value::Null;
+    fake.edit("lib", |lib| library = lib.info.clone());
+    let message = json!({"action": "updated", "library": library});
+    fake.send_event("library", "library", message);
+}
+
+/// The server says that the library is a plain one, and lies in clear, while it is locked:
+/// nothing of it is kept, nor is anything sent to it in clear.
+#[tokio::test]
+async fn a_library_known_to_have_a_keyring_keeps_it_whatever_the_server_says() {
+    let ring = ring(false);
+    let (vault, setup) = with_keyring(&ring).await;
+    let infos = infos_of("a.jpg", b"a photo", at(48., 2.));
+    let id = vault.add(&ring, &infos, b"a photo").await.id;
+    vault.serve(&setup.fake);
+    setup.mirror.close().await;
+
+    setup.fake.edit("lib", |library| {
+        library.info["keyring"] = json!(null);
+        library.info["crypt"] = json!(false);
+        library.medias[0]["name"] = json!("fake.jpg");
+        library.medias[0]["lat"] = json!(1.);
+        library.people = vec![to_value(Person {
+            id: "mallory".into(),
+            name: "Mallory".into(),
+            modified: 10,
+            ..Default::default()
+        })];
+    });
+    let mirror = Mirror::open(MirrorOptions::new(&setup.path)).await.unwrap();
+    assert!(state(&mirror).created && !state(&mirror).unlocked);
+    let before = synced_at(&mirror, "lib");
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(&mirror, "lib", before).await;
+    mirror.wait_idle().await;
+    assert!(state(&mirror).created);
+    assert!(mirror.library_api("lib").unwrap().is_encrypted());
+    let mallory = mirror.person("lib", "mallory").await.unwrap().unwrap();
+    assert_eq!(mallory.name, UNREADABLE);
+
+    let before = synced_at(&mirror, "lib");
+    vault.serve(&setup.fake);
+    mirror.disconnect();
+    mirror.connect(server_api(setup.fake.clone()));
+    synced(&mirror, "lib", before).await;
+    mirror.set_passphrase("lib", PASSPHRASE).await.unwrap();
+    let mut media = mirror.media("lib", &id).await.unwrap().unwrap().item;
+    media.reveal(&mirror.keys("lib").unwrap());
+    assert_eq!((media.name.as_str(), media.lat), ("a.jpg", Some(48.)));
+}
+
+/// Once nothing is left in the first version, a media without a record is the server's
+/// invention: a photo it says it was sent from is not taken as backed up.
+#[tokio::test]
+async fn a_media_without_a_record_is_not_believed_once_the_first_version_is_gone() {
+    use crate::mirror::photos::DevicePhoto;
+
+    for first in [false, true] {
+        let ring = ring(first);
+        let (_vault, setup) = with_keyring(&ring).await;
+        let mirror = &setup.mirror;
+        let mut fake = media("fake", 100, json!({}));
+        fake["lat"] = json!(1.);
+        fake["long"] = json!(1.);
+        fake["origin"] = json!({"platform": "android", "id": "1001"});
+        setup
+            .fake
+            .edit("lib", |library| library.medias.push(fake.clone()));
+        sync_again(&setup).await;
+        let mut kept = mirror.media("lib", "fake").await.unwrap().unwrap().item;
+        kept.reveal(&mirror.keys("lib").unwrap());
+        let cells = mirror.media_geo("lib", &MediaQuery::default(), 5.).await;
+        let photo = DevicePhoto {
+            id: "1001".into(),
+            filename: "IMG_1.jpg".into(),
+            created: 1000,
+        };
+        let linked = mirror.media_of_photo("lib", "android", &photo).await;
+        // While the first version may be there, it says nothing of what is true.
+        assert_eq!(kept.name == UNREADABLE, !first);
+        assert_eq!(kept.lat.is_some(), first);
+        assert_eq!(cells.unwrap().len(), usize::from(first));
+        assert_eq!(linked.unwrap().is_some(), first);
+    }
+}
+
+/// A media that can't be changed does not hold the others changed with it.
+#[tokio::test]
+async fn a_change_of_several_medias_fails_for_one_alone() {
+    let ring = ring(false);
+    let (vault, setup) = with_keyring(&ring).await;
+    let mirror = &setup.mirror;
+    let mut ids = Vec::new();
+    for name in ["a", "b", "c"] {
+        let infos = infos_of(name, name.as_bytes(), at(1., 1.));
+        ids.push(vault.add(&ring, &infos, name.as_bytes()).await.id);
+    }
+    vault.serve(&setup.fake);
+    sync_again(&setup).await;
+    let other = vault.media(&ids[0])["record"].clone();
+    vault.state().medias[1]["record"] = other;
+    let moves = (ids.iter())
+        .map(|id| Action::MediaLocation {
+            media: id.clone(),
+            lat: 10.,
+            long: 20.,
+        })
+        .collect();
+    mirror.queue("lib", moves).await.unwrap();
+    until("the others are sent", async || {
+        mirror.actions(None).len() == 1
+    })
+    .await;
+    for id in [&ids[0], &ids[2]] {
+        assert_eq!(read_record(&ring, &vault.media(id))["lat"], json!(10.));
+    }
+    assert_eq!(mirror.actions(None)[0].attempts, 1);
+}
+
+#[tokio::test]
+async fn a_library_locked_while_its_passphrase_changes_stays_locked() {
+    let ring = ring(false);
+    let (vault, setup) = with_keyring(&ring).await;
+    let mirror = &setup.mirror;
+    let before = vault.state().keyring.clone();
+    let (changed, ()) = tokio::join!(mirror.change_passphrase("lib", "others"), async {
+        mirror.forget_passphrase("lib");
+    });
+    assert_eq!(kind(changed), ErrorKind::PassphraseRequired);
+    assert!(!mirror.has_passphrase("lib"));
+    assert_eq!(vault.state().keyring, before);
+}
+
+#[tokio::test]
+async fn places_being_read_when_the_library_is_locked_are_not_kept() {
+    let ring = ring(false);
+    let (vault, setup) = with_keyring(&ring).await;
+    let mirror = &setup.mirror;
+    let infos = infos_of("a", b"a", at(48., 2.));
+    vault.add(&ring, &infos, b"a").await;
+    vault.serve(&setup.fake);
+    sync_again(&setup).await;
+    let all = MediaQuery::default();
+    let (cells, ()) = tokio::join!(mirror.media_geo("lib", &all, 5.), async {
+        mirror.forget_passphrase("lib");
+    });
+    assert!(cells.unwrap().is_empty());
+    let area = MediaQuery {
+        gps_square: vec![0., 40., 10., 50.],
+        ..Default::default()
+    };
+    let found = async || mirror.medias("lib", &area).await.unwrap().medias.len();
+    assert_eq!(found().await, 0);
+    mirror.set_passphrase("lib", PASSPHRASE).await.unwrap();
+    assert_eq!(found().await, 1);
+}
+
+/// What waited for the confirmation of a restored library goes once an admin gave it on
+/// another device; and an older keyring is not taken meanwhile.
+#[tokio::test]
+async fn a_restored_library_confirmed_elsewhere_is_written() {
+    let first = Some(crate::crypto::v2::V1Keys::from_password(FIRST_PASSPHRASE));
+    let older = OpenKeyring::create("former", PASSPHRASE, first).unwrap();
+    let ring = older.without_v1_keys().unwrap();
+    let (vault, setup) = with_keyring(&ring).await;
+    let mirror = &setup.mirror;
+    assert!(state(mirror).to_confirm && !state(mirror).first_version);
+    let keys = LibraryKeys::of_keyring("former", ring.clone());
+    let name = keys.write_text(ItemType::Person, "Alice").unwrap();
+    setup.fake.edit("lib", |library| {
+        library.people = vec![to_value(Person {
+            id: "alice".into(),
+            name,
+            modified: 10,
+            ..Default::default()
+        })];
+    });
+    sync_again(&setup).await;
+    let list = |ring: &OpenKeyring| {
+        let text = keyring_text(ring.keyring());
+        vault.state().keyring = Some(text.clone());
+        setup
+            .fake
+            .edit("lib", |library| library.info["keyring"] = json!(text));
+        library_changed(&setup.fake);
+    };
+    let mut events = mirror.subscribe();
+    list(&older);
+    until("the older one is listed", async || {
+        matches!(events.try_recv(), Ok(MirrorEvent::Libraries))
+    })
+    .await;
+    assert!(!state(mirror).first_version);
+
+    let rename = Action::PersonUpdate {
+        person: "alice".into(),
+        data: Box::new(PersonChange {
+            name: Some("Alicia".into()),
+            ..Default::default()
+        }),
+    };
+    mirror.queue("lib", vec![rename]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(mirror.actions(None).len(), 1);
+    list(&ring.with_library("lib", PASSPHRASE).unwrap());
+    sent(mirror).await;
+    assert!(!state(mirror).to_confirm);
+}
+
+/// The newest media has no thumbnail: another one tells a wrong passphrase.
+#[tokio::test]
+async fn a_passphrase_is_checked_on_any_recent_thumbnail() {
+    let mut library = first_version("lib");
+    let mut newest = library.medias[0].clone();
+    newest["id"] = json!("e2");
+    newest["modified"] = json!(1000);
+    newest["thumbsize"] = json!(null);
+    library.medias.insert(0, newest);
+    let fake = FakeServer::new(vec![library]);
+    let api = server_api(fake);
+    let library = api.get_libraries().await.unwrap().remove(0);
+    let api = api.library(library);
+    let wrong = api.set_passphrase("typo").await;
+    assert_eq!(kind(wrong), ErrorKind::InvalidPassphrase);
+    api.set_passphrase(FIRST_PASSPHRASE).await.unwrap();
+}

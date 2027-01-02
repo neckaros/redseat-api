@@ -54,8 +54,7 @@ impl Hidden {
                 let found = Found {
                     place: degrees("lat").zip(degrees("long")),
                     #[cfg(all(feature = "app", not(target_arch = "wasm32")))]
-                    origin: (found.get("origin"))
-                        .and_then(|origin| serde_json::from_value(origin.clone()).ok()),
+                    origin: record::origin(&found),
                     record: record.into(),
                 };
                 Some((media, found))
@@ -95,30 +94,39 @@ impl Inner {
     /// What the records of `library` say now, its places given to the store; `None` for a
     /// library without a keyring, or locked.
     pub(super) async fn hidden(&self, library: &str) -> Result<Option<Arc<Hidden>>> {
-        let keys = self.keys_of(library).filter(|keys| keys.ring().is_some());
-        let Some(keys) = keys else {
-            return Ok(None);
-        };
-        let cell: HiddenCell = (self.lock().hidden)
-            .entry(library.to_owned())
-            .or_default()
-            .clone();
-        let mut held = cell.lock().await;
-        let count = self.write_count(library, &[SyncKind::Medias]);
-        if held.read_at != Some(count) {
-            let records = self.store.media_records(library).await?;
-            let before = held.clone();
-            let mut read = off_thread(move || Hidden::read(&keys, records, &before)).await?;
-            read.read_at = Some(count);
-            self.store.set_hidden_places(library, read.places());
-            *held = Arc::new(read);
+        loop {
+            let (keys, cell) = {
+                let mut state = self.lock();
+                let keys = state.keys.get(library).and_then(|keys| keys.get().ok());
+                let Some(keys) = keys.filter(|keys| keys.ring().is_some()) else {
+                    return Ok(None);
+                };
+                let cell: HiddenCell = state.hidden.entry(library.to_owned()).or_default().clone();
+                (keys, cell)
+            };
+            let mut held = cell.lock().await;
+            let count = self.write_count(library, &[SyncKind::Medias]);
+            let mut places = None;
+            if held.read_at != Some(count) {
+                let records = self.store.media_records(library).await?;
+                let before = held.clone();
+                let mut read = off_thread(move || Hidden::read(&keys, records, &before)).await?;
+                read.read_at = Some(count);
+                places = Some(read.places());
+                *held = Arc::new(read);
+            }
+            // Locked meanwhile, nothing read of it is kept. Under the lock
+            // `forget_hidden` takes: never given to the store after it.
+            let state = self.lock();
+            let unlocked = state.keys.get(library).is_some_and(|keys| keys.is_set());
+            let current = state.hidden.get(library);
+            if unlocked && current.is_some_and(|current| Arc::ptr_eq(current, &cell)) {
+                if let Some(places) = places {
+                    self.store.set_hidden_places(library, places);
+                }
+                return Ok(Some(held.clone()));
+            }
         }
-        // Locked meanwhile: nothing read of it stays.
-        if self.keys_of(library).is_none() {
-            self.forget_hidden(library);
-            return Ok(None);
-        }
-        Ok(Some(held.clone()))
     }
 
     /// Before a read of the store with `query`: when it asks an area, the store is given
@@ -132,7 +140,8 @@ impl Inner {
 
     /// Forgets what the records of a library locked or gone said.
     pub(super) fn forget_hidden(&self, library: &str) {
-        self.lock().hidden.remove(library);
+        let mut state = self.lock();
+        state.hidden.remove(library);
         self.store.set_hidden_places(library, Vec::new());
     }
 }

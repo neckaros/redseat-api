@@ -454,3 +454,50 @@ async fn a_file_of_a_library_with_a_keyring_is_kept_and_plays() {
         plain[65_000..67_000]
     );
 }
+
+/// A file cut on the device was then encrypted again on the server, in the second
+/// version: what was here of the former one is not its beginning.
+#[tokio::test]
+async fn a_file_replaced_on_the_server_starts_again() {
+    use crate::test_support::vault::{Vault, infos_of};
+
+    let library = FakeLibrary::empty(library_info("photos", true));
+    let setup = Setup::of(library, HashMap::new()).await;
+    let vault = Vault::empty("photos");
+    vault.serve(&setup.fake);
+    let mirror = setup.copy.mirror();
+    until("connected", async || mirror.library_api("photos").is_some()).await;
+    mirror.create_keyring("photos", "new words").await.unwrap();
+    let plain = bytes(9000);
+    let keys = mirror.keys("photos").unwrap();
+    let infos = infos_of("film.mp4", &plain, Default::default());
+    let media = vault.add(keys.ring().unwrap(), &infos, &plain).await;
+    let stored = vault.state().files[&media.id].clone();
+
+    let before = Media {
+        id: media.id.clone(),
+        iv: Some(base64::engine::general_purpose::STANDARD.encode([1; 16])),
+        ..Default::default()
+    };
+    let downloads = setup.downloads().await;
+    downloads.keep_offline("photos", &before, &film()).unwrap();
+    let id = OfflineId::new("photos", &media.id);
+    available(&downloads, &id).await;
+    drop(downloads);
+    let path = (setup.folder().join("files")).join(format!("photos.{}.enc", media.id));
+    std::fs::write(&path, bytes(4000)).unwrap();
+    let downloads = setup.downloads().await;
+    let missing = downloads.offline_file("photos", &media.id).unwrap();
+    assert_eq!(missing.state, OfflineState::Missing);
+
+    let media = setup.copy.reveal("photos", media.clone());
+    downloads.keep_offline("photos", &media, &film()).unwrap();
+    available(&downloads, &id).await;
+    assert_eq!(std::fs::read(&path).unwrap(), stored);
+    let Some(OfflineSource::Encrypted(reader)) =
+        downloads.source("photos", &media.id).await.unwrap()
+    else {
+        panic!("an encrypted file");
+    };
+    assert_eq!(reader.read_at(0, 9000).await.unwrap(), plain);
+}

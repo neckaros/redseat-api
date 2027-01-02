@@ -1635,6 +1635,14 @@ impl ServerCopy {
         value
     }
 
+    /// What the server just answered of an encrypted library, as [`Self::reveal`]: nothing
+    /// of it went through the copy, which takes out what it says in clear and should not.
+    #[cfg(feature = "epub")]
+    pub(super) fn reveal_answer<T: Texts>(&self, library: &str, mut value: T) -> T {
+        self.shared.mirror.clean_answer(library, &mut value);
+        self.reveal(library, value)
+    }
+
     /// The server's base URL (no trailing slash) and a token, once connected: where
     /// files are downloaded from (thumbnails, full-size photos, videos), the token in an
     /// `Authorization` header.
