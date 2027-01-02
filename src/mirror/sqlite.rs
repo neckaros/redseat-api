@@ -1007,7 +1007,9 @@ fn apply_changes(
     changes: Changes,
 ) -> rusqlite::Result<Written> {
     let mut written = Written::new();
-    for tag in &changes.tags {
+    // Generation 0: the moved ones keep their stamp.
+    let moved = changes.moved_tags.iter().map(|tag| (tag, 0));
+    for (tag, generation) in (changes.tags.iter().map(|tag| (tag, generation))).chain(moved) {
         let done = upsert(
             tx,
             "tags",

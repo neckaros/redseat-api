@@ -203,13 +203,14 @@ impl Inner {
                 moved.remove(&tag.id);
             }
         }
-        (changes.tags).extend(moved.iter().filter_map(|id| tags.remove(id)));
+        changes.moved_tags = moved.iter().filter_map(|id| tags.remove(id)).collect();
         Ok(())
     }
 
     /// The items of `undos` that `changes`, written with `generation`, has not older than
-    /// the copy's (or the copy lacks, or read before that generation): what the server sent for them is its current value, even when the copy
-    /// keeps its own item because it is the same once the actions are made again.
+    /// the copy's (or the copy lacks, or read before that generation): what the server
+    /// sent for them is its current value, even when the copy keeps its own item because
+    /// it is the same once the actions are made again.
     pub(super) async fn current(
         &self,
         library: &str,

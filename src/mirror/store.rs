@@ -207,6 +207,10 @@ pub struct Changes {
     pub ratings: Vec<TitleRating>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub channels: Vec<Channel>,
+    /// Tags of the copy whose path follows another's: written without a new stamp, as
+    /// the server didn't send them (not kept in JSON).
+    #[serde(skip)]
+    pub moved_tags: Vec<Tag>,
     /// Items to remove (not kept in JSON).
     #[serde(skip)]
     pub removed: Vec<Removal>,
@@ -250,6 +254,7 @@ impl Changes {
             && self.books.is_empty()
             && self.ratings.is_empty()
             && self.channels.is_empty()
+            && self.moved_tags.is_empty()
             && self.removed.is_empty()
     }
 
@@ -261,7 +266,10 @@ impl Changes {
                 kinds.push(kind);
             }
         };
-        add(SyncKind::Tags, !self.tags.is_empty());
+        add(
+            SyncKind::Tags,
+            !self.tags.is_empty() || !self.moved_tags.is_empty(),
+        );
         add(SyncKind::People, !self.people.is_empty());
         add(SyncKind::Series, !self.series.is_empty());
         add(SyncKind::Movies, !self.movies.is_empty());
