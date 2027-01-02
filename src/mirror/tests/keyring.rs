@@ -134,6 +134,83 @@ async fn a_library_gets_its_keyring_and_other_devices_ask_for_the_new_passphrase
 }
 
 #[tokio::test]
+async fn a_keyring_never_keeps_a_wrong_first_passphrase() {
+    let named = |passphrase: &str| {
+        let key = crate::crypto::derive_text_key(passphrase);
+        json!(crate::crypto::encrypt_text(&key, "A name").unwrap())
+    };
+    let sample = sample_library("lib");
+    let item = |mut item: Value, id: &str, name: Value| {
+        item["id"] = json!(id);
+        item["name"] = name;
+        item
+    };
+    let right = || named(FIRST_PASSPHRASE);
+    let library = || FakeLibrary::empty(library_info("lib", true));
+    // None has a thumbnail to check the passphrase on.
+    let mut media = item(sample.medias[0].clone(), "m", right());
+    media["thumbsize"] = json!(null);
+    let tag = |id: &str, name: Value| item(sample.tags[0].clone(), id, name);
+    let libraries = [
+        (
+            "medias",
+            FakeLibrary {
+                medias: vec![media],
+                ..library()
+            },
+        ),
+        (
+            "series",
+            FakeLibrary {
+                series: vec![item(sample.series[0].clone(), "s", right())],
+                ..library()
+            },
+        ),
+        (
+            "movies",
+            FakeLibrary {
+                movies: vec![item(sample.movies[0].clone(), "f", right())],
+                ..library()
+            },
+        ),
+        (
+            "books",
+            FakeLibrary {
+                books: vec![item(sample.books[0].clone(), "b", right())],
+                ..library()
+            },
+        ),
+        (
+            "a name the wrong one reads",
+            FakeLibrary {
+                tags: vec![
+                    tag("1", right()),
+                    tag("2", named("typo")),
+                    tag("3", right()),
+                ],
+                ..library()
+            },
+        ),
+    ];
+    for (what, library) in libraries {
+        let fake = FakeServer::new(vec![library]);
+        Vault::empty("lib").serve(&fake);
+        let device = Device::of(&fake).await;
+        let mirror = &device.mirror;
+        mirror.set_passphrase("lib", "typo").await.unwrap();
+        let wrong = mirror.create_keyring("lib", PASSPHRASE).await;
+        assert_eq!(kind(wrong), ErrorKind::InvalidPassphrase, "{what}");
+        assert!(!state(mirror).created, "{what}");
+        mirror
+            .set_passphrase("lib", FIRST_PASSPHRASE)
+            .await
+            .unwrap();
+        let made = mirror.create_keyring("lib", PASSPHRASE).await;
+        assert!(made.is_ok(), "{what}: {made:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_passphrase_changed_elsewhere_keeps_the_library_unlocked() {
     let first = ring(false);
     let (vault, setup) = with_keyring(&first).await;

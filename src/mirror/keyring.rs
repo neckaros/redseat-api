@@ -21,8 +21,8 @@ use crate::library::{LibraryApi, check_passphrase};
 use crate::library_keys::{
     KeyCell, LibraryKeys, check_known, keyring_text, off_thread, open_keyring, parse_keyring,
 };
-use crate::texts::is_first_version_text;
-use crate::types::media::MediaQuery;
+use crate::texts::{Texts, Visitor, is_first_version_text};
+use crate::types::media::{Media, MediaQuery};
 use crate::types::person::PeopleQuery;
 use crate::types::tag::TagQuery;
 
@@ -277,16 +277,59 @@ async fn first_keys(api: &LibraryApi, keys: &LibraryKeys) -> Result<Option<V1Key
         return Ok(None);
     };
     api.check_key(first.file).await?;
-    let tags = api.get_tags(&TagQuery::default()).await?;
-    let people = api.get_people(&PeopleQuery::default()).await?;
-    let mut names = (tags.iter().map(|tag| &tag.name))
-        .chain(people.iter().map(|person| &person.name))
-        .filter(|name| is_first_version_text(name))
-        .peekable();
-    if names.peek().is_some() && !names.any(|name| keys.read_first_text(name).is_some()) {
+    let mut texts = FirstTexts {
+        keys,
+        read: 0,
+        unread: 0,
+    };
+    let medias = MediaQuery {
+        limit: Some(100),
+        ..Default::default()
+    };
+    api.get_medias(&medias).await?.visit(&mut texts);
+    (api.get_tags(&TagQuery::default()).await?).visit(&mut texts);
+    (api.get_people(&PeopleQuery::default()).await?).visit(&mut texts);
+    (api.get_series(&Default::default()).await?).visit(&mut texts);
+    (api.get_movies(&Default::default()).await?).visit(&mut texts);
+    (api.get_books(&Default::default()).await?).visit(&mut texts);
+    // Wrong keys read one now and then, by chance; the right ones may meet a damaged one.
+    if texts.unread > texts.read {
         return Err(Error::InvalidPassphrase);
     }
     Ok(Some(first.clone()))
+}
+
+/// Counts the texts of the first version that `keys` read, and those they don't.
+struct FirstTexts<'a> {
+    keys: &'a LibraryKeys,
+    read: usize,
+    unread: usize,
+}
+
+impl FirstTexts<'_> {
+    fn count(&mut self, text: &str) {
+        if !is_first_version_text(text) {
+            return;
+        }
+        match self.keys.read_first_text(text) {
+            Some(_) => self.read += 1,
+            None => self.unread += 1,
+        }
+    }
+}
+
+impl Visitor for FirstTexts<'_> {
+    fn text(&mut self, _of: v2::ItemType, text: &mut String) {
+        self.count(text);
+    }
+
+    fn media(&mut self, media: &mut Media) {
+        self.count(media.name.strip_suffix(".bin").unwrap_or(&media.name));
+        let origin = media.origin.as_ref().and_then(|link| link.file.as_ref());
+        for text in media.description.iter().chain(origin) {
+            self.count(text);
+        }
+    }
 }
 
 /// Whether the server has nothing in a library.
